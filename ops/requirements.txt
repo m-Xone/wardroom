@@ -1,0 +1,5 @@
+# Shared virtualenv for wardroom-core and stoa (they run as separate processes).
+anthropic>=1.7
+fastapi>=0.115
+uvicorn[standard]>=0.32
+aiohttp>=3.10

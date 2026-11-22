@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Wardroom</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<script>
+  // Resolve the theme before first paint so there is no flash.
+  (function () {
+    var pref = 'system';
+    try { pref = JSON.parse(localStorage.getItem('wardroom.theme') || '"system"'); } catch (e) {}
+    var dark = pref === 'dark' || (pref !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  })();
+</script>
+<link rel="stylesheet" href="styles/tokens.css">
+<link rel="stylesheet" href="styles/components.css">
+<link rel="stylesheet" href="styles/shell.css">
+<link rel="stylesheet" href="styles/threads.css">
+<link rel="stylesheet" href="styles/activity.css">
+<link rel="stylesheet" href="styles/pages.css">
+</head>
+<body>
+<div id="app"><div class="boot" role="status">Loading Wardroom…</div></div>
+<noscript><p style="padding:24px;font-family:system-ui">Wardroom needs JavaScript enabled.</p></noscript>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

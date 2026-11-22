@@ -1,0 +1,264 @@
+"""The application object: owns every service and the few operations that span several of them."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import shutil
+import time
+
+from . import models
+from .config import Config
+from .db import DB, dumps, now
+from .events import Events
+from .llm import make_provider
+from .orchestrator import Orchestrator
+from .runtime import Runtime
+from .sandbox import Sandboxes
+from .stoa_client import Stoa
+from .store import Store
+
+VERBOSITY = ("terse", "normal", "detailed")
+MAX_OPTIONS = 6
+
+
+class App:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.log = logging.getLogger("wardroom")
+        self.started = time.time()
+        cfg.home.mkdir(parents=True, exist_ok=True)
+        cfg.threads_dir.mkdir(parents=True, exist_ok=True)
+        self.db = DB(cfg.db_path)
+        self.events = Events(self.db)
+        self.store = Store(self.db, self.events)
+        self.provider = make_provider(cfg)
+        self.stoa = Stoa(cfg)
+        self.sandboxes = Sandboxes(self)
+        self.orch = Orchestrator(self)
+        self.runtime = Runtime(self)
+        self._runner: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        self._runner = asyncio.create_task(self.runtime.run())
+
+    async def stop(self) -> None:
+        await self.runtime.shutdown()
+        if self._runner:
+            self._runner.cancel()
+            await asyncio.gather(self._runner, return_exceptions=True)
+        await self.stoa.close()
+
+    # ------------------------------------------------------------------ conversation entry point
+    def post_user_message(self, thread_id: str, content: str) -> dict:
+        thread = self.store.thread_row(thread_id)
+        asked = self.store.open_questions(thread_id)
+        msg = self.store.add_message(thread_id, "user", content)
+        if asked:
+            # Typing a reply is the other way to answer. It closes what was open, so that nothing keeps waiting on a
+            # question the user believes they have dealt with; the lead is told, and asks again if it was not an answer.
+            for q in asked:
+                self._close_question(q, content, "message")
+            listed = "\n".join(f"- {' '.join(q['content'].split())[:300]}" for q in asked)
+            self.store.push(thread["lead_agent_id"], "notice",
+                            "The user's next message was typed in the conversation while you had "
+                            f"{'a question' if len(asked) == 1 else 'questions'} open to them, and that closed "
+                            f"{'it' if len(asked) == 1 else 'them'}:\n{listed}\nRead the message as their answer. If it does "
+                            "not answer a question you still need answered, ask it again with `ask_user`.", wake=False)
+        self.store.push(thread["lead_agent_id"], "user_message", content, sender="user")
+        self.runtime.poke()
+        return msg
+
+    # ------------------------------------------------------------------ questions to the user
+    def ask_user(self, agent: dict, question: str, options: list | None = None, mission_id: str | None = None) -> dict:
+        """Post a question from the lead with one-click options; it stays open until the user answers it."""
+        question = (question or "").strip()
+        if not question:
+            raise ValueError("the question is empty")
+        clean: list[dict] = []
+        for o in options or []:
+            if isinstance(o, str):
+                o = {"label": o}
+            label = " ".join(str((o or {}).get("label") or "").split())[:120] if isinstance(o, dict) else ""
+            if not label:
+                raise ValueError("every option needs a non-empty 'label'")
+            if label.lower() in {c["label"].lower() for c in clean}:
+                raise ValueError(f"option '{label}' is listed twice")
+            clean.append({"label": label, "description": " ".join(str(o.get("description") or "").split())[:300]})
+        if len(clean) == 1:
+            raise ValueError("offer at least two options, or none for an open question")
+        if len(clean) > MAX_OPTIONS:
+            raise ValueError(f"offer at most {MAX_OPTIONS} options; the user can always type another answer")
+        if mission_id:
+            m = self.store.mission_row(mission_id)
+            if m["thread_id"] != agent["thread_id"]:
+                raise ValueError("that mission belongs to another thread")
+            missions = [mission_id] if m["status"] in ("queued", "running") else []
+        else:
+            missions = self.orch.missions_waiting_on_lead(agent["thread_id"])
+        return self.store.add_message(agent["thread_id"], "agent", question, agent["id"],
+                                      meta={"kind": "question", "status": "open", "options": clean, "mission_ids": missions})
+
+    def _close_question(self, q: dict, answer: str, via: str, option: str | None = None) -> dict:
+        meta = {**q["meta"], "status": "answered", "answered_at": now(),
+                "answer": {"text": answer[:4000], "via": via, "option": option}}
+        return self.store.set_message_meta(q["id"], meta)
+
+    def answer_question(self, message_id: str, option: str | None = None, text: str | None = None) -> dict:
+        """The user picked an option or typed another answer. Either way it reaches the lead as a message from them."""
+        q = self.store.message_obj(self.store.message_row(message_id))
+        meta = q["meta"]
+        if meta.get("kind") != "question":
+            raise ValueError("that message is not a question")
+        if meta.get("status") != "open":
+            raise ValueError("that question has already been answered")
+        if option is not None:
+            chosen = next((o for o in meta.get("options") or [] if o["label"] == option), None)
+            if not chosen:
+                raise ValueError(f"'{option}' is not one of the options")
+            answer, via = chosen["label"], "option"
+        else:
+            answer, via = (text or "").strip(), "other"
+            if not answer:
+                raise ValueError("the answer is empty")
+        closed = self._close_question(q, answer, via, option)
+        msg = self.store.add_message(q["thread_id"], "user", answer, meta={"kind": "answer", "question_id": message_id})
+        asked = " ".join(q["content"].split())
+        asked = asked if len(asked) <= 400 else asked[:399] + "…"
+        how = "chose the option" if via == "option" else "typed their own answer"
+        lead = self.store.thread_row(q["thread_id"])["lead_agent_id"]
+        self.store.push(lead, "user_message", f"In answer to your question \"{asked}\", the user {how}:\n\n{answer}", sender="user",
+                        data={"question_id": message_id})
+        self.runtime.poke()
+        return {"question": closed, "message": msg}
+
+    # ------------------------------------------------------------------ settings
+    def apply_thread_settings(self, thread_id: str, changes: dict, actor: str, make_global: bool = False) -> dict:
+        """Change model / effort / verbosity / tone / instructions for a thread. `actor` is 'user' (from the UI)
+        or the id of the lead agent acting on the user's request."""
+        thread = self.store.thread_row(thread_id)
+        settings = json.loads(thread["settings"])
+        applied: dict = {}
+        if changes.get("model") is not None:
+            model_id = models.resolve(str(changes["model"]))
+            if not model_id:
+                raise ValueError(f"unknown model '{changes['model']}'. Available: {', '.join(models.CATALOG)}")
+            applied["model"] = model_id
+        if changes.get("effort") is not None:
+            if changes["effort"] not in models.EFFORTS:
+                raise ValueError(f"effort must be one of {models.EFFORTS}")
+            applied["effort"] = changes["effort"]
+        if changes.get("verbosity") is not None:
+            if changes["verbosity"] not in VERBOSITY:
+                raise ValueError(f"verbosity must be one of {list(VERBOSITY)}")
+            applied["verbosity"] = changes["verbosity"]
+        for key in ("tone", "instructions"):
+            if changes.get(key) is not None:
+                applied[key] = str(changes[key])[:4000]
+        applied = {k: v for k, v in applied.items() if settings.get(k) != v or make_global}
+        if not applied:
+            return {}
+        settings.update(applied)
+        self.store.touch_thread(thread_id, settings=dumps(settings))
+        agent_fields = {k: applied[k] for k in ("model", "effort") if k in applied}
+        if agent_fields:
+            # Takes effect on the lead's next model call. The prompt cache is model-scoped, so a switch rebuilds
+            # it once; thinking blocks the new model cannot read are dropped by the API, not by us.
+            self.store.set_agent(thread["lead_agent_id"], **agent_fields)
+        if make_global:
+            profile = {**self.store.profile(), **{k: applied[k] for k in ("verbosity", "tone", "instructions") if k in applied}}
+            defaults = self.store.defaults()
+            if "model" in applied:
+                defaults["lead_model"] = applied["model"]
+            if "effort" in applied:
+                defaults["lead_effort"] = applied["effort"]
+            self.db.set_setting("profile", profile)
+            self.db.set_setting("defaults", defaults)
+            self.events.emit("settings.changed", {})
+        summary = ", ".join(f"{k} = {v!r}" if k in ("tone", "instructions") else f"{k} = {v}" for k, v in applied.items())
+        self.store.add_message(thread_id, "notice", f"Settings changed: {summary}",
+                               meta={"kind": "settings_changed", "changes": applied})
+        if actor == "user":
+            self.store.add_system_note(thread["lead_agent_id"],
+                                       f"Operator update: the user changed this thread's settings in the UI ({summary}). "
+                                       "Follow the new settings from now on.")
+        return applied
+
+    def apply_global_settings(self, patch: dict) -> None:
+        if isinstance(patch.get("profile"), dict):
+            profile = {**self.store.profile(), **{k: v for k, v in patch["profile"].items() if k in ("verbosity", "tone", "instructions")}}
+            if profile["verbosity"] not in VERBOSITY:
+                raise ValueError(f"verbosity must be one of {list(VERBOSITY)}")
+            before = self.store.profile()
+            self.db.set_setting("profile", profile)
+            changed = {k: v for k, v in profile.items() if before.get(k) != v}
+            if changed:
+                note = ("Operator update: the user changed their global preferences: " +
+                        ", ".join(f"{k} = {v!r}" for k, v in changed.items()) + ". Follow them from now on.")
+                for t in self.db.all("SELECT id, lead_agent_id, settings FROM threads WHERE archived=0"):
+                    if "verbosity" in changed:
+                        s = json.loads(t["settings"])
+                        s["verbosity"] = changed["verbosity"]
+                        self.db.update("threads", t["id"], settings=dumps(s))
+                    # Only sessions that have already started need telling; new ones read the profile at start.
+                    if self.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id=?", t["lead_agent_id"]):
+                        self.store.add_system_note(t["lead_agent_id"], note)
+        if isinstance(patch.get("defaults"), dict):
+            defaults = self.store.defaults()
+            for key in ("lead_model", "crew_model"):
+                if patch["defaults"].get(key):
+                    model_id = models.resolve(patch["defaults"][key])
+                    if not model_id:
+                        raise ValueError(f"unknown model '{patch['defaults'][key]}'")
+                    defaults[key] = model_id
+            for key in ("lead_effort", "crew_effort"):
+                if patch["defaults"].get(key):
+                    if patch["defaults"][key] not in models.EFFORTS:
+                        raise ValueError(f"effort must be one of {models.EFFORTS}")
+                    defaults[key] = patch["defaults"][key]
+            if isinstance(patch["defaults"].get("role_models"), dict):
+                role_models = {}
+                for role, name in patch["defaults"]["role_models"].items():
+                    if not name:
+                        continue
+                    model_id = models.resolve(name)
+                    if not model_id:
+                        raise ValueError(f"unknown model '{name}' for role {role}")
+                    role_models[role] = model_id
+                defaults["role_models"] = role_models
+            self.db.set_setting("defaults", defaults)
+        if isinstance(patch.get("limits"), dict):
+            limits = self.store.limits()
+            bounds = {"max_concurrent_agents": (1, 200), "max_agents_per_mission": (1, 200),
+                      "max_concurrent_missions": (1, 50), "max_review_rounds": (1, 10),
+                      "question_reminder_minutes": (0, 43_200)}
+            for key, (lo, hi) in bounds.items():
+                if patch["limits"].get(key) is not None:
+                    limits[key] = max(lo, min(int(patch["limits"][key]), hi))
+            for key in ("mission_budget_usd", "daily_budget_usd"):      # dollars at list prices; 0 = no ceiling
+                if patch["limits"].get(key) is not None:
+                    limits[key] = round(max(0.0, min(float(patch["limits"][key]), 100_000.0)), 2)
+            self.db.set_setting("limits", limits)
+        self.events.emit("settings.changed", {})
+        self.runtime.poke()
+
+    # ------------------------------------------------------------------ deletion
+    async def delete_thread(self, thread_id: str) -> None:
+        self.store.thread_row(thread_id)
+        agent_ids = [a["id"] for a in self.db.all("SELECT id FROM agents WHERE thread_id=?", thread_id)]
+        running = [self.runtime.turns[aid] for aid in agent_ids if aid in self.runtime.turns]
+        for task in running:
+            task.cancel()
+        if running:      # let every turn unwind completely before its rows disappear
+            await asyncio.gather(*running, return_exceptions=True)
+        await self.sandboxes.destroy_thread(thread_id)
+        with self.db.tx():
+            if agent_ids:
+                marks = ",".join("?" * len(agent_ids))
+                self.db.run(f"DELETE FROM transcript WHERE agent_id IN ({marks})", *agent_ids)
+            for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "usage_log", "events"):
+                self.db.run(f"DELETE FROM {table} WHERE thread_id=?", thread_id)
+            self.db.run("DELETE FROM memory WHERE scope='thread' AND thread_id=?", thread_id)
+            self.db.run("DELETE FROM threads WHERE id=?", thread_id)
+        await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
+        self.events.emit("thread.deleted", {"thread_id": thread_id})

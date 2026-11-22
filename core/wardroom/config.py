@@ -1,0 +1,66 @@
+"""Process configuration, resolved once from the environment."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class Config:
+    home: Path                 # durable state: database, thread workspaces, secrets
+    web_dir: Path              # static frontend
+    bind: str
+    port: int
+    llm_mode: str              # "live" (Anthropic API) | "mock" (scripted offline provider, for tests and demos)
+    stoa_url: str              # app-hosting service, as seen from this process
+    stoa_public_url: str       # ... as seen from the user's browser
+    stoa_token_path: Path
+    docker: str
+    sandbox_runtime: str       # OCI runtime for sandboxes: runsc (gVisor). A microVM runtime (kata-fc) drops in here.
+    sandbox_image: str
+    sandbox_network: str
+    sandbox_uid: int
+
+    @property
+    def db_path(self) -> Path:
+        return self.home / "wardroom.db"
+
+    @property
+    def threads_dir(self) -> Path:
+        return self.home / "threads"
+
+    @property
+    def api_key_path(self) -> Path:
+        return self.home / "secrets" / "anthropic_api_key"
+
+    @property
+    def auth_token_path(self) -> Path:
+        return self.home / "secrets" / "anthropic_auth_token"
+
+    def workspace(self, thread_id: str) -> Path:
+        return self.threads_dir / thread_id / "workspace"
+
+
+def load() -> Config:
+    env = os.environ.get
+    home = Path(env("WARDROOM_HOME") or Path.home() / ".local" / "share" / "wardroom").expanduser().resolve()
+    stoa_home = Path(env("STOA_HOME") or Path.home() / ".local" / "share" / "stoa").expanduser()
+    stoa_url = env("STOA_URL", "http://127.0.0.1:7800").rstrip("/")
+    return Config(
+        home=home,
+        web_dir=Path(env("WARDROOM_WEB") or REPO_ROOT / "web").resolve(),
+        bind=env("WARDROOM_BIND", "127.0.0.1"),
+        port=int(env("WARDROOM_PORT", "7700")),
+        llm_mode=env("WARDROOM_LLM", "live").lower(),
+        stoa_url=stoa_url,
+        stoa_public_url=env("STOA_PUBLIC_URL", "http://localhost:7800").rstrip("/"),
+        stoa_token_path=stoa_home / "token",
+        docker=env("WARDROOM_DOCKER", "docker"),
+        sandbox_runtime=env("WARDROOM_SANDBOX_RUNTIME", "runsc"),
+        sandbox_image=env("WARDROOM_SANDBOX_IMAGE", "wardroom-sandbox:latest"),
+        sandbox_network=env("WARDROOM_SANDBOX_NETWORK", "wardroom-sbx"),
+        sandbox_uid=int(env("WARDROOM_SANDBOX_UID", "1000")),
+    )

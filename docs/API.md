@@ -1,0 +1,286 @@
+# Wardroom service contracts
+
+Two services, two contracts. `wardroom-core` (port **7700**) is the control plane and serves the web app.
+`stoa` (port **7800**) hosts web apps built by agents. The browser only ever talks to core; core talks to Stoa.
+
+All bodies are JSON (UTF-8). Timestamps are ISO-8601 UTC strings (`2026-11-15T19:04:11.123Z`).
+IDs are opaque strings with a type prefix (`th_`, `ag_`, `mi_`, `tk_`, `msg_`, `bm_`, `sb_`, `me_`, `sc_`).
+Errors: non-2xx with `{"error": "human readable message"}`.
+
+---
+
+## 1. Core REST API (`http://localhost:7700/api`)
+
+### 1.1 Objects
+
+```jsonc
+// Thread
+{ "id": "th_…", "title": "string", "created_at": "…", "updated_at": "…", "archived": false,
+  "lead_agent_id": "ag_…",
+  "settings": { "model": "claude-opus-5-5", "effort": "medium",       // effort: low|medium|high|xhigh|max
+                "verbosity": "normal",                               // terse|normal|detailed
+                "tone": "", "instructions": "" },                    // free text, may be empty
+  "state": "idle",            // idle | working (any agent running/queued) | waiting (open mission, nobody running)
+  "unread": 0, "open_missions": 0, "active_agents": 0,
+  "open_questions": 0,        // questions from the lead (ask_user) that the user has not answered
+  "last_message": { "role": "agent", "preview": "first 160 chars", "created_at": "…" } }   // or null
+
+// Message (the human-visible conversation of a thread)
+{ "id": "msg_…", "thread_id": "th_…", "seq": 12, "role": "user",     // user | agent | notice
+  "agent_id": null, "content": "markdown", "created_at": "…",
+  "meta": {} }   // a question from the lead (role "agent"): {"kind":"question","status":"open"|"answered",
+                 //   "options":[{"label","description"}] (may be empty), "mission_ids":["mi_…"],
+                 //   "answer":{"text","via":"option"|"other"|"message","option":"<label>"|null}, "answered_at", "reminded_at"};
+                 // the user message that answers one: {"kind":"answer","question_id":"msg_…"}
+                 // notice examples: {"kind":"mission_started","mission_id":"mi_…"}, {"kind":"mission_finished","mission_id":"mi_…","status":"done"},
+                 //                  {"kind":"settings_changed","changes":{"model":"…"}}, {"kind":"error","detail":"…"}
+
+// Agent (every agent is a permanent, wakeable session)
+{ "id": "ag_…", "thread_id": "th_…", "mission_id": null, "task_id": null,
+  "role": "lead",             // lead | director | planner | architect | researcher | engineer | analyst | writer | creator
+                              //      | reviewer | challenger | fact_checker   (open set — render unknown roles generically)
+  "name": "Researcher 2", "model": "claude-opus-5-5", "effort": "high",
+  "status": "idle",           // idle | queued | running | waiting | error
+  "activity": "short phrase describing what it is doing right now, or ''",
+  "pending_inbox": 0, "turns": 3, "created_at": "…", "last_active_at": "…",
+  "usage": { "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0 },
+  "error": null }
+
+// Mission (a work order picked up from the work queue; run by a director agent)
+{ "id": "mi_…", "thread_id": "th_…", "title": "string", "brief": "markdown",
+  "status": "queued",         // queued | running | done | failed | cancelled
+  "director_agent_id": "ag_…", "created_at": "…", "started_at": null, "finished_at": null,
+  "report": null,             // markdown when finished
+  "counts": { "tasks": 8, "done": 3, "running": 2, "failed": 0 },
+  "spent_usd": 1.42, "budget_usd": 20.0,   // model usage of every agent on the mission, at list prices; budget 0 = none
+  "hold": null }              // or { "reason": "budget" | "waiting" | "paused" | "error" | "stalled", "detail": "…", "since": "…" }
+                              // while the mission is open but deliberately not being driven forward (ARCHITECTURE §3)
+
+// Task (thread task queue; mission_id null + kind "todo" = the thread's own to-do list)
+{ "id": "tk_…", "thread_id": "th_…", "mission_id": "mi_…", "key": "T3", "kind": "work",   // work | review | todo
+  "title": "string", "description": "markdown", "role": "researcher",
+  "status": "blocked",        // blocked | ready | running | review | done | failed | cancelled
+  "assignee_agent_id": null, "depends_on": ["tk_…"], "review_of": null, "reviewers": ["reviewer"],
+  "attempt": 1, "result": null, "created_by": "ag_… or 'user'", "created_at": "…", "updated_at": "…" }
+
+// BusMessage (agent-to-agent traffic inside a thread)
+{ "id": "bm_…", "thread_id": "th_…", "mission_id": "mi_…", "from_agent_id": "ag_…", "from_name": "Researcher 2",
+  "to": "all",                // all | lead | director | role:<role> | ag_…
+  "to_name": "everyone", "body": "markdown", "created_at": "…" }
+
+// Sandbox
+{ "id": "sb_…", "thread_id": "th_…", "name": "main", "image": "wardroom-sandbox:latest", "runtime": "runsc",
+  "network": "egress",        // egress | none
+  "status": "running",        // creating | running | stopped | destroyed | error
+  "created_by": "ag_…", "created_at": "…", "last_used_at": "…",
+  "previews": [ { "port": 3000, "url": "http://p-ab12cd.localhost:7800/" } ] }
+
+// Memory item (shared memory about the user, and notes; global or thread-scoped)
+{ "id": "me_…", "kind": "memory",   // memory | note
+  "scope": "global",                 // global | thread
+  "thread_id": null, "title": "string", "content": "markdown", "tags": ["string"],
+  "pinned": false, "source": "user", // user | agent
+  "created_at": "…", "updated_at": "…" }
+
+// Schedule (a future or recurring wake-up for an agent)
+{ "id": "sc_…", "thread_id": "th_…", "agent_id": "ag_…", "note": "why", "next_run_at": "…",
+  "every_seconds": null, "enabled": true }
+
+// TranscriptItem (one entry of an agent's private transcript, normalised for display)
+{ "seq": 41, "role": "assistant",   // user | assistant | system
+  "created_at": "…",
+  "blocks": [
+    { "type": "text", "text": "…" },
+    { "type": "thinking", "text": "summary, may be ''" },
+    { "type": "tool_use", "id": "toolu_…", "name": "sandbox_exec", "input": { } },
+    { "type": "tool_result", "tool_use_id": "toolu_…", "is_error": false, "text": "…(truncated for display)" },
+    { "type": "server_tool", "name": "web_search", "input": { } },          // tool run by the model provider
+    { "type": "server_tool_result", "name": "web_search", "text": "summary" },
+    { "type": "inbox", "kind": "user_message", "from": "user", "text": "…" },  // an item delivered from the agent's work queue
+    { "type": "system", "text": "operator instruction injected mid-conversation" },
+    { "type": "compaction", "text": "context was compacted" } ] }
+```
+
+### 1.2 Threads & conversation (Interface 1)
+
+| Method & path | Body | Returns |
+|---|---|---|
+| `GET /threads?archived=0` | | `Thread[]`, most recently updated first |
+| `POST /threads` | `{title?, message?}` | `Thread` (creates its lead agent; if `message` is given it is posted as the first user message) |
+| `GET /threads/{id}` | | `Thread` |
+| `PATCH /threads/{id}` | `{title?, archived?, settings?}` (settings is a partial merge) | `Thread` |
+| `DELETE /threads/{id}` | | `{ok:true}` — irreversibly deletes the thread, its agents, sandboxes and workspace |
+| `GET /threads/{id}/messages?after_seq=0&limit=500` | | `Message[]` ascending |
+| `POST /threads/{id}/messages` | `{content}` | `Message` (also enqueues it for the lead agent) |
+| `POST /messages/{id}/answer` | `{option: "<label>"}` or `{text}` | `{question: Message, message: Message}` — answers an open question: closes it, posts the answer as a user message and wakes the lead with it. A message typed with `POST /threads/{id}/messages` also closes the thread's open questions |
+| `POST /threads/{id}/read` | | `{ok:true}` — zeroes `unread` |
+| `POST /threads/{id}/interrupt` | | `{ok:true}` — asks every running agent in the thread to stop at the next step |
+| `GET /threads/{id}/todos` | | `Task[]` with `kind:"todo"` |
+| `POST /threads/{id}/todos` | `{title, description?}` | `Task` |
+| `PATCH /tasks/{id}` | `{title?, description?, status?}` | `Task` |
+| `DELETE /tasks/{id}` | | `{ok:true}` (todos only) |
+| `GET /threads/{id}/schedules` | | `Schedule[]` |
+| `DELETE /schedules/{id}` | | `{ok:true}` |
+
+### 1.3 Activity (Interface 2)
+
+| Method & path | Returns |
+|---|---|
+| `GET /threads/{id}/activity` | `{thread: Thread, agents: Agent[], missions: Mission[], tasks: Task[], bus: BusMessage[] (latest 300, ascending), sandboxes: Sandbox[], usage: Usage}` |
+| `GET /activity` | `{agents: Agent[] (status running/queued/waiting, all threads), missions: Mission[] (queued/running), threads: {id,title}[], usage_today: Usage, queue_depth: int}` |
+| `GET /threads/{id}/usage/requests?limit=500` | every model request for the thread, oldest first: `[{id, ts, agent_id, agent, role, model, input_tokens (uncached), cache_write_tokens, cache_read_tokens, prompt_tokens (the three summed), cached_pct, output_tokens, cost_usd}]` |
+| `GET /agents/{id}` | `Agent` |
+| `GET /agents/{id}/transcript?after_seq=0&limit=200` | `{items: TranscriptItem[], last_seq: int}` ascending; use `before_seq` instead of `after_seq` to page backwards (returns the `limit` items below it) |
+| `POST /agents/{id}/message` `{content}` | `{ok:true}` — puts a message from the user straight into that agent's work queue |
+| `POST /agents/{id}/interrupt` | `{ok:true}` |
+| `POST /missions/{id}/cancel` | `Mission` |
+| `POST /missions/{id}/budget` `{budget_usd}` or `{add_usd}` | `Mission` — sets the spending budget (0 = none), or raises it by `add_usd` above the larger of the budget and what is spent; a mission paused at its budget resumes once the budget exceeds what it has spent |
+| `GET /missions/{id}` | `Mission` |
+| `GET /missions/{id}/timeline` | `{mission_id, start, end (null while open), lanes: [{agent_id, name, role, status, task, spans: [{start, end (null = in progress), kind: "model"\|"tool", label}]}]}` — when each crew agent was waiting on the model or running tools, rebuilt from transcript timestamps |
+| `GET /threads/{id}/files?path=` | `{path, entries: [{name, path, type:"file"|"dir", size, modified_at}]}` (the thread workspace) |
+| `GET /threads/{id}/files/content?path=` | `{path, size, truncated: bool, binary: bool, text: "…"}` (max 400 KB of text) |
+| `GET /threads/{id}/files/raw?path=` | the raw file bytes (download / images) |
+| `POST /sandboxes/{id}/stop`, `POST /sandboxes/{id}/destroy` | `Sandbox` |
+
+`Usage` = `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, requests}`.
+
+### 1.4 Memory & notes
+
+| Method & path | Body | Returns |
+|---|---|---|
+| `GET /memory?kind=&scope=&thread_id=&q=` | all filters optional; `q` is a case-insensitive substring over title/content/tags | `Memory[]`, pinned first, then recently updated |
+| `POST /memory` | `{kind, scope, thread_id?, title, content, tags?, pinned?}` | `Memory` (`source:"user"`) |
+| `PATCH /memory/{id}` | any of `{title, content, tags, pinned, kind, scope, thread_id}` | `Memory` |
+| `DELETE /memory/{id}` | | `{ok:true}` |
+
+### 1.5 Apps (proxied to Stoa)
+
+| Method & path | Returns |
+|---|---|
+| `GET /apps` | `{available: bool, base_url: "http://localhost:7800", apps: App[]}` — `available:false` when Stoa is down |
+| `GET /apps/{name}` | `App` |
+| `POST /apps/{name}/start` `…/stop` `…/restart` | `App` |
+| `POST /apps/{name}/rollback` `{release?}` | `App` (defaults to the previous release) |
+| `DELETE /apps/{name}` | `{ok:true}` |
+| `GET /apps/{name}/logs?tail=200` | `{text}` |
+
+`App` is defined in §3.
+
+### 1.6 Settings & system
+
+| Method & path | Body | Returns |
+|---|---|---|
+| `GET /settings` | | `Settings` |
+| `PATCH /settings` | partial `Settings` (only `profile`, `defaults`, `limits` are writable) | `Settings` |
+| `PUT /settings/api-key` | `{key}` | `Settings` |
+| `DELETE /settings/api-key` | | `Settings` |
+| `PUT /settings/auth-token` | `{token}` | `Settings` (saves an OAuth bearer token; used when no API key is saved) |
+| `DELETE /settings/auth-token` | | `Settings` |
+| `POST /settings/credentials/recheck` | | `Settings` (call after signing in outside Wardroom with `ant auth login`; wakes agents that stopped for lack of credentials) |
+| `GET /health` | | `{ok:true, version, uptime_s}` |
+
+```jsonc
+// Settings
+{ "llm": { "mode": "live",                    // live | mock (mock = scripted offline provider for testing)
+           // the credential in use (named api_key for history). Resolution order: saved API key, saved OAuth
+           // token, then the environment (env vars, then the `ant auth login` OAuth profile, which self-renews).
+           "api_key": { "present": true, "source": "profile",    // file | token | env | profile | federation | none | mock
+                        "kind": "oauth",                         // api_key | oauth | none
+                        "detail": "human-readable description of the credential in use, or how to sign in" },
+           "stored": { "api_key": false, "auth_token": false } },   // which secrets are saved in Wardroom itself
+  "models": [ { "id": "claude-opus-5-5", "label": "Claude Opus 5.5", "input_per_mtok": 4.0, "output_per_mtok": 20.0 } ],
+  "efforts": ["low","medium","high","xhigh","max"],
+  "roles":   [ { "id": "researcher", "label": "Researcher", "description": "…" } ],
+  "profile":  { "verbosity": "normal", "tone": "", "instructions": "" },      // global defaults for how agents talk to the user
+  "defaults": { "lead_model": "claude-opus-5-5", "lead_effort": "medium",
+                "crew_model": "claude-opus-5-5", "crew_effort": "high",
+                "role_models": { "researcher": "claude-opus-5-5" } },         // per-role overrides, may be {}
+  "limits":   { "max_concurrent_agents": 12, "max_agents_per_mission": 24, "max_concurrent_missions": 4,
+                "max_review_rounds": 3,
+                "mission_budget_usd": 20.0, "daily_budget_usd": 100.0,        // spending ceilings at list prices; 0 = none
+                "question_reminder_minutes": 0 },                             // remind the user once of an unanswered question; 0 = never
+  "sandbox":  { "available": true, "runtime": "runsc", "image": "wardroom-sandbox:latest", "detail": "…" },
+  "stoa":     { "available": true, "base_url": "http://localhost:7800" },
+  "version": "0.1.0" }
+```
+
+---
+
+## 2. Core live stream (`GET /api/events`, Server-Sent Events)
+
+Query: `thread_id` (optional — omit for every thread), `after` (optional last seen event id).
+Each SSE message has `event: <type>` and `data: <json envelope>`:
+
+```jsonc
+{ "id": 1042,            // monotonically increasing; null for ephemeral events
+  "ts": "…", "thread_id": "th_… or null", "agent_id": "ag_… or null",
+  "type": "agent.updated", "data": { } }
+```
+
+Persisted events carry an SSE `id:` so `EventSource` resumes with `Last-Event-ID` (the server replays what was missed).
+Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed. A comment line `: ping` is sent every 15 s.
+
+| type | data | notes |
+|---|---|---|
+| `thread.created` / `thread.updated` | `{thread: Thread}` | |
+| `thread.deleted` | `{thread_id}` | |
+| `message.created` | `{message: Message}` | |
+| `message.updated` | `{message: Message}` | a question was answered or reminded; replace the message by id |
+| `agent.created` / `agent.updated` | `{agent: Agent}` | status, activity, usage changes |
+| `agent.turn_started` | `{agent_id, turn}` | clear that agent's live buffer |
+| `agent.delta` | `{agent_id, turn, index, kind: "text"\|"thinking"\|"tool_input", name?: "tool name", text}` | **ephemeral**; append `text` to the live block `index` of that agent |
+| `agent.step` | `{agent_id, item: TranscriptItem}` | a transcript entry was committed; replaces the live buffer for assistant items |
+| `agent.turn_finished` | `{agent_id, turn, stop: "end_turn"\|"interrupted"\|"error"\|"refusal"}` | |
+| `mission.created` / `mission.updated` | `{mission: Mission}` | |
+| `task.created` / `task.updated` | `{task: Task}` | |
+| `task.deleted` | `{task_id}` | |
+| `bus.message` | `{message: BusMessage}` | |
+| `sandbox.updated` | `{sandbox: Sandbox}` | |
+| `sandbox.output` | `{sandbox_id, exec_id, agent_id, command?: "…" (first chunk only), text, done?: true, exit_code?: 0}` | **ephemeral**; live command output |
+| `memory.changed` | `{op: "created"\|"updated"\|"deleted", memory?: Memory, id}` | |
+| `schedule.changed` | `{thread_id}` | refetch schedules |
+| `app.changed` | `{name}` | refetch apps |
+| `settings.changed` | `{}` | refetch settings |
+
+---
+
+## 3. Stoa API (`http://localhost:7800`)
+
+Stoa routes by `Host` header:
+
+* `localhost`, `127.0.0.1`, `stoa.localhost` → the admin API under `/api/*` and a read-only HTML index at `/`.
+* `<app>.localhost` → that app (static files, or reverse proxy to its container; HTTP and WebSocket).
+* `p-<id>.localhost` → a *preview*: reverse proxy to a port inside a running agent sandbox.
+
+Every `/api/*` call except `GET /api/health` requires `Authorization: Bearer <token>`; the token is the contents of
+`$STOA_HOME/token` (default `~/.local/share/stoa/token`), shared with wardroom-core.
+
+```jsonc
+// App
+{ "name": "trip-planner",          // DNS label: ^[a-z][a-z0-9-]{1,38}[a-z0-9]$
+  "kind": "service",               // static | service
+  "url": "http://trip-planner.localhost:7800/",
+  "status": "running",             // running | starting | stopped | crashed | failed
+  "status_detail": "",
+  "release": 3, "releases": [ { "n": 3, "created_at": "…", "note": "" }, { "n": 2, "created_at": "…", "note": "" } ],
+  "manifest": { "kind": "service", "start": "node server.js", "install": "npm ci", "port": 3000,
+                "env": { "NODE_ENV": "production" }, "spa": false, "description": "", "thread_id": "th_…" },
+  "created_at": "…", "updated_at": "…" }
+```
+
+| Method & path | Body | Returns |
+|---|---|---|
+| `GET /api/health` | | `{ok:true, docker: bool, runtime: "runsc"\|"runc"\|null}` |
+| `GET /api/apps` | | `App[]` |
+| `GET /api/apps/{name}` | | `App` |
+| `PUT /api/apps/{name}/releases` | body = gzip tarball of the app directory; header `X-Stoa-Manifest: <base64url(JSON manifest)>` | `App` — creates the app if needed, makes this the live release, (re)starts it |
+| `POST /api/apps/{name}/start` `…/stop` `…/restart` | | `App` |
+| `POST /api/apps/{name}/rollback` | `{release?}` | `App` |
+| `DELETE /api/apps/{name}` | | `{ok:true}` (removes container, releases, data volume) |
+| `GET /api/apps/{name}/logs?tail=200` | | `{text}` |
+| `POST /api/previews` | `{container: "docker container name", port: 3000, label?: "…"}` | `{id, url}` |
+| `DELETE /api/previews/{id}` | | `{ok:true}` |
+
+Manifest fields: `kind` (required); for `service`: `start` (required shell command), `install` (optional shell command run
+before start on each boot), `port` (required, the port the app listens on inside the container; also exported as `$PORT`),
+`env` (optional); for `static`: `spa` (optional — serve `index.html` for unknown paths); `description`, `thread_id` optional.

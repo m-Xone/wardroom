@@ -1,0 +1,94 @@
+// Crew timeline: one lane per agent on a shared time axis, from the mission's start to now (or its end).
+// A filled bar is time spent with the model (thinking, writing); an outlined bar is time spent running tools.
+// The two are told apart by shape, not colour, and every lane carries its agent's name, so nothing depends on
+// colour vision. Hovering a bar says what it was; clicking a lane opens that agent's transcript.
+import { html, useEffect, useMemo, useState } from '../../lib/preact.js';
+import { useNow } from '../../lib/hooks.js';
+import { roleHue } from '../../lib/format.js';
+import { api } from '../../api.js';
+import { cx } from '../../components/ui.js';
+
+const STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400];
+
+function span(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return s % 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s / 60}m`;
+  const m = Math.round((s % 3600) / 60);
+  return m ? `${Math.floor(s / 3600)}h ${m}m` : `${Math.floor(s / 3600)}h`;
+}
+
+function Lane({ lane, t0, total, now, onOpen }) {
+  const pct = (t) => ((t - t0) / total) * 100;
+  let busy = 0;
+  const bars = lane.spans.map((s, i) => {
+    const a = Date.parse(s.start);
+    const b = s.end ? Date.parse(s.end) : now;
+    const secs = Math.max(0, (b - a) / 1000);
+    busy += secs;
+    const what = s.kind === 'tool' ? (s.label || 'running tools') : (s.end ? 'thinking and writing' : (s.label || 'thinking'));
+    return html`<span key=${i} class=${cx('tl-bar', `is-${s.kind}`, !s.end && 'is-open')}
+      style=${`left:${pct(a)}%;width:max(3px, calc(${pct(b) - pct(a)}% - 2px))`}
+      data-tip=${`${what} · ${span(secs)}${s.end ? '' : ' so far'} · at +${span((a - t0) / 1000)}`}></span>`;
+  });
+  const tools = lane.spans.filter((s) => s.kind === 'tool').length;
+  const summary = lane.spans.length
+    ? `${lane.name}: active ${span(busy)}, ${tools} tool ${tools === 1 ? 'run' : 'runs'}${lane.status === 'running' ? ', working now' : ''}`
+    : `${lane.name}: has not started`;
+  return html`<button type="button" class="tl-lane" onClick=${() => onOpen(lane.agent_id)} aria-label=${`${summary}. Open transcript.`}
+    title=${lane.task || null}>
+    <span class="tl-name truncate" style=${`--rh:${roleHue(lane.role)}`}>${lane.name}</span>
+    <span class="tl-track">${bars}</span>
+    <span class="tl-busy">${lane.spans.length ? span(busy) : ''}</span>
+  </button>`;
+}
+
+export function Timeline({ mission, liveKey, onOpenAgent }) {
+  const [data, setData] = useState(null);
+  const open = mission.status === 'running' || mission.status === 'queued';
+  const now = useNow(open ? 1000 : 60000);
+
+  useEffect(() => {
+    let dead = false;
+    const load = () => api.missionTimeline(mission.id).then((d) => { if (!dead) setData(d); }, () => {});
+    load();
+    const timer = open ? setInterval(load, 4000) : null;
+    return () => { dead = true; if (timer) clearInterval(timer); };
+  }, [mission.id, mission.status, liveKey]);
+
+  const frame = useMemo(() => {
+    if (!data) return null;
+    const t0 = Date.parse(data.start);
+    let t1 = data.end ? Date.parse(data.end) : now;
+    for (const l of data.lanes) for (const s of l.spans) t1 = Math.max(t1, s.end ? Date.parse(s.end) : now);
+    const total = Math.max(t1 - t0, 10000);
+    const step = (STEPS.find((s) => total / 1000 / s <= 6) || STEPS[STEPS.length - 1]) * 1000;
+    const ticks = [];
+    for (let t = 0; t <= total; t += step) ticks.push(t);
+    return { t0, total, ticks };
+  }, [data, open ? now : 0]);
+
+  if (!data || !frame || !data.lanes.length) return null;
+  return html`<div class="mission-part">
+    <h3 class="part-label">Crew timeline</h3>
+    <div class="tl" style=${`--ticks:${frame.ticks.length}`}>
+      <div class="tl-axis" aria-hidden="true">
+        <span></span>
+        <span class="tl-ticks">
+          ${frame.ticks.map((t) => html`<span key=${t} class="tl-tick" style=${`left:${(t / frame.total) * 100}%`}>${t === 0 ? 'start' : span(t / 1000)}</span>`)}
+        </span>
+        <span></span>
+      </div>
+      <div class="tl-lanes">
+        <span class="tl-grid" aria-hidden="true">
+          ${frame.ticks.map((t) => html`<i key=${t} style=${`left:${(t / frame.total) * 100}%`}></i>`)}
+          ${open ? html`<i class="tl-now" style=${`left:${Math.min(100, ((now - frame.t0) / frame.total) * 100)}%`}></i>` : null}
+        </span>
+        ${data.lanes.map((l) => html`<${Lane} key=${l.agent_id} lane=${l} t0=${frame.t0} total=${frame.total} now=${now} onOpen=${onOpenAgent} />`)}
+      </div>
+      <p class="tl-legend"><span class="tl-key is-model"></span> thinking and writing
+        <span class="tl-key is-tool"></span> running tools
+        <span class="tl-legend-note">Times on the right are how long each agent was active.</span></p>
+    </div>
+  </div>`;
+}

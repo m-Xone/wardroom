@@ -1,0 +1,741 @@
+"""The tools agents call, and their handlers.
+
+Two fixed tool lists exist: one for lead agents and one for crew agents (director + specialists). Each list is
+identical for every agent of that kind and never changes during a session, because tools render at the very
+front of the prompt: a stable list is what lets the whole crew share one cached prefix. Authorisation that
+depends on role (only a director may plan, only an assignee may complete) is enforced in the handlers.
+"""
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+from . import models, prompts
+from .db import new_id, now, parse_ts
+from .orchestrator import OrchestrationError, excerpt
+from .sandbox import SandboxError, clip, confine
+from .stoa_client import SKIP_DIRS, StoaError
+
+if TYPE_CHECKING:
+    from .app import App
+
+MAX_FILE_WRITE = 5_000_000
+MAX_FILE_READ_CHARS = 200_000
+APP_NAME = re.compile(r"^[a-z][a-z0-9-]{1,38}[a-z0-9]$")
+
+
+class ToolError(Exception):
+    pass
+
+
+@dataclass
+class Ctx:
+    app: "App"
+    agent: dict            # fresh agents row
+
+    @property
+    def thread_id(self) -> str:
+        return self.agent["thread_id"]
+
+    @property
+    def workspace(self) -> Path:
+        ws = self.app.cfg.workspace(self.thread_id)
+        ws.mkdir(parents=True, exist_ok=True)
+        return ws
+
+
+Handler = Callable[[Ctx, dict], Awaitable[Any]]
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    properties: dict
+    required: list[str]
+    handler: Handler
+    who: str               # lead | crew | both
+
+    def definition(self) -> dict:
+        return {"name": self.name, "description": self.description,
+                "input_schema": {"type": "object", "properties": self.properties, "required": self.required}}
+
+
+REGISTRY: dict[str, Tool] = {}
+
+
+def tool(name: str, who: str, description: str, properties: dict | None = None, required: list[str] | None = None):
+    def register(fn: Handler) -> Handler:
+        REGISTRY[name] = Tool(name, " ".join(description.split()), properties or {}, required or [], fn, who)
+        return fn
+    return register
+
+
+S = {"type": "string"}
+I = {"type": "integer"}
+B = {"type": "boolean"}
+
+
+def s(description: str, **extra) -> dict:
+    return {"type": "string", "description": description, **extra}
+
+
+# Server-side tools run by the model provider; declared last so the custom-tool prefix stays stable.
+SERVER_TOOLS = [{"type": "web_search_20260209", "name": "web_search"},
+                {"type": "web_fetch_20260209", "name": "web_fetch"}]
+
+
+def tool_list(kind: str) -> list[dict]:
+    """kind: 'lead' or 'crew'. Order is registration order, which is fixed in this file."""
+    return [t.definition() for t in REGISTRY.values() if t.who in (kind, "both")] + SERVER_TOOLS
+
+
+_TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "array": list, "object": dict}
+
+
+def validate(t: Tool, args: Any) -> str | None:
+    """Minimal schema check. Inputs are streamed eagerly, so a truncated or malformed call must be caught here."""
+    if not isinstance(args, dict):
+        return "input must be a JSON object"
+    for key in t.required:
+        if key not in args or args[key] is None:
+            return f"missing required parameter '{key}'"
+    for key, value in args.items():
+        spec = t.properties.get(key)
+        if spec is None or value is None:
+            continue
+        expected = _TYPES.get(spec.get("type", ""))
+        if expected and (not isinstance(value, expected) or (spec["type"] in ("integer", "number") and isinstance(value, bool))):
+            return f"parameter '{key}' must be of type {spec['type']}"
+        if "enum" in spec and value not in spec["enum"]:
+            return f"parameter '{key}' must be one of {spec['enum']}"
+    return None
+
+
+async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, bool]:
+    """Run one tool call. Returns (result text, is_error)."""
+    t = REGISTRY.get(name)
+    kind = "lead" if agent["role"] == "lead" else "crew"
+    if t is None or t.who not in (kind, "both"):
+        return f"Unknown tool '{name}'.", True
+    problem = validate(t, args)
+    if problem:
+        return json.dumps({"INVALID_INPUT": problem, "received": json.dumps(args)[:2000]}), True
+    try:
+        result = await t.handler(Ctx(app, app.store.agent_row(agent["id"])), args)
+    except (ToolError, OrchestrationError, SandboxError, StoaError, ValueError) as e:
+        return str(e), True
+    except Exception as e:  # a bug in a handler must not kill the agent's turn
+        app.log.exception("tool %s crashed", name)
+        return f"Internal error in {name}: {e.__class__.__name__}: {e}", True
+    text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=1)
+    return clip(text, 60_000), False
+
+
+def describe_call(name: str, args: dict) -> str:
+    """One short line for the live activity views."""
+    for key in ("command", "path", "title", "to", "name", "query", "pattern", "task", "note"):
+        if isinstance(args.get(key), str) and args[key]:
+            return f"{name}: {' '.join(args[key].split())[:90]}"
+    return name
+
+
+# ====================================================================== collaboration: bus + task queue
+
+@tool("send_message", "both", """Send a message to other agents in this thread. Call this when you need a decision or
+      information from someone, or when you have learned something that changes their work. Addresses: 'lead' (the
+      agent that talks to the user; use it to put a question to the user), 'director', 'role:<role>' (e.g.
+      'role:engineer'), an agent's exact name, or 'all' (the whole crew). A message to anyone but 'all' wakes the
+      recipient, and replies arrive in your work queue. A broadcast to 'all' wakes nobody: each agent reads it the
+      next time it runs, so use it for information and address a specific agent when you need an answer.""",
+      {"to": s("lead | director | all | role:<role> | an agent name"), "body": s("The message, self-contained."),
+       "mission_id": s("Only for the lead when several missions exist: which mission's crew to address.")},
+      ["to", "body"])
+async def send_message(ctx: Ctx, a: dict):
+    return ctx.app.orch.send(ctx.agent, a["to"], a["body"], a.get("mission_id"))
+
+
+@tool("read_messages", "both", """Read recent messages on this thread's inter-agent bus, including broadcasts and
+      conversations between other agents. Use it to catch up on what the crew has been saying.""",
+      {"limit": {"type": "integer", "description": "How many of the latest messages (default 30, max 100)."}})
+async def read_messages(ctx: Ctx, a: dict):
+    limit = max(1, min(int(a.get("limit") or 30), 100))
+    rows = ctx.app.db.all("SELECT * FROM bus WHERE thread_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?", ctx.thread_id, limit)
+    return [{"at": r["created_at"], "from": r["from_name"], "to": r["to_name"], "body": r["body"]} for r in reversed(rows)] \
+        or "No messages yet."
+
+
+@tool("list_tasks", "both", """List the tasks on this thread's task queue with their status, role, assignee and
+      dependencies. Use it to see the plan and where the work stands.""",
+      {"mission_id": s("Limit to one mission. Defaults to your own mission, or all missions for the lead.")})
+async def list_tasks(ctx: Ctx, a: dict):
+    mid = a.get("mission_id") or ctx.agent["mission_id"]
+    rows = ctx.app.db.all("SELECT * FROM tasks WHERE thread_id=? AND kind != 'todo' " + ("AND mission_id=? " if mid else "") +
+                          "ORDER BY created_at, rowid", *([ctx.thread_id, mid] if mid else [ctx.thread_id]))
+    keys = {r["id"]: r["key"] for r in rows}
+    names = {r["id"]: r["name"] for r in ctx.app.db.all("SELECT id, name FROM agents WHERE thread_id=?", ctx.thread_id)}
+    return [{"key": r["key"], "id": r["id"], "kind": r["kind"], "title": r["title"], "role": r["role"], "status": r["status"],
+             "attempt": r["attempt"], "assignee": names.get(r["assignee_agent_id"]),
+             "depends_on": [keys.get(d, d) for d in json.loads(r["depends_on"])],
+             "has_result": bool(r["result"])} for r in rows] or "No tasks yet."
+
+
+@tool("get_task", "both", """Get one task in full: description, status, and the complete result its assignee handed
+      off. Call this before building on another agent's work.""",
+      {"task": s("Task key (e.g. 'research') or id.")}, ["task"])
+async def get_task(ctx: Ctx, a: dict):
+    t = ctx.app.orch.find_task(ctx.thread_id, a["task"], ctx.agent["mission_id"])
+    obj = ctx.app.store.task_obj(t)
+    reviews = ctx.app.db.all("SELECT key, role, status, result FROM tasks WHERE review_of=? ORDER BY created_at", t["id"])
+    if reviews:
+        obj["reviews"] = reviews
+    return obj
+
+
+@tool("plan_tasks", "crew", """Director only. File tasks on the mission's task queue. Each task is given to a fresh
+      specialist agent of the stated role as soon as its dependencies are done; tasks without unmet dependencies start
+      immediately and run in parallel. Call it once with the initial plan and again whenever you add a wave of work.
+      Write every description so that it stands alone.""",
+      {"tasks": {"type": "array", "description": "Tasks to add.", "items": {"type": "object", "properties": {
+          "key": s("Short unique handle for this task, e.g. 'market-research'. Used in depends_on."),
+          "title": s("One line."),
+          "description": s("Complete instructions: objective, expected output and where to put it, constraints, how it will be used."),
+          "role": s("Which specialist does it.", enum=prompts.CREW_ROLE_IDS),
+          "depends_on": {"type": "array", "items": S, "description": "Keys of tasks whose results this task needs; they are passed to the assignee."},
+          "reviewers": {"type": "array", "items": {"type": "string", "enum": prompts.REVIEW_ROLE_IDS},
+                        "description": "Review roles that must approve the result before it counts as done."}},
+          "required": ["key", "title", "description", "role"]}}},
+      ["tasks"])
+async def plan_tasks(ctx: Ctx, a: dict):
+    if ctx.agent["role"] != "director":
+        raise ToolError("Only the director plans tasks. Propose the task to the director with send_message.")
+    if not a["tasks"]:
+        raise ToolError("tasks is empty")
+    for spec in a["tasks"]:
+        if not isinstance(spec, dict) or not spec.get("title") or not spec.get("role"):
+            raise ToolError("every task needs at least a title and a role")
+    created = ctx.app.orch.plan_tasks(ctx.agent, a["tasks"])
+    return {"created": [{"key": t["key"], "status": t["status"], "role": t["role"]} for t in created],
+            "note": "Ready tasks have been assigned. You will be woken as tasks finish; end your turn if there is nothing else to do now."}
+
+
+@tool("update_task", "crew", """Director only. Change a task: edit its title or description, cancel it
+      (status 'cancelled'), or send a finished task back to its assignee for more work (status 'reopen' with a note).""",
+      {"task": s("Task key or id."), "title": S, "description": S,
+       "status": s("Optional transition.", enum=["cancelled", "reopen"]),
+       "note": s("With 'reopen': what the assignee should do.")}, ["task"])
+async def update_task(ctx: Ctx, a: dict):
+    return ctx.app.orch.update_task(ctx.agent, a["task"], title=a.get("title"), description=a.get("description"),
+                                    status=a.get("status"), note=a.get("note"))
+
+
+@tool("complete_task", "crew", """Hand off your assigned task. Call this when the work is finished (or when you have
+      established that it cannot be done). The result is what the director and other agents build on, so make it stand
+      alone: what you did, what you found or produced, paths of artifacts, evidence, caveats and open questions.""",
+      {"result": s("The full hand-off, in Markdown."),
+       "status": s("'done' (default) or 'failed' if you could not complete the task.", enum=["done", "failed"])},
+      ["result"])
+async def complete_task(ctx: Ctx, a: dict):
+    t = ctx.app.orch.complete_task(ctx.agent, a["result"], a.get("status") or "done")
+    note = {"review": "Your result is now with the reviewers; you will be woken if they request changes.",
+            "done": "Recorded. The director has been notified.", "failed": "Recorded as failed. The director has been notified."}
+    return {"task": t["key"], "status": t["status"], "note": note.get(t["status"], "")}
+
+
+@tool("submit_review", "crew", """Reviewers only. Deliver your verdict on the result you were asked to review.""",
+      {"verdict": s("approve = meets the bar; revise = specific changes needed; reject = the approach is wrong.",
+                    enum=["approve", "revise", "reject"]),
+       "findings": s("Specific, actionable findings ordered by importance, with evidence. Markdown.")},
+      ["verdict", "findings"])
+async def submit_review(ctx: Ctx, a: dict):
+    t = ctx.app.orch.submit_review(ctx.agent, a["verdict"], a["findings"])
+    return {"task": t["key"], "status": t["status"], "note": "Review recorded."}
+
+
+@tool("complete_mission", "crew", """Director only. Close the mission and deliver the final report to the lead agent,
+      who relays it to the user. Call this once the mission's goal is met, or when you have concluded it cannot be.""",
+      {"report": s("Final report in Markdown: outcome first, key findings and decisions, artifacts with paths/URLs, what was verified, caveats and next steps.")},
+      ["report"])
+async def complete_mission(ctx: Ctx, a: dict):
+    m = ctx.app.orch.complete_mission(ctx.agent, a["report"])
+    return {"mission": m["id"], "status": m["status"], "note": "Report delivered to the lead agent."}
+
+
+# ====================================================================== sandboxes
+
+@tool("sandbox_exec", "both", """Run a shell command in one of this thread's sandboxes (isolated gVisor containers with
+      Python/uv, Node/npm/pnpm, git and build tools; the shared workspace is mounted at /workspace; outbound internet
+      is available). The sandbox named 'main' is created on first use. Use it to run code, tests, experiments and
+      installs. Commands run with bash from /workspace unless workdir is given. Set background=true for servers and
+      other long-running processes; you get a log file path to read with fs_read.""",
+      {"command": s("The shell command."),
+       "sandbox": s("Sandbox name (default 'main')."),
+       "timeout_seconds": {"type": "integer", "description": "Kill the command after this long (default 180, max 3600)."},
+       "workdir": s("Working directory, absolute or relative to /workspace."),
+       "background": {"type": "boolean", "description": "Start and return immediately; output goes to a log file."}},
+      ["command"])
+async def sandbox_exec(ctx: Ctx, a: dict):
+    sb = await ctx.app.sandboxes.ensure(ctx.thread_id, a.get("sandbox") or "main", ctx.agent["id"])
+    if a.get("background"):
+        job = await ctx.app.sandboxes.exec_background(sb, a["command"], a.get("workdir"))
+        return {**job, "note": "Started. Read the log with fs_read; stop it with `kill <pid>` via sandbox_exec."}
+    r = await ctx.app.sandboxes.exec(sb, a["command"], a.get("timeout_seconds") or 180, a.get("workdir"), ctx.agent["id"])
+    head = f"exit_code: {r['exit_code']}" + (" (timed out)" if r["timed_out"] else "") + f"  duration: {r['duration_s']}s\n"
+    return head + (clip(r["output"]) if r["output"] else "(no output)")
+
+
+@tool("sandbox_create", "both", """Create an additional named sandbox for this thread: a clean environment, a different
+      container image, or one with no network. Not needed for ordinary work; sandbox_exec creates 'main' on demand.""",
+      {"name": s("Name for the sandbox (letters, digits, '-', '_')."),
+       "image": s("Container image (default: the Wardroom dev image with Python and Node)."),
+       "network": s("'egress' = outbound internet (default); 'none' = fully offline.", enum=["egress", "none"])},
+      ["name"])
+async def sandbox_create(ctx: Ctx, a: dict):
+    sb = await ctx.app.sandboxes.ensure(ctx.thread_id, a["name"], ctx.agent["id"], a.get("image"), a.get("network") or "egress")
+    return {"name": sb["name"], "status": sb["status"], "image": sb["image"], "network": sb["network"], "runtime": sb["runtime"]}
+
+
+@tool("sandbox_list", "both", "List this thread's sandboxes and their status.")
+async def sandbox_list(ctx: Ctx, a: dict):
+    return [{"name": r["name"], "status": r["status"], "image": r["image"], "network": r["network"],
+             "previews": json.loads(r["previews"])} for r in ctx.app.sandboxes.list(ctx.thread_id)] or "No sandboxes yet."
+
+
+@tool("sandbox_destroy", "both", """Destroy a sandbox and everything in its container filesystem. The shared workspace
+      is not affected. Do this only for sandboxes you created and no longer need.""",
+      {"name": s("Sandbox name.")}, ["name"])
+async def sandbox_destroy(ctx: Ctx, a: dict):
+    row = ctx.app.db.one("SELECT * FROM sandboxes WHERE thread_id=? AND name=? AND status != 'destroyed'", ctx.thread_id, a["name"])
+    if not row:
+        raise ToolError(f"no sandbox named '{a['name']}'")
+    await ctx.app.sandboxes.destroy(row["id"])
+    return f"Sandbox '{a['name']}' destroyed."
+
+
+@tool("sandbox_expose", "both", """Get a temporary preview URL the user can open in their browser for a server running
+      inside a sandbox (start the server first with sandbox_exec background=true, listening on 0.0.0.0). For a
+      durable deployment use deploy_app instead.""",
+      {"port": {"type": "integer", "description": "Port the server listens on inside the sandbox."},
+       "sandbox": s("Sandbox name (default 'main').")}, ["port"])
+async def sandbox_expose(ctx: Ctx, a: dict):
+    sb = await ctx.app.sandboxes.ensure(ctx.thread_id, a.get("sandbox") or "main", ctx.agent["id"])
+    return {"url": await ctx.app.sandboxes.expose(sb, int(a["port"]))}
+
+
+# ====================================================================== workspace files
+
+def _is_binary(data: bytes) -> bool:
+    return b"\x00" in data[:8192]
+
+
+@tool("fs_read", "both", """Read a text file from the shared thread workspace. Returns numbered lines. Use offset and
+      limit for large files.""",
+      {"path": s("Path relative to the workspace root."),
+       "offset": {"type": "integer", "description": "First line to return, 1-based (default 1)."},
+       "limit": {"type": "integer", "description": "Maximum number of lines (default 2000)."}}, ["path"])
+async def fs_read(ctx: Ctx, a: dict):
+    p = confine(ctx.workspace, a["path"])
+    if not p.is_file():
+        raise ToolError(f"not a file: {a['path']}")
+    data = p.read_bytes()
+    if _is_binary(data):
+        return f"[binary file, {len(data)} bytes]"
+    lines = data.decode("utf-8", "replace").splitlines()
+    start = max(int(a.get("offset") or 1), 1)
+    chunk = lines[start - 1:start - 1 + max(int(a.get("limit") or 2000), 1)]
+    text = "\n".join(f"{start + i:>6}\t{line}" for i, line in enumerate(chunk))
+    if len(text) > MAX_FILE_READ_CHARS:
+        text = text[:MAX_FILE_READ_CHARS] + "\n… [truncated; read a smaller range]"
+    tail = "" if start - 1 + len(chunk) >= len(lines) else f"\n… [{len(lines) - (start - 1 + len(chunk))} more lines]"
+    return (text or "(empty file)") + tail
+
+
+@tool("fs_write", "both", """Create or overwrite a file in the shared thread workspace with the given content. Parent
+      directories are created. Prefer fs_edit for small changes to existing files.""",
+      {"path": s("Path relative to the workspace root."), "content": s("The complete file content.")},
+      ["path", "content"])
+async def fs_write(ctx: Ctx, a: dict):
+    if len(a["content"]) > MAX_FILE_WRITE:
+        raise ToolError("content too large for a single write; split the file or generate it with a script in the sandbox")
+    p = confine(ctx.workspace, a["path"])
+    if p == ctx.workspace.resolve() or p.is_dir():
+        raise ToolError("path is a directory")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(a["content"], encoding="utf-8", newline="\n")
+    return f"Wrote {len(a['content'])} characters to {p.relative_to(ctx.workspace.resolve()).as_posix()}"
+
+
+@tool("fs_edit", "both", """Edit a workspace file by exact string replacement. old_text must match the file exactly and
+      be unique unless replace_all is true.""",
+      {"path": s("Path relative to the workspace root."), "old_text": s("Exact text to replace."),
+       "new_text": s("Replacement text."), "replace_all": {"type": "boolean", "description": "Replace every occurrence."}},
+      ["path", "old_text", "new_text"])
+async def fs_edit(ctx: Ctx, a: dict):
+    p = confine(ctx.workspace, a["path"])
+    if not p.is_file():
+        raise ToolError(f"not a file: {a['path']}")
+    text = p.read_text(encoding="utf-8")
+    count = text.count(a["old_text"])
+    if count == 0:
+        raise ToolError("old_text was not found in the file (it must match exactly, including whitespace)")
+    if count > 1 and not a.get("replace_all"):
+        raise ToolError(f"old_text occurs {count} times; add surrounding context to make it unique, or set replace_all")
+    p.write_text(text.replace(a["old_text"], a["new_text"]) if a.get("replace_all")
+                 else text.replace(a["old_text"], a["new_text"], 1), encoding="utf-8", newline="\n")
+    return f"Edited {a['path']} ({count if a.get('replace_all') else 1} replacement(s))"
+
+
+def _walk(root: Path, base: Path, depth: int, out: list[str], limit: int = 600) -> None:
+    try:
+        entries = sorted(root.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
+    except OSError:
+        return
+    for e in entries:
+        if len(out) >= limit:
+            return
+        rel = e.relative_to(base).as_posix()
+        if e.is_dir():
+            out.append(rel + "/")
+            if depth > 1 and e.name not in SKIP_DIRS and not e.is_symlink():
+                _walk(e, base, depth - 1, out, limit)
+        else:
+            try:
+                out.append(f"{rel}  ({e.stat().st_size} bytes)")
+            except OSError:
+                out.append(rel)
+
+
+@tool("fs_list", "both", "List files and directories in the shared thread workspace.",
+      {"path": s("Directory relative to the workspace root (default: the root)."),
+       "depth": {"type": "integer", "description": "How many levels to descend (default 2, max 6)."}})
+async def fs_list(ctx: Ctx, a: dict):
+    base = ctx.workspace.resolve()
+    p = confine(base, a.get("path") or ".")
+    if not p.is_dir():
+        raise ToolError(f"not a directory: {a.get('path')}")
+    out: list[str] = []
+    await asyncio.to_thread(_walk, p, base, max(1, min(int(a.get("depth") or 2), 6)), out)
+    return "\n".join(out) + ("\n… [listing truncated]" if len(out) >= 600 else "") if out else "(empty)"
+
+
+def _search(root: Path, base: Path, rx: re.Pattern, glob: str | None, out: list[str], limit: int = 200) -> None:
+    for dirpath, dirnames, filenames in __import__("os").walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for fn in filenames:
+            if glob and not fnmatch.fnmatch(fn, glob):
+                continue
+            f = Path(dirpath) / fn
+            try:
+                if f.stat().st_size > 2_000_000:
+                    continue
+                data = f.read_bytes()
+            except OSError:
+                continue
+            if _is_binary(data):
+                continue
+            for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+                if rx.search(line):
+                    out.append(f"{f.relative_to(base).as_posix()}:{n}: {line.strip()[:240]}")
+                    if len(out) >= limit:
+                        return
+
+
+@tool("fs_search", "both", "Search file contents in the shared thread workspace with a regular expression.",
+      {"pattern": s("Regular expression (Python syntax)."),
+       "path": s("Directory to search, relative to the workspace root (default: the root)."),
+       "glob": s("Only search files whose name matches, e.g. '*.py'.")}, ["pattern"])
+async def fs_search(ctx: Ctx, a: dict):
+    try:
+        rx = re.compile(a["pattern"])
+    except re.error as e:
+        raise ToolError(f"invalid regular expression: {e}") from e
+    base = ctx.workspace.resolve()
+    out: list[str] = []
+    await asyncio.to_thread(_search, confine(base, a.get("path") or "."), base, rx, a.get("glob"), out)
+    return "\n".join(out) + ("\n… [more matches not shown]" if len(out) >= 200 else "") if out else "No matches."
+
+
+# ====================================================================== memory & notes
+
+@tool("memory_search", "both", """Search the shared memory and notes: durable facts and preferences about the user
+      (global, shared by every thread) and items scoped to this thread. Call it when knowing the user's preferences,
+      background or earlier decisions would change how you do the work. With no query it lists everything visible.""",
+      {"query": s("Case-insensitive text to look for in titles, content and tags."),
+       "kind": s("Limit to one kind.", enum=["memory", "note"]),
+       "scope": s("Limit to one scope.", enum=["global", "thread"])})
+async def memory_search(ctx: Ctx, a: dict):
+    items = []
+    if a.get("scope") in (None, "global"):
+        items += ctx.app.store.memory_list(kind=a.get("kind"), scope="global", q=a.get("query"), limit=60)
+    if a.get("scope") in (None, "thread"):
+        items += ctx.app.store.memory_list(kind=a.get("kind"), scope="thread", thread_id=ctx.thread_id, q=a.get("query"), limit=60)
+    return [{"id": m["id"], "kind": m["kind"], "scope": m["scope"], "title": m["title"], "tags": m["tags"],
+             "content": excerpt(m["content"], 3000), "updated_at": m["updated_at"]} for m in items] or "Nothing found."
+
+
+@tool("memory_save", "lead", """Save a new memory or note. Use kind 'memory' for a durable fact or preference about the
+      user (scope 'global' so every thread knows it) or about this thread's work (scope 'thread'); use kind 'note' for
+      a longer document. Call it when the user tells you something worth remembering or asks you to remember it.
+      Search first and update an existing item rather than creating a duplicate.""",
+      {"kind": s("memory | note", enum=["memory", "note"]), "scope": s("global | thread", enum=["global", "thread"]),
+       "title": s("Short, specific title."), "content": s("The fact, preference or document. Markdown."),
+       "tags": {"type": "array", "items": S, "description": "Optional tags."},
+       "pinned": {"type": "boolean", "description": "Pin important items so they sort first."}},
+      ["kind", "scope", "title", "content"])
+async def memory_save(ctx: Ctx, a: dict):
+    m = ctx.app.store.memory_create(kind=a["kind"], scope=a["scope"], title=a["title"], content=a["content"],
+                                    thread_id=ctx.thread_id, tags=a.get("tags"), pinned=bool(a.get("pinned")),
+                                    source="agent", actor=ctx.agent["id"])
+    return {"id": m["id"], "saved": m["title"], "scope": m["scope"]}
+
+
+@tool("memory_update", "lead", "Update an existing memory or note (only the fields you pass change).",
+      {"id": s("The item's id (from memory_search)."), "title": S, "content": S,
+       "tags": {"type": "array", "items": S}, "pinned": B}, ["id"])
+async def memory_update(ctx: Ctx, a: dict):
+    m = ctx.app.store.memory_update(a["id"], actor=ctx.agent["id"], title=a.get("title"), content=a.get("content"),
+                                    tags=a.get("tags"), pinned=a.get("pinned"))
+    return {"id": m["id"], "updated": m["title"]}
+
+
+@tool("memory_delete", "lead", "Delete a memory or note that is wrong, obsolete, or that the user asked you to forget.",
+      {"id": s("The item's id (from memory_search).")}, ["id"])
+async def memory_delete(ctx: Ctx, a: dict):
+    ctx.app.store.memory_delete(a["id"], actor=ctx.agent["id"])
+    return "Deleted."
+
+
+# ====================================================================== hosted apps (Stoa)
+
+@tool("deploy_app", "both", """Deploy a web app from the shared workspace to Stoa, the hosting service on this machine,
+      and get a stable URL the user can open. kind 'static' serves a directory of built files. kind 'service' runs a
+      server process in its own gVisor container (same image as the sandboxes: Node, Python); it must listen on
+      0.0.0.0:$PORT. Dependency folders (node_modules, .venv) are not uploaded: give an install command, which runs
+      in the container before start. Re-deploying the same name publishes a new release; /data persists across releases.""",
+      {"name": s("App name, a DNS label: lowercase letters, digits and '-', 3-40 characters."),
+       "source_dir": s("Workspace directory containing the app."),
+       "kind": s("static | service", enum=["static", "service"]),
+       "start": s("service: the command that starts the server, e.g. 'node server.js' or 'uvicorn main:app --host 0.0.0.0 --port $PORT'."),
+       "install": s("service: command that installs dependencies, e.g. 'npm ci' or 'uv pip install -r requirements.txt'."),
+       "port": {"type": "integer", "description": "service: the port the app listens on (exported as $PORT). Default 8000."},
+       "env": {"type": "object", "description": "service: extra environment variables (string values)."},
+       "spa": {"type": "boolean", "description": "static: serve index.html for unknown paths (single-page apps)."},
+       "description": s("One line describing the app.")},
+      ["name", "source_dir", "kind"])
+async def deploy_app(ctx: Ctx, a: dict):
+    if not APP_NAME.match(a["name"]):
+        raise ToolError("invalid app name: use 3-40 lowercase letters, digits and '-', starting with a letter")
+    source = confine(ctx.workspace, a["source_dir"])
+    manifest: dict = {"kind": a["kind"], "description": a.get("description") or "", "thread_id": ctx.thread_id}
+    if a["kind"] == "service":
+        if not a.get("start"):
+            raise ToolError("a service app needs a start command")
+        manifest.update(start=a["start"], install=a.get("install") or "", port=int(a.get("port") or 8000),
+                        env={str(k): str(v) for k, v in (a.get("env") or {}).items()})
+    else:
+        manifest["spa"] = bool(a.get("spa"))
+    app_obj = await ctx.app.stoa.deploy(a["name"], source, manifest)
+    ctx.app.events.emit("app.changed", {"name": a["name"]}, ctx.thread_id)
+    if app_obj.get("status") == "failed":
+        # Stoa answers 200 for a deploy that did not come up (it has already rolled back to the previous release).
+        raise ToolError(f"Deploy of '{a['name']}' failed and was rolled back: {app_obj.get('status_detail') or 'no detail'}")
+    return {"name": app_obj.get("name"), "url": app_obj.get("url"), "status": app_obj.get("status"),
+            "release": app_obj.get("release"), "detail": app_obj.get("status_detail", "")}
+
+
+@tool("app_status", "both", "Check a hosted app: status, URL, current release, and the tail of its logs.",
+      {"name": s("App name."), "log_lines": {"type": "integer", "description": "How many log lines to include (default 60)."}},
+      ["name"])
+async def app_status(ctx: Ctx, a: dict):
+    app_obj = await ctx.app.stoa.app(a["name"])
+    logs = ""
+    if app_obj.get("kind") == "service":
+        logs = (await ctx.app.stoa.logs(a["name"], int(a.get("log_lines") or 60))).get("text", "")
+    return {"name": app_obj["name"], "url": app_obj["url"], "status": app_obj["status"],
+            "detail": app_obj.get("status_detail", ""), "release": app_obj.get("release"), "logs": clip(logs, 8000)}
+
+
+@tool("list_apps", "both", "List the web apps hosted on Stoa with their URLs and status.")
+async def list_apps(ctx: Ctx, a: dict):
+    apps = await ctx.app.stoa.apps()
+    return [{"name": x["name"], "url": x["url"], "kind": x["kind"], "status": x["status"],
+             "description": (x.get("manifest") or {}).get("description", "")} for x in apps] or "No apps deployed."
+
+
+# ====================================================================== lead: user, missions, todos, schedule, settings
+
+@tool("send_user_message", "lead", """Post a message to the user in the thread right now, before your turn ends. Use it
+      sparingly: to acknowledge a request before a long stretch of tool work, or to hand over something verbatim. Your
+      final text at the end of the turn is posted automatically; do not repeat it here.""",
+      {"text": s("The message, in Markdown.")}, ["text"])
+async def send_user_message(ctx: Ctx, a: dict):
+    ctx.app.store.add_message(ctx.thread_id, "agent", a["text"], ctx.agent["id"])
+    return "Posted."
+
+
+@tool("ask_user", "lead", """Put a question to the user when you need a decision or information that only they can
+      give. It is posted in the thread as a question, with your options as one-click choices and a free-text box for
+      any other answer, and it stays open until they answer, however long that takes. Offer options whenever the likely
+      answers can be listed: two to six, mutually exclusive, the one you recommend first. Leave them out for an open
+      question. You are woken with the answer as a message from the user, and a crew that is waiting on it keeps
+      waiting while the question is open. After calling this, end your turn with [[silent]] unless you have something
+      else to tell the user: the question is already in front of them, so do not repeat it.""",
+      {"question": s("The question, in Markdown, able to stand on its own. Say what depends on the answer."),
+       "options": {"type": "array", "description": "The choices to offer, recommended first. Omit for an open question.",
+                   "items": {"type": "object", "required": ["label"],
+                             "properties": {"label": s("The answer in a few words; this is what the user clicks."),
+                                            "description": s("Optional: what choosing it means or leads to.")}}},
+       "mission_id": s("Optional: the mission whose crew is waiting on this answer. Left out, the question is tied to "
+                       "any mission whose crew has put a question to you that you have not answered.")},
+      ["question"])
+async def ask_user(ctx: Ctx, a: dict):
+    msg = ctx.app.ask_user(ctx.agent, a["question"], a.get("options"), a.get("mission_id"))
+    return {"question_id": msg["id"], "status": "open", "waiting_missions": msg["meta"]["mission_ids"],
+            "note": "Shown to the user. You will be woken with their answer; there is nothing to do until then."}
+
+
+@tool("submit_work_order", "lead", """Commission a crew for substantial work. The order is written to the work queue; an
+      always-on director picks it up, plans it, and staffs specialists (researchers, engineers, architects, planners,
+      writers, creators, reviewers, challengers, fact-checkers) sized to the job. Call this when the user asks for
+      something that needs multiple steps, parallel effort, real building or research, or independent verification.
+      You will be woken with the report when the mission finishes.""",
+      {"title": s("Short name for the mission."),
+       "brief": s("Everything the crew needs, since it is all they get: the goal and why, what done looks like, constraints and preferences, what is already known or decided, relevant workspace paths.")},
+      ["title", "brief"])
+async def submit_work_order(ctx: Ctx, a: dict):
+    m = ctx.app.orch.submit(ctx.thread_id, a["title"], a["brief"], ctx.agent["id"])
+    return {"mission_id": m["id"], "status": m["status"],
+            "note": "Queued. A director will pick it up; you will be woken with the report."}
+
+
+@tool("list_missions", "lead", "List this thread's missions (work orders) with status and task progress.")
+async def list_missions(ctx: Ctx, a: dict):
+    rows = ctx.app.db.all("SELECT * FROM missions WHERE thread_id=? ORDER BY created_at", ctx.thread_id)
+    return [{k: v for k, v in ctx.app.store.mission_obj(r).items() if k in ("id", "title", "status", "counts", "created_at", "finished_at")}
+            for r in rows] or "No missions yet."
+
+
+@tool("get_mission", "lead", "Get one mission in full: brief, status, task list and final report.",
+      {"mission_id": s("Mission id.")}, ["mission_id"])
+async def get_mission(ctx: Ctx, a: dict):
+    m = ctx.app.store.mission_obj(a["mission_id"])
+    if m["thread_id"] != ctx.thread_id:
+        raise ToolError("that mission belongs to another thread")
+    tasks = ctx.app.db.all("SELECT key, title, role, status, attempt FROM tasks WHERE mission_id=? ORDER BY created_at, rowid", m["id"])
+    return {**m, "tasks": tasks}
+
+
+@tool("cancel_mission", "lead", "Cancel a running or queued mission. Use it when the user calls the work off.",
+      {"mission_id": s("Mission id.")}, ["mission_id"])
+async def cancel_mission(ctx: Ctx, a: dict):
+    m = ctx.app.store.mission_row(a["mission_id"])
+    if m["thread_id"] != ctx.thread_id:
+        raise ToolError("that mission belongs to another thread")
+    return {"mission_id": m["id"], "status": ctx.app.orch.cancel_mission(m["id"], by=ctx.agent["id"])["status"]}
+
+
+@tool("todo_add", "lead", """Add an item to this thread's task list: a commitment, follow-up or open question the user is
+      counting on. The user sees and can edit this list.""",
+      {"title": s("What needs doing."), "description": s("Optional detail.")}, ["title"])
+async def todo_add(ctx: Ctx, a: dict):
+    t = ctx.app.store.create_task(ctx.thread_id, a["title"], kind="todo", description=a.get("description") or "",
+                                  status="ready", created_by=ctx.agent["id"])
+    return {"id": t["id"], "key": t["key"], "title": t["title"]}
+
+
+@tool("todo_update", "lead", "Update an item on this thread's task list (progress, wording, or completion).",
+      {"task": s("Task key (e.g. 'T3') or id."),
+       "status": s("ready = open, running = in progress, done, cancelled.", enum=["ready", "running", "done", "cancelled"]),
+       "title": S, "description": S}, ["task"])
+async def todo_update(ctx: Ctx, a: dict):
+    t = ctx.app.orch.find_task(ctx.thread_id, a["task"])
+    if t["kind"] != "todo":
+        raise ToolError("that is a mission task, not an item on the thread's task list")
+    fields = {k: a[k] for k in ("status", "title", "description") if a.get(k)}
+    return {"key": t["key"], "status": ctx.app.store.set_task(t["id"], **fields)["status"]}
+
+
+@tool("todo_list", "lead", "Show this thread's task list.")
+async def todo_list(ctx: Ctx, a: dict):
+    rows = ctx.app.db.all("SELECT key, title, description, status FROM tasks WHERE thread_id=? AND kind='todo' ORDER BY created_at, rowid", ctx.thread_id)
+    return rows or "The task list is empty."
+
+
+@tool("schedule_wakeup", "lead", """Schedule a future wake-up for yourself: a reminder, a follow-up check, or a recurring
+      job. When it fires you receive a `wakeup` item containing your note. Give either delay_seconds or at; add
+      every_seconds to repeat.""",
+      {"note": s("What to do when woken. Write it for your future self; include the context you will need."),
+       "delay_seconds": {"type": "integer", "description": "Fire this many seconds from now."},
+       "at": s("Or: fire at this ISO-8601 time (include a UTC offset, e.g. 2026-11-16T09:00:00-05:00)."),
+       "every_seconds": {"type": "integer", "description": "Repeat with this period (minimum 60)."}},
+      ["note"])
+async def schedule_wakeup(ctx: Ctx, a: dict):
+    if a.get("at"):
+        try:
+            when = datetime.fromisoformat(a["at"].replace("Z", "+00:00"))
+        except ValueError as e:
+            raise ToolError(f"could not parse 'at': {e}") from e
+        if when.tzinfo is None:
+            when = when.astimezone()       # naive times are taken as this machine's local time
+        delay = (when - datetime.now(timezone.utc)).total_seconds()
+    elif a.get("delay_seconds") is not None:
+        delay = float(a["delay_seconds"])
+    elif a.get("every_seconds"):
+        delay = float(a["every_seconds"])
+    else:
+        raise ToolError("give delay_seconds, at, or every_seconds")
+    every = a.get("every_seconds")
+    if every is not None and every < 60:
+        raise ToolError("every_seconds must be at least 60")
+    row = {"id": new_id("sc"), "thread_id": ctx.thread_id, "agent_id": ctx.agent["id"], "note": a["note"],
+           "next_run_at": now(max(delay, 0)), "every_seconds": every, "created_at": now()}
+    ctx.app.db.insert("schedules", row)
+    ctx.app.events.emit("schedule.changed", {"thread_id": ctx.thread_id}, ctx.thread_id)
+    return {"id": row["id"], "next_run_at": row["next_run_at"], "repeats_every_seconds": every}
+
+
+@tool("list_wakeups", "lead", "List your scheduled wake-ups.")
+async def list_wakeups(ctx: Ctx, a: dict):
+    rows = ctx.app.db.all("SELECT id, note, next_run_at, every_seconds FROM schedules WHERE agent_id=? AND enabled=1 ORDER BY next_run_at", ctx.agent["id"])
+    return rows or "Nothing scheduled."
+
+
+@tool("cancel_wakeup", "lead", "Cancel a scheduled wake-up.", {"id": s("Schedule id (from list_wakeups).")}, ["id"])
+async def cancel_wakeup(ctx: Ctx, a: dict):
+    n = ctx.app.db.run("DELETE FROM schedules WHERE id=? AND agent_id=?", a["id"], ctx.agent["id"]).rowcount
+    ctx.app.events.emit("schedule.changed", {"thread_id": ctx.thread_id}, ctx.thread_id)
+    return "Cancelled." if n else "No such wake-up."
+
+
+@tool("update_settings", "lead", """Change how you operate, at the user's request: the model you run on, reasoning effort,
+      how verbose you are, your tone, or standing instructions for how to talk to them. Call this whenever the user
+      asks you to switch models or adjust how you communicate, then follow the new settings immediately. Scope
+      'thread' (default) affects this thread; 'global' also makes it the default for every thread.""",
+      {"model": s("Model id or family name: opus, sonnet, haiku, fable, or a full id like claude-opus-5-5."),
+       "effort": s("Reasoning effort.", enum=models.EFFORTS),
+       "verbosity": s("terse | normal | detailed", enum=["terse", "normal", "detailed"]),
+       "tone": s("Free-text description of the tone to use, e.g. 'warm and informal'. Empty string clears it."),
+       "instructions": s("Standing instructions for how to address or work with the user. Replaces the previous value; empty string clears it."),
+       "scope": s("thread (default) | global", enum=["thread", "global"])})
+async def update_settings(ctx: Ctx, a: dict):
+    changes = {k: a[k] for k in ("model", "effort", "verbosity", "tone", "instructions") if a.get(k) is not None}
+    if not changes:
+        raise ToolError("nothing to change")
+    applied = ctx.app.apply_thread_settings(ctx.thread_id, changes, actor=ctx.agent["id"],
+                                            make_global=a.get("scope") == "global")
+    return {"applied": applied, "scope": a.get("scope") or "thread",
+            "note": "In effect from your next model call. Follow the new communication settings from now on."}
+
+
+@tool("set_thread_title", "lead", """Give this thread a short descriptive title. Call it once, early, when the thread's
+      topic becomes clear and the title is still the default.""",
+      {"title": s("3-7 words, no quotes.")}, ["title"])
+async def set_thread_title(ctx: Ctx, a: dict):
+    ctx.app.store.touch_thread(ctx.thread_id, title=a["title"].strip()[:120] or "Untitled")
+    return "Title set."

@@ -1,0 +1,185 @@
+"""SQLite store. One connection, WAL, used only from the event-loop thread.
+
+Everything durable lives here: threads, the human-visible conversation, every agent's private transcript
+(append-only, replayed verbatim to the model so prompt caches and thinking blocks stay valid), every
+agent's work queue (inbox), missions, the thread task queue, the inter-agent bus, sandboxes, memory.
+"""
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS threads (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  archived INTEGER NOT NULL DEFAULT 0, lead_agent_id TEXT, settings TEXT NOT NULL DEFAULT '{}',
+  unread INTEGER NOT NULL DEFAULT 0, msg_seq INTEGER NOT NULL DEFAULT 0, task_seq INTEGER NOT NULL DEFAULT 0,
+  agent_seq TEXT NOT NULL DEFAULT '{}');
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, agent_id TEXT,
+  content TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id, seq);
+
+CREATE TABLE IF NOT EXISTS agents (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mission_id TEXT, task_id TEXT, role TEXT NOT NULL,
+  name TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'idle',
+  activity TEXT NOT NULL DEFAULT '', turns INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+  last_active_at TEXT NOT NULL, usage TEXT NOT NULL DEFAULT '{}', error TEXT, state TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS agents_thread ON agents (thread_id);
+
+CREATE TABLE IF NOT EXISTS transcript (
+  agent_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+  meta TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, PRIMARY KEY (agent_id, seq));
+
+CREATE TABLE IF NOT EXISTS inbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, thread_id TEXT NOT NULL, kind TEXT NOT NULL,
+  sender TEXT NOT NULL DEFAULT 'system', body TEXT NOT NULL DEFAULT '', data TEXT NOT NULL DEFAULT '{}',
+  wake INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, available_at TEXT NOT NULL, delivered_at TEXT);
+CREATE INDEX IF NOT EXISTS inbox_pending ON inbox (delivered_at, available_at, agent_id);
+
+CREATE TABLE IF NOT EXISTS missions (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, title TEXT NOT NULL, brief TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued', director_agent_id TEXT, created_by TEXT, created_at TEXT NOT NULL,
+  started_at TEXT, finished_at TEXT, report TEXT, data TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS missions_thread ON missions (thread_id);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mission_id TEXT, key TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'work',
+  title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'blocked', assignee_agent_id TEXT, depends_on TEXT NOT NULL DEFAULT '[]',
+  review_of TEXT, reviewers TEXT NOT NULL DEFAULT '[]', attempt INTEGER NOT NULL DEFAULT 1, result TEXT,
+  created_by TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS tasks_thread ON tasks (thread_id, mission_id);
+
+CREATE TABLE IF NOT EXISTS bus (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mission_id TEXT, from_agent_id TEXT, from_name TEXT NOT NULL,
+  to_addr TEXT NOT NULL, to_name TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS bus_thread ON bus (thread_id, created_at);
+
+CREATE TABLE IF NOT EXISTS sandboxes (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, name TEXT NOT NULL, image TEXT NOT NULL, runtime TEXT NOT NULL,
+  network TEXT NOT NULL, status TEXT NOT NULL, container TEXT NOT NULL, created_by TEXT, created_at TEXT NOT NULL,
+  last_used_at TEXT NOT NULL, previews TEXT NOT NULL DEFAULT '[]');
+CREATE INDEX IF NOT EXISTS sandboxes_thread ON sandboxes (thread_id);
+
+CREATE TABLE IF NOT EXISTS memory (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, thread_id TEXT, title TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', pinned INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, op TEXT NOT NULL, memory_id TEXT NOT NULL,
+  kind TEXT NOT NULL, scope TEXT NOT NULL, thread_id TEXT, title TEXT NOT NULL, actor TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS schedules (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, note TEXT NOT NULL, next_run_at TEXT NOT NULL,
+  every_seconds INTEGER, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, thread_id TEXT, agent_id TEXT, type TEXT NOT NULL,
+  data TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS usage_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+  model TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+  cache_write_tokens INTEGER, cost_usd REAL);
+CREATE INDEX IF NOT EXISTS usage_thread ON usage_log (thread_id, ts);
+"""
+
+
+def now(offset_seconds: float = 0) -> str:
+    t = datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
+
+
+def parse_ts(ts: str) -> datetime:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(6)}"
+
+
+def dumps(value: Any) -> str:
+    # sort_keys keeps serialisations byte-stable, which keeps prompt-cache prefixes stable.
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+class DB:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "temp_store=MEMORY"):
+            self.conn.execute(f"PRAGMA {pragma}")
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+        self._depth = 0
+
+    def _migrate(self) -> None:
+        """Additions to tables that already exist in older databases."""
+        def columns(table: str) -> set[str]:
+            return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "data" not in columns("missions"):      # budget and hold state
+            self.conn.execute("ALTER TABLE missions ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS usage_ts ON usage_log (ts)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS agents_mission ON agents (mission_id)")
+
+    def all(self, sql: str, *params: Any) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def one(self, sql: str, *params: Any) -> dict | None:
+        row = self.conn.execute(sql, params).fetchone()
+        return dict(row) if row else None
+
+    def val(self, sql: str, *params: Any) -> Any:
+        row = self.conn.execute(sql, params).fetchone()
+        return row[0] if row else None
+
+    def run(self, sql: str, *params: Any) -> sqlite3.Cursor:
+        return self.conn.execute(sql, params)
+
+    @contextmanager
+    def tx(self) -> Iterator[None]:
+        """Re-entrant transaction. Only the outermost level begins/commits."""
+        if self._depth == 0:
+            self.conn.execute("BEGIN IMMEDIATE")
+        self._depth += 1
+        try:
+            yield
+        except BaseException:
+            self._depth -= 1
+            if self._depth == 0:
+                self.conn.execute("ROLLBACK")
+            raise
+        else:
+            self._depth -= 1
+            if self._depth == 0:
+                self.conn.execute("COMMIT")
+
+    def insert(self, table: str, row: dict) -> None:
+        cols = ", ".join(row)
+        marks = ", ".join("?" for _ in row)
+        self.conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", tuple(row.values()))
+
+    def update(self, table: str, row_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        sets = ", ".join(f"{k}=?" for k in fields)
+        self.conn.execute(f"UPDATE {table} SET {sets} WHERE id=?", (*fields.values(), row_id))
+
+    # -- global key/value settings ---------------------------------------------------------------
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        raw = self.val("SELECT value FROM settings WHERE key=?", key)
+        return json.loads(raw) if raw is not None else default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 key, dumps(value))

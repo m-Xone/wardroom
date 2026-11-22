@@ -1,0 +1,299 @@
+"""Streaming reverse proxy (HTTP and WebSocket) to app and sandbox containers.
+
+The only upstreams ever contacted are addresses a `Resolver` returns for a registered target; the
+client-supplied URL contributes a path and query string, never a host.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import logging
+import time
+from dataclasses import dataclass
+from typing import Protocol
+
+import aiohttp
+from aiohttp import WSMsgType, web
+from multidict import CIMultiDict
+from yarl import URL
+
+from .docker import Docker, DockerError
+
+log = logging.getLogger("stoa.proxy")
+
+HOP_BY_HOP = frozenset(
+    {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+     "te", "trailer", "transfer-encoding", "upgrade"}
+)  # fmt: skip
+_REPLACED = frozenset({"host", "expect", "forwarded", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"})
+_WS_HANDSHAKE = frozenset(
+    {"sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol",
+     "sec-websocket-accept"}
+)  # fmt: skip
+_UNSENDABLE_CLOSE_CODES = frozenset({1005, 1006, 1015})
+_CHUNK = 64 * 1024
+_WS_CLOSE_GRACE = 12.0
+
+
+@dataclass(frozen=True)
+class Target:
+    """A registered upstream: a port of a docker container, optionally pinned to one network."""
+
+    container: str
+    port: int
+    network: str | None = None
+
+
+@dataclass(frozen=True)
+class Upstream:
+    host: str
+    port: int
+
+
+class Resolver(Protocol):
+    """Maps a target to the address to connect to. Tests inject a fake pointing at a local server."""
+
+    async def resolve(self, target: Target) -> Upstream | None: ...
+
+    def invalidate(self, container: str) -> None: ...
+
+
+class UpstreamError(Exception):
+    """The upstream could not be reached or failed before a response started."""
+
+    def __init__(self, message: str, *, status: int = 502) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class DockerResolver:
+    """Resolves container IPs with ``docker inspect``, caching hits briefly and misses very briefly."""
+
+    def __init__(self, docker: Docker, *, ttl: float = 15.0, miss_ttl: float = 2.0) -> None:
+        self._docker = docker
+        self._ttl = ttl
+        self._miss_ttl = miss_ttl
+        self._cache: dict[tuple[str, str | None], tuple[float, str | None]] = {}
+
+    async def resolve(self, target: Target) -> Upstream | None:
+        key = (target.container, target.network)
+        cached = self._cache.get(key)
+        if cached is not None and cached[0] > time.monotonic():
+            ip = cached[1]
+        else:
+            ip = await self._lookup(target)
+            self._cache[key] = (time.monotonic() + (self._ttl if ip else self._miss_ttl), ip)
+        return Upstream(ip, target.port) if ip else None
+
+    def invalidate(self, container: str) -> None:
+        for key in [key for key in self._cache if key[0] == container]:
+            del self._cache[key]
+
+    async def _lookup(self, target: Target) -> str | None:
+        try:
+            info = (await self._docker.inspect(target.container)).get(target.container)
+        except DockerError as exc:
+            log.warning("resolve failed", extra={"container": target.container, "error": str(exc)})
+            return None
+        if info is None or not info.running:
+            return None
+        if target.network is not None:
+            candidates = [info.ips.get(target.network)]
+        else:
+            candidates = [info.ips[name] for name in sorted(info.ips)]
+        for candidate in candidates:
+            try:
+                return str(ipaddress.ip_address(candidate or ""))
+            except ValueError:
+                continue
+        return None
+
+
+class Proxy:
+    def __init__(self, resolver: Resolver) -> None:
+        self._resolver = resolver
+        self._client: aiohttp.ClientSession | None = None
+
+    async def start(self) -> None:
+        """Open the upstream client: no cookies kept, no body decoding, no environment proxies."""
+        self._client = aiohttp.ClientSession(
+            auto_decompress=False,
+            cookie_jar=aiohttp.DummyCookieJar(),
+            connector=aiohttp.TCPConnector(limit=0),
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=5.0, sock_read=300.0),
+            skip_auto_headers=("User-Agent", "Accept", "Accept-Encoding", "Content-Type"),
+        )
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.close()
+            self._client = None
+
+    @property
+    def _session(self) -> aiohttp.ClientSession:
+        if self._client is None:
+            raise RuntimeError("proxy used before start()")
+        return self._client
+
+    async def handle(self, request: web.Request, target: Target, public_host: str) -> web.StreamResponse:
+        """Proxy `request` to `target`. Raises `UpstreamError` if nothing has been sent to the client yet."""
+        upstream = await self._resolver.resolve(target)
+        if upstream is None:
+            raise UpstreamError("the container is not running or has no address", status=503)
+        try:
+            return await self._forward(request, upstream, public_host)
+        except aiohttp.ClientConnectorError:
+            # Nothing was sent. The address may be stale (container restarted): look it up again, once.
+            self._resolver.invalidate(target.container)
+            fresh = await self._resolver.resolve(target)
+            if fresh is None or fresh == upstream:
+                raise UpstreamError("connection to the app failed") from None
+        try:
+            return await self._forward(request, fresh, public_host)
+        except aiohttp.ClientConnectorError:
+            self._resolver.invalidate(target.container)
+            raise UpstreamError("connection to the app failed") from None
+
+    async def _forward(self, request: web.Request, upstream: Upstream, public_host: str) -> web.StreamResponse:
+        url = URL.build(
+            scheme="http",
+            host=upstream.host,
+            port=upstream.port,
+            path=request.rel_url.raw_path,
+            query_string=request.rel_url.raw_query_string,
+            encoded=True,
+        )
+        headers = _request_headers(request, public_host)
+        if _is_websocket(request):
+            return await self._websocket(request, url, headers)
+        return await self._http(request, url, headers)
+
+    async def _http(self, request: web.Request, url: URL, headers: CIMultiDict[str]) -> web.StreamResponse:
+        body = request.content.iter_chunked(_CHUNK) if request.body_exists else None
+        try:
+            upstream = await self._session.request(request.method, url, headers=headers, data=body, allow_redirects=False)
+        except aiohttp.ClientConnectorError:
+            raise
+        except asyncio.TimeoutError:
+            raise UpstreamError("the app did not respond in time", status=504) from None
+        except aiohttp.ClientError as exc:
+            raise UpstreamError(f"the app closed the connection ({type(exc).__name__})") from None
+        try:
+            response = web.StreamResponse(status=upstream.status, reason=upstream.reason)
+            dropped = HOP_BY_HOP | _connection_tokens(upstream.headers.getall("Connection", []))
+            for name, value in upstream.headers.items():
+                if name.lower() not in dropped:
+                    response.headers.add(name, value)
+            await response.prepare(request)
+            try:
+                async for chunk in upstream.content.iter_any():
+                    await response.write(chunk)
+                await response.write_eof()
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                # Headers are gone already; cut the connection so the client sees a truncated response.
+                log.warning("upstream failed mid-response", extra={"path": request.path, "error": repr(exc)})
+                if request.transport is not None:
+                    request.transport.close()
+            return response
+        finally:
+            if upstream.content.at_eof():
+                upstream.release()  # body fully read: the connection can be reused
+            else:
+                upstream.close()
+
+    async def _websocket(self, request: web.Request, url: URL, headers: CIMultiDict[str]) -> web.StreamResponse:
+        offered = [p.strip() for v in request.headers.getall("Sec-WebSocket-Protocol", []) for p in v.split(",")]
+        for name in _WS_HANDSHAKE:
+            headers.popall(name, None)
+        try:
+            upstream = await self._session.ws_connect(
+                url, headers=headers, protocols=[p for p in offered if p], autoclose=False, autoping=False, max_msg_size=0
+            )
+        except aiohttp.ClientConnectorError:
+            raise
+        except aiohttp.WSServerHandshakeError as exc:
+            return web.Response(status=exc.status if exc.status >= 400 else 502, text="websocket upgrade refused\n")
+        except asyncio.TimeoutError:
+            raise UpstreamError("the app did not respond in time", status=504) from None
+        except aiohttp.ClientError as exc:
+            raise UpstreamError(f"the app closed the connection ({type(exc).__name__})") from None
+        try:
+            client = web.WebSocketResponse(
+                protocols=[upstream.protocol] if upstream.protocol else [],
+                autoclose=False,
+                autoping=False,
+                max_msg_size=0,
+            )
+            await client.prepare(request)
+            pumps = {asyncio.create_task(_pump(client, upstream)), asyncio.create_task(_pump(upstream, client))}
+            try:
+                _, pending = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+                if pending:
+                    await asyncio.wait(pending, timeout=_WS_CLOSE_GRACE)
+            finally:
+                for pump in pumps:
+                    pump.cancel()
+                await asyncio.gather(*pumps, return_exceptions=True)
+                await client.close()
+            return client
+        finally:
+            await upstream.close()
+
+
+async def _pump(source: web.WebSocketResponse | aiohttp.ClientWebSocketResponse,
+                sink: web.WebSocketResponse | aiohttp.ClientWebSocketResponse) -> None:  # fmt: skip
+    """Copy frames from `source` to `sink` until either side closes, propagating the close frame."""
+    while True:
+        message = await source.receive()
+        kind = message.type
+        try:
+            if kind is WSMsgType.TEXT:
+                await sink.send_str(message.data)
+            elif kind is WSMsgType.BINARY:
+                await sink.send_bytes(message.data)
+            elif kind is WSMsgType.PING:
+                await sink.ping(message.data)
+            elif kind is WSMsgType.PONG:
+                await sink.pong(message.data)
+            elif kind is WSMsgType.CLOSE:
+                code = message.data if isinstance(message.data, int) else 1000
+                if not 1000 <= code <= 4999 or code in _UNSENDABLE_CLOSE_CODES:
+                    code = 1000
+                reason = str(message.extra or "").encode("utf-8")[:123]
+                await sink.close(code=code, message=reason)
+                await source.close(code=code, message=reason)
+                return
+            elif kind is WSMsgType.CLOSING:  # we are closing `source` ourselves, from the other pump
+                return
+            else:  # CLOSED or ERROR: the peer vanished without a close frame
+                await sink.close(code=1011 if kind is WSMsgType.ERROR else 1001)
+                return
+        except (ConnectionError, aiohttp.ClientError):
+            return
+
+
+def _is_websocket(request: web.Request) -> bool:
+    return (
+        request.method == "GET"
+        and request.headers.get("Upgrade", "").lower() == "websocket"
+        and "upgrade" in _connection_tokens(request.headers.getall("Connection", []))
+    )
+
+
+def _connection_tokens(values: list[str]) -> frozenset[str]:
+    return frozenset(token.strip().lower() for value in values for token in value.split(",") if token.strip())
+
+
+def _request_headers(request: web.Request, public_host: str) -> CIMultiDict[str]:
+    """End-to-end request headers plus the forwarding headers; ``Host`` stays the public host."""
+    dropped = HOP_BY_HOP | _REPLACED | _connection_tokens(request.headers.getall("Connection", []))
+    headers: CIMultiDict[str] = CIMultiDict()
+    for name, value in request.headers.items():
+        if name.lower() not in dropped:
+            headers.add(name, value)
+    headers["Host"] = public_host
+    headers["X-Forwarded-For"] = request.remote or "unknown"
+    headers["X-Forwarded-Proto"] = request.scheme
+    headers["X-Forwarded-Host"] = public_host
+    return headers

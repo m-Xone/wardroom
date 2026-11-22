@@ -1,0 +1,493 @@
+"""The always-on agent runtime.
+
+Every agent (thread lead, mission director, specialist) is the same primitive: a permanent session with a
+private append-only transcript and a durable work queue. This module is the loop that keeps them alive:
+
+  supervisor: fire due schedules -> dispatch queued work orders -> wake every agent whose queue has work
+  turn:       drain the queue into one user message -> call the model -> run tools -> repeat until end of turn
+
+Anything that arrives in an agent's queue while it is mid-turn is folded into the next tool-result message,
+so a user (or a peer) can steer an agent without waiting for it to finish.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from . import prompts, tools
+from .db import now
+from .llm import SILENT, LLMError, LLMRequest, LLMResult
+
+if TYPE_CHECKING:
+    from .app import App
+
+POLL_SECONDS = 0.25
+WATCHDOG_SECONDS = 20
+MAX_MODEL_CALLS_PER_TURN = 400
+MAX_RETRIES = 6
+INTERRUPTED_TOOL = ("Interrupted: the system restarted before this tool call finished, so its effects are unknown. "
+                    "Check the current state before retrying.")
+
+
+class Interrupted(Exception):
+    pass
+
+
+class Held(Exception):
+    """A spending ceiling was reached; the turn stops before its next model call."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+HELD_NOTE = ("Your last turn was paused before it finished because a spending limit set by the user was reached. The "
+             "limit has since been lifted. Continue where you left off.")
+
+
+def local_stamp() -> str:
+    return datetime.now().astimezone().isoformat(timespec="minutes")
+
+
+def render_item(item: dict) -> str:
+    return f'<item kind="{item["kind"]}" from="{item["sender"]}" at="{local_stamp()}">\n{item["body"]}\n</item>'
+
+
+class Runtime:
+    def __init__(self, app: "App"):
+        self.app = app
+        self.store = app.store
+        self.turns: dict[str, asyncio.Task] = {}
+        self.calls: dict[str, asyncio.Future] = {}
+        self.interrupts: set[str] = set()
+        self._wake = asyncio.Event()
+        self._stopping = False
+        self._last_watchdog = 0.0
+        self._tool_lists = {kind: tools.tool_list(kind) for kind in ("lead", "crew")}
+
+    # ================================================================== supervisor
+    def poke(self) -> None:
+        self._wake.set()
+
+    def interrupt(self, agent_id: str) -> None:
+        """Stop an agent's current turn at the next safe point (immediately, if it is waiting on the model)."""
+        if agent_id in self.turns:
+            self.interrupts.add(agent_id)
+            call = self.calls.get(agent_id)
+            if call and not call.done():
+                call.cancel()
+
+    def user_stop(self, agent_id: str) -> None:
+        """The user pressed stop on this agent. Besides ending the turn, remember it, so that the watchdog does not
+        prompt the agent straight back to work; the mark clears when the agent next runs for any reason."""
+        if agent_id in self.turns:
+            self.store.patch_agent_state(agent_id, stopped_by_user=True)
+        self.interrupt(agent_id)
+
+    async def run(self) -> None:
+        self.recover()
+        while not self._stopping:
+            try:
+                self.step()
+            except Exception:
+                self.app.log.exception("supervisor step failed")
+            try:
+                await asyncio.wait_for(self._wake.wait(), POLL_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+            self._wake.clear()
+
+    async def shutdown(self) -> None:
+        self._stopping = True
+        self._wake.set()
+        for task in list(self.turns.values()):
+            task.cancel()
+        if self.turns:
+            await asyncio.gather(*self.turns.values(), return_exceptions=True)
+
+    def step(self) -> None:
+        self._fire_schedules()
+        self.app.orch.tick()
+        capacity = self.store.limits()["max_concurrent_agents"] - len(self.turns)
+        over_daily = self.app.orch.daily_hold()
+        for agent_id in self.store.wakeable_agents():
+            if agent_id in self.turns:
+                continue
+            # Spending ceilings: the work stays in the agent's queue, undelivered, until the ceiling lifts.
+            agent = self.app.db.one("SELECT thread_id, mission_id FROM agents WHERE id=?", agent_id)
+            if not agent:
+                continue
+            if over_daily:
+                self.app.orch.announce_daily_hold(agent["thread_id"])
+                continue
+            if self.app.orch.spending_hold(agent):
+                continue
+            if capacity <= 0:
+                break          # stays 'queued' in its own work queue until a slot frees up
+            capacity -= 1
+            self.turns[agent_id] = asyncio.create_task(self._guarded_turn(agent_id))
+        if time.monotonic() - self._last_watchdog > WATCHDOG_SECONDS:
+            self._last_watchdog = time.monotonic()
+            self.app.orch.watchdog()
+            asyncio.create_task(self._reap())
+
+    async def _reap(self) -> None:
+        try:
+            await self.app.sandboxes.reap_idle()
+        except Exception:
+            self.app.log.exception("sandbox reaper failed")
+
+    def _fire_schedules(self) -> None:
+        ts = now()
+        for s in self.app.db.all("SELECT * FROM schedules WHERE enabled=1 AND next_run_at <= ?", ts):
+            if not self.app.db.one("SELECT id FROM agents WHERE id=?", s["agent_id"]):
+                self.app.db.run("DELETE FROM schedules WHERE id=?", s["id"])
+                continue
+            self.store.push(s["agent_id"], "wakeup", s["note"], sender="schedule", data={"schedule_id": s["id"]})
+            if s["every_seconds"]:
+                self.app.db.update("schedules", s["id"], next_run_at=now(s["every_seconds"]))
+            else:
+                self.app.db.run("DELETE FROM schedules WHERE id=?", s["id"])
+            self.app.events.emit("schedule.changed", {"thread_id": s["thread_id"]}, s["thread_id"])
+
+    def recover(self) -> None:
+        """After a restart: close dangling tool calls and requeue agents that were mid-turn."""
+        for sb in self.app.db.all("SELECT id FROM sandboxes WHERE status='creating'"):
+            self.app.db.update("sandboxes", sb["id"], status="error")
+        for a in self.app.db.all("SELECT * FROM agents WHERE status IN ('running','queued')"):
+            was_running = a["status"] == "running"
+            self.app.db.update("agents", a["id"], status="idle", activity="")
+            if was_running:
+                self._repair(a["id"])
+                self.store.push(a["id"], "notice", "The system restarted while you were mid-turn. Review where you were "
+                                                   "and continue from there.")
+        for a in self.app.db.all("SELECT DISTINCT agent_id FROM inbox WHERE delivered_at IS NULL AND wake=1"):
+            row = self.app.db.one("SELECT status FROM agents WHERE id=?", a["agent_id"])
+            if row and row["status"] in ("idle", "waiting"):
+                self.app.db.update("agents", a["agent_id"], status="queued")
+
+    def resume_errors(self) -> None:
+        """Give agents that stopped on a configuration error (e.g. no API key) another go."""
+        for a in self.app.db.all("SELECT id FROM agents WHERE status='error'"):
+            self.store.push(a["id"], "notice", "The problem that stopped your last turn has been addressed. Continue where you left off.")
+        self.poke()
+
+    # ================================================================== a turn
+    async def _guarded_turn(self, agent_id: str) -> None:
+        try:
+            await self._turn(agent_id)
+        except asyncio.CancelledError:
+            self.app.db.update("agents", agent_id, status="idle", activity="")
+            raise
+        except Exception as e:
+            self.app.log.exception("turn crashed for %s", agent_id)
+            try:
+                self.store.set_agent(agent_id, status="error", activity="", error=f"internal error: {e}")
+            except Exception:
+                pass
+            self._give_up_task(agent_id, f"an internal error stopped this agent: {e}")
+        finally:
+            self.turns.pop(agent_id, None)
+            self.interrupts.discard(agent_id)
+            self.poke()
+
+    def _repair(self, agent_id: str) -> None:
+        last = self.app.db.one("SELECT role, content FROM transcript WHERE agent_id=? ORDER BY seq DESC LIMIT 1", agent_id)
+        if not last or last["role"] != "assistant":
+            return
+        pending = [b for b in json.loads(last["content"]) if b.get("type") == "tool_use"]
+        if pending:
+            self.store.append_transcript(agent_id, "user", [
+                {"type": "tool_result", "tool_use_id": b["id"], "is_error": True, "content": INTERRUPTED_TOOL} for b in pending])
+
+    def _context(self, agent: dict) -> str:
+        """Session context: who the user is and how they like to be served. Lives in the conversation (first
+        message), never in the system prompt, so it cannot break the shared prompt cache."""
+        thread = self.store.thread_row(agent["thread_id"])
+        settings = json.loads(thread["settings"])
+        profile = self.store.profile()
+        lines = ["<session_context>",
+                 f"You are {agent['name']} (role: {agent['role']}) on the thread \"{thread['title']}\". "
+                 f"Local time at session start: {local_stamp()}."]
+        if agent["role"] == "lead":
+            lines.append(f"You are running on {agent['model']} at {agent['effort']} effort.")
+            lines += ["", "## How the user wants to be addressed",
+                      f"- Verbosity: {settings.get('verbosity') or profile['verbosity']}"]
+            for label, value in (("Tone", profile["tone"]), ("Standing instructions", profile["instructions"]),
+                                 ("Tone for this thread", settings.get("tone")),
+                                 ("Instructions for this thread", settings.get("instructions"))):
+                if value:
+                    lines.append(f"- {label}: {value}")
+        elif profile["instructions"]:
+            lines += ["", "## The user's standing instructions", profile["instructions"]]
+        memories = self.store.memory_list(kind="memory", scope="global", limit=80)
+        lines += ["", "## Shared memory about the user"]
+        lines += [f"- **{m['title']}**: {m['content'][:700]}" for m in memories] or ["(nothing saved yet)"]
+        local = self.store.memory_list(scope="thread", thread_id=agent["thread_id"], limit=40)
+        if local:
+            lines += ["", "## Memory and notes for this thread"]
+            lines += [f"- [{m['kind']}] **{m['title']}**: {m['content'][:700]}" for m in local]
+        notes = self.store.memory_list(kind="note", scope="global", limit=60)
+        if notes:
+            lines += ["", "## Shared notes (titles only; read them with memory_search)"] + [f"- {n['title']}" for n in notes]
+        lines.append("</session_context>")
+        return "\n".join(lines)
+
+    def _system_notes(self, agent: dict) -> None:
+        """Append queued operator notes (settings changed in the UI, memory edited elsewhere) as a mid-conversation
+        system message. Appending, never editing, keeps the cached prefix and earlier thinking blocks valid."""
+        state = self.store.agent_state(agent["id"])
+        notes = list(state.get("system_notes") or [])
+        top, changes = self.store.memory_changes_since(state.get("memory_log_id", 0), agent["thread_id"], agent["id"])
+        if changes and agent["role"] == "lead":
+            lines = ["Shared memory changed since you last saw it:"]
+            for c in changes[-25:]:
+                row = self.app.db.one("SELECT content FROM memory WHERE id=?", c["memory_id"])
+                detail = f": {row['content'][:500]}" if row and c["op"] != "deleted" else ""
+                lines.append(f"- {c['op']} [{c['kind']}, {c['scope']}] \"{c['title']}\"{detail}")
+            notes.append("\n".join(lines))
+        self.store.patch_agent_state(agent["id"], system_notes=[], memory_log_id=top)
+        if notes:
+            self.store.append_transcript(agent["id"], "system", "\n\n".join(notes))
+
+    def _request(self, agent: dict, inbox: list[dict], results: list[dict]) -> LLMRequest:
+        hints: dict = {"role": agent["role"], "inbox": inbox, "tool_results": results}
+        if agent["task_id"]:
+            task = self.app.db.one("SELECT * FROM tasks WHERE id=?", agent["task_id"])
+            if task:
+                hints["task"] = self.store.task_obj(task)
+                if task["review_of"]:
+                    hints["reviewed_attempt"] = self.app.db.val("SELECT attempt FROM tasks WHERE id=?", task["review_of"])
+        if agent["mission_id"]:
+            hints["mission"] = self.store.mission_obj(agent["mission_id"])
+            hints["open_tasks"] = self.app.orch.open_task_count(agent["mission_id"])
+        return LLMRequest(
+            model=agent["model"], effort=agent["effort"],
+            system=prompts.system_blocks(agent["role"]),
+            tools=self._tool_lists["lead" if agent["role"] == "lead" else "crew"],
+            messages=self.store.transcript_messages(agent["id"]),
+            tail_ttl="1h" if agent["role"] in ("lead", "director") else "5m",
+            hints=hints)
+
+    async def _call_model(self, agent: dict, req: LLMRequest, turn: int) -> LLMResult:
+        emit, aid, tid = self.app.events.emit, agent["id"], agent["thread_id"]
+        announced: set[int] = set()
+
+        def on_delta(index: int, kind: str, text: str, name: str | None) -> None:
+            if kind == "tool_input" and name and index not in announced:
+                announced.add(index)
+                self.store.set_agent(aid, activity=f"calling {name}")
+            emit("agent.delta", {"agent_id": aid, "turn": turn, "index": index, "kind": kind, "name": name, "text": text}, tid, aid)
+
+        call = asyncio.ensure_future(self.app.provider.complete(req, on_delta))
+        self.calls[aid] = call
+        try:
+            return await call
+        except asyncio.CancelledError:
+            if aid in self.interrupts and call.cancelled():
+                raise Interrupted() from None
+            call.cancel()
+            raise
+        finally:
+            self.calls.pop(aid, None)
+
+    async def _turn(self, agent_id: str) -> None:
+        store = self.store
+        agent = store.agent_row(agent_id)
+        items = store.claim_inbox(agent_id)
+        if not items:
+            if agent["status"] == "queued":
+                store.set_agent(agent_id, status=self._rest_status(agent))
+            return
+        turn = agent["turns"] + 1
+        store.set_agent(agent_id, status="running", turns=turn, activity="reading its queue", error=None, last_active_at=now())
+        if store.agent_state(agent_id).get("stopped_by_user"):
+            store.patch_agent_state(agent_id, stopped_by_user=False)
+        self.app.events.emit("agent.turn_started", {"agent_id": agent_id, "turn": turn}, agent["thread_id"], agent_id)
+        self._repair(agent_id)
+
+        blocks: list[dict] = []
+        tags: list[dict] = []
+        if not self.app.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id=?", agent_id):
+            context = self._context(agent)
+            blocks.append({"type": "text", "text": context})
+            tags.append({"kind": "context", "from": "system", "text": context[:6000]})
+            store.patch_agent_state(agent_id, memory_log_id=self.app.db.val("SELECT COALESCE(MAX(id),0) FROM memory_log"))
+        for it in items:
+            blocks.append({"type": "text", "text": render_item(it)})
+            tags.append({"kind": it["kind"], "from": it["sender"], "text": it["body"][:8000]})
+        store.append_transcript(agent_id, "user", blocks, {"tags": tags})
+        self._system_notes(agent)
+
+        inbox_hint = [{"kind": i["kind"], "sender": i["sender"], "body": i["body"], "data": i["data"]} for i in items]
+        result_hint: list[dict] = []
+        used: set[str] = set()
+        final: LLMResult | None = None
+        stop = "end_turn"
+        continuations = 0
+        try:
+            for _ in range(MAX_MODEL_CALLS_PER_TURN):
+                if agent_id in self.interrupts:
+                    raise Interrupted()
+                agent = store.agent_row(agent_id)
+                held = self.app.orch.spending_hold(agent)
+                if held:
+                    raise Held(held)
+                store.set_agent(agent_id, activity="thinking", last_active_at=now())
+                res = await self._call_model(agent, self._request(agent, inbox_hint, result_hint), turn)
+                store.add_usage(agent_id, res.model or agent["model"], res.usage)
+                self.app.orch.account(agent)
+                store.patch_agent_state(agent_id, retries=0)
+                inbox_hint, result_hint = [], []
+                if res.stop_reason == "refusal":
+                    stop = "refusal"
+                    self._refused(agent, res)
+                    break
+                if res.content:
+                    store.append_transcript(agent_id, "assistant", res.content)
+                if res.stop_reason == "pause_turn":
+                    continue          # a server-side tool loop paused; re-sending resumes it
+                calls = [b for b in res.content if b.get("type") == "tool_use"]
+                if not calls:
+                    if res.stop_reason == "max_tokens" and continuations < 3:
+                        continuations += 1
+                        store.append_transcript(agent_id, "user", [{"type": "text", "text":
+                            "Your reply was cut off by the output limit. Continue exactly where you stopped."}],
+                            {"tags": [{"kind": "notice", "from": "system"}]})
+                        continue
+                    final = res
+                    break
+
+                # ---- tool round
+                if res.stop_reason == "max_tokens":
+                    outcomes = [("This tool call was cut off by the output limit and was NOT executed. Retry it with a "
+                                 "smaller input (for large files, write in several steps).", True)] * len(calls)
+                else:
+                    store.set_agent(agent_id, activity=tools.describe_call(calls[0]["name"], calls[0].get("input") or {}))
+                    outcomes = await asyncio.gather(*(tools.execute(self.app, agent, c["name"], c.get("input")) for c in calls))
+                out_blocks: list[dict] = []
+                for c, (text, is_error) in zip(calls, outcomes):
+                    used.add(c["name"])
+                    block = {"type": "tool_result", "tool_use_id": c["id"], "content": text or "(no output)"}
+                    if is_error:
+                        block["is_error"] = True
+                    out_blocks.append(block)
+                    result_hint.append({"name": c["name"], "content": text, "is_error": is_error})
+                out_tags: list[dict] = []
+                arrived = store.claim_inbox(agent_id)       # steering: fold in whatever landed while we were busy
+                for it in arrived:
+                    out_blocks.append({"type": "text", "text": render_item(it)})
+                    out_tags.append({"kind": it["kind"], "from": it["sender"], "text": it["body"][:8000]})
+                    inbox_hint.append({"kind": it["kind"], "sender": it["sender"], "body": it["body"], "data": it["data"]})
+                interrupted = agent_id in self.interrupts
+                if interrupted:
+                    out_blocks.append({"type": "text", "text": "[This turn was interrupted by the user. Stop here; you will be woken when there is more to do.]"})
+                    out_tags.append({"kind": "notice", "from": "system"})
+                store.append_transcript(agent_id, "user", out_blocks, {"tags": out_tags})
+                self._system_notes(agent)
+                if interrupted:
+                    raise Interrupted()
+            else:
+                stop = "error"
+                store.set_agent(agent_id, error=f"turn exceeded {MAX_MODEL_CALLS_PER_TURN} model calls and was stopped")
+        except Interrupted:
+            stop = "interrupted"
+        except Held as h:
+            # Everything so far is in the transcript; queue the resumption so it runs as soon as the ceiling lifts.
+            stop = "held"
+            store.push(agent_id, "notice", HELD_NOTE, sender="mission control")
+            if h.reason == "daily":
+                self.app.orch.announce_daily_hold(agent["thread_id"])
+        except LLMError as e:
+            self._model_failed(agent, e)
+            self.app.events.emit("agent.turn_finished", {"agent_id": agent_id, "turn": turn, "stop": "error"}, agent["thread_id"], agent_id)
+            return
+
+        self._finish(agent_id, final, stop, used)
+        self.app.events.emit("agent.turn_finished", {"agent_id": agent_id, "turn": turn, "stop": stop}, agent["thread_id"], agent_id)
+
+    # ================================================================== turn outcomes
+    def _rest_status(self, agent: dict) -> str:
+        """Status of an agent that is not running: 'waiting' while it still owns open work, else 'idle'."""
+        if agent["role"] == "lead":
+            return "idle"
+        if agent["role"] == "director":
+            status = self.app.db.val("SELECT status FROM missions WHERE id=?", agent["mission_id"])
+            return "waiting" if status == "running" else "idle"
+        status = self.app.db.val("SELECT status FROM tasks WHERE id=?", agent["task_id"]) if agent["task_id"] else None
+        return "waiting" if status in ("running", "review") else "idle"
+
+    def _finish(self, agent_id: str, final: LLMResult | None, stop: str, used: set[str]) -> None:
+        store = self.store
+        agent = store.agent_row(agent_id)
+        text = "\n\n".join(b.get("text", "") for b in (final.content if final else []) if b.get("type") == "text").strip()
+        if agent["role"] == "lead" and stop == "end_turn":
+            say = text.replace(SILENT, "").strip()
+            if say:
+                store.add_message(agent["thread_id"], "agent", say, agent_id)
+        elif agent["role"] not in ("lead", "director") and stop == "end_turn" and agent["task_id"]:
+            # A specialist that stops without handing off, and without having asked anyone anything, gets one
+            # prompt per attempt rather than being left to rot until the mission-level watchdog notices.
+            task = self.app.db.one("SELECT * FROM tasks WHERE id=?", agent["task_id"])
+            if task and task["status"] == "running" and "send_message" not in used:
+                data = json.loads(task["data"])
+                if data.get("nudges", 0) < 2:
+                    data["nudges"] = data.get("nudges", 0) + 1
+                    self.app.db.update("tasks", task["id"], data=json.dumps(data))
+                    store.push(agent_id, "nudge", f"You ended your turn but task {task['key']} is still open and you are not "
+                               "waiting on anyone. Finish it and call `complete_task` (status 'failed' with an explanation if "
+                               "you cannot), or message whoever you need.", delay=1)
+        pending = self.app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1 AND available_at <= ?",
+                                  agent_id, now())
+        if stop == "held":
+            store.set_agent(agent_id, status="waiting", activity="paused at a spending limit", last_active_at=now())
+        else:
+            store.set_agent(agent_id, status="queued" if pending else self._rest_status(agent), activity="", last_active_at=now())
+        store.events.emit("thread.updated", {"thread": store.thread_obj(agent["thread_id"])}, agent["thread_id"])
+
+    def _notice(self, agent: dict, text: str, detail: str) -> None:
+        last = self.app.db.one("SELECT meta FROM messages WHERE thread_id=? ORDER BY seq DESC LIMIT 1", agent["thread_id"])
+        if last and json.loads(last["meta"]).get("detail") == detail:
+            return                      # don't repeat the same failure for every agent on a crew
+        self.store.add_message(agent["thread_id"], "notice", text, agent["id"], meta={"kind": "error", "detail": detail})
+
+    def _refused(self, agent: dict, res: LLMResult) -> None:
+        category = (res.stop_details or {}).get("category") or "unspecified"
+        why = f"The model declined to continue (safety classifier category: {category})."
+        self.store.set_agent(agent["id"], error=why)
+        if agent["role"] == "lead":
+            self._notice(agent, why + " Try rephrasing the request.", why)
+        elif agent["role"] == "director":
+            self.app.orch.fail_mission(agent["mission_id"], why)
+        else:
+            self.app.orch.abandon_task(agent, why)
+
+    def _model_failed(self, agent: dict, e: LLMError) -> None:
+        state = self.store.agent_state(agent["id"])
+        retries = state.get("retries", 0) + 1
+        if e.retryable and retries <= MAX_RETRIES:
+            delay = e.retry_after or min(15 * 2 ** (retries - 1), 600)
+            self.store.patch_agent_state(agent["id"], retries=retries)
+            self.store.push(agent["id"], "notice", "A transient model API error interrupted your last turn. Continue where you left off.",
+                            delay=delay)
+            self.store.set_agent(agent["id"], status="waiting", activity=f"retrying in {int(delay)}s after an API error", error=str(e))
+            return
+        self.store.patch_agent_state(agent["id"], retries=0, error_kind=e.kind)
+        self.store.set_agent(agent["id"], status="error", activity="", error=str(e))
+        self._notice(agent, f"{agent['name']} could not run: {e}", str(e))
+        if e.kind != "auth":
+            # A credential problem is the user's to fix and every agent resumes when it is. Anything else will not
+            # fix itself, so hand the task back to the director rather than leaving the mission waiting on it.
+            self._give_up_task(agent["id"], f"the model API would not run this agent: {e}")
+
+    def _give_up_task(self, agent_id: str, why: str) -> None:
+        """A specialist that cannot continue returns its task to the director as failed, so it can be re-planned."""
+        try:
+            agent = self.store.agent_row(agent_id)
+            if agent["role"] not in ("lead", "director") and agent["task_id"]:
+                self.app.orch.abandon_task(agent, f"{agent['name']} could not finish this task: {why}")
+        except Exception:
+            self.app.log.exception("could not hand back the task of %s", agent_id)

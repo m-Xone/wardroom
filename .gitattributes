@@ -1,0 +1,3 @@
+*.sh text eol=lf
+ops/sandbox/Dockerfile text eol=lf
+*.py text eol=lf

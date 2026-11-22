@@ -1,0 +1,466 @@
+"""Model providers.
+
+LiveProvider talks to the Claude API. The request shape is built for long-lived agents:
+
+* Frozen `tools` + `system` per agent, with explicit cache breakpoints on the system blocks (1-hour TTL: the crew
+  shares one tools+constitution prefix, and agents routinely sleep longer than five minutes between wakes), plus
+  top-level automatic caching that follows the growing transcript.
+* Transcripts are append-only and replayed verbatim (thinking blocks included), which is what keeps both the
+  prompt cache and preserved thinking valid across thousands of turns.
+* Server-side compaction so a permanent agent never runs out of context.
+* Server-side refusal fallbacks so a classifier false positive doesn't stall a mission.
+* Optional features are negotiated: if the API rejects one for a model, it is dropped for that model and the
+  request is retried, rather than failing the agent.
+
+MockProvider is a deterministic scripted stand-in used for tests and for exercising the full pipeline offline.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import secrets
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Protocol
+
+from . import models
+from .config import Config
+
+DeltaFn = Callable[[int, str, str, "str | None"], None]   # (block index, kind, text, tool name)
+
+SILENT = "[[silent]]"
+SIGN_IN_HINT = ("To fix: run `.\\wardroom.ps1 login` to sign in with OAuth (no API key needed), "
+                "or save a token or API key in Settings.")
+
+
+class LLMError(Exception):
+    def __init__(self, kind: str, message: str, retryable: bool = False, retry_after: float | None = None):
+        super().__init__(message)
+        self.kind = kind            # auth | rate_limit | overloaded | connection | bad_request | other
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+
+@dataclass
+class LLMRequest:
+    model: str
+    effort: str
+    system: list[str]               # stable text blocks, most-shared first
+    tools: list[dict]
+    messages: list[dict]
+    max_tokens: int = 64000
+    tail_ttl: str = "5m"            # cache TTL for the conversation tail: "5m" | "1h"
+    hints: dict = field(default_factory=dict)   # structured context for MockProvider; ignored by LiveProvider
+
+
+@dataclass
+class LLMResult:
+    content: list[dict]
+    stop_reason: str
+    usage: dict
+    model: str
+    stop_details: dict | None = None
+
+
+class Provider(Protocol):
+    mode: str
+
+    async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult: ...
+    def credentials(self) -> dict: ...
+
+
+# ------------------------------------------------------------------------------------------------ live
+
+ALL_FEATURES = {"compaction", "fallbacks", "binding", "mid_system", "ttl1h", "eager", "summaries"}
+
+# Substrings of a 400 message -> the optional feature to drop before retrying.
+CULPRITS = [
+    ("fallback", "fallbacks"),
+    ("compact", "compaction"),
+    ("context_management", "compaction"),
+    ("block_binding", "binding"),
+    ("thinking-binding", "binding"),
+    ("role 'system'", "mid_system"),
+    ("eager_input_streaming", "eager"),
+    ("ttl", "ttl1h"),
+    ("display", "summaries"),
+]
+
+
+class LiveProvider:
+    mode = "live"
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self._client = None
+        self._client_key: str | None = None
+        self._dropped: dict[str, set[str]] = {}
+
+    # -- credentials -----------------------------------------------------------------------------
+    # Resolution order (first match wins). Nothing here ever returns, logs or copies a secret.
+    #   1. an API key saved in Settings            (explicit passthrough)
+    #   2. an OAuth bearer token saved in Settings (static: Wardroom cannot refresh it)
+    #   3. whatever the SDK finds in this environment: ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN, then the
+    #      OAuth profile written by `ant auth login`, which the SDK refreshes by itself. This is the normal
+    #      way to run without an API key.
+    @staticmethod
+    def _read(path: Path) -> str | None:
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+            return value or None
+        except OSError:
+            return None
+
+    def credentials(self) -> dict:
+        """Describe the credential the next model call will use."""
+        if self._read(self.cfg.api_key_path):
+            return {"present": True, "source": "file", "kind": "api_key", "detail": "API key saved in Wardroom"}
+        if self._read(self.cfg.auth_token_path):
+            return {"present": True, "source": "token", "kind": "oauth",
+                    "detail": "OAuth token saved in Wardroom. It is not refreshed: when it expires, sign in with `wardroom.ps1 login` instead."}
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            return {"present": True, "source": "env", "kind": "api_key", "detail": "ANTHROPIC_API_KEY in the service environment"}
+        try:
+            from anthropic.lib.credentials import CredentialsFile, StaticToken, default_credentials
+            found = default_credentials()
+        except Exception as e:       # a profile exists but is broken: say so rather than pretending nothing is there
+            return {"present": False, "source": "profile", "kind": "oauth",
+                    "detail": f"An OAuth sign-in was found but cannot be used ({e}). Run `wardroom.ps1 login` again."}
+        if found is None:
+            return {"present": False, "source": "none", "kind": "none",
+                    "detail": "Not signed in. Run `wardroom.ps1 login` (OAuth), or save a token or API key here."}
+        if isinstance(found.provider, StaticToken):
+            return {"present": True, "source": "env", "kind": "oauth", "detail": "ANTHROPIC_AUTH_TOKEN in the service environment"}
+        if isinstance(found.provider, CredentialsFile):
+            return {"present": True, "source": "profile", "kind": "oauth",
+                    "detail": "Signed in with `ant auth login` (OAuth; refreshed automatically)"}
+        return {"present": True, "source": "federation", "kind": "oauth", "detail": "Workload identity federation"}
+
+    def _get_client(self):
+        import anthropic
+
+        key, token = self._read(self.cfg.api_key_path), self._read(self.cfg.auth_token_path)
+        if not key and not token and not os.environ.get("ANTHROPIC_API_KEY"):
+            # Left to itself the SDK sends ANTHROPIC_AUTH_TOKEN as a bare bearer token, without the OAuth beta
+            # flag; treat it like a pasted token so it goes through the same provider path.
+            token = os.environ.get("ANTHROPIC_AUTH_TOKEN") or None
+        marker = f"key:{key}" if key else f"token:{token}" if token else "<ambient>"
+        if self._client is None or marker != self._client_key:
+            try:
+                if key:
+                    self._client = anthropic.AsyncAnthropic(api_key=key, max_retries=4)
+                elif token:
+                    # As a credentials provider (not `auth_token=`), so the SDK adds the OAuth beta header the
+                    # API requires for bearer tokens.
+                    from anthropic.lib.credentials import StaticToken
+                    self._client = anthropic.AsyncAnthropic(credentials=StaticToken(token), max_retries=4)
+                else:
+                    self._client = anthropic.AsyncAnthropic(max_retries=4)
+            except Exception as e:
+                raise LLMError("auth", f"Claude credentials could not be loaded ({e}). {SIGN_IN_HINT}") from e
+            self._client_key = marker
+        return self._client
+
+    # -- request shaping -------------------------------------------------------------------------
+    def _features(self, model_id: str) -> set[str]:
+        m = models.get(model_id)
+        feats = set(ALL_FEATURES)
+        if not m.fallbacks:
+            feats.discard("fallbacks")
+        if not m.compaction:
+            feats.discard("compaction")
+        if not m.mid_system:
+            feats.discard("mid_system")
+        return feats - self._dropped.get(model_id, set())
+
+    @staticmethod
+    def _messages(messages: list[dict], mid_system: bool) -> list[dict]:
+        if mid_system:
+            return messages
+        out = []
+        for m in messages:
+            if m["role"] == "system":
+                out.append({"role": "user", "content": [
+                    {"type": "text", "text": f"<system-notice>\n{m['content']}\n</system-notice>"}]})
+            else:
+                out.append(m)
+        return out
+
+    def _kwargs(self, req: LLMRequest, feats: set[str]) -> dict:
+        long_ttl = {"type": "ephemeral", "ttl": "1h"} if "ttl1h" in feats else {"type": "ephemeral"}
+        system = [{"type": "text", "text": text, "cache_control": long_ttl} for text in req.system if text]
+        tools = []
+        for t in req.tools:
+            if "type" not in t and "eager" in feats:      # user-defined tool: stream large inputs as generated
+                t = {**t, "eager_input_streaming": True}
+            tools.append(t)
+        thinking: dict = {"type": "adaptive"}
+        betas: list[str] = []
+        if "summaries" in feats:
+            thinking["display"] = "summarized"
+        if "binding" in feats:
+            # Histories here are append-only, so a mismatch can only follow a model switch or a bug;
+            # degrade (drop the unreadable block) instead of failing the agent.
+            thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+            betas.append("thinking-binding-controls-2026-08-01")
+        kw: dict = dict(
+            model=req.model,
+            max_tokens=req.max_tokens,
+            system=system,
+            tools=tools,
+            messages=self._messages(req.messages, "mid_system" in feats),
+            thinking=thinking,
+            output_config={"effort": req.effort},
+            cache_control=long_ttl if req.tail_ttl == "1h" else {"type": "ephemeral"},
+        )
+        if "compaction" in feats:
+            betas.append("compact-2026-01-12")
+            kw["context_management"] = {"edits": [{"type": "compact_20260112"}]}
+        if "fallbacks" in feats:
+            betas.append("server-side-fallback-2026-07-01")
+            kw["fallbacks"] = "default"
+        if betas:
+            kw["betas"] = betas
+        return kw
+
+    @staticmethod
+    def _dump_block(block) -> dict:
+        # exclude_unset keeps exactly what the API sent, so the block replays byte-for-byte next turn.
+        d = block.model_dump(mode="json", exclude_unset=True)
+        d.setdefault("type", block.type)
+        if block.type in ("tool_use", "server_tool_use"):
+            d["id"], d["name"] = block.id, block.name
+            d["input"] = block.input if isinstance(block.input, dict) else {}
+        return d
+
+    async def _stream(self, kw: dict, on_delta: DeltaFn) -> LLMResult:
+        client = self._get_client()
+        async with client.beta.messages.stream(**kw) as stream:
+            async for event in stream:
+                if event.type == "content_block_start":
+                    block = event.content_block
+                    if block.type in ("tool_use", "server_tool_use"):
+                        on_delta(event.index, "tool_input", "", block.name)
+                elif event.type == "content_block_delta":
+                    d = event.delta
+                    if d.type == "text_delta":
+                        on_delta(event.index, "text", d.text, None)
+                    elif d.type == "thinking_delta":
+                        on_delta(event.index, "thinking", d.thinking, None)
+                    elif d.type == "input_json_delta":
+                        on_delta(event.index, "tool_input", d.partial_json, None)
+            final = await stream.get_final_message()
+        details = getattr(final, "stop_details", None)
+        return LLMResult(
+            content=[self._dump_block(b) for b in final.content],
+            stop_reason=final.stop_reason or "end_turn",
+            usage=final.usage.model_dump(mode="json", exclude_none=True),
+            model=final.model,
+            stop_details=details.model_dump(mode="json", exclude_none=True) if details else None,
+        )
+
+    async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
+        import anthropic
+
+        creds = self.credentials()
+        if not creds["present"]:
+            raise LLMError("auth", f"No usable Claude credentials. {creds['detail']}")
+        feats = self._features(req.model)
+        json_retries = 0
+        while True:
+            try:
+                return await self._stream(self._kwargs(req, feats), on_delta)
+            except anthropic.BadRequestError as e:
+                text = str(e).lower()
+                culprit = next((f for needle, f in CULPRITS if needle in text and f in feats), None)
+                if culprit is None:
+                    raise LLMError("bad_request", f"The API rejected the request: {e}") from e
+                feats.discard(culprit)
+                self._dropped.setdefault(req.model, set()).add(culprit)
+                # Worth knowing: dropping `ttl1h` or `compaction` changes cost and behaviour for every later call.
+                logging.getLogger("wardroom.llm").warning("API rejected optional feature %r for %s; continuing without it: %s",
+                                                        culprit, req.model, str(e)[:300])
+            except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
+                raise LLMError("auth", f"The Claude API refused the credential in use ({creds['detail']}): {e}. "
+                                       f"{SIGN_IN_HINT}") from e
+            except anthropic.NotFoundError as e:
+                raise LLMError("bad_request", f"Unknown model or endpoint ({req.model}): {e}") from e
+            except anthropic.RateLimitError as e:
+                retry_after = None
+                try:
+                    retry_after = float(e.response.headers.get("retry-after", ""))
+                except (ValueError, AttributeError):
+                    pass
+                raise LLMError("rate_limit", f"Rate limited: {e}", retryable=True, retry_after=retry_after) from e
+            except anthropic.APIStatusError as e:
+                if e.status_code >= 500:
+                    raise LLMError("overloaded", f"Claude API error {e.status_code}: {e}", retryable=True) from e
+                raise LLMError("other", f"Claude API error {e.status_code}: {e}") from e
+            except anthropic.APIConnectionError as e:
+                raise LLMError("connection", f"Could not reach the Claude API: {e}", retryable=True) from e
+            except anthropic.AnthropicError as e:
+                # Includes the SDK's CredentialsError: an expired or revoked OAuth sign-in fails here, at refresh.
+                text = str(e).lower()
+                if isinstance(e, getattr(anthropic, "CredentialsError", ())) or any(
+                        w in text for w in ("api_key", "credential", "invalid_grant", "auth login", "authentication")):
+                    raise LLMError("auth", f"Claude credentials failed ({creds['detail']}): {e}. {SIGN_IN_HINT}") from e
+                raise LLMError("other", str(e)) from e
+            except TypeError as e:
+                if "authentication" not in str(e).lower():
+                    raise
+                raise LLMError("auth", f"No usable Claude credentials: {e}. {SIGN_IN_HINT}") from e
+            except ValueError as e:
+                # Eager input streaming: tool-input JSON the SDK could not parse at all. Re-issue the turn.
+                json_retries += 1
+                if json_retries > 2:
+                    raise LLMError("other", f"Model produced unparseable tool input repeatedly: {e}") from e
+
+
+# ------------------------------------------------------------------------------------------------ mock
+
+WORK_WORDS = ("build", "research", "analy", "write", "create", "design", "investigate", "deploy", "plan ", "compare")
+
+
+class MockProvider:
+    """Scripted behaviour per role. Exercises queues, tools, reviews and reporting without the network."""
+    mode = "mock"
+
+    def __init__(self, delay: float | None = None):
+        # WARDROOM_MOCK_DELAY (seconds per streamed chunk) slows the script down enough to watch it in the UI.
+        self.delay = float(os.environ.get("WARDROOM_MOCK_DELAY", "0.015")) if delay is None else delay
+
+    def credentials(self) -> dict:
+        return {"present": True, "source": "mock", "kind": "none", "detail": "Scripted offline model; no credentials are used"}
+
+    async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
+        h = req.hints
+        role = h.get("role", "lead")
+        if role == "lead":
+            text, calls = self._lead(h)
+        elif role == "director":
+            text, calls = self._director(h)
+        else:
+            text, calls = self._worker(h)
+
+        content: list[dict] = []
+        index = 0
+        await asyncio.sleep(self.delay * 25)          # "thinking"
+        if text:
+            for i in range(0, len(text), 12):
+                on_delta(index, "text", text[i:i + 12], None)
+                await asyncio.sleep(self.delay)
+            content.append({"type": "text", "text": text})
+            index += 1
+        for name, args in calls:
+            on_delta(index, "tool_input", "", name)
+            await asyncio.sleep(self.delay)
+            content.append({"type": "tool_use", "id": "toolu_mock_" + secrets.token_hex(6), "name": name, "input": args})
+            index += 1
+        prompt_chars = sum(len(str(m.get("content", ""))) for m in req.messages)
+        usage = {"input_tokens": 40, "output_tokens": max(len(text) // 4, 1) + 20 * len(calls),
+                 "cache_read_input_tokens": prompt_chars // 4, "cache_creation_input_tokens": 60}
+        return LLMResult(content, "tool_use" if calls else "end_turn", usage, req.model)
+
+    @staticmethod
+    def _done(h: dict) -> set[str]:
+        return {r["name"] for r in h.get("tool_results", [])}
+
+    def _lead(self, h: dict):
+        done = self._done(h)
+        if done:
+            if "submit_work_order" in done:
+                return "That's real work, so I've put it on the work queue as a mission. A director will staff a crew; I'll report back when it lands.", []
+            if "memory_save" in done:
+                return "Noted. I'll remember that across threads.", []
+            if "update_settings" in done:
+                return "Done. Settings updated.", []
+            if "schedule_wakeup" in done:
+                return "Scheduled. I'll come back to this.", []
+            if "ask_user" in done:
+                return SILENT, []
+            return "Done.", []
+        for item in h.get("inbox", []):
+            kind, body = item["kind"], item.get("body", "")
+            low = body.lower()
+            if kind == "mission_report":
+                return "The mission finished. Summary:\n\n" + body[:2000], []
+            if kind == "wakeup":
+                return f"Scheduled follow-up: {body}", []
+            if kind != "user_message":
+                continue
+            if low.startswith("remember "):
+                return "", [("memory_save", {"kind": "memory", "scope": "global", "title": body[9:70], "content": body[9:]})]
+            if "switch to" in low or low.startswith("use "):
+                for alias in ("fable", "sonnet", "haiku", "opus"):
+                    if alias in low:
+                        return "", [("update_settings", {"model": alias})]
+            if "terse" in low or "more verbose" in low or "detailed" in low:
+                return "", [("update_settings", {"verbosity": "terse" if "terse" in low else "detailed"})]
+            if low.startswith("in answer to your question"):
+                return "Thanks, that settles it: " + body.split("\n\n", 1)[-1], []
+            if "ask me" in low:
+                return "", [("ask_user", {"question": "Which database should the prototype use? The schema work waits on this.",
+                                          "options": [{"label": "SQLite", "description": "One file, nothing to run. Recommended for a prototype."},
+                                                      {"label": "Postgres", "description": "Closer to production, needs a server."},
+                                                      {"label": "No database", "description": "Keep everything in memory for now."}]})]
+            if "remind me" in low:
+                return "", [("schedule_wakeup", {"delay_seconds": 5, "note": body})]
+            if any(w in low for w in WORK_WORDS):
+                return "", [("submit_work_order", {"title": body[:70], "brief": body})]
+            return f"(mock model) You said: {body}", []
+        return SILENT, []
+
+    def _director(self, h: dict):
+        done = self._done(h)
+        if "plan_tasks" in done:
+            return "Plan filed: research, then a prototype, then a reviewed report.", []
+        if "complete_mission" in done:
+            return "Mission closed.", []
+        kinds = {i["kind"] for i in h.get("inbox", [])}
+        if "mission_kickoff" in kinds:
+            return "", [("plan_tasks", {"tasks": [
+                {"key": "research", "title": "Research the problem space", "role": "researcher",
+                 "description": "Survey what is known and write findings to the workspace.", "reviewers": ["fact_checker"]},
+                {"key": "build", "title": "Build and run a prototype", "role": "engineer",
+                 "description": "Run a small experiment in a sandbox and record the output.", "depends_on": ["research"]},
+                {"key": "report", "title": "Write the final report", "role": "writer",
+                 "description": "Synthesise the research and the prototype into a report.",
+                 "depends_on": ["research", "build"], "reviewers": ["reviewer"]},
+            ]})]
+        if h.get("open_tasks", 1) == 0 and not done:
+            mission = h.get("mission") or {}
+            return "", [("complete_mission", {"report": (
+                f"## {mission.get('title', 'Mission')}: complete\n\nAll planned tasks finished and passed review. "
+                "Research notes, the prototype output and the final report are in the thread workspace.")})]
+        return SILENT, []
+
+    def _worker(self, h: dict):
+        done = self._done(h)
+        task = h.get("task") or {}
+        role = h.get("role")
+        folder = f"missions/{task.get('mission_id', 'mission')}"
+        if "complete_task" in done or "submit_review" in done:
+            return "Handed off.", []
+        if task.get("kind") == "review":
+            verdict = "revise" if role == "reviewer" and h.get("reviewed_attempt", 1) == 1 else "approve"
+            findings = "Tighten the conclusion and cite the prototype output explicitly." if verdict == "revise" \
+                else "Checked against the brief and the evidence; no blocking issues."
+            return "", [("submit_review", {"verdict": verdict, "findings": findings})]
+        kinds = {i["kind"] for i in h.get("inbox", [])}
+        if "review_feedback" in kinds:
+            return "", [("complete_task", {"result": "Revised per review feedback; conclusion tightened and evidence cited."})]
+        if not done and "task_assignment" in kinds:
+            if role == "researcher":
+                return "", [("send_message", {"to": "director", "body": f"Starting on {task.get('key')}: surveying sources."}),
+                            ("fs_write", {"path": f"{folder}/research.md", "content": "# Research notes\n\n- Finding one\n- Finding two\n"})]
+            if role == "engineer":
+                return "", [("sandbox_exec", {"command": "python3 -c \"print('prototype result:', 6 * 7)\""})]
+            if role == "writer":
+                return "", [("fs_write", {"path": f"{folder}/report.md", "content": "# Report\n\nSynthesis of research and prototype.\n"})]
+        outputs = " | ".join(r["content"][:200] for r in h.get("tool_results", []))
+        return "", [("complete_task", {"result": f"{task.get('title', 'Task')} finished. Evidence: {outputs or 'n/a'}"})]
+
+
+def make_provider(cfg: Config) -> Provider:
+    return MockProvider() if cfg.llm_mode == "mock" else LiveProvider(cfg)

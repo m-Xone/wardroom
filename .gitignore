@@ -1,0 +1,14 @@
+.venv-dev/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Never commit credentials, local data or per-machine tool settings
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+data/
+.claude/

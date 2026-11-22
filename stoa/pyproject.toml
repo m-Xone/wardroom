@@ -1,0 +1,12 @@
+[project]
+name = "stoa"
+version = "0.1.0"
+description = "Self-hosted web-app hosting for Wardroom agents"
+requires-python = ">=3.12"
+dependencies = ["aiohttp>=3.10"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
