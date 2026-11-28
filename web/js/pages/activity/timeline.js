@@ -1,12 +1,11 @@
 // Crew timeline: one lane per agent on a shared time axis, from the mission's start to now (or its end).
 // A filled bar is time spent with the model (thinking, writing); an outlined bar is time spent running tools.
 // The two are told apart by shape, not colour, and every lane carries its agent's name, so nothing depends on
-// colour vision. Hovering a bar says what it was; clicking a lane opens that agent's transcript.
+// colour vision. Hovering a bar says what it was; the name leads to the agent's page and the track opens its quick look.
 import { html, useEffect, useMemo, useState } from '../../lib/preact.js';
 import { useNow } from '../../lib/hooks.js';
-import { roleHue } from '../../lib/format.js';
 import { api } from '../../api.js';
-import { cx } from '../../components/ui.js';
+import { AgentLink, cx } from '../../components/ui.js';
 
 const STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400];
 
@@ -35,12 +34,11 @@ function Lane({ lane, t0, total, now, onOpen }) {
   const summary = lane.spans.length
     ? `${lane.name}: active ${span(busy)}, ${tools} tool ${tools === 1 ? 'run' : 'runs'}${lane.status === 'running' ? ', working now' : ''}`
     : `${lane.name}: has not started`;
-  return html`<button type="button" class="tl-lane" onClick=${() => onOpen(lane.agent_id)} aria-label=${`${summary}. Open transcript.`}
-    title=${lane.task || null}>
-    <span class="tl-name truncate" style=${`--rh:${roleHue(lane.role)}`}>${lane.name}</span>
-    <span class="tl-track">${bars}</span>
+  return html`<div class="tl-lane" title=${lane.task || null}>
+    <${AgentLink} id=${lane.agent_id} name=${lane.name} agent=${{ id: lane.agent_id, name: lane.name, role: lane.role }} class="tl-name truncate" />
+    <button type="button" class="tl-track" onClick=${() => onOpen(lane.agent_id)} aria-label=${`${summary}. Quick look.`}>${bars}</button>
     <span class="tl-busy">${lane.spans.length ? span(busy) : ''}</span>
-  </button>`;
+  </div>`;
 }
 
 export function Timeline({ mission, liveKey, onOpenAgent }) {

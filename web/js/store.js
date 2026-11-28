@@ -30,6 +30,7 @@ export const state = {
   global: null,                   // last GET /activity payload (usage_today, queue_depth, threads)
   live: {},                       // agentId → {turn, blocks: [{index, kind, name, text}]}
   tail: {},                       // agentId → {kind, name, text} last committed output (for cards)
+  turnStart: {},                  // agentId → ISO time the turn it is in began (agent.turn_started, GET /activity/turns)
   transcripts: {},                // agentId → {items, hasMore, loading, error}
   memoryVersion: 0,
   lineageVersion: 0,              // bumps on lineage.changed → lineage views refetch
@@ -147,6 +148,10 @@ function appendDelta(d) {
   set({ live: { ...state.live, [d.agent_id]: { turn: d.turn, blocks } } });
 }
 
+function noteTurnStart(agentId, ts) {
+  if (agentId && ts && state.turnStart[agentId] !== ts) set({ turnStart: { ...state.turnStart, [agentId]: ts } });
+}
+
 function summariseItem(item) {
   const blocks = (item && item.blocks) || [];
   for (let i = blocks.length - 1; i >= 0; i--) {
@@ -242,7 +247,7 @@ const handlers = {
   'message.updated': (d) => updateMessage(d.message),
   'agent.created': (d) => upsert('agents', d.agent),
   'agent.updated': (d) => upsert('agents', d.agent),
-  'agent.turn_started': (d) => clearLive(d.agent_id),
+  'agent.turn_started': (d, env) => { clearLive(d.agent_id); noteTurnStart(d.agent_id, env && env.ts); },
   'agent.delta': (d) => appendDelta(d),
   'agent.step': (d) => commitStep(d.agent_id, d.item),
   'agent.turn_finished': (d) => clearLive(d.agent_id),
@@ -488,6 +493,17 @@ export const actions = {
   },
 
   dropTranscript(agentId) { removeKey('transcripts', agentId); },
+
+  /** When the turn each running agent is in began (turns that start later arrive with agent.turn_started). */
+  async loadTurnStarts() {
+    const res = await api.activityTurns();
+    const next = { ...state.turnStart };
+    for (const t of (res && res.turns) || []) {
+      // an event that arrived while the request was in flight is newer than the answer
+      if (t.agent_id && t.started_at && !(next[t.agent_id] > t.started_at)) next[t.agent_id] = t.started_at;
+    }
+    set({ turnStart: next });
+  },
 };
 
 // ---- selectors used in several places ------------------------------------

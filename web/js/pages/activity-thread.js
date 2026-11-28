@@ -1,6 +1,7 @@
 // Mission control for one thread. One overview answers the supervising questions without clicking
 // (what is the mission, where does it stand, what came out, who is working, what has it cost);
-// Messages, Sandboxes and Files are the places to dig further.
+// Mesh shows who is talking to whom; Messages, Sandboxes and Files are the places to dig further.
+// An agent's name anywhere leads to its page; the drawer (?agent=) is the quick look that keeps you here.
 import { html, useEffect, useMemo } from '../lib/preact.js';
 import { Icon } from '../lib/icons.js';
 import { useMediaQuery, useNow } from '../lib/hooks.js';
@@ -13,11 +14,12 @@ import { attempt, confirmDialog } from '../components/overlays.js';
 import { CrewPanel, MissionSection } from './activity/overview.js';
 import { AgentDrawer } from './activity/agent-drawer.js';
 import { BusView } from './activity/bus.js';
+import { Mesh } from './activity/mesh.js';
 import { SandboxesView } from './activity/sandboxes.js';
 import { FilesView } from './activity/files.js';
 
 const NONE = [];
-const VIEWS = ['overview', 'messages', 'sandboxes', 'files'];
+const VIEWS = ['overview', 'mesh', 'messages', 'sandboxes', 'files'];
 
 async function cancelMission(mission) {
   const ok = await confirmDialog({
@@ -64,6 +66,7 @@ export function ActivityThreadPage({ threadId, query }) {
   const openAgent = (id) => setQuery({ agent: id }, { replace: false });
   const tabs = [
     { id: 'overview', label: 'Overview' },
+    { id: 'mesh', label: 'Mesh' },
     { id: 'messages', label: 'Messages', count: bus.length },
     { id: 'sandboxes', label: 'Sandboxes', count: sandboxes.length },
     { id: 'files', label: 'Files' },
@@ -93,7 +96,10 @@ export function ActivityThreadPage({ threadId, query }) {
       <${CrewPanel} agents=${agents} tasks=${tasks} usage=${usage} bus=${bus} onOpenAgent=${openAgent} selectedId=${query.agent}
         onOpenMessages=${() => setQuery({ view: 'messages' })} />
     </div>`;
-  } else if (view === 'messages') body = html`<${BusView} messages=${bus} agents=${agents} onOpenAgent=${openAgent} />`;
+  } else if (view === 'mesh') {
+    body = html`<${Mesh} threadId=${threadId} agents=${agents} missions=${missions} tasks=${tasks} bus=${bus} agentsById=${allAgents}
+      leadId=${thread ? thread.lead_agent_id : null} missionId=${only} onMission=${(id) => setQuery({ mission: id || null })} />`;
+  } else if (view === 'messages') body = html`<${BusView} messages=${bus} agents=${agents} />`;
   else if (view === 'sandboxes') body = html`<${SandboxesView} sandboxes=${sandboxes} />`;
   else body = html`<${FilesView} threadId=${threadId} />`;
 

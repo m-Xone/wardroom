@@ -3,12 +3,15 @@
 //           with reviews folded into the task they gate; a task opens in place to show its result.
 //   right - the crew: who is working right now and what they are producing, then everyone else as plain rows.
 // Nothing here needs a click to answer "what is happening, what is done, what did it produce, what did it cost".
+// Every agent's name is a link to its page; the quick look (the drawer) is one click beside it.
 import { html, useMemo, useState } from '../../lib/preact.js';
 import { fmtCost, fmtTokens, plural, roleHue, roleLabel, sortAgents, statusLabel } from '../../lib/format.js';
 import { elapsed } from '../../lib/time.js';
 import { useStore } from '../../store.js';
-import { Markdown, Progress, cx } from '../../components/ui.js';
+import { AgentLink, IconButton, Markdown, Progress, cx } from '../../components/ui.js';
 import { RaiseBudget, holdText, holdTone } from '../../components/mission-hold.js';
+import { Clamp } from '../agent/data.js';
+import { acceptanceWords, verdictOf } from '../agent/words.js';
 import { Timeline } from './timeline.js';
 
 const TERMINAL = ['done', 'failed', 'cancelled'];
@@ -17,11 +20,6 @@ const MARKS = { done: '✓', failed: '×', cancelled: '–' };
 /** A quiet status glyph: a tick, a cross, a filled dot while something is happening, a ring while it waits. */
 function Mark({ status }) {
   return html`<span class=${cx('mark', `mark-${status}`)} role="img" aria-label=${statusLabel(status)}>${MARKS[status] || ''}</span>`;
-}
-
-function verdictOf(review) {
-  const m = /verdict:\s*\**\s*(approve|revise|reject)/i.exec(review.result || '');
-  return m ? m[1].toLowerCase() : null;
 }
 
 /** The one-line account of a task that you would otherwise have to open it to learn. */
@@ -83,17 +81,6 @@ function LiveLines({ agentId, lines = 3 }) {
   </div>`;
 }
 
-function Clamp({ children, height = 300 }) {
-  const [open, setOpen] = useState(false);
-  const [long, setLong] = useState(false);
-  const measure = (el) => { if (el && !open) { const is = el.scrollHeight > height + 40; if (is !== long) setLong(is); } };
-  return html`<div class=${cx('clamp', long && !open && 'is-clamped')}>
-    <div class="clamp-body" ref=${measure} style=${long && !open ? `max-height:${height}px` : null}>${children}</div>
-    ${long ? html`<button type="button" class="link-btn" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}>
-      ${open ? 'Show less' : 'Show all'}</button>` : null}
-  </div>`;
-}
-
 function PlanRow({ task: t, ctx, open, onToggle, onOpenAgent }) {
   const { agents, reviewsOf } = ctx;
   const assignee = t.assignee_agent_id ? agents[t.assignee_agent_id] : null;
@@ -103,23 +90,27 @@ function PlanRow({ task: t, ctx, open, onToggle, onOpenAgent }) {
   const reviews = all.filter((r) => attemptOf(r) == null || attemptOf(r) === t.attempt);
   const line = taskLine(t, { agents, byId: ctx.byId, reviews });
   return html`<li class=${cx('plan-row', `is-${t.status}`, open && 'is-open')}>
-    <button type="button" class="plan-main" aria-expanded=${String(open)} onClick=${onToggle}>
-      <${Mark} status=${t.status} />
-      <span class="plan-text">
-        <span class="plan-title">${t.title}</span>
-        ${line ? html`<span class="plan-line">${line}</span>` : null}
-      </span>
-      <span class="plan-who" style=${`--rh:${roleHue(t.role)}`}>${assignee ? assignee.name : roleLabel(t.role)}</span>
-    </button>
+    <div class="plan-head">
+      <button type="button" class="plan-main" aria-expanded=${String(open)} onClick=${onToggle}>
+        <${Mark} status=${t.status} />
+        <span class="plan-text">
+          <span class="plan-title">${t.title}</span>
+          ${line ? html`<span class="plan-line">${line}</span>` : null}
+        </span>
+      </button>
+      ${assignee ? html`<${AgentLink} agent=${assignee} class="plan-who" />`
+        : html`<span class="plan-who" style=${`--rh:${roleHue(t.role)}`}>${roleLabel(t.role)}</span>`}
+    </div>
     ${open ? html`<div class="plan-detail">
-      ${t.result ? html`<${Clamp}><${Markdown} text=${t.result} class="md-compact" /><//>`
+      ${t.result ? html`<${Clamp} height=${300}><${Markdown} text=${t.result} class="md-compact" /><//>`
         : assignee && !TERMINAL.includes(t.status) ? html`<${LiveLines} agentId=${assignee.id} lines=${6} />`
         : html`<p class="muted">No result yet.</p>`}
       ${all.map((r) => {
-        const who = (agents[r.assignee_agent_id] || {}).name || roleLabel(r.role);
+        const reviewer = agents[r.assignee_agent_id];
         const verdict = verdictOf(r);
         return html`<details class="plan-review" key=${r.id}>
-          <summary><span class="role-text" style=${`--rh:${roleHue(r.role)}`}>${who}</span>
+          <summary>${reviewer ? html`<${AgentLink} agent=${reviewer} class="role-text" />`
+            : html`<span class="role-text" style=${`--rh:${roleHue(r.role)}`}>${roleLabel(r.role)}</span>`}
             ${verdict ? html` <span class=${cx('verdict', `is-${verdict}`)}>${verdict === 'approve' ? 'approved' : verdict === 'revise' ? 'asked for changes' : 'rejected'}</span>`
               : html` <span class="muted">${r.status === 'failed' ? 'could not review' : 'reviewing'}</span>`}</summary>
           ${r.result ? html`<${Markdown} text=${r.result} class="md-compact" />` : html`<${LiveLines} agentId=${r.assignee_agent_id} lines=${4} />`}
@@ -127,7 +118,7 @@ function PlanRow({ task: t, ctx, open, onToggle, onOpenAgent }) {
       })}
       ${t.description ? html`<details class="plan-review"><summary>The task as it was assigned</summary>
         <${Markdown} text=${t.description} class="md-compact" /></details>` : null}
-      ${assignee ? html`<button type="button" class="link-btn" onClick=${() => onOpenAgent(assignee.id)}>Open ${assignee.name}'s transcript</button>` : null}
+      ${assignee ? html`<button type="button" class="link-btn" onClick=${() => onOpenAgent(assignee.id)}>Quick look at what ${assignee.name} did</button>` : null}
     </div>` : null}
   </li>`;
 }
@@ -140,8 +131,9 @@ function missionSummary(m, work, now) {
   const of = work.length ? `${done} of ${plural(work.length, 'task')} done` : 'planning';
   const cost = m.spent_usd ? fmtCost(m.spent_usd) : '';
   const spend = cost && m.budget_usd ? `${cost} of a ${fmtCost(m.budget_usd)} budget` : cost ? `${cost} spent` : '';
-  if (m.status === 'queued') return 'Queued: waiting for a director to pick it up';
-  if (m.status === 'running') return [`${m.hold ? 'Open' : 'Running'} for ${took}`, of, review ? `${review} in review` : '', failed ? `${failed} failed` : '', spend].filter(Boolean).join(' · ');
+  const acceptance = acceptanceWords(m);
+  if (m.status === 'queued') return m.mode === 'solo' ? 'Queued: waiting for its specialist to start' : 'Queued: waiting for a director to pick it up';
+  if (m.status === 'running') return [`${m.hold ? 'Open' : 'Running'} for ${took}`, of, review ? `${review} in review` : '', failed ? `${failed} failed` : '', acceptance, spend].filter(Boolean).join(' · ');
   if (m.status === 'done') return [`Done in ${took}`, work.length ? plural(work.length, 'task') : 'no tasks delegated', failed ? `${failed} failed` : '', cost].filter(Boolean).join(' · ');
   if (m.status === 'failed') return `Failed after ${took}`;
   return `Cancelled after ${took}`;
@@ -189,8 +181,8 @@ export function MissionSection({ mission: m, tasks, agents, now, onOpenAgent, on
       ${work.length ? html`<ol class="plan">
         ${work.map((t) => html`<${PlanRow} key=${t.id} task=${t} ctx=${ctx} open=${openId === t.id}
           onToggle=${() => setOpenId(openId === t.id ? null : t.id)} onOpenAgent=${onOpenAgent} />`)}
-      </ol>` : html`<p class="muted">${open ? 'The director is still planning; tasks appear here as they are filed.'
-        : 'The director handled this without delegating any tasks.'}</p>`}
+      </ol>` : html`<p class="muted">${open ? (m.director_agent_id ? 'The director is still planning; tasks appear here as they are filed.' : 'Tasks appear here as they are filed.')
+        : 'This was handled without delegating any tasks.'}</p>`}
     </div>
     ${m.brief ? html`<details class="mission-brief"><summary>The brief the crew was given</summary><${Markdown} text=${m.brief} class="md-compact" /></details>` : null}
   </section>`;
@@ -199,21 +191,23 @@ export function MissionSection({ mission: m, tasks, agents, now, onOpenAgent, on
 function CrewRow({ agent: a, task, onOpen, selected }) {
   const active = a.status === 'running' || a.status === 'queued';
   const state = a.status === 'error' ? 'stopped: needs attention' : a.status === 'queued' ? 'queued'
-    : a.status === 'waiting' ? 'waiting' : '';
-  const what = a.status === 'running' ? (a.activity || 'working') : (task && !TERMINAL.includes(task.status) ? task.title : '');
-  return html`<li>
-    <button type="button" class=${cx('crew-row', `is-${a.status}`, selected && 'is-selected')} onClick=${() => onOpen(a.id)}
-      aria-label=${`Open ${a.name} transcript`}>
-      <span class="crew-top">
-        <span class=${cx('crew-dot', active && 'is-pulsing')} aria-hidden="true"></span>
-        <span class="crew-name" style=${`--rh:${roleHue(a.role)}`}>${a.name}</span>
-        ${state ? html`<span class=${cx('crew-state', a.status === 'error' && 'text-err')}>${state}</span>` : null}
-        <span class="crew-cost">${fmtCost((a.usage || {}).cost_usd)}</span>
-      </span>
+    : a.status === 'waiting' ? 'waiting' : a.status === 'retired' ? 'retired' : '';
+  const what = a.status === 'running' ? (a.activity || 'working')
+    : (task && !TERMINAL.includes(task.status) && a.status !== 'retired' ? task.title : '');
+  const more = what || (a.status === 'error' && a.error) || a.status === 'running';
+  return html`<li class=${cx('crew-row', `is-${a.status}`, selected && 'is-selected')}>
+    <div class="crew-top">
+      <span class=${cx('crew-dot', active && 'is-pulsing')} aria-hidden="true"></span>
+      <${AgentLink} agent=${a} class="crew-name" />
+      ${state ? html`<span class=${cx('crew-state', a.status === 'error' && 'text-err')}>${state}</span>` : null}
+      <span class="crew-cost">${fmtCost((a.usage || {}).cost_usd)}</span>
+      <${IconButton} icon="panel" size=${15} label=${`Quick look at ${a.name}`} class="crew-peek" onClick=${() => onOpen(a.id)} />
+    </div>
+    ${more ? html`<button type="button" class="crew-doing" onClick=${() => onOpen(a.id)} aria-label=${`Quick look at what ${a.name} is doing`}>
       ${what ? html`<span class="crew-what truncate">${what}</span>` : null}
       ${a.status === 'error' && a.error ? html`<span class="crew-what text-err">${a.error}</span>` : null}
       ${a.status === 'running' ? html`<${LiveLines} agentId=${a.id} />` : null}
-    </button>
+    </button>` : null}
   </li>`;
 }
 
@@ -229,6 +223,7 @@ export function CrewPanel({ agents, tasks, usage, bus, onOpenAgent, onOpenMessag
   const prompt = (u.input_tokens || 0) + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0);
   const cached = prompt ? Math.round((100 * (u.cache_read_tokens || 0)) / prompt) : 0;
   const recent = bus.slice(-3);
+  const byAgent = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a])), [agents]);
   return html`<aside class="crew" aria-label="Crew">
     <h3 class="part-label">${running ? `${running} of ${plural(agents.length, 'agent')} working` : plural(agents.length, 'agent')}</h3>
     <ul class="crew-list">
@@ -241,7 +236,8 @@ export function CrewPanel({ agents, tasks, usage, bus, onOpenAgent, onOpenMessag
     </p>` : null}
     ${recent.length ? html`<div class="crew-msgs">
       <h3 class="part-label">Latest between agents</h3>
-      ${recent.map((b) => html`<p class="crew-msg" key=${b.id}><strong>${b.from_name}</strong> to ${b.to_name}: ${b.body.length > 180 ? b.body.slice(0, 179) + '…' : b.body}</p>`)}
+      ${recent.map((b) => html`<p class="crew-msg" key=${b.id}><${AgentLink} id=${b.from_agent_id} name=${b.from_name} agent=${byAgent[b.from_agent_id]} />${' '}to ${
+        byAgent[b.to] ? html`<${AgentLink} agent=${byAgent[b.to]} />` : b.to_name}: ${b.body.length > 180 ? b.body.slice(0, 179) + '…' : b.body}</p>`)}
       ${bus.length > recent.length ? html`<button type="button" class="link-btn" onClick=${onOpenMessages}>All ${bus.length} messages</button>` : null}
     </div>` : null}
   </aside>`;
