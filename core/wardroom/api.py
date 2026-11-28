@@ -19,6 +19,7 @@ from . import __version__, models, prompts
 from .app import App
 from .config import Config
 from .db import dumps, now
+from .memory_outline import memory_outline
 from .orchestrator import OrchestrationError
 from .sandbox import SandboxError, confine
 from .stoa_client import StoaError
@@ -387,6 +388,11 @@ def create_app(cfg: Config) -> FastAPI:
                      role: str | None = None, mission_id: str | None = None, status: str | None = None):
         return core.store.memory_list(kind=kind or None, scope=scope or None, thread_id=thread_id or None, q=q or None,
                                       role=role or None, mission_id=mission_id or None, status=status or "active")
+
+    @r.get("/memory/outline")
+    async def memory_outline_route(status: str | None = None):
+        """How many items live at each level (docs/API.md §1.4): the counts behind the Memory page's outline."""
+        return memory_outline(core.db, status or "active")
 
     @r.post("/memory")
     async def create_memory(body: dict = Body(...)):

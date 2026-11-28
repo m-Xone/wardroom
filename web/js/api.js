@@ -98,6 +98,7 @@ export const api = {
   patchMemory: (id, body) => patch(`/memory/${enc(id)}`, body),
   deleteMemory: (id) => del(`/memory/${enc(id)}`),
   memoryHistory: (id) => get(`/memory/${enc(id)}/history`),
+  memoryOutline: (status) => get('/memory/outline', { status }),
 
   // lineage
   lineage: () => get('/lineage'),

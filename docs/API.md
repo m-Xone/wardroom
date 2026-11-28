@@ -194,6 +194,23 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `PATCH /memory/{id}` | any of `{title, content, tags, pinned, locked, kind, scope, thread_id, mission_id, role, status, source_ref}` | `Memory`. `status:"active"` restores a retired item, `status:"retired"` retires one. A field left out or sent as `null` is unchanged; send `""` to clear `source_ref` |
 | `DELETE /memory/{id}` | | `{ok:true}` (its history goes with it) |
 | `GET /memory/{id}/history` | | `MemoryEvent[]`, oldest first |
+| `GET /memory/outline?status=` | `status` is `active` (the default) or `retired` (anything else is a `400`) | `MemoryOutline`: how many items live at each level, counted in the database (the list above stops at 500) |
+
+```jsonc
+// MemoryOutline: every item with the asked status is counted in exactly one of the four levels, so they add up to `total`
+{ "status": "active", "total": 31,
+  "active": 31, "retired": 4,          // how many items there are of each status, whatever was asked for
+  "about_you": 3,                      // scope global, kind memory
+  "notes": 1,                          // scope global, kind note
+  "families": { "count": 14,           // scope family
+                "roles": [ { "role": "engineer", "label": "Engineer", "count": 5 } ] },   // lead first, then Settings.roles order, then others
+  "threads":  { "count": 13,           // scope thread and scope mission together
+                "threads": [ { "thread_id": "th_…", "title": "string",    // most recently updated thread first
+                               "archived": false,
+                               "count": 13,   // everything that belongs to the thread
+                               "own": 9,      // its thread-scope items
+                               "missions": [ { "mission_id": "mi_…", "title": "string", "status": "done", "count": 4 } ] } ] } }   // oldest mission first
+```
 
 **The four levels.** A `400` with a reason is returned for anything outside this table.
 
