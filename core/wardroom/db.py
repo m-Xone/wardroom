@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mission_id TEXT, task_id TEXT, role TEXT NOT NULL,
   name TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'idle',
   activity TEXT NOT NULL DEFAULT '', turns INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
-  last_active_at TEXT NOT NULL, usage TEXT NOT NULL DEFAULT '{}', error TEXT, state TEXT NOT NULL DEFAULT '{}');
+  last_active_at TEXT NOT NULL, usage TEXT NOT NULL DEFAULT '{}', error TEXT, state TEXT NOT NULL DEFAULT '{}',
+  parent_id TEXT, generation INTEGER NOT NULL DEFAULT 1, heir_id TEXT, retired_at TEXT, testament TEXT);
 CREATE INDEX IF NOT EXISTS agents_thread ON agents (thread_id);
 
 CREATE TABLE IF NOT EXISTS transcript (
@@ -78,7 +79,14 @@ CREATE INDEX IF NOT EXISTS egress_log_thread ON egress_log (thread_id, id);
 CREATE TABLE IF NOT EXISTS memory (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, thread_id TEXT, title TEXT NOT NULL,
   content TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', pinned INTEGER NOT NULL DEFAULT 0,
-  source TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  source TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  role TEXT, mission_id TEXT, agent_id TEXT, generation INTEGER, status TEXT NOT NULL DEFAULT 'active',
+  retired_reason TEXT, locked INTEGER NOT NULL DEFAULT 0, stats TEXT NOT NULL DEFAULT '{}', source_ref TEXT);
+CREATE TABLE IF NOT EXISTS memory_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, memory_id TEXT NOT NULL, ts TEXT NOT NULL, op TEXT NOT NULL, agent_id TEXT,
+  agent_name TEXT, generation INTEGER, note TEXT, before TEXT);
+CREATE INDEX IF NOT EXISTS memory_events_memory ON memory_events (memory_id, id);
+CREATE INDEX IF NOT EXISTS memory_events_agent ON memory_events (agent_id, id);
 CREATE TABLE IF NOT EXISTS memory_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, op TEXT NOT NULL, memory_id TEXT NOT NULL,
   kind TEXT NOT NULL, scope TEXT NOT NULL, thread_id TEXT, title TEXT NOT NULL, actor TEXT NOT NULL);
@@ -97,6 +105,14 @@ CREATE TABLE IF NOT EXISTS usage_log (
   cache_write_tokens INTEGER, cost_usd REAL);
 CREATE INDEX IF NOT EXISTS usage_thread ON usage_log (thread_id, ts);
 """
+
+
+class NotFound(Exception):
+    """A row that was asked for by id does not exist (HTTP 404)."""
+
+
+class Conflict(Exception):
+    """The request is understood but cannot be carried out in the current state (HTTP 409)."""
 
 
 def now(offset_seconds: float = 0) -> str:
@@ -134,8 +150,28 @@ class DB:
             return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
         if "data" not in columns("missions"):      # budget and hold state
             self.conn.execute("ALTER TABLE missions ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")
+        # The memory hierarchy and family lineage (see lineage.py). Rows written before these columns existed
+        # read as: active, unlocked, no track record; agents as generation 1 with no parent.
+        added = {
+            "memory": [("role", "TEXT"), ("mission_id", "TEXT"), ("agent_id", "TEXT"), ("generation", "INTEGER"),
+                       ("status", "TEXT NOT NULL DEFAULT 'active'"), ("retired_reason", "TEXT"),
+                       ("locked", "INTEGER NOT NULL DEFAULT 0"), ("stats", "TEXT NOT NULL DEFAULT '{}'"),
+                       ("source_ref", "TEXT")],
+            "agents": [("parent_id", "TEXT"), ("generation", "INTEGER NOT NULL DEFAULT 1"), ("heir_id", "TEXT"),
+                       ("retired_at", "TEXT"), ("testament", "TEXT")],
+        }
+        for table, cols in added.items():
+            have = columns(table)
+            for name, decl in cols:
+                if name not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         self.conn.execute("CREATE INDEX IF NOT EXISTS usage_ts ON usage_log (ts)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS agents_mission ON agents (mission_id)")
+        # Indexes on the added columns are created here, after the columns are certain to exist.
+        self.conn.execute("CREATE INDEX IF NOT EXISTS usage_agent ON usage_log (agent_id, id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS agents_role ON agents (role, created_at)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS agents_parent ON agents (parent_id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS memory_bucket ON memory (scope, role, thread_id, mission_id)")
 
     def all(self, sql: str, *params: Any) -> list[dict]:
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]

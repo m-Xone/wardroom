@@ -366,8 +366,37 @@ class MockProvider:
     def _done(h: dict) -> set[str]:
         return {r["name"] for r in h.get("tool_results", [])}
 
+    def _lineage(self, h: dict):
+        """Legacy and succession, scripted alike for every role: asked to hand over, bequeath with a testament;
+        asked for a legacy, keep the first inherited lesson and add one for the role and one for the thread."""
+        who = h.get("agent") or {}
+        name, tag = who.get("name", "Agent"), str(who.get("id", ""))[-6:]
+        items = h.get("inbox", [])
+        if any(i["kind"] == "succession" for i in items):
+            return "", [("bequeath", {"lessons": [], "testament": (
+                f"Handover from {name} (scripted). This seat is doing what its brief says, for the user of this thread. "
+                "Decided so far: follow the plan on the task board. Still open: whatever the board shows as not done. "
+                "Commitments: none beyond the brief. Traps: none found. Where things are: the thread workspace, under "
+                "the mission's folder.")})]
+        for item in items:
+            if item["kind"] == "legacy":
+                inherited = (item.get("data") or {}).get("lesson_ids") or []
+                lessons = [{"action": "keep", "id": inherited[0], "why": "It held up in this session."}] if inherited else []
+                lessons += [
+                    {"action": "add", "scope": "family", "title": f"Run it before you report it ({name}, {tag})",
+                     "content": "State only results you produced in this session; say which command or source showed each one.",
+                     "why": "The reviewers asked for evidence."},
+                    {"action": "add", "scope": "thread", "title": f"Outputs live in the mission folder ({name}, {tag})",
+                     "content": "This thread keeps every mission's files under missions/<mission id>/ in the workspace."}]
+                return "", [("bequeath", {"lessons": lessons})]
+        return None
+
     def _lead(self, h: dict):
         done = self._done(h)
+        if "bequeath" in done:
+            return SILENT, []
+        if self._lineage(h):                  # asked to hand the seat over: the lead does that before anything else
+            return self._lineage(h)
         if done:
             if "submit_work_order" in done:
                 return "That's real work, so I've put it on the work queue as a mission. A director will staff a crew; I'll report back when it lands.", []
@@ -413,12 +442,18 @@ class MockProvider:
 
     def _director(self, h: dict):
         done = self._done(h)
+        if "bequeath" in done:
+            return "Legacy recorded.", []
+        if self._lineage(h):                  # asked for a legacy (often alongside the result of complete_mission) or to hand over
+            return self._lineage(h)
         if "plan_tasks" in done:
             return "Plan filed: research, then a prototype, then a reviewed report.", []
         if "complete_mission" in done:
             return "Mission closed.", []
         kinds = {i["kind"] for i in h.get("inbox", [])}
-        if "mission_kickoff" in kinds:
+        # An heir that inherits a mission nobody has planned yet starts where a director would have.
+        unplanned = "inheritance" in kinds and not ((h.get("mission") or {}).get("counts") or {}).get("tasks")
+        if "mission_kickoff" in kinds or unplanned:
             return "", [("plan_tasks", {"tasks": [
                 {"key": "research", "title": "Research the problem space", "role": "researcher",
                  "description": "Survey what is known and write findings to the workspace.", "reviewers": ["fact_checker"]},
@@ -440,17 +475,23 @@ class MockProvider:
         task = h.get("task") or {}
         role = h.get("role")
         folder = f"missions/{task.get('mission_id', 'mission')}"
+        if "bequeath" in done:
+            return "Legacy recorded.", []
+        if self._lineage(h):                  # asked for a legacy (often alongside the result of the hand-off) or to hand over
+            return self._lineage(h)
         if "complete_task" in done or "submit_review" in done:
             return "Handed off.", []
+        kinds = {i["kind"] for i in h.get("inbox", [])}
+        if "inheritance" in kinds and task.get("status") != "running":
+            return "Standing by: the task I inherited is not mine to finish right now.", []
         if task.get("kind") == "review":
             verdict = "revise" if role == "reviewer" and h.get("reviewed_attempt", 1) == 1 else "approve"
             findings = "Tighten the conclusion and cite the prototype output explicitly." if verdict == "revise" \
                 else "Checked against the brief and the evidence; no blocking issues."
             return "", [("submit_review", {"verdict": verdict, "findings": findings})]
-        kinds = {i["kind"] for i in h.get("inbox", [])}
         if "review_feedback" in kinds:
             return "", [("complete_task", {"result": "Revised per review feedback; conclusion tightened and evidence cited."})]
-        if not done and "task_assignment" in kinds:
+        if not done and ("task_assignment" in kinds or "inheritance" in kinds):     # an heir starts the task as its script would
             if role == "researcher":
                 return "", [("send_message", {"to": "director", "body": f"Starting on {task.get('key')}: surveying sources."}),
                             ("fs_write", {"path": f"{folder}/research.md", "content": "# Research notes\n\n- Finding one\n- Finding two\n"})]

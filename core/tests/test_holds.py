@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -80,6 +81,7 @@ def test_a_quiet_mission_is_parked_not_failed(tmp_path):
     assert len(inbox(app, m["director"], "nudge")) == orchestrator.MAX_NUDGES     # and nobody is prompted again
 
     # Real progress resets the prompt counter; a prompt that changes nothing does not.
+    time.sleep(0.05)      # progress is told apart by timestamp, and the Windows clock ticks only every ~16 ms
     app.store.set_task(app.db.val("SELECT id FROM tasks WHERE mission_id=?", m["id"]), title="Work, re-scoped")
     app.db.update("agents", m["director"], status="running")
     app.orch.watchdog()

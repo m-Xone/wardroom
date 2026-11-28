@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
 from . import models, prompts
-from .db import DB, dumps, new_id, now
+from .db import DB, Conflict, NotFound, dumps, new_id, now  # noqa: F401  (NotFound and Conflict are re-exported)
 from .events import Events
+from .memory import MemoryMixin
 
 DEFAULT_PROFILE = {"verbosity": "normal", "tone": "", "instructions": ""}
 DEFAULT_DEFAULTS = {"lead_model": models.DEFAULT_MODEL, "lead_effort": "medium",
@@ -17,15 +19,15 @@ DEFAULT_DEFAULTS = {"lead_model": models.DEFAULT_MODEL, "lead_effort": "medium",
 DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "max_concurrent_missions": 4,
                   "max_review_rounds": 3, "mission_budget_usd": 20.0, "daily_budget_usd": 100.0,
                   # minutes after which the lead reminds the user, once, of a question they have not answered; 0 = never
-                  "question_reminder_minutes": 0}
+                  "question_reminder_minutes": 0,
+                  # Lineage (lineage.py). lifespan_tokens: prompt size at which an agent is asked to hand its seat to
+                  # an heir (0 = agents never retire of old age). estate_size: active lessons kept per bucket.
+                  # legacy_reflection: 1 = an agent whose work has settled is asked once what to pass on; 0 = never.
+                  "lifespan_tokens": 120_000, "estate_size": 12, "legacy_reflection": 1}
 
 TERMINAL_TASK = ("done", "failed", "cancelled")
 OPEN_MISSION = ("queued", "running")
 ZERO_USAGE = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0}
-
-
-class NotFound(Exception):
-    pass
 
 
 def day_start() -> str:
@@ -34,10 +36,11 @@ def day_start() -> str:
     return midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-class Store:
+class Store(MemoryMixin):
     def __init__(self, db: DB, events: Events):
         self.db = db
         self.events = events
+        self.log = logging.getLogger("wardroom")
 
     # ------------------------------------------------------------------ global settings
     def profile(self) -> dict:
@@ -156,34 +159,68 @@ class Store:
         if isinstance(row, str):
             row = self.agent_row(row)
         pending = self.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL", row["id"])
+        tokens = self.age_tokens(row["id"])
+        lifespan = int(self.limits().get("lifespan_tokens") or 0)
         return {
             "id": row["id"], "thread_id": row["thread_id"], "mission_id": row["mission_id"], "task_id": row["task_id"],
             "role": row["role"], "name": row["name"], "model": row["model"], "effort": row["effort"],
             "status": row["status"], "activity": row["activity"], "pending_inbox": pending, "turns": row["turns"],
             "created_at": row["created_at"], "last_active_at": row["last_active_at"],
             "usage": {**ZERO_USAGE, **json.loads(row["usage"])}, "error": row["error"],
+            # lineage: who it descends from, who took its seat over, and how far through its life it is
+            "parent_id": row.get("parent_id"), "heir_id": row.get("heir_id"), "generation": row.get("generation") or 1,
+            "retired_at": row.get("retired_at"), "elder": bool(json.loads(row.get("state") or "{}").get("elder")),
+            "age": {"tokens": tokens, "lifespan": lifespan,
+                    "pct": round(100 * tokens / lifespan, 1) if lifespan else 0.0},
         }
 
+    def age_tokens(self, agent_id: str) -> int:
+        """An agent's age: the prompt size of its most recent model request (uncached input + cache read + cache
+        write). That is how much it carries into every further call, which is what succession exists to shed."""
+        row = self.db.one("SELECT input_tokens, cache_read_tokens, cache_write_tokens FROM usage_log WHERE agent_id=? "
+                          "ORDER BY id DESC LIMIT 1", agent_id)
+        return sum(row[k] or 0 for k in row) if row else 0
+
+    def find_parent(self, thread_id: str, role: str) -> dict | None:
+        """The agent a newborn of this role descends from: the most recently created agent of the same role that
+        has left a bequest, in the same thread if there is one, else in any thread."""
+        rows = self.db.all("SELECT id, generation, state FROM agents WHERE role=? AND state LIKE '%\"bequeathed_at\"%' "
+                           "ORDER BY (thread_id = ?) DESC, created_at DESC, rowid DESC LIMIT 50", role, thread_id)
+        return next((r for r in rows if json.loads(r["state"]).get("bequeathed_at")), None)
+
     def create_agent(self, thread_id: str, role: str, mission_id: str | None = None, task_id: str | None = None,
-                     model: str | None = None, effort: str | None = None, emit: bool = True) -> dict:
+                     model: str | None = None, effort: str | None = None, emit: bool = True,
+                     parent_id: str | None = None, name: str | None = None) -> dict:
+        """`parent_id` and `name` are given only for an heir taking over a seat (succession); otherwise the parent is
+        found among the role's earlier agents and the name comes from the thread's per-role counter."""
         default_model, default_effort = self.model_for_role(role)
         with self.db.tx():
-            seqs = json.loads(self.db.val("SELECT agent_seq FROM threads WHERE id=?", thread_id) or "{}")
-            n = seqs.get(role, 0) + 1
-            seqs[role] = n
-            self.db.update("threads", thread_id, agent_seq=dumps(seqs))
-            label = prompts.role_label(role)
-            name = label if (role in ("lead", "director") and n == 1) else f"{label} {n}"
+            if name is None:
+                seqs = json.loads(self.db.val("SELECT agent_seq FROM threads WHERE id=?", thread_id) or "{}")
+                n = seqs.get(role, 0) + 1
+                seqs[role] = n
+                self.db.update("threads", thread_id, agent_seq=dumps(seqs))
+                label = prompts.role_label(role)
+                name = label if (role in ("lead", "director") and n == 1) else f"{label} {n}"
+            if parent_id is None:
+                parent = self.find_parent(thread_id, role)
+            else:
+                parent = self.db.one("SELECT id, generation FROM agents WHERE id=?", parent_id)
             ts = now()
             row = {"id": new_id("ag"), "thread_id": thread_id, "mission_id": mission_id, "task_id": task_id,
                    "role": role, "name": name, "model": model or default_model, "effort": effort or default_effort,
-                   "created_at": ts, "last_active_at": ts}
+                   "created_at": ts, "last_active_at": ts, "parent_id": parent["id"] if parent else parent_id,
+                   "generation": (parent["generation"] or 1) + 1 if parent else 1}
             self.db.insert("agents", row)
         if emit:
             self.events.emit("agent.created", {"agent": self.agent_obj(row["id"])}, thread_id, row["id"])
         return self.agent_row(row["id"])
 
     def set_agent(self, agent_id: str, **fields: Any) -> None:
+        if ("status" in fields or "activity" in fields) and \
+                self.db.val("SELECT status FROM agents WHERE id=?", agent_id) == "retired":
+            # Retirement is final: whatever the caller thinks happened to this agent, it stays retired and inactive.
+            fields = {k: v for k, v in fields.items() if k not in ("status", "activity")}
         self.db.update("agents", agent_id, **fields)
         row = self.agent_row(agent_id)
         self.events.emit("agent.updated", {"agent": self.agent_obj(row)}, row["thread_id"], agent_id)
@@ -209,9 +246,28 @@ class Store:
         self.db.update("agents", agent_id, state=dumps(state))
 
     # ------------------------------------------------------------------ work queues (inbox)
+    def living_heir(self, agent_id: str) -> dict | None:
+        """Follow `heir_id` from a retired agent to whoever holds its seat now. None if the chain is broken."""
+        seen: set[str] = set()
+        row = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
+        while row and row["status"] == "retired":
+            seen.add(row["id"])
+            if not row["heir_id"] or row["heir_id"] in seen:
+                return None
+            row = self.db.one("SELECT * FROM agents WHERE id=?", row["heir_id"])
+        return row
+
     def push(self, agent_id: str, kind: str, body: str = "", sender: str = "system", data: dict | None = None,
              delay: float = 0, wake: bool = True) -> None:
         agent = self.agent_row(agent_id)
+        if agent["status"] == "retired":
+            # A retired agent is never woken. Whatever was meant for it belongs to whoever holds its seat now.
+            heir = self.living_heir(agent_id)
+            if not heir:
+                self.log.warning("dropped a '%s' item for retired agent %s (%s): it has no living heir",
+                                 kind, agent_id, agent["name"])
+                return
+            agent, agent_id = heir, heir["id"]
         ts = now()
         self.db.insert("inbox", {"agent_id": agent_id, "thread_id": agent["thread_id"], "kind": kind, "sender": sender,
                                  "body": body, "data": dumps(data or {}), "wake": 1 if wake else 0,
@@ -224,8 +280,9 @@ class Store:
     def claim_inbox(self, agent_id: str) -> list[dict]:
         ts = now()
         with self.db.tx():
+            # An heir reads what it inherited before the items that came with the seat, which are older.
             rows = self.db.all("SELECT * FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND available_at <= ? "
-                               "ORDER BY id", agent_id, ts)
+                               "ORDER BY (kind = 'inheritance') DESC, id", agent_id, ts)
             if rows:
                 self.db.run(f"UPDATE inbox SET delivered_at=? WHERE id IN ({','.join('?' * len(rows))})",
                             ts, *[r["id"] for r in rows])
@@ -235,8 +292,8 @@ class Store:
 
     def wakeable_agents(self) -> list[str]:
         return [r["agent_id"] for r in self.db.all(
-            "SELECT DISTINCT agent_id FROM inbox WHERE delivered_at IS NULL AND wake=1 AND available_at <= ? "
-            "ORDER BY id", now())]
+            "SELECT DISTINCT i.agent_id FROM inbox i JOIN agents a ON a.id = i.agent_id WHERE i.delivered_at IS NULL "
+            "AND i.wake=1 AND i.available_at <= ? AND a.status != 'retired' ORDER BY i.id", now())]
 
     # ------------------------------------------------------------------ transcripts
     def append_transcript(self, agent_id: str, role: str, content: Any, meta: dict | None = None) -> dict:
@@ -368,91 +425,7 @@ class Store:
         self.events.emit("bus.message", {"message": obj}, thread_id, from_agent_id)
         return obj
 
-    # ------------------------------------------------------------------ memory & notes
-    @staticmethod
-    def memory_obj(row: dict) -> dict:
-        return {"id": row["id"], "kind": row["kind"], "scope": row["scope"], "thread_id": row["thread_id"],
-                "title": row["title"], "content": row["content"], "tags": json.loads(row["tags"]),
-                "pinned": bool(row["pinned"]), "source": row["source"], "created_at": row["created_at"],
-                "updated_at": row["updated_at"]}
-
-    def memory_row(self, memory_id: str) -> dict:
-        row = self.db.one("SELECT * FROM memory WHERE id=?", memory_id)
-        if not row:
-            raise NotFound(f"memory {memory_id} not found")
-        return row
-
-    def _memory_log(self, op: str, row: dict, actor: str) -> None:
-        self.db.insert("memory_log", {"ts": now(), "op": op, "memory_id": row["id"], "kind": row["kind"],
-                                      "scope": row["scope"], "thread_id": row["thread_id"], "title": row["title"],
-                                      "actor": actor})
-
-    def memory_list(self, kind: str | None = None, scope: str | None = None, thread_id: str | None = None,
-                    q: str | None = None, limit: int = 500) -> list[dict]:
-        sql, params = "SELECT * FROM memory WHERE 1=1", []
-        if kind:
-            sql += " AND kind=?"; params.append(kind)
-        if scope:
-            sql += " AND scope=?"; params.append(scope)
-        if thread_id:
-            sql += " AND thread_id=?"; params.append(thread_id)
-        if q:
-            sql += " AND (title LIKE ? OR content LIKE ? OR tags LIKE ?)"
-            params += [f"%{q}%"] * 3
-        sql += " ORDER BY pinned DESC, updated_at DESC LIMIT ?"
-        return [self.memory_obj(r) for r in self.db.all(sql, *params, limit)]
-
-    def memory_create(self, *, kind: str, scope: str, title: str, content: str = "", thread_id: str | None = None,
-                      tags: list[str] | None = None, pinned: bool = False, source: str = "user",
-                      actor: str = "user") -> dict:
-        if kind not in ("memory", "note"):
-            raise ValueError("kind must be 'memory' or 'note'")
-        if scope not in ("global", "thread"):
-            raise ValueError("scope must be 'global' or 'thread'")
-        if scope == "thread" and not thread_id:
-            raise ValueError("thread-scoped items need a thread_id")
-        ts = now()
-        row = {"id": new_id("me"), "kind": kind, "scope": scope, "thread_id": thread_id if scope == "thread" else None,
-               "title": title.strip()[:300] or "Untitled", "content": content, "tags": dumps(tags or []),
-               "pinned": 1 if pinned else 0, "source": source, "created_at": ts, "updated_at": ts}
-        with self.db.tx():
-            self.db.insert("memory", row)
-            self._memory_log("created", row, actor)
-        obj = self.memory_obj(row)
-        self.events.emit("memory.changed", {"op": "created", "id": obj["id"], "memory": obj}, obj["thread_id"])
-        return obj
-
-    def memory_update(self, memory_id: str, actor: str = "user", **fields: Any) -> dict:
-        row = self.memory_row(memory_id)
-        allowed = {k: v for k, v in fields.items() if k in ("title", "content", "tags", "pinned", "kind", "scope", "thread_id") and v is not None}
-        if "tags" in allowed:
-            allowed["tags"] = dumps(allowed["tags"])
-        if "pinned" in allowed:
-            allowed["pinned"] = 1 if allowed["pinned"] else 0
-        if allowed.get("scope", row["scope"]) == "global":
-            allowed["thread_id"] = None
-        elif not allowed.get("thread_id", row["thread_id"]):
-            raise ValueError("thread-scoped items need a thread_id")
-        with self.db.tx():
-            self.db.update("memory", memory_id, updated_at=now(), **allowed)
-            row = self.memory_row(memory_id)
-            self._memory_log("updated", row, actor)
-        obj = self.memory_obj(row)
-        self.events.emit("memory.changed", {"op": "updated", "id": obj["id"], "memory": obj}, obj["thread_id"])
-        return obj
-
-    def memory_delete(self, memory_id: str, actor: str = "user") -> None:
-        row = self.memory_row(memory_id)
-        with self.db.tx():
-            self.db.run("DELETE FROM memory WHERE id=?", memory_id)
-            self._memory_log("deleted", row, actor)
-        self.events.emit("memory.changed", {"op": "deleted", "id": memory_id}, row["thread_id"])
-
-    def memory_changes_since(self, log_id: int, thread_id: str, exclude_actor: str) -> tuple[int, list[dict]]:
-        rows = self.db.all("SELECT * FROM memory_log WHERE id > ? AND actor != ? AND (scope='global' OR thread_id=?) "
-                           "ORDER BY id", log_id, exclude_actor, thread_id)
-        top = self.db.val("SELECT COALESCE(MAX(id), 0) FROM memory_log")
-        return top, rows
+    # Memory and notes (the four-level hierarchy, lessons and their track records) live in memory.py.
 
     # ------------------------------------------------------------------ usage
     def add_usage(self, agent_id: str, model: str, usage: dict) -> None:
