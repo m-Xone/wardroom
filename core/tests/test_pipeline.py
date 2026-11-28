@@ -92,6 +92,9 @@ def test_mission_end_to_end(tmp_path):
         mission = await until(lambda: app.db.one("SELECT * FROM missions WHERE thread_id=? AND status='done'", tid),
                               timeout=40, what="mission to finish")
         await until(lambda: len(agent_messages(app, tid)) >= 2, what="lead to relay the report")
+        # Agents whose work has settled are asked what to pass on (lineage); let those short turns finish too.
+        await until(lambda: not app.runtime.turns and not app.store.wakeable_agents(), what="legacy reflections to finish")
+        assert all(app.store.agent_state(a["id"]).get("bequeathed_at") for a in app.db.all("SELECT id FROM agents WHERE mission_id=?", mission["id"]))
 
         tasks = {t["key"]: t for t in app.db.all("SELECT * FROM tasks WHERE mission_id=?", mission["id"])}
         assert {"research", "build", "report"} <= set(tasks)
@@ -142,10 +145,15 @@ def test_memory_settings_and_schedule(tmp_path):
         app.post_user_message(tid, "remember I prefer metric units")
         await until(lambda: app.store.memory_list(scope="global"), what="memory saved")
         assert app.store.memory_list(scope="global")[0]["source"] == "agent"
+        # The scripted lead answers one thing per model call, so a message that lands in the middle of its tool
+        # round is read but not acted on. Let each turn end before sending the next request.
+        idle = lambda: app.store.agent_row(lead)["status"] == "idle"
+        await until(idle, what="lead idle")
 
         app.post_user_message(tid, "switch to sonnet please")
         await until(lambda: app.store.agent_row(lead)["model"] == "claude-sonnet-5-5", what="model switch")
         assert app.store.thread_obj(tid)["settings"]["model"] == "claude-sonnet-5-5"
+        await until(idle, what="lead idle")
 
         app.post_user_message(tid, "be terse from now on")
         await until(lambda: app.store.thread_obj(tid)["settings"]["verbosity"] == "terse", what="verbosity change")

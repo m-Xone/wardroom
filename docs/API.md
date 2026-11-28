@@ -33,18 +33,31 @@ Errors: non-2xx with `{"error": "human readable message"}`.
                  //   "answer":{"text","via":"option"|"other"|"message","option":"<label>"|null}, "answered_at", "reminded_at"};
                  // the user message that answers one: {"kind":"answer","question_id":"msg_…"}
                  // notice examples: {"kind":"mission_started","mission_id":"mi_…"}, {"kind":"mission_finished","mission_id":"mi_…","status":"done"},
-                 //                  {"kind":"settings_changed","changes":{"model":"…"}}, {"kind":"error","detail":"…"}
+                 //                  {"kind":"settings_changed","changes":{"model":"…"}}, {"kind":"error","detail":"…"},
+                 //                  {"kind":"succession","from_agent_id":"ag_…","to_agent_id":"ag_…"}   ("Lead handed over to Lead II")
 
-// Agent (every agent is a permanent, wakeable session)
+// Agent (every agent is a permanent session; wakeable until it retires)
 { "id": "ag_…", "thread_id": "th_…", "mission_id": null, "task_id": null,
   "role": "lead",             // lead | director | planner | architect | researcher | engineer | analyst | writer | creator
                               //      | reviewer | challenger | fact_checker   (open set — render unknown roles generically)
-  "name": "Researcher 2", "model": "claude-opus-5-5", "effort": "high",
-  "status": "idle",           // idle | queued | running | waiting | error
+  "name": "Researcher 2",     // an heir takes its predecessor's name plus a roman numeral: "Lead II", "Engineer 4 III"
+  "model": "claude-opus-5-5", "effort": "high",
+  "status": "idle",           // idle | queued | running | waiting | error | retired
+                              // retired = it handed its seat to `heir_id`; final, never woken again, transcript still readable
   "activity": "short phrase describing what it is doing right now, or ''",
   "pending_inbox": 0, "turns": 3, "created_at": "…", "last_active_at": "…",
   "usage": { "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0 },
-  "error": null }
+  "error": null,
+  // lineage (§1.7)
+  "parent_id": null,          // the agent of the same role it descends from; may name an agent that no longer exists
+                              // (its thread was deleted), so look it up defensively
+  "generation": 1,            // parent's generation + 1; 1 with no parent
+  "heir_id": null,            // set when retired: the agent that took the seat over (always in the same thread)
+  "retired_at": null,
+  "elder": false,             // true while it has been asked to hand its seat over and has not yet done so
+  "age": { "tokens": 41200,   // prompt size of its latest model request (uncached input + cache read + cache write)
+           "lifespan": 120000,  // the `lifespan_tokens` limit; 0 when ageing is switched off
+           "pct": 34.3 } }    // 100 * tokens / lifespan, one decimal, NOT capped at 100; 0.0 when lifespan is 0
 
 // Mission (a work order picked up from the work queue; run by a director agent)
 { "id": "mi_…", "thread_id": "th_…", "title": "string", "brief": "markdown",
@@ -75,12 +88,29 @@ Errors: non-2xx with `{"error": "human readable message"}`.
   "created_by": "ag_…", "created_at": "…", "last_used_at": "…",
   "previews": [ { "port": 3000, "url": "http://p-ab12cd.localhost:7800/" } ] }
 
-// Memory item (shared memory about the user, and notes; global or thread-scoped)
-{ "id": "me_…", "kind": "memory",   // memory | note
-  "scope": "global",                 // global | thread
-  "thread_id": null, "title": "string", "content": "markdown", "tags": ["string"],
-  "pinned": false, "source": "user", // user | agent
-  "created_at": "…", "updated_at": "…" }
+// Memory item (one of four levels; the rules are in §1.4)
+{ "id": "me_…", "kind": "memory",   // memory | note | lesson
+  "scope": "global",                 // global | family | thread | mission
+  "thread_id": null,                 // set for scope thread and mission (a mission's thread); null for global and family
+  "mission_id": null,                // set for scope mission only
+  "role": null,                      // set for lessons only: the role the lesson is for ("lead", "engineer", …)
+  "title": "string", "content": "markdown", "tags": ["string"],
+  "pinned": false,                   // sorts first; a pinned lesson is never displaced from a full estate
+  "locked": false,                   // user lock: agents may keep (endorse) it but not revise, drop, edit or delete it
+  "source": "user",                  // user | agent
+  "author": null,                    // or { "agent_id": "ag_…", "name": "Engineer 3", "generation": 2 } for an item written
+                                     // by an agent. `name` is kept after the agent's thread is deleted (null only if unknown)
+  "status": "active",                // active | retired (kept, shown nowhere to agents, restorable by the user)
+  "retired_reason": null,            // "dropped by successors" | "displaced by a newer lesson" | "retired by the user"
+  "stats": { "kept": 0, "revised": 0, "dropped": 0 },   // the track record: verdicts of the agents that inherited it
+  "source_ref": null,                // free-text citation: a task key ("task build"), a file path, a message id
+  "created_at": "…", "updated_at": "…" }   // updated_at changes when the item is edited or revised, not when it is kept or dropped
+
+// MemoryEvent (one row of an item's history, §1.4)
+{ "ts": "…", "op": "kept",           // created | kept | revised | dropped | retired | restored | edited | displaced
+  "agent_id": "ag_…", "agent_name": "Engineer 5", "generation": 3,   // all three null when the user did it
+  "note": "why, or what changed, or null",
+  "before": null }                   // the previous content, for `revised` and for an `edited` that changed the content
 
 // Schedule (a future or recurring wake-up for an agent)
 { "id": "sc_…", "thread_id": "th_…", "agent_id": "ag_…", "note": "why", "next_run_at": "…",
@@ -97,6 +127,8 @@ Errors: non-2xx with `{"error": "human readable message"}`.
     { "type": "server_tool", "name": "web_search", "input": { } },          // tool run by the model provider
     { "type": "server_tool_result", "name": "web_search", "text": "summary" },
     { "type": "inbox", "kind": "user_message", "from": "user", "text": "…" },  // an item delivered from the agent's work queue
+                                     // kinds include: context (the session context, where a newborn's inherited lessons are),
+                                     // legacy (asked what to pass on), succession (asked to hand over), inheritance (what an heir is handed)
     { "type": "system", "text": "operator instruction injected mid-conversation" },
     { "type": "compaction", "text": "context was compacted" } ] }
 ```
@@ -109,7 +141,7 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `POST /threads` | `{title?, message?}` | `Thread` (creates its lead agent; if `message` is given it is posted as the first user message) |
 | `GET /threads/{id}` | | `Thread` |
 | `PATCH /threads/{id}` | `{title?, archived?, settings?}` (settings is a partial merge) | `Thread` |
-| `DELETE /threads/{id}` | | `{ok:true}` — irreversibly deletes the thread, its agents, sandboxes and workspace |
+| `DELETE /threads/{id}` | | `{ok:true}` — irreversibly deletes the thread, its agents, sandboxes and workspace, and its thread- and mission-scope memory with their history. Family lessons and global memory stay (their `author` keeps its name) |
 | `GET /threads/{id}/messages?after_seq=0&limit=500` | | `Message[]` ascending |
 | `POST /threads/{id}/messages` | `{content}` | `Message` (also enqueues it for the lead agent) |
 | `POST /messages/{id}/answer` | `{option: "<label>"}` or `{text}` | `{question: Message, message: Message}` — answers an open question: closes it, posts the answer as a user message and wakes the lead with it. A message typed with `POST /threads/{id}/messages` also closes the thread's open questions |
@@ -131,8 +163,10 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `GET /threads/{id}/usage/requests?limit=500` | every model request for the thread, oldest first: `[{id, ts, agent_id, agent, role, model, input_tokens (uncached), cache_write_tokens, cache_read_tokens, prompt_tokens (the three summed), cached_pct, output_tokens, cost_usd}]` |
 | `GET /agents/{id}` | `Agent` |
 | `GET /agents/{id}/transcript?after_seq=0&limit=200` | `{items: TranscriptItem[], last_seq: int}` ascending; use `before_seq` instead of `after_seq` to page backwards (returns the `limit` items below it) |
-| `POST /agents/{id}/message` `{content}` | `{ok:true}` — puts a message from the user straight into that agent's work queue |
+| `POST /agents/{id}/message` `{content}` | `{ok:true}` — puts a message from the user straight into that agent's work queue. A message to a retired agent goes to whoever holds its seat now |
 | `POST /agents/{id}/interrupt` | `{ok:true}` |
+| `POST /agents/{id}/retire` | `{ok:true}` — asks the agent to hand its seat to a successor now, whatever its age (§1.7). `409` if it has already retired or has no open work to hand over; asking twice is harmless |
+| `GET /agents/{id}/lineage` | the agent's place in its family (§1.7) |
 | `POST /missions/{id}/cancel` | `Mission` |
 | `POST /missions/{id}/budget` `{budget_usd}` or `{add_usd}` | `Mission` — sets the spending budget (0 = none), or raises it by `add_usd` above the larger of the budget and what is spent; a mission paused at its budget resumes once the budget exceeds what it has spent |
 | `GET /missions/{id}` | `Mission` |
@@ -148,10 +182,36 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 
 | Method & path | Body | Returns |
 |---|---|---|
-| `GET /memory?kind=&scope=&thread_id=&q=` | all filters optional; `q` is a case-insensitive substring over title/content/tags | `Memory[]`, pinned first, then recently updated |
-| `POST /memory` | `{kind, scope, thread_id?, title, content, tags?, pinned?}` | `Memory` (`source:"user"`) |
-| `PATCH /memory/{id}` | any of `{title, content, tags, pinned, kind, scope, thread_id}` | `Memory` |
-| `DELETE /memory/{id}` | | `{ok:true}` |
+| `GET /memory?kind=&scope=&thread_id=&role=&mission_id=&status=&q=` | all filters optional; `status` is `active` (the default), `retired` or `all` (anything else is a `400`); `q` is a case-insensitive substring over title/content/tags | `Memory[]`, pinned first, then recently updated (at most 500) |
+| `POST /memory` | `{kind, scope, title, content?, thread_id?, mission_id?, role?, tags?, pinned?, locked?, source_ref?}` | `Memory` (`source:"user"`, `author:null`, `status:"active"`) |
+| `PATCH /memory/{id}` | any of `{title, content, tags, pinned, locked, kind, scope, thread_id, mission_id, role, status, source_ref}` | `Memory`. `status:"active"` restores a retired item, `status:"retired"` retires one. A field left out or sent as `null` is unchanged; send `""` to clear `source_ref` |
+| `DELETE /memory/{id}` | | `{ok:true}` (its history goes with it) |
+| `GET /memory/{id}/history` | | `MemoryEvent[]`, oldest first |
+
+**The four levels.** A `400` with a reason is returned for anything outside this table.
+
+| scope | holds | kinds | required | who writes it |
+|---|---|---|---|---|
+| `global` | facts and preferences about the user, shared by every thread | `memory`, `note` | | the user; leads |
+| `family` | craft lessons for one role, in every thread (the role's estate) | `lesson` | `role` | agents of that role (`bequeath`); the user |
+| `thread` | project knowledge for one thread; a `lesson` here is for one role in this thread | `memory`, `note`, `lesson` | `thread_id`; `role` for a lesson | the user; the thread's lead; any agent for its own role's lessons (`bequeath`) |
+| `mission` | working knowledge of one mission's crew | `memory`, `note` | `mission_id` (`thread_id` is filled in from the mission) | any agent on the mission; the thread's lead; the user |
+
+* `role` must be `lead` or a role id from `Settings.roles`, and only a lesson carries one: a `role` on a `memory` or `note`
+  is a `400`. Changing a lesson into another kind drops its role.
+* A lesson is created only by the user (this API) or by an agent's bequest, never by an agent's `memory_save`.
+* **Track record.** Agents that inherit a lesson keep, revise or drop it when they leave their own legacy. `stats` counts
+  those verdicts (one per agent per lesson), and a lesson dropped more often than kept is retired
+  (`retired_reason: "dropped by successors"`). `GET /memory/{id}/history` lists every verdict and edit.
+* **The estate is capped.** Each bucket (`family` + role; `thread` + thread + role; `mission` + mission) holds at most
+  `limits.estate_size` active items as far as agents' bequests are concerned: an agent adding to a full bucket retires its
+  lowest-ranked item that is neither `locked` nor `pinned` (`retired_reason: "displaced by a newer lesson"`, history op
+  `displaced`). Ranking is `kept - dropped` descending, then the latest generation to have judged it, then `updated_at`.
+  Items the user creates or restores are not subject to the cap and displace nothing, so a bucket can exceed it.
+* **User edits** made here write a history row: `edited` (with `note: "changed: <fields>"`, and `before` when the content
+  changed), `retired` or `restored`. Restoring does not reset `stats`. A `PATCH` that changes nothing writes nothing.
+* **Locked** items can still be edited and deleted by the user; agents cannot change them.
+* Agents are only ever shown `active` items.
 
 ### 1.5 Apps (proxied to Stoa)
 
@@ -198,10 +258,63 @@ Errors: non-2xx with `{"error": "human readable message"}`.
   "limits":   { "max_concurrent_agents": 12, "max_agents_per_mission": 24, "max_concurrent_missions": 4,
                 "max_review_rounds": 3,
                 "mission_budget_usd": 20.0, "daily_budget_usd": 100.0,        // spending ceilings at list prices; 0 = none
-                "question_reminder_minutes": 0 },                             // remind the user once of an unanswered question; 0 = never
+                "question_reminder_minutes": 0,                               // remind the user once of an unanswered question; 0 = never
+                "lifespan_tokens": 120000,     // 0..2000000; prompt size at which an agent is asked to hand over; 0 = never of old age
+                "estate_size": 12,             // 3..40; active lessons per bucket of the estate, and shown to a newborn per bucket
+                "legacy_reflection": 1 },      // 0 | 1; 1 = an agent whose work has settled is asked once what to pass on
   "sandbox":  { "available": true, "runtime": "runsc", "image": "wardroom-sandbox:latest", "detail": "…" },
   "stoa":     { "available": true, "base_url": "http://localhost:7800" },
   "version": "0.1.0" }
+```
+
+Numeric limits outside their range are clamped to it, not refused (`estate_size: 99` is stored as `40`).
+
+### 1.7 Lineage
+
+Agents of one role form a family across all threads. A newborn's parent is the most recent agent of its role that left a
+bequest (same thread preferred); it is shown the role's lessons in its first message, and when its work has settled it is
+asked once for its own (the `bequeath` tool). An agent past `limits.lifespan_tokens` that still has work ahead (a lead, the
+director of a running mission, a specialist whose task is running or in review) becomes an **elder** and hands its seat
+to an **heir** with a testament; `POST /agents/{id}/retire` asks for the same at once. See ARCHITECTURE §4.
+
+| Method & path | Returns |
+|---|---|
+| `GET /lineage` | `{families: Family[]}` — one entry per role across all threads: `lead` first, then the roles in `Settings.roles` order (always present, zeros when the role has no agents yet), then any other role that has agents |
+| `GET /lineage/{role}?thread_id=` | `FamilyDetail` — never a `404` for an unknown role (empty lists); `404` if `thread_id` names no thread |
+| `GET /agents/{id}/lineage` | `AgentLineage` |
+| `POST /agents/{id}/retire` | `{ok:true}` (§1.3) |
+
+```jsonc
+// Family
+{ "role": "engineer", "label": "Engineer",
+  "agents": 14,                // every agent of the role, retired ones included
+  "living": 12,                // those whose status is not "retired"
+  "generations": 4,            // the highest generation reached; 0 when there are no agents
+  "lessons": { "family": 9, "thread": 5 },   // ACTIVE lessons for the role: everywhere, and thread-scoped ones in all threads
+  "last_born_at": "…" }        // created_at of the newest agent, or null
+
+// FamilyDetail
+{ "role": "engineer", "label": "Engineer",
+  "agents": [                  // the 400 most recently created agents of the role in ALL threads, oldest first.
+                               // `thread_id` in the query does not narrow this list; filter on thread_id client-side
+    { "id": "ag_…", "name": "Engineer 4 II", "thread_id": "th_…", "thread_title": "string",
+      "parent_id": "ag_… or null",   // may not be in this list (older than the 400, or its thread was deleted)
+      "heir_id": null, "generation": 3,
+      "status": "idle", "created_at": "…", "retired_at": null, "turns": 7, "cost_usd": 0.42,
+      "has_testament": false,        // true when it retired and left a testament (false for a forced hand-over)
+      "bequest": { "added": 1, "kept": 2, "revised": 0, "dropped": 1 } } ],   // what its bequests recorded, in total
+  "lessons": [ /* Memory[], status active AND retired: the role's family-scope lessons, plus the role's thread-scope
+                  lessons of `thread_id` when it is given. Pinned first, then recently updated, within each group */ ] }
+
+// AgentLineage
+{ "agent": { /* Agent */ },
+  "ancestors": [ /* Agent[], nearest first: parent, grandparent, …; stops where a parent no longer exists (max 50) */ ],
+  "descendants": [ /* Agent[]: its direct children only, oldest first (its heir, if any, is one of them) */ ],
+  "estate": [ /* Memory[]: the items it was shown at birth, in the order shown, as they are now (a retired one has
+                 status "retired"); items deleted since are left out; empty until its first turn has started */ ],
+  "bequest": [ /* every history row it authored, oldest first: MemoryEvent plus "memory_id" and "title" (the item's
+                  current title). Includes items it saved with memory_save, not only bequests */ ],
+  "testament": null }          // the handover note it left when it retired, or null
 ```
 
 ---
@@ -237,7 +350,8 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `bus.message` | `{message: BusMessage}` | |
 | `sandbox.updated` | `{sandbox: Sandbox}` | |
 | `sandbox.output` | `{sandbox_id, exec_id, agent_id, command?: "…" (first chunk only), text, done?: true, exit_code?: 0}` | **ephemeral**; live command output |
-| `memory.changed` | `{op: "created"\|"updated"\|"deleted", memory?: Memory, id}` | |
+| `memory.changed` | `{op: "created"\|"updated"\|"deleted", memory?: Memory, id}` | `updated` also covers a change of `stats` or `status` (kept, dropped, retired, displaced, restored). The envelope's `thread_id` is null for global and family items, so every stream receives those |
+| `lineage.changed` | `{role, thread_id}` | an agent of that role left a bequest, or a seat changed hands; refetch `/lineage` and the family. A succession also sends `agent.created` (the heir), `agent.updated` (the retired agent), `thread.updated`, and `mission.updated` / `task.updated` / `schedule.changed` for what was re-pointed, plus a `message.created` notice |
 | `schedule.changed` | `{thread_id}` | refetch schedules |
 | `app.changed` | `{name}` | refetch apps |
 | `settings.changed` | `{}` | refetch settings |

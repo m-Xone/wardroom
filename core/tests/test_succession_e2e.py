@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom.app import App  # noqa: E402
 from wardroom.db import now  # noqa: E402
+from wardroom.llm import LLMResult  # noqa: E402
 
 from helpers_lineage import first_message, items, memory, settled, state  # noqa: E402
 from test_pipeline import agent_messages, assert_valid_transcript, run, until  # noqa: E402
@@ -91,6 +92,46 @@ def test_a_lead_grows_old_and_its_heir_takes_the_thread_over(tmp_path):
         # The heir started light, so it is not asked to hand over in its turn: the line has two leads, not twenty.
         assert app.db.val("SELECT COUNT(*) FROM agents WHERE thread_id=? AND role='lead'", tid) == 2
         assert not app.store.agent_obj(heir["id"])["elder"] and app.store.agent_obj(heir["id"])["age"]["lifespan"] == 1
+        for agent_id in (old, heir["id"]):
+            assert_valid_transcript(app, agent_id)
+    run(tmp_path, scenario)
+
+
+class Stubborn:
+    """A model that answers every wake in two words and never hands anything over."""
+    mode = "mock"
+
+    def credentials(self) -> dict:
+        return {"present": True, "source": "mock", "kind": "none", "detail": ""}
+
+    async def complete(self, req, on_delta) -> LLMResult:
+        return LLMResult([{"type": "text", "text": "Carrying on."}], "end_turn", {"input_tokens": 10, "output_tokens": 5}, req.model)
+
+
+def test_an_elder_that_ignores_the_request_is_succeeded_after_two_more_turns(tmp_path):
+    async def scenario(app: App):
+        app.provider = Stubborn()
+        thread = app.store.create_thread("Stubborn")
+        tid, old = thread["id"], thread["lead_agent_id"]
+        app.post_user_message(tid, "hello")
+        await until(lambda: len(agent_messages(app, tid)) == 1, what="first reply")
+        await settled(app)
+        app.lineage.retire_by_user(old)                                  # its second turn: it reads the request and carries on
+        await until(lambda: app.store.agent_row(old)["turns"] == 2, what="the turn that ignores the request")
+        await settled(app)
+        assert app.store.agent_obj(old)["elder"] and app.store.agent_row(old)["status"] == "idle"
+        assert app.db.val("SELECT COUNT(*) FROM agents WHERE thread_id=?", tid) == 1
+        app.post_user_message(tid, "still there?")                       # its third: the second it ends without a bequest
+        heir = await until(lambda: app.db.one("SELECT * FROM agents WHERE thread_id=? AND id != ?", tid, old), what="the forced hand-over")
+        await settled(app)
+        was = app.store.agent_row(old)
+        assert (was["status"], was["testament"], was["turns"], was["heir_id"]) == ("retired", None, 3, heir["id"])
+        assert (heir["name"], heir["parent_id"]) == ("Lead II", old) and app.store.thread_obj(tid)["lead_agent_id"] == heir["id"]
+        got = received(app, heir["id"])
+        assert "## No testament" in got and "] still there?" in got and "] Carrying on." in got
+        said = app.db.all("SELECT agent_id FROM messages WHERE thread_id=? AND role='agent' ORDER BY seq", tid)
+        assert [m["agent_id"] for m in said] == [old, old, old, heir["id"]]       # the elder's last reply was still posted
+        assert not app.store.agent_obj(heir["id"])["elder"] and tool_calls(app, old) == []
         for agent_id in (old, heir["id"]):
             assert_valid_transcript(app, agent_id)
     run(tmp_path, scenario)
