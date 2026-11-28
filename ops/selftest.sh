@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end check of the sandbox boundary on a provisioned host. Run as the normal user inside WSL:
+# End-to-end check of the sandbox boundary on a host provisioned with ops/provision.sh. Run as the normal user
+# on that Linux host, WSL or not:
 #   bash ops/selftest.sh
 # Creates two throwaway containers and a temp directory, and removes them again.
 set -u
@@ -59,12 +60,14 @@ expect_ok "HTTPS egress to pypi"    x 'curl -fsS -m 15 -o /dev/null https://pypi
 echo "== network: blocked"
 GW="$(docker network inspect "$NET" -f '{{(index .IPAM.Config 0).Gateway}}')"
 WINHOST="$(ip route show default | awk '{print $3; exit}')"
+# The default gateway is the Windows host under WSL and the LAN's router anywhere else; neither may be reachable.
+if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then GATEWAY_IS="the Windows host"; else GATEWAY_IS="the default gateway"; fi
 python3 -m http.server 7791 --bind 0.0.0.0 >/dev/null 2>&1 &
 HOSTSRV=$!
 sleep 1
 expect_ok   "control: the host listener is up"                   curl -fsS -m 3 -o /dev/null "http://127.0.0.1:7791/"
 expect_fail "sandbox cannot reach this host via the bridge ($GW)" x "curl -fsS -m 4 -o /dev/null http://$GW:7791/"
-expect_fail "sandbox cannot reach the Windows host ($WINHOST)"    x "curl -fsS -m 4 -o /dev/null http://$WINHOST:7791/"
+expect_fail "sandbox cannot reach $GATEWAY_IS ($WINHOST)"    x "curl -fsS -m 4 -o /dev/null http://$WINHOST:7791/"
 HOSTIP="$(hostname -I | awk '{print $1}')"
 expect_fail "sandbox cannot reach this host's LAN address ($HOSTIP)" x "curl -fsS -m 4 -o /dev/null http://$HOSTIP:7791/"
 docker exec -d "$B" python3 -m http.server 8000 --bind 0.0.0.0

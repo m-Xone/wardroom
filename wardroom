@@ -1,0 +1,38 @@
+#!/bin/sh
+# Wardroom launcher for macOS and Linux:  ./wardroom install | start | stop | restart | status | logs | open | doctor | login | auth
+# Finds a Python 3.11 or newer and hands over to ops/wardroomctl.py, where everything is implemented.
+# (On Windows use .\wardroom.ps1 from PowerShell.)
+
+case "$0" in
+  */*) here=${0%/*} ;;
+  *) here=. ;;
+esac
+here=$(CDPATH= cd -- "$here" && pwd) || exit 1
+
+for candidate in python3 python python3.13 python3.12 python3.11; do
+  if command -v "$candidate" >/dev/null 2>&1 \
+     && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+    WARDROOM_CLI=${WARDROOM_CLI:-./wardroom}
+    export WARDROOM_CLI
+    exec "$candidate" "$here/ops/wardroomctl.py" ${1+"$@"}
+  fi
+done
+
+{
+  echo "Wardroom needs Python 3.11 or newer, and none was found on PATH"
+  echo "(looked for: python3, python, python3.13, python3.12, python3.11)."
+  case "$(uname -s 2>/dev/null)" in
+    Darwin)
+      echo "On macOS, install it from https://www.python.org/downloads/ or, with Homebrew, run: brew install python"
+      ;;
+    Linux)
+      echo "On Debian and Ubuntu:  sudo apt install python3 python3-venv"
+      echo "(Debian 12 and Ubuntu 24.04 ship a new enough Python; Ubuntu 22.04 ships 3.10, so add a newer one there.)"
+      ;;
+    *)
+      echo "Install it from https://www.python.org/downloads/"
+      ;;
+  esac
+  echo "Then run this again."
+} >&2
+exit 1

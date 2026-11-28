@@ -5,16 +5,63 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 
 _MIB = 1024 * 1024
 _DOCKER_ARG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$")
 
+#: ``STOA_RUNTIME`` values with a meaning of their own; anything else names a runtime registered with the engine.
+RUNTIME_AUTO = "auto"  # gVisor when the engine has it, otherwise the engine's default runtime
+RUNTIME_DEFAULT = "default"  # the engine's default runtime (no ``--runtime`` argument)
+RUNTIME_GVISOR = "runsc"
+
 
 class ConfigError(ValueError):
     """The environment holds a value Stoa cannot run with."""
+
+
+def default_home(name: str, *, platform: str | None = None, env: Mapping[str, str] | None = None,
+                 home: Path | None = None) -> Path:  # fmt: skip
+    """Where state lives when ``STOA_HOME`` is not set. `name` is ``stoa`` (or ``wardroom``).
+
+    Linux: ``~/.local/share/<name>``. macOS: ``~/Library/Application Support/<Name>``. Windows:
+    ``%LOCALAPPDATA%\\<Name>``. ``ops/wardroomctl.py`` and ``core/wardroom/config.py`` compute the same paths.
+    """
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else home
+    if platform == "win32":
+        return Path(env.get("LOCALAPPDATA") or home / "AppData" / "Local") / name.capitalize()
+    if platform == "darwin":
+        return home / "Library" / "Application Support" / name.capitalize()
+    return home / ".local" / "share" / name
+
+
+def resolve_engine(configured: str | None, which: Callable[[str], str | None] = shutil.which) -> str:
+    """The container engine CLI to run: ``STOA_DOCKER`` if set, else ``docker``, else ``podman`` when only that exists."""
+    if configured:
+        return configured
+    if which("docker") is None and which("podman") is not None:
+        return "podman"
+    return "docker"
+
+
+def default_publish(platform: str, engine: str) -> bool:
+    """Whether app ports must be published on loopback because container addresses are not reachable from here.
+
+    True on macOS and Windows (containers live in the engine's Linux VM), and for Podman on any host (its
+    rootless containers are not addressable from the host either). ``STOA_PUBLISH=0|1`` overrides.
+    """
+    return platform in ("darwin", "win32") or _engine_name(engine) == "podman"
+
+
+def _engine_name(engine: str) -> str:
+    name = os.path.basename(engine.replace("\\", "/")).lower()
+    return name.removesuffix(".exe")
 
 
 @dataclass(frozen=True)
@@ -24,9 +71,12 @@ class Config:
     port: int = 7800
     public_port: int = 7800
     image: str = "wardroom-sandbox:latest"
-    runtime: str = "runsc"
+    #: ``auto`` | ``default`` | the name of a runtime registered with the engine (see `apps.choose_runtime`).
+    runtime: str = RUNTIME_AUTO
     network: str = "stoa-apps"
     docker_bin: str = "docker"
+    #: Reach app containers through a port published on loopback instead of the container's own address.
+    publish: bool = False
     max_upload_bytes: int = 512 * _MIB
     #: Upper bound on what one release may expand to on disk.
     max_extract_bytes: int = 2048 * _MIB
@@ -40,21 +90,23 @@ class Config:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Config:
         env = os.environ if env is None else env
-        home = Path(env.get("STOA_HOME") or Path.home() / ".local" / "share" / "stoa")
+        home = Path(env.get("STOA_HOME") or default_home("stoa", env=env))
         home = Path(os.path.abspath(home.expanduser()))
         if os.name == "posix" and ":" in str(home):
             raise ConfigError("STOA_HOME must not contain ':' (it is used in docker volume specs)")
         port = _int(env, "STOA_PORT", 7800, 1, 65535)
         upload_mb = _int(env, "STOA_MAX_UPLOAD_MB", 512, 1, 1024 * 1024)
+        engine = resolve_engine(env.get("STOA_DOCKER"))
         return cls(
             home=home,
             bind=env.get("STOA_BIND") or "127.0.0.1",
             port=port,
             public_port=_int(env, "STOA_PUBLIC_PORT", port, 1, 65535),
             image=_docker_arg(env, "STOA_IMAGE", "wardroom-sandbox:latest"),
-            runtime=_docker_arg(env, "STOA_RUNTIME", "runsc"),
+            runtime=_docker_arg(env, "STOA_RUNTIME", RUNTIME_AUTO),
             network=_docker_arg(env, "STOA_NETWORK", "stoa-apps"),
-            docker_bin=env.get("STOA_DOCKER") or "docker",
+            docker_bin=engine,
+            publish=_flag(env, "STOA_PUBLISH", default_publish(sys.platform, engine)),
             max_upload_bytes=upload_mb * _MIB,
             max_extract_bytes=upload_mb * _MIB * 4,
             health_timeout=float(_int(env, "STOA_HEALTH_TIMEOUT", 120, 1, 3600)),
@@ -135,6 +187,17 @@ def _int(env: Mapping[str, str], key: str, default: int, low: int, high: int) ->
     if not low <= value <= high:
         raise ConfigError(f"{key} must be between {low} and {high}, got {value}")
     return value
+
+
+def _flag(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = (env.get(key) or "").strip().lower()
+    if raw == "":
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{key} must be 0 or 1, got {raw!r}")
 
 
 def _docker_arg(env: Mapping[str, str], key: str, default: str) -> str:

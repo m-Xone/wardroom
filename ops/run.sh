@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Runs Wardroom in the foreground: wardroom-core (port 7700) and stoa (port 7800), each restarted if it exits.
-# Started from Windows by wardroom.ps1; can also be run directly inside WSL:  bash ops/run.sh [--mock]
+# Started from Windows by wardroom.ps1 in WSL mode; can also be run directly on any provisioned Linux host:
+#   bash ops/run.sh [--mock]
+# (./wardroom start does the same job on every OS and shares this script's run lock, so the two never overlap.)
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export WARDROOM_HOME="${WARDROOM_HOME:-$HOME/.local/share/wardroom}"
@@ -9,7 +11,14 @@ PY="$WARDROOM_HOME/venv/bin/python"
 LOG="$WARDROOM_HOME/logs"
 
 [ "${1:-}" = "--mock" ] && export WARDROOM_LLM=mock
-[ -x "$PY" ] || { echo "Wardroom is not provisioned yet. From Windows run:  .\\wardroom.ps1 install" >&2; exit 1; }
+if [ ! -x "$PY" ]; then
+  if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+    echo "Wardroom is not provisioned yet. From Windows run:  .\\wardroom.ps1 install -Mode wsl" >&2
+  else
+    echo "Wardroom is not installed yet. Run:  sudo bash ops/provision.sh $(id -un)   (or, without root:  ./wardroom install)" >&2
+  fi
+  exit 1
+fi
 
 # A freshly added 'docker' group is not visible to sessions that predate it; re-enter with the group if needed.
 if command -v docker >/dev/null && ! docker info >/dev/null 2>&1 \

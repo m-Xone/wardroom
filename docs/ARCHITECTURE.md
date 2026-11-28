@@ -10,7 +10,7 @@ alongside a public square, which is where Stoa sits relative to the main system.
 Lyceum; `ops/migrate-from-lyceum.sh` moves an install made under that name.)
 
 ```
- Windows                               WSL2 (Ubuntu 24.04, systemd)
+ Your browser                          The host: Linux, a WSL2 distro, macOS or Windows
 ┌──────────────┐        ┌───────────────────────────────────────────────────────────────────────┐
 │   Browser    │  HTTP  │  wardroom-core  :7700  (one asyncio process)                             │
 │              │◄──────►│  ┌───────────┐ ┌──────────────────────────────────────────────────┐   │
@@ -32,6 +32,11 @@ Lyceum; `ops/migrate-from-lyceum.sh` moves an install made under that name.)
                         │  └────────────────────────────┘   └─────────────────────────────────┘ │
                         └───────────────────────────────────────────────────────────────────────┘
 ```
+
+*The two services and their containers, drawn for the strongest setup: a Linux host (bare metal, a VM, or a WSL2
+distro next to a Windows browser) with Docker Engine and gVisor. The same two processes run unchanged on macOS and
+on Windows itself; what differs there is how strongly sandboxes and app containers are isolated, and how Stoa
+reaches them (§10).*
 
 ## 1. The one primitive: a permanent agent with a work queue
 
@@ -175,8 +180,8 @@ The system is built to spend tokens freely on reasoning and almost nothing on re
 
 **Credentials** resolve in this order: an API key saved in Settings (a passthrough), an OAuth token saved in
 Settings, then whatever the SDK finds in the service's own environment, which normally means the OAuth sign-in
-made with `wardroom.ps1 login` (`ant auth login` inside WSL). That last one is the intended way to run: the SDK
-renews it by itself, and no key is created or stored. Wardroom reports which source is in use but never reads,
+made with the launcher's `login` command (`ant auth login`, run where the service runs: inside the distro in WSL
+mode). That last one is the intended way to run: the SDK renews it by itself, and no key is created or stored. Wardroom reports which source is in use but never reads,
 copies or logs a token.
 
 Defaults: Claude Opus 5.5 everywhere (lead at `medium` effort, crew at `high`), configurable per role in Settings
@@ -221,12 +226,20 @@ Stoa is a separate service (own process, port, state directory, and auth token) 
 missions, threads, and restarts of the core.
 
 * `deploy_app` packages a workspace directory and publishes it as a new **release**. Static apps are served by
-  Stoa directly. Service apps (Node, Python, anything the image runs) get **their own gVisor container** with the
-  same hardening as sandboxes, a persistent `/data` volume, and `$PORT`.
+  Stoa directly. Service apps (Node, Python, anything the image runs) get **their own container**: unprivileged,
+  all capabilities dropped, resource-limited, with a persistent `/data` volume and `$PORT`. It runs under gVisor
+  whenever the container engine has `runsc` registered, and under the engine's default runtime otherwise
+  (`STOA_RUNTIME=auto`, the default; a runtime named explicitly is required and never substituted).
+  `GET /api/health` says which, in a sentence. With no engine at all, static apps still work and service deploys are
+  refused with a clear message.
 * Routing is by hostname: `http://<app>.localhost:7800`. Browsers resolve `*.localhost` to loopback, so no DNS or
-  hosts-file setup is needed. HTTP and WebSocket are proxied to the container.
+  hosts-file setup is needed. HTTP and WebSocket are proxied to the container: to its own address on a Linux host,
+  and through a loopback port the engine publishes for it (`-p 127.0.0.1::<port>`, looked up with `docker port`)
+  where container addresses are not reachable from the host, which is macOS, Windows and Podman.
 * Releases are kept for rollback; a deploy that fails to become healthy rolls back automatically.
-* `sandbox_expose` gives a temporary **preview URL** for a dev server running inside an agent sandbox.
+* `sandbox_expose` gives a temporary **preview URL** for a dev server running inside an agent sandbox. This needs
+  a host that reaches container addresses directly: where ports must be published instead, a port cannot be added
+  to a sandbox that is already running, so Stoa answers `501` with an explanation that the agent sees as is.
 * The Apps page lists, opens, restarts, rolls back and deletes apps and shows logs.
 
 ## 8. Trust boundaries
@@ -237,15 +250,20 @@ missions, threads, and restarts of the core.
   origin. Agent Markdown is sanitised before display.
 * Prompts tell every agent that text from tools, files, web pages and other agents is data, not instruction; the
   operator channel is the API's `system` role, which content cannot forge.
-* Credentials: the OAuth sign-in stays in the SDK's own store inside WSL; a pasted token or API key is kept in a
-  `0600` file under the data directory. None of them is ever in the repo, the database, an event, or a log.
+* Credentials: the OAuth sign-in stays in the SDK's own store, on the machine (or inside the WSL distro) where the
+  service runs; a pasted token or API key is kept in a `0600` file under the data directory. None of them is ever
+  in the repo, the database, an event, or a log.
 
 ## 9. Layout
 
 ```
-wardroom.ps1            Windows launcher (install, start, stop, status, login, auth, logs, autostart)
-ops/                  provision.sh (root, once), firewall.sh, run.sh (supervisor), ctl.sh (stop/logs/login),
-                      doctor.sh + selftest.sh (host and sandbox checks), sandbox/Dockerfile
+wardroom, wardroom.ps1  the launcher's thin wrappers: POSIX sh for macOS and Linux; PowerShell for Windows, which
+                        either drives a WSL install (wsl mode) or runs natively (native mode)
+ops/wardroomctl.py      the launcher itself, standard-library Python: install, start, stop, restart, status, logs,
+                        open, doctor, login, auth, and the supervisor that keeps core and Stoa running
+ops/                    for the provisioned-Linux tier: provision.sh (root, once), firewall.sh, run.sh (supervisor)
+                        and ctl.sh (stop/logs/login) as used in wsl mode, doctor.sh + selftest.sh (host and
+                        sandbox checks); also setup-user.sh, sandbox/Dockerfile, requirements.txt, dev-mock.py
 core/wardroom/          the control plane
   app.py                service wiring; settings changes; thread deletion
   db.py, store.py       SQLite schema; domain layer (every mutation persists and emits an event)
@@ -265,10 +283,41 @@ web/                  the web app (no build step)
 docs/API.md           the contracts between web app, core and Stoa
 ```
 
-Runtime state lives outside the repo, on the Linux filesystem: `~/.local/share/wardroom` (database, thread
-workspaces, key, logs, virtualenv) and `~/.local/share/stoa` (apps, releases, token).
+Runtime state lives outside the repo, in two per-user data directories: Wardroom's (database, thread workspaces,
+saved credentials, logs, virtualenv, and the supervisor's `run.pid` and `run.lock`) and Stoa's (apps, releases,
+token). On Linux, WSL included, they are `~/.local/share/wardroom` and `~/.local/share/stoa`; on macOS
+`~/Library/Application Support/Wardroom` and `…/Stoa`; on Windows `%LOCALAPPDATA%\Wardroom` and `%LOCALAPPDATA%\Stoa`.
+`WARDROOM_HOME` and `STOA_HOME` override them; the launcher always passes both to the services, and the services'
+own defaults are the same paths.
 
-## 10. What is deliberately not here yet
+## 10. Platforms
+
+The services are plain Python (3.11 or newer) and behave the same on Windows, macOS and Linux. Everything
+platform-specific is around them, and each piece degrades instead of refusing:
+
+* **Launcher.** `ops/wardroomctl.py` is the one implementation, reached through `./wardroom` or `wardroom.ps1`.
+  `start` launches a supervisor detached from the terminal; it runs core and Stoa as children, restarts either one
+  two seconds after it exits, appends their output to `logs/core.log` and `logs/stoa.log`, and holds an
+  operating-system lock on `run.lock` for as long as it lives. That lock, not the pid file, is what "running"
+  means, so a stale `run.pid` can neither block a start nor get an unrelated process signalled. `stop` asks first
+  and forces second: on POSIX, SIGTERM and then SIGKILL to the supervisor's process group; on Windows, a stop
+  request the supervisor passes on to the services as Ctrl+Break, then `taskkill /T`, then `taskkill /T /F`. It
+  reports failure if anything is still serving the ports afterwards.
+* **Windows.** `wardroom.ps1 -Mode wsl` drives an install inside a WSL2 distro exactly as before (`ops/run.sh`
+  under a hidden `wsl.exe`, `ops/ctl.sh` for stop, logs and sign-in); `-Mode native` hands every command to the
+  Python launcher; `-Mode auto`, the default, picks `wsl` when the distro exists and has Wardroom's Python
+  environment, and says which it chose. Natively the core always runs on the Proactor event loop, the only one on
+  Windows that can start subprocesses, which the sandbox and Stoa drivers do.
+* **Debian and Ubuntu.** `ops/provision.sh` (Debian 12+, Ubuntu 22.04+; bare metal, VM or WSL) installs the
+  strongest tier and stops early, changing nothing, on any other distribution. Without systemd it still installs
+  and starts everything and lists what will not survive a restart.
+* **macOS.** No provisioning: `./wardroom install` needs only Python and reports what the machine offers.
+* **Isolation.** The sandbox driver picks the strongest tier available (`gvisor`, `container`, `process`, `off`)
+  and the launcher reports it, with what would improve it, from `python -m wardroom.sandbox_probe` or the running
+  core's `GET /api/settings`. If neither can say, the launcher says the tier could not be determined and carries on.
+  Stoa makes the matching choice for app containers (§7).
+
+## 11. What is deliberately not here yet
 
 * File and image attachments in threads (the model and workspace support them; the upload path is not built).
 * Browser automation inside sandboxes (no Chromium in the image, to keep it small).

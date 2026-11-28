@@ -163,7 +163,7 @@ def create_app(
             leftover.unlink(missing_ok=True)
     store = Store.load(config.state_path)
     docker = docker or Docker([config.docker_bin])
-    resolver = resolver or DockerResolver(docker)
+    resolver = resolver or DockerResolver(docker, publish=config.publish)
     manager = AppManager(config, store, docker, resolver, prober)
     previews = Previews(config, store)
     monitor = Monitor(config, store, docker, manager, previews, resolver)
@@ -177,7 +177,11 @@ def create_app(
     async def lifespan(app: web.Application) -> AsyncIterator[None]:
         await proxy.start()
         task = asyncio.create_task(monitor.run()) if run_monitor else None
-        log.info("stoa ready", extra={"home": str(config.home), "bind": config.bind, "port": config.port})
+        log.info(
+            "stoa ready",
+            extra={"home": str(config.home), "bind": config.bind, "port": config.port, "engine": config.docker_bin,
+                   "runtime": config.runtime, "publish": config.publish},
+        )  # fmt: skip
         yield
         if task is not None:
             task.cancel()

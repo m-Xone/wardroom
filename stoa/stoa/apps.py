@@ -10,11 +10,11 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .config import Config
-from .docker import ContainerInfo, Docker, DockerError, DockerInfo, RunSpec, container_name
+from .config import RUNTIME_AUTO, RUNTIME_DEFAULT, RUNTIME_GVISOR, Config
+from .docker import ContainerInfo, Docker, DockerError, DockerInfo, DockerUnavailable, RunSpec, container_name
 from .errors import ApiError
 from .manifest import Manifest
-from .proxy import Resolver
+from .proxy import Resolver, Target
 from .state import AppRecord, ReleaseRecord, Store, utcnow
 
 log = logging.getLogger("stoa.apps")
@@ -34,6 +34,39 @@ async def tcp_probe(host: str, port: int) -> bool:
         return False
     writer.close()
     return True
+
+
+def choose_runtime(configured: str, info: DockerInfo) -> str | None:
+    """The runtime service apps run under right now, or None when they cannot run.
+
+    ``auto`` is gVisor (``runsc``) when the engine has it registered and the engine's default runtime otherwise.
+    A runtime configured by name is never substituted: if the engine does not have it, the answer is None.
+    The engine's default runtime is reported as ``"default"``.
+    """
+    if not info.available:
+        return None
+    if configured == RUNTIME_AUTO:
+        return RUNTIME_GVISOR if RUNTIME_GVISOR in info.runtimes else RUNTIME_DEFAULT
+    if configured == RUNTIME_DEFAULT or configured in info.runtimes:
+        return configured
+    return None
+
+
+def describe_isolation(configured: str, info: DockerInfo) -> str:
+    """One sentence, for people, on how service apps are isolated on this host right now."""
+    runtime = choose_runtime(configured, info)
+    if not info.available:
+        return "No container engine is available, so service apps cannot run; static apps are served as usual."
+    if runtime is None:
+        return f"The configured runtime {configured!r} is not registered with the container engine, so service apps are refused."
+    if runtime == RUNTIME_GVISOR:
+        return "Service apps run in containers under gVisor (runsc): a user-space kernel stands between each app and the host kernel."
+    if runtime == RUNTIME_DEFAULT:
+        return (
+            "Service apps run in ordinary containers under the engine's default runtime: unprivileged and "
+            "resource-limited, but sharing a kernel with the host (or with the engine's Linux VM), which is weaker than gVisor."
+        )
+    return f"Service apps run in containers under the configured runtime {runtime!r}."
 
 
 def assess(info: ContainerInfo | None, port_open: bool) -> str:
@@ -98,8 +131,12 @@ class AppManager:
         """Raise a 503 unless service apps can be run right now, under the configured runtime."""
         info = await self.docker_status(max_age=0)
         if not info.available:
-            raise ApiError(503, "Docker is not available on this host, so service apps cannot run (static apps still work)")
-        if self._config.runtime not in info.runtimes:
+            raise ApiError(
+                503,
+                "Docker is not available on this host (no container engine is installed, or it is not running), "
+                "so service apps cannot run (static apps still work)",
+            )
+        if choose_runtime(self._config.runtime, info) is None:
             raise ApiError(503, f"Docker runtime {self._config.runtime!r} is not registered; refusing to run apps without it")
 
     async def logs(self, name: str, tail: int) -> str:
@@ -218,23 +255,44 @@ class AppManager:
         """(Re)create the container for the live release; the app is ``starting`` afterwards."""
         name, manifest = app["name"], app["manifest"]
         container = container_name(name)
+        engine = await self.docker_status()
+        runtime = choose_runtime(self._config.runtime, engine)
+        if runtime is None:
+            if not engine.available:
+                raise DockerUnavailable(engine.detail or "the container engine is not available")
+            raise DockerError(f"runtime {self._config.runtime!r} is not registered with the container engine")
+        gvisor = runtime == RUNTIME_GVISOR
         await self._docker.remove(container)
         self._resolver.invalidate(container)
+        if not gvisor:
+            # A host set up for gVisor has this network from ops/provision.sh, firewall rules included, and is
+            # left alone. Anywhere else nothing has created it yet.
+            if await self._docker.ensure_network(self._config.network):
+                log.warning("created the app network; no host firewall rules cover it", extra={"network": self._config.network})
         await self._docker.run(
             RunSpec(
                 app=name, release=app["release"],
                 release_dir=self._config.release_dir(name, app["release"]), data_dir=self._config.data_dir(name),
                 port=manifest["port"], start=manifest["start"], install=manifest["install"], env=manifest["env"],
-                image=self._config.image, runtime=self._config.runtime, network=self._config.network,
-                resolv_conf=self._config.resolv_conf_path,
+                image=self._config.image, runtime=None if runtime == RUNTIME_DEFAULT else runtime,
+                network=self._config.network,
+                # Only gVisor needs the real resolv.conf (see docker.run_args); other runtimes use the engine's DNS.
+                resolv_conf=self._config.resolv_conf_path if gvisor else None,
+                publish=self._config.publish,
             )  # fmt: skip
         )
         app.update(desired="running", status="starting", status_detail="", updated_at=utcnow())
 
     async def observe(self, app: AppRecord, info: ContainerInfo | None) -> str:
         """Status of a service app given its inspected container (probes the app port if it is up)."""
-        ip = info.ips.get(self._config.network) if info is not None and info.running and not info.restarting else None
-        return assess(info, bool(ip) and await self._prober(ip, app["manifest"]["port"]))
+        if info is None or not info.running or info.restarting:
+            return assess(info, False)
+        port = app["manifest"]["port"]
+        if self._config.publish:
+            upstream = await self._resolver.resolve(Target(container_name(app["name"]), port, self._config.network))
+            return assess(info, upstream is not None and await self._prober(upstream.host, upstream.port))
+        ip = info.ips.get(self._config.network)
+        return assess(info, bool(ip) and await self._prober(ip, port))
 
     async def failure_detail(self, name: str, reason: str) -> str:
         """`reason` followed by the container's last log lines, bounded in size."""

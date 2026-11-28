@@ -1,4 +1,4 @@
-"""Thin async wrapper around the docker CLI. Never a shell: every call is an argv list."""
+"""Thin async wrapper around the docker CLI (or Podman's compatible one). Never a shell: every call is an argv list."""
 
 from __future__ import annotations
 
@@ -10,7 +10,13 @@ from typing import Any, Mapping, Sequence
 
 CONTAINER_PREFIX = "stoa-app-"
 INSTALL_FAILED_EXIT = 70
-_DAEMON_DOWN = ("cannot connect to the docker daemon", "error during connect", "permission denied while trying to connect")
+_DAEMON_DOWN = (
+    "cannot connect to the docker daemon",
+    "error during connect",
+    "permission denied while trying to connect",
+    "cannot connect to podman",
+)
+_NO_SUCH_NETWORK = ("not found", "no such network")
 
 
 class DockerError(RuntimeError):
@@ -52,9 +58,10 @@ class RunSpec:
     install: str | None
     env: Mapping[str, str]
     image: str
-    runtime: str
+    runtime: str | None  # None: the engine's default runtime (no --runtime argument)
     network: str
     resolv_conf: Path | None = None  # mounted read-only over /etc/resolv.conf when set
+    publish: bool = False  # also publish `port` on a random loopback port of the host
 
 
 def container_name(app: str) -> str:
@@ -77,7 +84,7 @@ def run_args(spec: RunSpec) -> list[str]:
     args = [
         "run", "-d",
         "--name", container_name(spec.app),
-        "--runtime", spec.runtime,
+        *(("--runtime", spec.runtime) if spec.runtime else ()),
         "--network", spec.network,
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
@@ -99,6 +106,10 @@ def run_args(spec: RunSpec) -> list[str]:
         # network stack cannot reach, and `--dns` only changes what that resolver forwards to. Mounting a real
         # resolv.conf is what actually gives the sandbox name resolution.
         args += ["-v", f"{spec.resolv_conf}:/etc/resolv.conf:ro"]
+    if spec.publish:
+        # Where container addresses are not reachable from the host (macOS, Windows, rootless engines) the app
+        # port is published on a host port the engine picks, bound to loopback only; `docker port` reports it.
+        args += ["-p", f"127.0.0.1::{spec.port}"]
     for key, value in spec.env.items():
         args += ["-e", f"{key}={value}"]
     args += [spec.image, "sh", "-c", build_script(spec.install, spec.start)]
@@ -113,19 +124,71 @@ class Docker:
         self._timeout = timeout
 
     async def info(self) -> DockerInfo:
-        """Whether the daemon is reachable, and which runtimes it has registered."""
+        """Whether the engine is reachable, and which runtimes it has registered."""
         try:
             out = await self._exec("info", "--format", "{{json .Runtimes}}", timeout=15.0)
             runtimes = json.loads(out)
-        except DockerError as exc:
+            if not isinstance(runtimes, (dict, list)) and runtimes is not None:
+                raise ValueError("not a list of runtimes")
+        except DockerUnavailable as exc:
             return DockerInfo(available=False, detail=str(exc))
-        except ValueError:
-            return DockerInfo(available=False, detail="unexpected output from docker info")
+        except (DockerError, ValueError) as exc:
+            # An engine whose `info` has no runtime list (Podman) still counts when a plain `info` succeeds;
+            # it then has no named runtimes, so only its default one is used.
+            return await self._plain_info(str(exc) or "unexpected output from docker info")
         return DockerInfo(available=True, runtimes=frozenset(runtimes or ()))
+
+    async def _plain_info(self, first_failure: str) -> DockerInfo:
+        try:
+            out = await self._exec("info", timeout=15.0, merge_stderr=True)
+        except DockerError as exc:
+            return DockerInfo(available=False, detail=str(exc) or first_failure)
+        if any(marker in out.lower() for marker in _DAEMON_DOWN):
+            return DockerInfo(available=False, detail=first_failure)
+        return DockerInfo(available=True, detail="the engine does not list its runtimes")
 
     async def run(self, spec: RunSpec) -> str:
         """Start the app container detached; returns the container id."""
         return (await self._exec(*run_args(spec))).strip()
+
+    async def published_port(self, name: str, port: int) -> int | None:
+        """The loopback host port that container port `port` is published on, or None if there is none."""
+        try:
+            out = await self._exec("port", name, f"{port}/tcp", missing_ok=True)
+        except DockerUnavailable:
+            raise
+        except DockerError:  # the container exists but does not publish that port
+            return None
+        for line in out.splitlines():  # e.g. "127.0.0.1:49153"; never trust anything but a port number
+            host_port = line.strip().rpartition(":")[2]
+            if host_port.isascii() and host_port.isdigit() and 1 <= int(host_port) <= 65535:
+                return int(host_port)
+        return None
+
+    async def ensure_network(self, name: str) -> bool:
+        """Create the bridge network `name` if the engine does not have it; True when it was created."""
+        try:
+            await self._exec("network", "inspect", "--format", "{{.Name}}", name)
+            return False
+        except DockerUnavailable:
+            raise
+        except DockerError as exc:
+            if not any(marker in str(exc).lower() for marker in _NO_SUCH_NETWORK):
+                raise
+        try:  # containers on it should not reach each other; engines without that option get a plain bridge
+            await self._exec("network", "create", "--driver", "bridge", "-o", "com.docker.network.bridge.enable_icc=false", name)
+        except DockerUnavailable:
+            raise
+        except DockerError:
+            try:
+                await self._exec("network", "create", name)
+            except DockerUnavailable:
+                raise
+            except DockerError as exc:
+                if "already exists" not in str(exc).lower():  # lost a race with another launch: it is there now
+                    raise
+                return False
+        return True
 
     async def inspect(self, *names: str) -> dict[str, ContainerInfo]:
         """Inspect containers by name. Containers that do not exist are absent from the result."""

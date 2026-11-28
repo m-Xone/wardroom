@@ -253,7 +253,8 @@ Stoa routes by `Host` header:
 * `p-<id>.localhost` → a *preview*: reverse proxy to a port inside a running agent sandbox.
 
 Every `/api/*` call except `GET /api/health` requires `Authorization: Bearer <token>`; the token is the contents of
-`$STOA_HOME/token` (default `~/.local/share/stoa/token`), shared with wardroom-core.
+`$STOA_HOME/token` (`STOA_HOME` defaults to `~/.local/share/stoa` on Linux, `~/Library/Application Support/Stoa`
+on macOS and `%LOCALAPPDATA%\Stoa` on Windows), shared with wardroom-core.
 
 ```jsonc
 // App
@@ -270,7 +271,7 @@ Every `/api/*` call except `GET /api/health` requires `Authorization: Bearer <to
 
 | Method & path | Body | Returns |
 |---|---|---|
-| `GET /api/health` | | `{ok:true, docker: bool, runtime: "runsc"\|"runc"\|null}` |
+| `GET /api/health` | | `{ok:true, docker: bool, runtime: "runsc"\|"<configured name>"\|"default"\|null, isolation: "…"}` — see below |
 | `GET /api/apps` | | `App[]` |
 | `GET /api/apps/{name}` | | `App` |
 | `PUT /api/apps/{name}/releases` | body = gzip tarball of the app directory; header `X-Stoa-Manifest: <base64url(JSON manifest)>` | `App` — creates the app if needed, makes this the live release, (re)starts it |
@@ -278,8 +279,21 @@ Every `/api/*` call except `GET /api/health` requires `Authorization: Bearer <to
 | `POST /api/apps/{name}/rollback` | `{release?}` | `App` |
 | `DELETE /api/apps/{name}` | | `{ok:true}` (removes container, releases, data volume) |
 | `GET /api/apps/{name}/logs?tail=200` | | `{text}` |
-| `POST /api/previews` | `{container: "docker container name", port: 3000, label?: "…"}` | `{id, url}` |
+| `POST /api/previews` | `{container: "docker container name", port: 3000, label?: "…"}` | `{id, url}`, or `501 {error}` on a host that cannot reach container addresses — see below |
 | `DELETE /api/previews/{id}` | | `{ok:true}` |
+
+`GET /api/health`: `docker` is whether a container engine (Docker, or Podman when it is the only one installed)
+answers. `runtime` is what service apps run under right now: `"runsc"` (gVisor), the runtime named in `STOA_RUNTIME`,
+`"default"` (the engine's own default runtime, chosen by `STOA_RUNTIME=auto` when the engine has no `runsc`), or
+`null` when service apps cannot run (no engine, or the runtime named in `STOA_RUNTIME` is not registered, which is
+never substituted). `isolation` is one sentence for people saying the same thing. With `runtime: null`, service
+deploys, starts and rollbacks answer `503 {error}`; static apps are unaffected.
+
+`POST /api/previews` on macOS and Windows hosts, and wherever else `STOA_PUBLISH` is on: Stoa reaches app
+containers there through loopback ports published when a container is created, and a port cannot be added to a
+sandbox that is already running, so the call answers `501` with `{error: "Previews of sandbox ports need a Linux
+host …"}` and stores nothing. Core passes the message through unchanged: `sandbox_expose` returns it to the agent
+as the tool's error, and core's own API returns it with the same status.
 
 Manifest fields: `kind` (required); for `service`: `start` (required shell command), `install` (optional shell command run
 before start on each boot), `port` (required, the port the app listens on inside the container; also exported as `$PORT`),
