@@ -3,7 +3,7 @@
     python ops/dev-mock.py            # http://127.0.0.1:7711
 
 Nothing here touches the real install: the data folder is created fresh under the system temp directory on every
-start, and the port is not the real one. Runs on Windows or Linux with the packages in ops/requirements.txt.
+start, and the port is not the real one. Runs on Windows, macOS or Linux with the packages in ops/requirements.txt.
 """
 import os
 import shutil

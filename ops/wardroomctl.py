@@ -954,7 +954,10 @@ def cmd_doctor(ctx: Context) -> int:
             blocking.append(port_problem(port, variable, state) or "")
     engine = find_engine(ctx.env)
     row("engine", engine.describe())
-    if engine.name and not engine.reachable:
+    if engine.name and not engine.reachable and "permission denied" in engine.detail.lower():
+        notes.append(f"{engine.name} is installed but refuses this session (permission denied). If your user was just "
+                     f"added to the docker group, log out and in again; then run '{ctx.cli} restart'.")
+    elif engine.name and not engine.reachable:
         notes.append(f"Start {engine.name} (its daemon or desktop app is not answering) to get container isolation.")
     settings = http_json(f"{ctx.probe_url}/api/settings", timeout=45) if ours and core_is_up(ctx) else None
     if isinstance(settings, dict):

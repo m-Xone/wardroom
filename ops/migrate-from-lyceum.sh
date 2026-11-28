@@ -16,7 +16,11 @@ NEW="${WARDROOM_HOME:-$HOME/.local/share/wardroom}"
 say() { printf '== %s\n' "$*"; }
 
 if pgrep -u "$(id -u)" -f 'python -m (lyceum|wardroom|stoa)' >/dev/null; then
-  echo "The service is still running; stop it first (.\\wardroom.ps1 stop)." >&2
+  if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+    echo "The service is still running; stop it first (.\\wardroom.ps1 stop)." >&2
+  else
+    echo "The service is still running; stop it first (bash ops/ctl.sh stop)." >&2
+  fi
   exit 1
 fi
 
