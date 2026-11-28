@@ -161,14 +161,17 @@ class Lineage(SuccessionMixin, ViewsMixin):
             return False
         state = self.store.agent_state(agent_id)
         asked = state.get("legacy_asked")
-        if asked and (subject is None or asked == subject):
+        subjects = list(state.get("legacy_subjects") or [])
+        if (asked and subject is None) or (subject and (subject == asked or subject in subjects)):
             return False
         if subject and not subject.startswith("mission:") and self.app.orch.has_more_work(agent_id, subject):
             self.store.patch_agent_state(agent_id, legacy_deferred=subject)
             return False
-        # `legacy_asked` names the work the latest request was for (True for a request with no subject), and
-        # `legacy_requests` counts them: each one allows the agent MAX_ADDS additions to the estate.
+        # `legacy_asked` names the work the latest request was for (True for a request with no subject),
+        # `legacy_subjects` every piece of work it has been asked about, and `legacy_requests` counts the requests:
+        # each one allows the agent MAX_ADDS additions to the estate.
         self.store.patch_agent_state(agent_id, legacy_asked=subject or True, legacy_deferred=None,
+                                     legacy_subjects=subjects + ([subject] if subject else []),
                                      legacy_requests=int(state.get("legacy_requests") or 0) + 1)
         listing, ids = self.estate_listing(agent_id)
         body = (f"Your work here is settled: {why}. Before this session goes quiet, decide what the agents who hold "

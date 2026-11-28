@@ -15,8 +15,9 @@ from wardroom.app import App  # noqa: E402
 from wardroom.llm import LLMError, LLMResult  # noqa: E402
 from wardroom.orch_common import OrchestrationError  # noqa: E402
 
-from helpers_roles import REPORT, acceptance_states, agent, assignee, briefed_crew, finish, hand_in, inspect, items, last, mission, task  # noqa: E402
-from test_holds import LONG_AGO, hold, inbox, spend  # noqa: E402
+from helpers_roles import (REPORT, acceptance_states, agent, assignee, briefed_crew, finish, hand_in, inspect, items,  # noqa: E402
+                           last, mission, patrol, quiet, task)
+from test_holds import hold, inbox, spend  # noqa: E402
 from test_pipeline import make_app  # noqa: E402
 
 F1 = "FINDING-ONE: the table is printed in feet, and the brief asks for metres."
@@ -28,20 +29,6 @@ def pending(app: App) -> tuple[dict, dict]:
     finish(app, c)
     hand_in(app, c)
     return c, assignee(app, c["mid"], "accept.1")
-
-
-def quiet(app: App, c: dict) -> None:
-    """Everyone on the mission has read its queue and gone to sleep long ago."""
-    app.db.run("UPDATE inbox SET delivered_at='2020-01-01T00:00:00.000Z' WHERE delivered_at IS NULL AND agent_id IN "
-               "(SELECT id FROM agents WHERE mission_id=?)", c["mid"])
-    app.db.run("UPDATE agents SET last_active_at=? WHERE mission_id=?", LONG_AGO, c["mid"])
-    app.db.run("UPDATE agents SET status='waiting' WHERE mission_id=? AND status NOT IN ('error','retired')", c["mid"])
-
-
-def patrol(app: App, c: dict, rounds: int) -> None:
-    for _ in range(rounds):
-        app.orch.watchdog()
-        quiet(app, c)
 
 
 @pytest.mark.parametrize("how", ["api_error", "refusal", "crash"])

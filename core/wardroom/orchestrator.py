@@ -254,8 +254,8 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
             raise OrchestrationError(f"task '{label}': {row['name']} is not on this mission, and work is only carried on by an "
                                      f"agent of the same mission.{hint}")
         if row["role"] != role:
-            raise OrchestrationError(f"task '{label}': {row['name']} is a {prompts.role_label(row['role'])} and this task is for "
-                                     f"role '{role}'. assign_to must name an agent of the task's own role.{hint}")
+            raise OrchestrationError(f"task '{label}': {row['name']} has the role '{row['role']}' and this task is for role "
+                                     f"'{role}'. assign_to must name an agent of the task's own role.{hint}")
         living = self.store.living_heir(row["id"])
         if not living:
             raise OrchestrationError(f"task '{label}': {row['name']} has retired and nobody holds its seat.{hint}")

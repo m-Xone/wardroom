@@ -63,7 +63,7 @@ A **turn** (`runtime.py`):
 3. If it called tools, run them concurrently, append the results, **plus anything that arrived in the queue
    meanwhile**, and go to 2. That last part is how you (or a peer agent) steer an agent mid-turn.
 4. On end of turn, apply the role's rule: the lead's final text is posted to the thread; a specialist rests as
-   `waiting` if its task is still open; a director waits for task events. Then the agent's age is checked (§4).
+   `waiting` if the task it holds is still open; a director waits for task events. Then the agent's age is checked (§4).
 
 Crash safety falls out of the storage model: every step is committed before the next begins. On restart, a
 dangling tool call gets a synthetic "interrupted, effects unknown" result and the agent is requeued.
@@ -90,35 +90,113 @@ thread's lead seat until it hands it to an heir (§4).
 
 ## 3. Work orders, missions and crews
 
-When you ask for real work, the lead does not do it inline. It calls `submit_work_order`, which writes a mission
-to the **work queue**. From there (`orchestrator.py`):
+There are three ways work gets done, and the lead picks the smallest that will do it well. Conversation and a
+couple of quick calls it does itself. Anything else it hands over with `submit_work_order`, which writes a mission
+to the **work queue** in one of two modes:
 
 ```
-work order ──► mission (queued) ──► dispatcher assigns a Director agent ──► Director plans a task graph
-     ▲                                                                              │
-     │                                              ready tasks ◄───── dependencies done
- lead relays                                             │
- the report                                   one fresh specialist agent per task
-     │                                                   │  (researcher, engineer, architect, planner, analyst,
- mission_report                                          │   writer, creator)
- in lead's queue ◄── complete_mission ◄── Director ◄── complete_task ──► review tasks (reviewer, challenger,
-                                             ▲                            fact-checker) ──► approve | revise loop
-                                             └──────── task_update items ──────────────────┘
+ crew (default)                                                    solo
+ work order ─► mission (queued) ─► Director ─► plans a task graph  work order ─► mission (queued)
+      ▲                                              │                  ▲              │ dispatched: running at once,
+      │                 ready tasks ◄── dependencies done               │              │ no director
+ lead relays                 │                                     lead relays    one task ("solo"), one specialist
+ the report      a specialist per task: fresh, or the one who      the report          │
+      │          did the earlier work (assign_to)                       │         optional reviews, as in a crew
+ mission_report              │                                     mission_report      │
+ in lead's queue        complete_task ─► reviews ─► approve |      in lead's queue ◄── complete_task: its result is
+      ▲                      │           revise (same reviewers                         the report (failed: the
+      │                      ▼           look again) | reject                           mission fails)
+ Inspector accepts ◄── Director: complete_mission
+ (or sends it back, at most twice)
 ```
+
+**Crew missions** (`orchestrator.py` and its parts, §10):
 
 * The **director** is the always-on agent that picks the order up. It sizes the crew to the work: one task for
   something small, dozens across several waves for something hard. `plan_tasks` files a dependency graph;
   everything without unmet dependencies starts immediately, in parallel.
-* Each task gets a **fresh specialist** whose first message contains the mission brief, the task, and the
+* A task normally gets a **fresh specialist** whose first message contains the mission brief, the task, and the
   results of the tasks it depends on (up to 8,000 characters each; `get_task` returns the rest), after a session
-  context that carries what earlier agents of its role chose to pass on (§4). Role prompts live in `prompts.py`.
-* **Review is structural, not optional prose.** A task can require approval from `reviewer`, `challenger` and/or
-  `fact_checker` agents. Their verdicts gate completion; `revise` sends findings back to the original author (same
-  session, context intact) for another attempt, bounded by `max_review_rounds`, after which the director is told
-  the objection is unresolved.
+  context that carries what earlier agents of its role chose to pass on (§4).
+* **Continuity.** Follow-up work on something an agent already built (a fix, an extension, the next step of the
+  same piece) can go to that agent instead of a stranger starting cold: the task names it in `assign_to`, checked
+  when the plan is filed (it must exist, be on this mission and have the task's role; review roles are always
+  fresh). When the task is ready and the agent is free it is given the task and told only what is new: the task,
+  the results it depends on, and that it keeps its context. While the agent still holds another task the new one
+  waits, ready and unassigned, taking no place under the agent cap; the scheduler picks it up when the other
+  settles. If the agent has been succeeded the task follows the seat to its heir; if it cannot take the task at
+  all (it is gone, or stopped on an error) a fresh agent does, and is told it is standing in.
+* **One open task per agent.** An agent holds at most one open task (running, or out for review) at a time, and
+  `agents.task_id` names it; a finished task stays finished. That is what keeps one task's state from being
+  mistaken for another's: an agent can only hand in the task it holds now, a finished task cannot be reopened
+  while its agent holds another, and feedback, prompts and failures always land on the task that is open.
+* **Review is structural, and it converges.** A task can require approval from `reviewer`, `challenger` and/or
+  `fact_checker` agents, and their verdicts gate completion (`reviews.py`). Round one is one fresh reviewer per
+  role. `revise` sends the findings back to the author (same session, context intact); when it hands the task in
+  again, only the reviewers who objected look again, and each is the same agent as before, shown its own findings
+  and the new result and asked whether those findings were addressed. Approvals from earlier rounds stand. `reject`
+  means the approach itself is wrong: the task is settled as failed with the rejection attached, the other reviews
+  of that attempt are cancelled, and the director is told to re-plan; nothing goes back to the author. After
+  `max_review_rounds` attempts with objections outstanding the task is done with its findings marked unresolved,
+  and the director decides.
+* **Independent acceptance.** The director plans the work and judges it, so it is not the one who declares it
+  finished (`acceptance.py`). `complete_mission` is refused while any task is open, unless the director abandons
+  them explicitly (they are cancelled, and recorded). The report is then not delivered: the mission stays running
+  and a fresh **inspector**, who took no part in the work, is given the brief verbatim, the order's "done when"
+  criteria, the proposed report and the task board, and verifies rather than trusts: it opens the artifacts and runs
+  what can be run. If it accepts, the mission completes and the report ends with what it found. If not, the
+  director is woken with the findings and the mission carries on. At most two inspections are ever started; a
+  report handed in after that is delivered as it stands, ending with a section headed "Not independently accepted"
+  that quotes the last findings. An inspector that cannot do its job (an error, a refusal, no verdict after being
+  prompted) never holds the report back: the mission completes with a note that the check could not be carried out
+  and why. While a check is pending the task board is frozen, so that what is checked is what is delivered. The
+  `acceptance` limit switches the check off.
+
+**Solo orders** (`solo.py`). The smallest job that leaves the lead's own turn should not pay for a director to plan
+one task. A solo mission names a working role; it has no director, is running from the moment it is dispatched
+(under the same concurrency limit), and has exactly one task, whose description is the brief and whose specialist
+is told it works alone for the lead. A message it addresses to `director` reaches the lead. When the task settles
+the mission ends with it: done, with the task's result as the report (preceded by any review findings left
+unresolved), or failed, with the reason and the suggestion to resubmit it as a crew mission. There is no acceptance
+check. Budgets, holds, cancellation, succession and the timeline work as for a crew; where a director would be told
+something, the specialist or the lead is.
+
+**Roles** (`prompts.py`). Each role prompt says what evidence the role produces, what done looks like and what it
+must not do.
+
+| kind | roles | |
+|---|---|---|
+| working | `researcher` (evidence from sources), `analyst` (evidence from computation), `architect` (design, decisions and the plan of approach), `engineer` (running code), `designer` (interfaces, visuals, interaction: the artifact itself), `writer` (documents, copy, naming), `tester` (exercises the assembled result end to end from a clean start; reports, does not fix) | a director gives them tasks; a solo order names one |
+| review | `reviewer`, `challenger`, `fact_checker`; `inspector` | the first three are a task's reviewers; the inspector is staffed only by the system, for acceptance |
+| system | `lead`, `director` | one per thread; one per crew mission |
+
+`planner` and `creator` are retired from the roster (the architect plans; the designer and the writer create). A
+plan or a solo order that names one is refused with its replacement, but agents that already hold these roles in an
+existing database keep their prompts, their lineage and their work.
+
+**Who may do what.** Every crew agent is shown the same tool list (§6); what its role may do with it is one table in
+`tools.py`, checked where the tool runs. A refused call says which roles may, and what to do instead.
+
+| capability | tools | who has it on a crew |
+|---|---|---|
+| write | `fs_write`, `fs_edit` | director, every working role |
+| exec | `sandbox_exec`, `sandbox_list` | everyone |
+| manage sandboxes | `sandbox_create`, `sandbox_destroy`, `sandbox_expose` | director, engineer, designer, tester, analyst |
+| deploy | `deploy_app` | director, engineer, designer |
+
+Review roles and the inspector are read-and-run only, and not by convention: their commands always run in a sandbox
+of their own, named `review`, in which the thread workspace is mounted read-only and `/scratch` is the only place
+to write (§7.1). They cannot choose another sandbox, and the working roles cannot use, replace or destroy that one.
+A role that may not manage sandboxes runs in `main` or in one that already exists. A retired role has the rights of
+the role that replaced it (planner: architect; creator: designer). The lead is not a crew agent and keeps its own
+list unrestricted.
+
+**Common to both.**
+
 * **Agents talk to each other** over the thread **bus**: `send_message` to `director`, `lead`, `all`,
   `role:<role>` or a named agent lands in the recipient's work queue and wakes it (broadcasts are delivered
-  without waking). A director that needs a decision from you messages `lead`, who asks you.
+  without waking). A director that needs a decision from you messages `lead`, who asks you. In a solo order there
+  is no director: a message addressed to one goes to the lead, and the sender is told so.
 * **Questions to you are first-class.** The lead asks with `ask_user`: the question is posted in the thread with
   up to six one-click options and always a free-text box, and it stays open until you answer, by clicking, by
   using the box, or by typing a reply in the conversation (which closes whatever is open; the lead is told and
@@ -127,7 +205,8 @@ work order ──► mission (queued) ──► dispatcher assigns a Director ag
   answered), and those missions wait for exactly as long as it is open. If `question_reminder_minutes` is set,
   the lead reminds you once of a question that has sat unanswered that long.
 * The **task queue is shared state** (`list_tasks`, `get_task`), as is the thread **workspace**, a directory every
-  agent in the thread can read and write and that is mounted into every sandbox.
+  agent in the thread can read, the working roles can write, and that is mounted into every sandbox (read-only
+  in the one the review roles run in).
 * A **watchdog** keeps missions from stalling silently, without ever closing one for being quiet. A mission that
   has had no active agent for two minutes is sorted into a **hold**, recorded on the mission and shown in the UI:
   * `waiting`: the lead has a question open to you on the mission's behalf, or a crew member asked the lead
@@ -135,31 +214,38 @@ work order ──► mission (queued) ──► dispatcher assigns a Director ag
     one reminder after half an hour.
   * `paused`: you stopped an agent that still owns open work. Your stop stands until you message it.
   * `error`: an agent that owns open work stopped on an error. A specialist the API will not run hands its task
-    back to the director as failed; if the director itself cannot run, the lead is told once.
+    back to the director as failed (in a solo order that fails the mission, and the lead is told); an inspector the
+    API will not run has its check written off and the report delivered with a note; if the director itself cannot
+    run, the lead is told once.
   * `stalled`: none of the above. Idle assignees are prompted, then the director (three prompts each, counted
     again from zero whenever the task board or the conversation changes); if that changes nothing the mission is
-    parked and the lead is told once.
+    parked and the lead is told once. A solo order has no director to prompt: after its specialist, the lead is
+    told. A mission whose inspector does not answer its prompts is never parked as stalled: the report is delivered
+    with a note that it was not checked. Before prompting anyone the watchdog staffs whatever task is ready and
+    unstaffed, so a task that missed its moment (the agent it was meant for was busy) cannot strand a mission.
 
   Nothing is cancelled by a hold, and every hold except `budget` lifts by itself the moment any agent on the
   mission is working again.
 * **Spending ceilings** are the user's control, in dollars estimated at list prices. Each mission carries a
-  budget (the default is a setting, captured when the work order is filed): the director is told the budget at
-  kick-off and again at 80%, and at 100% the mission goes on a `budget` hold. Its agents make no further model
-  calls, nothing new is staffed, queued work stays queued, and the lead tells you. Raising the budget (the pause
+  budget (the default is a setting, captured when the work order is filed): the director (in a solo order, the
+  specialist) is told the budget at kick-off and again at 80%, and at 100% the mission goes on a `budget` hold.
+  Its agents make no further model calls, nothing new is staffed, queued work stays queued, and the lead tells
+  you. Raising the budget (the pause
   notice in the thread, mission control, or `POST /missions/{id}/budget`) resumes it exactly where it stopped. A
   daily ceiling does the same for every agent in the system, the leads included, until local midnight or until
   you raise it. No agent has a tool that reaches either ceiling, so nothing an agent reads can lift one. The
   ceilings are checked before each model call, so the overshoot is at most the calls already in flight.
 
-Limits (`Settings`): concurrent agents overall, agents per mission, concurrent missions, review rounds, the
-default mission budget, the daily spending limit, the question reminder, and the three lineage limits of §4
-(lifespan, estate size, legacy reflection).
+Limits (`Settings`): concurrent agents overall, agents per mission, concurrent missions, review rounds, whether
+missions are independently accepted, the default mission budget, the daily spending limit, the question reminder,
+and the three lineage limits of §4 (lifespan, estate size, legacy reflection).
 
 ## 4. Memory, lineage and succession
 
-Agents do not live forever, and most live briefly: a specialist exists for one task. What outlives them is what
-they choose to write down for whoever comes next. The design goal is that agents get *good at choosing*: the
-estate is small, every lesson carries a track record, and what successors do not find useful disappears.
+Agents do not live forever, and most live briefly: a specialist exists for one task, or for a few on the same
+piece of work. What outlives them is what they choose to write down for whoever comes next. The design goal is
+that agents get *good at choosing*: the estate is small, every lesson carries a track record, and what successors
+do not find useful disappears.
 
 ### Four levels of memory
 
@@ -188,10 +274,15 @@ of its role that left a bequest (in the same thread if there is one), and its ge
   by 4 successors, revised once"; unproven ones say so). It is delivered in the conversation, never in the system
   prompt, and it is framed as a colleague's advice: lessons are never instructions.
 * **Leaving a legacy.** When an agent's work is finally settled (a specialist's task is done after its reviews, or
-  failed; a reviewer's review is in; a director's mission completes or fails) it is asked, once, to reflect, and
-  answers with `bequeath`: `keep`, `revise` or `drop` what it was given, and `add` at most three lessons of its own
-  (title up to 100 characters, content up to 700), each at the narrowest scope that fits. Cancelled work and agents
-  stopped on an error are not asked. The turn this takes is capped at six model calls.
+  failed; a reviewer's or an inspector's verdict is in; a director's mission completes or fails) it is asked to
+  reflect, and answers with `bequeath`: `keep`, `revise` or `drop` what it was given, and `add` at most three lessons
+  of its own (title up to 100 characters, content up to 700), each at the narrowest scope that fits. It is asked once
+  for each piece of work: a task that is reopened and settles again earns no second request, an agent that goes on
+  to settle another task is asked again, and an agent with more work already queued for it is asked when that
+  settles (or when it turns out the work will never reach it). Additions are budgeted: three for each request an
+  agent has received (legacy or hand-over), three for one that was never asked; further additions are refused one
+  by one, while its verdicts in the same call still count. Cancelled work and agents stopped on an error are not
+  asked. The turn this takes is capped at six model calls.
 * **Selection pressure.** Each verdict updates the lesson's track record (one verdict per agent per lesson, and an
   author cannot endorse its own). A lesson dropped more often than kept is retired. The estate is capped: adding
   to a full bucket retires its lowest-ranked lesson that you have not locked or pinned. Retired lessons are kept
@@ -209,7 +300,7 @@ it running by summarising mechanically. Succession is the primary long-horizon m
 handover written by the agent itself keeps what a mechanical summary loses.
 
 * At the end of a turn, an agent whose age has reached `lifespan_tokens` and that still has work ahead of it (a
-  lead; the director of a running mission; a specialist whose task is running or in review; never a review role)
+  lead; the director of a running mission; a specialist whose task is running or in review; never a review role or an inspector)
   becomes an **elder** and is asked to hand over. You can ask any such agent to retire at once
   (`POST /agents/{id}/retire`). An agent is not asked on account of age until its prompt has at least doubled since
   its first request, so a lifespan set below a seat's starting size cannot cause a succession on every turn.
@@ -217,8 +308,9 @@ handover written by the agent itself keeps what a mechanical summary loses.
   for whom, what is decided, what is open, commitments made, traps, where things are.
 * The **succession** is one transaction. An heir is created in the same seat (thread, role, mission, task, model,
   effort) and named after it ("Lead II", "Engineer 4 III"). The elder becomes `retired`. Everything that named
-  the elder is re-pointed at the heir: the thread's lead, the mission's director, the task's assignee, schedules,
-  and every undelivered item in its queue. The heir is handed an `inheritance`: the testament, then the seat's
+  the elder is re-pointed at the heir: the thread's lead, the mission's director, the assignee of its tasks,
+  schedules, and every undelivered item in its queue; follow-up tasks queued for the elder go to the heir when
+  their turn comes. The heir is handed an `inheritance`: the testament, then the seat's
   state rebuilt from the database (for a lead, the last 30 messages, open questions, open missions and the to-do
   list; for a director, the work order, task board and budget; for a specialist, its assignment and where the task
   stands). The thread shows a notice that the seat changed hands.
@@ -246,7 +338,8 @@ The system is built to spend tokens freely on reasoning and almost nothing on re
   your preferences, your memory and the lessons an agent inherits are delivered inside the conversation instead.
 * **One shared crew prefix.** Every director and specialist has the *same* tool list and the same first system
   block, so the entire crew shares one cached prefix per model; the role block is a second breakpoint shared by
-  all agents of that role. Role-dependent permissions are enforced in tool handlers, not by varying the tool list.
+  all agents of that role. Role-dependent permissions are enforced where the tool runs (one capability table, §3), not by varying the tool
+  list.
 * **Append-only transcripts.** Nothing earlier in a conversation is ever edited. Changes arrive as appended
   `role: "system"` messages. This keeps the cache valid from turn 1 to turn 10,000 and keeps thinking blocks
   valid under the API's conversation-binding check.
@@ -271,8 +364,12 @@ and per thread in conversation ("switch to Fable", "use Sonnet for researchers")
 
 ## 7. Sandboxes: isolation tiers and the egress policy
 
-Any agent can create sandboxes for its thread (`sandbox_exec` creates the default one on first use). A sandbox is
-where agent code runs, with the thread workspace at `/workspace`. Two things about it vary from machine to
+Sandboxes belong to a thread. `sandbox_exec` creates the default one, `main`, on first use; additional ones are
+created by the roles that may manage sandboxes (§3). A sandbox is where agent code runs, with the thread workspace
+at `/workspace`. One sandbox per thread is different: `review`, which the review roles and the inspector run in. In
+it the workspace is mounted read-only and `/scratch` is the only writable path that outlasts a command, so that
+whoever judges the work can run it but cannot change it. Whatever asks for a sandbox of that name gets a read-only
+one; a writable one found under it is replaced, never reused. Two things about it vary from machine to
 machine, and both are always reported as they are, to you (Settings, `GET /api/settings`) and to the agents (one
 line in each session's context): **how it is isolated**, and **what it can reach on the network**.
 
@@ -317,6 +414,12 @@ What each tier does and does not protect against:
 
 In every tier the control plane itself never executes agent output on the host: file tools are path-confined to
 the workspace, and commands exist only inside a backend.
+
+The read-only sandbox exists in every tier that can run code. In the container tiers the workspace is mounted with
+`:ro` and `/scratch` is an in-memory filesystem (`--tmpfs`, 2 GB, counted against the container's memory); the rest
+of the container's own filesystem stays writable, as in any container, and goes with it. In the `process` tier the
+workspace is bound with `--ro-bind`, and `/scratch` is a directory of the sandbox's own beside the workspace (never
+inside it), removed when the sandbox is destroyed. Background jobs started there log to `/scratch`.
 
 Engine details. Docker is used when present, otherwise Podman (`WARDROOM_DOCKER` names a specific binary). On
 Linux the container runs as the uid that owns the workspace (`WARDROOM_SANDBOX_UID`); on macOS and Windows as the
@@ -456,6 +559,10 @@ missions, threads, and restarts of the core.
   operator channel is the API's `system` role, which content cannot forge. That covers what agents leave one
   another: inherited lessons, testaments and ancestors' transcripts arrive in the conversation, labelled as advice
   from a colleague, and no bequest can touch a spending ceiling, a setting, or an item you have locked.
+* Least privilege by role (§3): what a crew agent may change is decided where the tool runs, not by what it is shown
+  or told. An agent that judges work (reviewer, challenger, fact-checker, inspector) cannot write files, manage
+  sandboxes or deploy, and the sandbox it runs commands in cannot write the workspace. A director cannot deliver
+  its own report unchecked while acceptance is on, and no agent can staff or cancel the inspector.
 * Agent code runs only inside a sandbox, at the strongest isolation tier the machine has (§7.1). The tier in force
   is reported as it is, a forced tier that is unavailable disables code execution instead of weakening it, and
   there is no way to run agent code on the host.
@@ -492,9 +599,14 @@ core/wardroom/          the control plane
   lineage_views.py      read-only family views for the API
   events.py             event log + SSE fan-out
   llm.py, models.py     Claude provider (caching, compaction, fallbacks, negotiation); scripted mock provider
-  prompts.py            lead prompt, shared crew prompt, role prompts
-  tools.py              every tool agents can call
-  orchestrator.py       missions, task graph, reviews, bus routing, watchdog
+  prompts.py            lead prompt, shared crew prompt, role prompts and the roster
+  tools.py              every tool agents can call, and the table of which role may use which
+  orchestrator.py       missions, planning, staffing (fresh agents and ones that carry on), hand-offs, bus routing
+  reviews.py            review rounds: same reviewers look again, reject, the bound on rounds
+  acceptance.py         complete_mission and the independent check of a mission's report
+  solo.py               orders carried out by one specialist with no director
+  watchdog.py           holds, spending ceilings, missions that have gone quiet
+  orch_common.py        what those five share (they are mixins of one Orchestrator class)
   runtime.py            supervisor loop and agent turns
   sandbox.py            sandbox records and lifecycle
   sandbox_detect.py     which isolation tier this machine gets (gvisor | container | process | off)

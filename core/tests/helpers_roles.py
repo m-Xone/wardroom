@@ -69,6 +69,20 @@ def inspect(app: App, c: dict, round_no: int, verdict: str, findings: str) -> st
     return inspector["id"]
 
 
+def quiet(app: App, c: dict) -> None:
+    """Everyone on the mission has read its queue and gone to sleep long ago (what the watchdog looks for)."""
+    app.db.run("UPDATE inbox SET delivered_at='2020-01-01T00:00:00.000Z' WHERE delivered_at IS NULL AND agent_id IN "
+               "(SELECT id FROM agents WHERE mission_id=?)", c["mid"])
+    app.db.run("UPDATE agents SET last_active_at='2020-01-01T00:00:00.000Z' WHERE mission_id=?", c["mid"])
+    app.db.run("UPDATE agents SET status='waiting' WHERE mission_id=? AND status NOT IN ('error','retired')", c["mid"])
+
+
+def patrol(app: App, c: dict, rounds: int) -> None:
+    for _ in range(rounds):
+        app.orch.watchdog()
+        quiet(app, c)
+
+
 def last(app: App, agent_id: str, kind: str) -> dict:
     found = items(app, agent_id, kind)
     assert found, f"no {kind} item for {agent_id}"

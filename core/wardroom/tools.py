@@ -186,11 +186,11 @@ def refusal(role: str, tool_name: str) -> str | None:
     who = ", ".join(f"`{r}`" for r in ["director", *prompts.WORKING_ROLE_IDS] if r in spec["roles"])
     label = prompts.role_label(role)
     if prompts.is_review_role(rights_role(role)):
-        return (f"Refused: `{tool_name}` is not for your role. A {label} reads and runs, and does not {spec['what']}: you "
-                "judge the work, you do not change it. Verify by reading (`fs_read`, `fs_search`) and by running "
+        return (f"Refused: `{tool_name}` is not for your role. The {label} role reads and runs, and does not {spec['what']}: "
+                "you judge the work, you do not change it. Verify by reading (`fs_read`, `fs_search`) and by running "
                 "(`sandbox_exec`, where /workspace is read-only and /scratch is yours to write in), and put what should "
                 f"change in your findings. Roles that may {spec['what']}: {who}.")
-    return (f"Refused: `{tool_name}` is not for your role. A {label} may not {spec['what']}; these roles may: {who}. "
+    return (f"Refused: `{tool_name}` is not for your role. The {label} role may not {spec['what']}; these roles may: {who}. "
             "If the work needs it, ask the director with `send_message` (the lead, if you are working alone) to have it "
             "done or to plan a task for one of those roles, and say in your result what is outstanding.")
 
@@ -423,7 +423,8 @@ async def sandbox_create(ctx: Ctx, a: dict):
 async def sandbox_list(ctx: Ctx, a: dict):
     await ctx.app.sandboxes.require()
     rows = [ctx.app.sandboxes.obj(r) for r in ctx.app.sandboxes.list(ctx.thread_id)]
-    return [{k: sb[k] for k in ("name", "status", "image", "network", "mode", "egress", "previews")} for sb in rows] or "No sandboxes yet."
+    return [{k: sb[k] for k in ("name", "status", "image", "network", "mode", "egress", "read_only", "previews")} for sb in rows] \
+        or "No sandboxes yet."
 
 
 @tool("sandbox_destroy", "both", """Destroy a sandbox and everything in its container filesystem. The shared workspace
@@ -850,7 +851,8 @@ async def ask_user(ctx: Ctx, a: dict):
       {"title": s("Short name for the mission."),
        "brief": s("Everything the crew or the specialist needs, since it is all they get: the goal and why, constraints and preferences, what is already known or decided, relevant workspace paths."),
        "mode": s("crew (default) | solo", enum=["crew", "solo"]),
-       "role": s("solo only (required): the specialist who does the work.", enum=prompts.WORKING_ROLE_IDS),
+       # checked in the handler, not by an enum, so that a retired or reserved role is answered with what to use instead
+       "role": s("solo only (required): the specialist who does the work. One of: " + ", ".join(prompts.WORKING_ROLE_IDS) + "."),
        "reviewers": {"type": "array", "items": {"type": "string", "enum": prompts.REVIEW_ROLE_IDS},
                      "description": "solo only (optional): review roles that must approve the specialist's result."},
        "done_when": s("What done looks like, as statements someone else can check. Expected for a crew mission: the "
@@ -859,7 +861,8 @@ async def ask_user(ctx: Ctx, a: dict):
 async def submit_work_order(ctx: Ctx, a: dict):
     m = ctx.app.orch.submit(ctx.thread_id, a["title"], a["brief"], ctx.agent["id"], mode=a.get("mode") or "crew",
                             role=a.get("role"), reviewers=a.get("reviewers"), done_when=a.get("done_when"))
-    who = f"A {prompts.role_label(m['role'])} will take it and report to you" if m["mode"] == "solo" else "A director will pick it up"
+    who = (f"One specialist ({prompts.role_label(m['role'])}) takes it, with no director, and reports to you"
+           if m["mode"] == "solo" else "A director will pick it up")
     return {"mission_id": m["id"], "status": m["status"], "mode": m["mode"],
             "note": f"Queued. {who}; you will be woken with the report."}
 
@@ -867,7 +870,8 @@ async def submit_work_order(ctx: Ctx, a: dict):
 @tool("list_missions", "lead", "List this thread's missions (work orders) with status and task progress.")
 async def list_missions(ctx: Ctx, a: dict):
     rows = ctx.app.db.all("SELECT * FROM missions WHERE thread_id=? ORDER BY created_at", ctx.thread_id)
-    return [{k: v for k, v in ctx.app.store.mission_obj(r).items() if k in ("id", "title", "status", "counts", "created_at", "finished_at")}
+    return [{k: v for k, v in ctx.app.store.mission_obj(r).items()
+             if k in ("id", "title", "status", "mode", "acceptance", "counts", "created_at", "finished_at")}
             for r in rows] or "No missions yet."
 
 

@@ -21,6 +21,7 @@ from . import prompts, tools
 from .db import now
 from .llm import SILENT, LLMError, LLMRequest, LLMResult
 from .orch_common import finish_tool
+from .sandbox import REVIEW_SANDBOX
 
 if TYPE_CHECKING:
     from .app import App
@@ -217,6 +218,9 @@ class Runtime:
                  f"You are {agent['name']} (role: {agent['role']}) on the thread \"{thread['title']}\". "
                  f"Local time at session start: {local_stamp()}."]
         lines.append(self.app.sandboxes.context_line(agent["thread_id"]))      # the sandbox tier and network policy here
+        if prompts.is_review_role(tools.rights_role(agent["role"])):
+            lines.append(f"Your role reads and runs but does not change the work: your commands run in this thread's "
+                         f"`{REVIEW_SANDBOX}` sandbox, where /workspace is mounted read-only and /scratch is yours to write in.")
         if agent["role"] == "lead":
             lines.append(f"You are running on {agent['model']} at {agent['effort']} effort.")
             lines += ["", "## How the user wants to be addressed",
@@ -473,8 +477,11 @@ class Runtime:
         elif agent["role"] not in ("lead", "director") and stop == "end_turn" and agent["task_id"]:
             # A specialist that stops without handing off, and without having asked anyone anything, gets one
             # prompt per attempt rather than being left to rot until the mission-level watchdog notices.
+            # Not when something is still waiting in its queue, though: a task it was given as this turn ended (a
+            # follow-up, a second review round) is work it has not seen yet, not work it walked away from.
             task = self.app.db.one("SELECT * FROM tasks WHERE id=?", agent["task_id"])
-            if task and task["status"] == "running" and "send_message" not in used:
+            unread = self.app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1", agent_id)
+            if task and task["status"] == "running" and "send_message" not in used and not unread:
                 data = json.loads(task["data"])
                 if data.get("nudges", 0) < 2:
                     data["nudges"] = data.get("nudges", 0) + 1
