@@ -338,16 +338,16 @@ class Egress:
         return path
 
     # ------------------------------------------------------------------ the proxy and its network
-    def _install(self) -> str:
+    def _install(self) -> bytes:
         """Lay out <home>/egress and copy the proxy script into it (the state directory is the one place every
-        engine can be relied on to share). Returns a revision that changes when the proxy must be recreated."""
+        engine can be relied on to share). Returns the script, for the revision the container is labelled with."""
         for directory in (self.policy_dir, self.log_dir, self.bin_dir):
             directory.mkdir(parents=True, exist_ok=True)
         source = PROXY_SOURCE.read_bytes()
         target = self.bin_dir / "proxy.py"
         if not target.is_file() or target.read_bytes() != source:
             _atomic_write(target, source)
-        return hashlib.sha256(source + self.cfg.sandbox_image.encode() + PROXY_URL.encode()).hexdigest()[:16]
+        return source
 
     async def _ensure_network(self, engine: Engine) -> None:
         """The internal network exists and really is internal. A network of that name that is not internal would
@@ -414,16 +414,20 @@ class Egress:
             self._proxy_ok = 0.0
             await self._ensure_network(engine)
             try:
-                rev = self._install()
+                source = self._install()
             except OSError as e:
                 raise SandboxError(PROXY_FAILED.format(why=f"its files could not be prepared under {self.dir}: {e}")) from e
             self.write_policy()
+            servers = tuple(s.strip() for s in os.environ.get("WARDROOM_SANDBOX_DNS", "").split(",") if s.strip())
+            settings = dict(engine=engine.kind, image=self.cfg.sandbox_image, dns=servers, user=self._proxy_user(d.host),
+                            bin_dir=self.bin_dir, policy_dir=self.policy_dir, log_dir=self.log_dir)
+            # The revision covers the script and everything the container is created with (image, user, and the
+            # directories it mounts): a proxy left over from another version or another data directory is replaced,
+            # never trusted to be reading this policy.
+            rev = hashlib.sha256(source + dumps(proxy_create_args(rev="", **settings)).encode()).hexdigest()[:16]
             if not await self._proxy_healthy(engine, rev):
                 await engine.run("rm", "-f", PROXY_CONTAINER, timeout=60)
-                servers = tuple(s.strip() for s in os.environ.get("WARDROOM_SANDBOX_DNS", "").split(",") if s.strip())
-                create = proxy_create_args(engine=engine.kind, image=self.cfg.sandbox_image, rev=rev, dns=servers,
-                                           user=self._proxy_user(d.host), bin_dir=self.bin_dir,
-                                           policy_dir=self.policy_dir, log_dir=self.log_dir)
+                create = proxy_create_args(rev=rev, **settings)
                 # Created, attached to the internal network at its fixed address, and only then started.
                 for args in (create, ["network", "connect", "--ip", PROXY_IP, INT_NETWORK, PROXY_CONTAINER],
                              ["start", PROXY_CONTAINER]):

@@ -84,6 +84,7 @@ def _host(platform: str) -> str:
 
 
 OS_NAME = {"linux": "Linux", "darwin": "macOS", "win32": "Windows"}
+PLAIN_RUNTIMES = {"runc", "crun", "youki", "runj", "io.containerd.runc.v2"}      # these are the `container` tier
 
 
 async def _engine_facts(cfg: "Config", host: str, which: Callable) -> EngineFacts:
@@ -91,11 +92,11 @@ async def _engine_facts(cfg: "Config", host: str, which: Callable) -> EngineFact
     if binary == "docker" and not which("docker"):
         binary = which("podman") or binary          # WARDROOM_DOCKER left at its default, and only Podman is installed
     engine = Engine(binary)
-    rc, out, err = await engine.run("--version", timeout=15)
+    rc, out, err = await engine.run("--version", timeout=10)
     if rc != 0:
         return EngineFacts(problem=f"no container engine was found ({_last(err) or binary + ' could not be run'})")
     engine.kind = "podman" if "podman" in out.lower() else "docker"
-    rc, out, err = await engine.run("info", "--format", "{{json .}}", timeout=30)
+    rc, out, err = await engine.run("info", "--format", "{{json .}}", timeout=15)
     info = _json(out)
     if rc != 0 or not isinstance(info, dict) or info.get("ServerErrors"):
         errors = info.get("ServerErrors") if isinstance(info, dict) else None
@@ -119,7 +120,7 @@ async def _engine_facts(cfg: "Config", host: str, which: Callable) -> EngineFact
         facts.runtimes = frozenset(runtimes) if isinstance(runtimes, dict) else frozenset()
         facts.default_runtime = str(info.get("DefaultRuntime") or "")
         facts.cpus = info.get("NCPU") if type(info.get("NCPU")) is int else 0
-    rc, _, _ = await engine.run("image", "inspect", cfg.sandbox_image, "--format", "{{.Id}}", timeout=30)
+    rc, _, _ = await engine.run("image", "inspect", cfg.sandbox_image, "--format", "{{.Id}}", timeout=15)
     if rc != 0:
         facts.image_problem = (f"the sandbox image {cfg.sandbox_image} has not been built (build it with: "
                                f"{engine.kind} build -t {cfg.sandbox_image} ops/sandbox)")
@@ -127,7 +128,7 @@ async def _engine_facts(cfg: "Config", host: str, which: Callable) -> EngineFact
         facts.direct = cfg.egress_direct
     elif host == "linux":
         # Provisioning (ops/provision.sh) creates this bridge and the firewall that makes it safe to route from.
-        rc, _, _ = await engine.run("network", "inspect", cfg.sandbox_network, "--format", "{{.Name}}", timeout=30)
+        rc, _, _ = await engine.run("network", "inspect", cfg.sandbox_network, "--format", "{{.Name}}", timeout=15)
         facts.direct = rc == 0
     return facts
 
@@ -135,8 +136,14 @@ async def _engine_facts(cfg: "Config", host: str, which: Callable) -> EngineFact
 def _container_problem(tier: str, cfg: "Config", facts: EngineFacts) -> str:
     if facts.problem:
         return facts.problem
-    if tier == "gvisor" and cfg.sandbox_runtime not in facts.runtimes:
-        return f"the '{cfg.sandbox_runtime}' runtime is not registered with {facts.engine.kind}"
+    if tier == "gvisor":
+        if cfg.sandbox_runtime.rsplit("/", 1)[-1] in PLAIN_RUNTIMES:
+            # Naming an ordinary runtime must not earn the top tier's label: that would report a plain container
+            # as something stronger than it is.
+            return (f"WARDROOM_SANDBOX_RUNTIME is '{cfg.sandbox_runtime}', an ordinary container runtime that adds "
+                    "no isolation of its own")
+        if cfg.sandbox_runtime not in facts.runtimes:
+            return f"the '{cfg.sandbox_runtime}' runtime is not registered with {facts.engine.kind}"
     return facts.image_problem
 
 

@@ -83,7 +83,12 @@ class Sandboxes:
         return self._probe[1] if self._probe else None
 
     async def start(self) -> None:
-        await self.detection()
+        """Probe once before the first agent turn, so that agents are told what this machine offers. An engine
+        that hangs must not hold up the service: after a while we go on, and the probe is retried on first use."""
+        try:
+            await asyncio.wait_for(self.detection(), 25)
+        except asyncio.TimeoutError:
+            self.app.log.warning("the sandbox probe is slow; starting without its result")
 
     async def probe(self, force: bool = False) -> dict:
         """The `sandbox` object of GET /api/settings (and of `python -m wardroom.sandbox_probe`)."""

@@ -395,7 +395,9 @@ class EgressProxy:
         self._log(client_ip, decision, raw_host, port, "deny", reason)
         shown = (decision.host or raw_host)[:255].encode("ascii", "replace").decode("ascii")
         tail = ("Only the user can allow it, in Wardroom's network settings; no agent tool can change this policy."
-                if reason in USER_CAN_ALLOW else "No agent tool can change this; only the user controls the policy.")
+                if reason in USER_CAN_ALLOW else
+                "This rule has no exceptions: no setting and no agent tool lifts it." if reason == "private address" else
+                "No agent tool can change the egress policy; if this looks wrong, tell the user.")
         await self._reply(writer, 403, "Forbidden",
                           f"Blocked by the Wardroom egress policy: {shown} (port {port}) cannot be reached from "
                           f"this sandbox, because {EXPLAIN.get(reason, reason)}. {tail}", denied=True)

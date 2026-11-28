@@ -110,8 +110,13 @@ def test_gvisor_when_the_runtime_is_registered(tmp_path):
 
 
 def test_a_configured_runtime_counts_as_the_top_tier_and_is_named(tmp_path):
-    d = probe(tmp_path, FakeEngine(tmp_path, runtimes=["runc", "kata-fc"]), sandbox_runtime="kata-fc")
+    engine = FakeEngine(tmp_path, runtimes=["runc", "kata-fc"])
+    d = probe(tmp_path, engine, sandbox_runtime="kata-fc")
     assert (d.mode, d.reduced, d.runtime) == ("gvisor", False, "kata-fc") and "kata-fc" in d.isolation
+    # Naming an ordinary runtime does not buy the top tier's label: that is a plain container, and is reported as one.
+    d = probe(tmp_path, engine, sandbox_runtime="runc")
+    assert (d.mode, d.reduced) == ("container", True) and "ordinary container runtime" in d.detail
+    assert probe(tmp_path, engine, sandbox_runtime="runc", sandbox_mode="gvisor").available is False
 
 
 def test_plain_container_when_gvisor_is_not_registered(tmp_path):
@@ -460,6 +465,22 @@ def test_container_tier_on_a_desktop_engine_is_wired_through_the_proxy(tmp_path,
         assert engine.calls("run")[-1] == base_run(offline, app.cfg.workspace(tid)) + ["--network", "none", IMAGE, "sleep", "infinity"]
         await asyncio.gather(*app.sandboxes.egress._tasks)
     asyncio.run(scenario())
+
+
+def test_a_proxy_left_by_another_installation_is_replaced_not_trusted(tmp_path, monkeypatch):
+    engine = FakeEngine(tmp_path, **DESKTOP)
+    first = make_app(tmp_path / "a", monkeypatch, engine, host="darwin")
+    asyncio.run(first.sandboxes.ensure(first.store.create_thread("T")["id"]))
+    assert len(engine.calls("create")) == 1
+    # The same installation, restarted: the proxy it finds is its own and is kept.
+    again = make_app(tmp_path / "a", monkeypatch, engine, host="darwin")
+    asyncio.run(again.sandboxes.ensure(again.store.create_thread("T2")["id"]))
+    assert len(engine.calls("create")) == 1
+    # A different data directory: the running proxy reads some other policy file, so it is replaced.
+    other = make_app(tmp_path / "b", monkeypatch, engine, host="darwin")
+    asyncio.run(other.sandboxes.ensure(other.store.create_thread("T")["id"]))
+    assert len(engine.calls("create")) == 2 and engine.calls("rm").count(["rm", "-f", "wardroom-egress"]) == 2
+    assert f"{other.cfg.home / 'egress' / 'policy'}:/policy:ro" in engine.calls("create")[-1]
 
 
 NO_FALLBACK = [
