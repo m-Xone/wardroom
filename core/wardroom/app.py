@@ -40,6 +40,7 @@ class App:
         self._runner: asyncio.Task | None = None
 
     async def start(self) -> None:
+        await self.sandboxes.start()       # know the sandbox tier before the first agent is told about it
         self._runner = asyncio.create_task(self.runtime.run())
 
     async def stop(self) -> None:
@@ -185,6 +186,8 @@ class App:
         return applied
 
     def apply_global_settings(self, patch: dict) -> None:
+        if isinstance(patch.get("egress"), dict):       # the sandbox network policy; validated before anything is stored
+            self.sandboxes.egress.apply(patch["egress"])
         if isinstance(patch.get("profile"), dict):
             profile = {**self.store.profile(), **{k: v for k, v in patch["profile"].items() if k in ("verbosity", "tone", "instructions")}}
             if profile["verbosity"] not in VERBOSITY:

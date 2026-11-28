@@ -269,11 +269,13 @@ async def complete_mission(ctx: Ctx, a: dict):
 
 # ====================================================================== sandboxes
 
-@tool("sandbox_exec", "both", """Run a shell command in one of this thread's sandboxes (isolated gVisor containers with
-      Python/uv, Node/npm/pnpm, git and build tools; the shared workspace is mounted at /workspace; outbound internet
-      is available). The sandbox named 'main' is created on first use. Use it to run code, tests, experiments and
-      installs. Commands run with bash from /workspace unless workdir is given. Set background=true for servers and
-      other long-running processes; you get a log file path to read with fs_read.""",
+@tool("sandbox_exec", "both", """Run a shell command in one of this thread's sandboxes: isolated environments for
+      running code, with the shared workspace mounted at /workspace. How they are isolated, which tools they contain
+      and what they can reach on the network depend on this machine and on the user's network policy; your session
+      context states what applies here. The sandbox named 'main' is created on first use. Use it to run code, tests,
+      experiments and installs. Commands run with bash from /workspace unless workdir is given. Set background=true
+      for servers and other long-running processes; you get a log file path to read with fs_read. If the result
+      says this machine cannot run code, report that instead of guessing at what the code would have done.""",
       {"command": s("The shell command."),
        "sandbox": s("Sandbox name (default 'main')."),
        "timeout_seconds": {"type": "integer", "description": "Kill the command after this long (default 180, max 3600)."},
@@ -284,33 +286,39 @@ async def sandbox_exec(ctx: Ctx, a: dict):
     sb = await ctx.app.sandboxes.ensure(ctx.thread_id, a.get("sandbox") or "main", ctx.agent["id"])
     if a.get("background"):
         job = await ctx.app.sandboxes.exec_background(sb, a["command"], a.get("workdir"))
-        return {**job, "note": "Started. Read the log with fs_read; stop it with `kill <pid>` via sandbox_exec."}
+        return {"note": "Started. Read the log with fs_read; stop it with `kill <pid>` via sandbox_exec.", **job}
     r = await ctx.app.sandboxes.exec(sb, a["command"], a.get("timeout_seconds") or 180, a.get("workdir"), ctx.agent["id"])
     head = f"exit_code: {r['exit_code']}" + (" (timed out)" if r["timed_out"] else "") + f"  duration: {r['duration_s']}s\n"
     return head + (clip(r["output"]) if r["output"] else "(no output)")
 
 
 @tool("sandbox_create", "both", """Create an additional named sandbox for this thread: a clean environment, a different
-      container image, or one with no network. Not needed for ordinary work; sandbox_exec creates 'main' on demand.""",
+      container image, or one with no network. Not needed for ordinary work; sandbox_exec creates 'main' on demand.
+      The result states what you actually got (isolation mode, network), which on some machines is less than you
+      asked for.""",
       {"name": s("Name for the sandbox (letters, digits, '-', '_')."),
-       "image": s("Container image (default: the Wardroom dev image with Python and Node)."),
-       "network": s("'egress' = outbound internet (default); 'none' = fully offline.", enum=["egress", "none"])},
+       "image": s("Container image (default: the Wardroom dev image with Python and Node), where this machine runs sandboxes as containers."),
+       "network": s("'egress' = outbound network access as far as the user's network policy allows (default); 'none' = fully offline.",
+                    enum=["egress", "none"])},
       ["name"])
 async def sandbox_create(ctx: Ctx, a: dict):
-    sb = await ctx.app.sandboxes.ensure(ctx.thread_id, a["name"], ctx.agent["id"], a.get("image"), a.get("network") or "egress")
-    return {"name": sb["name"], "status": sb["status"], "image": sb["image"], "network": sb["network"], "runtime": sb["runtime"]}
+    sb = ctx.app.sandboxes.obj(await ctx.app.sandboxes.ensure(ctx.thread_id, a["name"], ctx.agent["id"], a.get("image"),
+                                                               a.get("network") or "egress"))
+    return {k: sb[k] for k in ("name", "status", "image", "network", "runtime", "mode", "egress")}
 
 
 @tool("sandbox_list", "both", "List this thread's sandboxes and their status.")
 async def sandbox_list(ctx: Ctx, a: dict):
-    return [{"name": r["name"], "status": r["status"], "image": r["image"], "network": r["network"],
-             "previews": json.loads(r["previews"])} for r in ctx.app.sandboxes.list(ctx.thread_id)] or "No sandboxes yet."
+    await ctx.app.sandboxes.require()
+    rows = [ctx.app.sandboxes.obj(r) for r in ctx.app.sandboxes.list(ctx.thread_id)]
+    return [{k: sb[k] for k in ("name", "status", "image", "network", "mode", "egress", "previews")} for sb in rows] or "No sandboxes yet."
 
 
 @tool("sandbox_destroy", "both", """Destroy a sandbox and everything in its container filesystem. The shared workspace
       is not affected. Do this only for sandboxes you created and no longer need.""",
       {"name": s("Sandbox name.")}, ["name"])
 async def sandbox_destroy(ctx: Ctx, a: dict):
+    await ctx.app.sandboxes.require()
     row = ctx.app.db.one("SELECT * FROM sandboxes WHERE thread_id=? AND name=? AND status != 'destroyed'", ctx.thread_id, a["name"])
     if not row:
         raise ToolError(f"no sandbox named '{a['name']}'")
@@ -319,8 +327,9 @@ async def sandbox_destroy(ctx: Ctx, a: dict):
 
 
 @tool("sandbox_expose", "both", """Get a temporary preview URL the user can open in their browser for a server running
-      inside a sandbox (start the server first with sandbox_exec background=true, listening on 0.0.0.0). For a
-      durable deployment use deploy_app instead.""",
+      inside a sandbox (start the server first with sandbox_exec background=true, listening on 0.0.0.0). Previews
+      need a sandbox with a network, and are not available on every machine; the result says so when they are not.
+      For a durable deployment use deploy_app instead.""",
       {"port": {"type": "integer", "description": "Port the server listens on inside the sandbox."},
        "sandbox": s("Sandbox name (default 'main').")}, ["port"])
 async def sandbox_expose(ctx: Ctx, a: dict):
@@ -515,8 +524,8 @@ async def memory_delete(ctx: Ctx, a: dict):
 
 @tool("deploy_app", "both", """Deploy a web app from the shared workspace to Stoa, the hosting service on this machine,
       and get a stable URL the user can open. kind 'static' serves a directory of built files. kind 'service' runs a
-      server process in its own gVisor container (same image as the sandboxes: Node, Python); it must listen on
-      0.0.0.0:$PORT. Dependency folders (node_modules, .venv) are not uploaded: give an install command, which runs
+      server process in its own isolated container (the Wardroom image: Node, Python), where this machine can run
+      containers; it must listen on 0.0.0.0:$PORT. Dependency folders (node_modules, .venv) are not uploaded: give an install command, which runs
       in the container before start. Re-deploying the same name publishes a new release; /data persists across releases.""",
       {"name": s("App name, a DNS label: lowercase letters, digits and '-', 3-40 characters."),
        "source_dir": s("Workspace directory containing the app."),

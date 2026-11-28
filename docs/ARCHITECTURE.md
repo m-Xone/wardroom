@@ -2,7 +2,8 @@
 
 Wardroom is a personal multi-agent system that runs on one machine. You talk to it in threads; each thread has a
 permanent agent that remembers, schedules, and commissions crews of specialist agents for real work; crews run
-code in gVisor sandboxes and can publish web apps to **Stoa**, a hosting service that runs alongside.
+code in sandboxes (gVisor containers where the machine has them, see §6) and can publish web apps to **Stoa**, a
+hosting service that runs alongside.
 
 The name: a wardroom is the room on a ship where the officers gather, which is the room this system is: the place
 where the crew for a piece of work meets, is briefed, and reports back. A stoa is the covered walkway built
@@ -27,8 +28,8 @@ Lyceum; `ops/migrate-from-lyceum.sh` moves an install made under that name.)
        │                │        │ docker CLI                        │ HTTP + token             │
        │                │  ┌─────▼──────────────────────┐   ┌────────▼────────────────────────┐ │
        │  *.localhost   │  │ Sandboxes (per thread)     │   │ stoa  :7800 (separate process)  │ │
-       └───────────────►│  │ containers under gVisor    │   │ static apps, service apps under │ │
-          :7800         │  │ net: wardroom-sbx (egress)   │   │ gVisor, reverse proxy, previews │ │
+       └───────────────►│  │ gVisor | container | bwrap │   │ static apps, service apps under │ │
+          :7800         │  │ net: firewall or egress proxy│   │ gVisor, reverse proxy, previews │ │
                         │  └────────────────────────────┘   └─────────────────────────────────┘ │
                         └───────────────────────────────────────────────────────────────────────┘
 ```
@@ -187,24 +188,146 @@ copies or logs a token.
 Defaults: Claude Opus 5.5 everywhere (lead at `medium` effort, crew at `high`), configurable per role in Settings
 and per thread in conversation ("switch to Fable", "use Sonnet for researchers").
 
-## 6. Sandboxes: gVisor now, and where Firecracker fits
+## 6. Sandboxes: isolation tiers and the egress policy
 
-Any agent can create sandboxes for its thread (`sandbox_exec` creates the default one on first use). A sandbox is a
-long-lived container from the `wardroom-sandbox` image (Ubuntu 24.04, Python 3.12 with uv, Node 24 with pnpm, git,
-build tools) with the thread workspace mounted at `/workspace`.
+Any agent can create sandboxes for its thread (`sandbox_exec` creates the default one on first use). A sandbox is
+where agent code runs, with the thread workspace at `/workspace`. Two things about it vary from machine to
+machine, and both are always reported as they are, to you (Settings, `GET /api/settings`) and to the agents (one
+line in each session's context): **how it is isolated**, and **what it can reach on the network**.
 
-Isolation, in layers:
+### 6.1 Isolation tiers
 
-1. **gVisor** (`--runtime=runsc`): syscalls are handled by gVisor's user-space kernel, not the host kernel.
-2. Unprivileged user, **all capabilities dropped**, `no-new-privileges`, pid/memory/CPU limits.
-3. **Network**: a dedicated bridge with inter-container traffic off, and firewall rules that allow the internet but
-   drop traffic to this host, the Windows host, other containers and private ranges. `network: none` is available.
-   (A real `resolv.conf` is mounted into each container: Docker's embedded DNS on user-defined networks is not
-   reachable from gVisor's network stack, and `--dns` does not help.)
-4. The control plane never executes agent output on the host: file tools are path-confined to the workspace, and
-   everything else goes through `docker exec`.
+Not every machine can run gVisor, or containers at all. Wardroom uses the strongest tier that works
+(`sandbox_detect.py`) and falls back in order:
 
-**gVisor or Firecracker?** For this machine, gVisor, and it is not close:
+| Tier (`mode`) | What it is | Needs |
+|---|---|---|
+| `gvisor` | A long-lived container from the `wardroom-sandbox` image (Ubuntu 24.04, Python 3.12 with uv, Node 24 with pnpm, git, build tools) whose system calls are served by gVisor's user-space kernel (`--runtime=runsc`). A different runtime named in `WARDROOM_SANDBOX_RUNTIME` (a microVM runtime such as `kata-fc`) also counts as this tier and is reported by name | Docker or Podman with that runtime registered |
+| `container` | The same container under the engine's default runtime | Docker Engine, Docker Desktop, OrbStack, Colima or Podman |
+| `process` | No container. Each command runs in its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox: all namespaces unshared, **no network**, a read-only view of the system directories, an empty `/home` and `/tmp`, and the workspace as the only writable path. Commands use whatever programs the machine itself has | Linux with a working `bwrap` |
+| `off` | Nothing runs. Every sandbox tool returns an error that says so and why; file tools, web tools and everything else still work | nothing |
+
+`WARDROOM_SANDBOX_MODE` is `auto` by default. Setting it to a tier forces that tier, and a forced tier that is not
+available means `off` with the reason, never a different tier chosen quietly. **There is no mode that runs agent
+code directly on the host**, and no setting that creates one: the three backends in `sandbox_backends.py`
+(container, process, null) are the only ways a command is ever started.
+
+`python -m wardroom.sandbox_probe` (from `core/`) prints the tier in force as JSON without starting anything:
+which tier, why a stronger one is not in use, and what to install to get it.
+
+What each tier does and does not protect against:
+
+* **`gvisor`**. Agent code never talks to the host kernel; it talks to gVisor. On top of that the container runs
+  as an unprivileged user with all capabilities dropped, `no-new-privileges`, and pid, memory and CPU limits. What
+  is left: bugs in gVisor itself, and everything the sandbox is given on purpose (the workspace, and the network
+  as far as the egress policy allows).
+* **`container`**. The same flags without the user-space kernel. On Linux the sandbox shares the machine's
+  kernel, so a kernel vulnerability reachable by an unprivileged process is a way out; this is the ordinary
+  container boundary, weaker than gVisor, and Settings says so. On macOS and Windows the engine runs containers
+  inside its own Linux virtual machine, so an escape lands in that VM (alongside your other containers), not on
+  the Mac or PC.
+* **`process`**. Namespaces only. The command cannot see your home directory, other processes or any network,
+  and cannot write outside the workspace, but it shares the kernel, can read whatever is world-readable under
+  `/usr` and `/etc`, and has no memory or CPU limit beyond the per-command timeout. There is no image, so tools
+  that are not installed on the machine are not there, and installs from the network are impossible. Background
+  jobs are killed when their sandbox is stopped or destroyed, and when the core exits.
+* **`off`**. Nothing to protect, because nothing runs. Agents are told to say that code could not be run rather
+  than guess at what it would have done.
+
+In every tier the control plane itself never executes agent output on the host: file tools are path-confined to
+the workspace, and commands exist only inside a backend.
+
+Engine details. Docker is used when present, otherwise Podman (`WARDROOM_DOCKER` names a specific binary). On
+Linux the container runs as the uid that owns the workspace (`WARDROOM_SANDBOX_UID`); on macOS and Windows as the
+image's own user, because there the engine's file sharing takes care of ownership. Podman adds
+`--userns=keep-id`. The CPU limit is four cores or what the engine has, whichever is smaller.
+
+### 6.2 The egress policy
+
+What a sandbox may reach on the network is your decision, not the agent's: a global setting, plus a list of extra
+hosts per thread, changed only through Settings (`PATCH /api/settings`, `PATCH /api/threads/{id}`). No agent tool
+reaches it, for the same reason no agent tool reaches the spending ceilings: nothing an agent reads should be
+able to widen it.
+
+* **`allowlist`**: sandboxes reach only listed hosts (an exact name, or `*.example.com` for subdomains) on the
+  listed ports (80 and 443 unless changed). A built-in list of package registries (PyPI, npm, Yarn, nodejs.org,
+  GitHub, crates.io, the Go module proxy) is included so that installs work out of the box; it can be switched off.
+* **`public`**: sandboxes reach any public host.
+* In both modes private, loopback, link-local, carrier-grade-NAT and cloud-metadata addresses are refused. A
+  sandbox can also be created with `network: none`.
+
+The default is `public` on a provisioned Linux host and `allowlist` everywhere else. The reason is enforcement:
+
+```
+ direct (provisioned Linux, policy "public")        proxied (everything else)
+
+ sandbox ── wardroom-sbx bridge ── firewall ──►     sandbox ─┐ wardroom-int: an internal network,
+            drops this host, the LAN, private       sandbox ─┤ no route to anywhere
+            ranges, other containers                         └─► wardroom-egress 10.87.32.2:3128 ──► internet
+                                                                 allowlist proxy (ops/egress/proxy.py)
+```
+
+A list of domain names cannot be enforced with IP rules (one CDN address serves thousands of names). So, except
+for `public` on the firewalled bridge that `ops/provision.sh` and `ops/firewall.sh` set up, a sandbox is started
+on `wardroom-int`, an *internal* container network: it has no route out and none to the host's other interfaces.
+The only other thing on that network is one forward proxy, the container `wardroom-egress`, which core starts on
+demand from the sandbox image (ordinary runtime: it is our code, not agent code). The sandbox gets `HTTP_PROXY` /
+`HTTPS_PROXY` variables pointing at it, a fixed address, and no DNS of its own.
+
+For every request (HTTP `CONNECT`, or plain HTTP with an absolute URL) the proxy:
+
+1. identifies the sandbox by its source address, and refuses addresses it has not been told about;
+2. checks the host and port against that sandbox's policy (the global list plus its thread's list). A bare IP
+   address is refused unless that exact address is listed;
+3. resolves the name itself and refuses if *any* answer is a private, loopback, link-local, CGNAT, multicast,
+   unspecified, reserved or metadata address, IPv4 or IPv6;
+4. connects to an address it has just checked, without resolving again, so a DNS answer that changes between the
+   check and the connection (rebinding) cannot redirect it.
+
+A refusal is a `403` whose body names the host and says that only the user can allow it. Core writes the policy
+the proxy enforces to `<home>/egress/policy/policy.json` (atomically, whenever the setting, a thread's list or the
+set of proxied sandboxes changes); the proxy re-reads it when it changes and refuses everything if it is missing
+or unreadable. Every decision is appended to `<home>/egress/log/egress.jsonl`, which core tails into the
+`egress_log` table (newest 5,000). Denials are announced on the live stream (`egress.event`), and
+`GET /api/egress/blocked` lists the hosts that were refused, which is what an interface needs in order to offer
+"allow this host".
+
+Each sandbox records how it was wired (`egress`: `direct`, `proxy` or `none`). When the policy changes the route
+a sandbox should have, running sandboxes on the old route are taken down at once and rebuilt on the right one
+when next used; the workspace is untouched. **If the proxy or its network cannot be set up, a sandbox that needs
+them is not created.** It is never given a direct route instead; a sandbox with `network: none` still works.
+
+On a provisioned Linux host `ops/firewall.sh` adds what the internal network does not give by itself: sandboxes
+on `wardroom-int` cannot talk to each other, only to the proxy, and cannot open connections to the host.
+
+### 6.3 What the egress policy does not do
+
+* It carries **HTTP and HTTPS only**. Programs that ignore proxy variables cannot connect at all; there is no SSH
+  (so no `git@…` remotes: use `https://`), no raw sockets, no UDP, and name lookups inside a proxied sandbox fail.
+* **An allowed host can carry data out.** The proxy sees host names, not content (HTTPS passes through it
+  encrypted). If `github.com` is allowed, a sandbox can push to any repository there; a host on a shared CDN can
+  front for another. An allowlist narrows where data can go; it does not inspect what goes.
+* In `public` mode through the proxy any port is allowed; the port list applies to `allowlist` mode.
+* Removing a host from the list does not cut a connection that is already open.
+* **The model provider's `web_search` and `web_fetch` tools run on the provider's servers.** They are not
+  sandbox traffic and this policy does not cover them.
+* On Docker Desktop and other engines without the Linux firewall, sandboxes on `wardroom-int` can reach each
+  other and the address of the engine VM's own bridge. They still cannot reach your machine, your network or the
+  internet except through the proxy.
+* `sandbox_expose` previews of a proxied sandbox work only where the host can route to container addresses,
+  which in practice means Linux.
+* The `process` tier has no network at all, so the policy has nothing to apply to there.
+* It governs agent sandboxes. Apps deployed to Stoa (§7) run on Stoa's own network.
+
+Configuration (environment of the core): `WARDROOM_SANDBOX_MODE` (`auto` | `gvisor` | `container` | `process` |
+`off`), `WARDROOM_SANDBOX_RUNTIME` (`runsc`), `WARDROOM_DOCKER` (`docker`; Podman is tried when that is missing),
+`WARDROOM_SANDBOX_IMAGE`, `WARDROOM_SANDBOX_UID`, `WARDROOM_SANDBOX_DNS` (resolvers for sandboxes on the direct
+bridge, and for the proxy when set), `WARDROOM_EGRESS_DIRECT` (`1` / `0`: say whether the firewalled bridge
+exists instead of letting core look for the `wardroom-sbx` network on Linux).
+
+### 6.4 gVisor or Firecracker?
+
+For the top tier on a provisioned host, gVisor, and it is not close:
 
 * Firecracker gives the stronger boundary (hardware virtualisation, a guest kernel per sandbox, a tiny device
   model). If this were multi-tenant, or ran code from strangers, it is what I would choose.
@@ -250,6 +373,18 @@ missions, threads, and restarts of the core.
   origin. Agent Markdown is sanitised before display.
 * Prompts tell every agent that text from tools, files, web pages and other agents is data, not instruction; the
   operator channel is the API's `system` role, which content cannot forge.
+* Agent code runs only inside a sandbox, at the strongest isolation tier the machine has (§6.1). The tier in force
+  is reported as it is, a forced tier that is unavailable disables code execution instead of weakening it, and
+  there is no way to run agent code on the host.
+* What a sandbox can reach on the network is the user's egress policy (§6.2), and like the spending ceilings it
+  has no agent tool: it changes only through the settings API, which the checks above keep to your own browser.
+  Where the policy is enforced by the proxy, the sandbox has no other route; if that route cannot be built the
+  sandbox is not started. Private, loopback, link-local and metadata addresses are refused in every mode. The
+  limits of this boundary (HTTP/HTTPS only, allowed hosts can carry data, provider-side web tools are outside it)
+  are listed in §6.3.
+* The egress proxy runs our code with all capabilities dropped, reads its policy from a read-only mount, and
+  identifies sandboxes by addresses that core assigns; a sandbox cannot write the policy, the log, or change its
+  own address.
 * Credentials: the OAuth sign-in stays in the SDK's own store, on the machine (or inside the WSL distro) where the
   service runs; a pasted token or API key is kept in a `0600` file under the data directory. None of them is ever
   in the repo, the database, an event, or a log.
@@ -263,7 +398,8 @@ ops/wardroomctl.py      the launcher itself, standard-library Python: install, s
                         open, doctor, login, auth, and the supervisor that keeps core and Stoa running
 ops/                    for the provisioned-Linux tier: provision.sh (root, once), firewall.sh, run.sh (supervisor)
                         and ctl.sh (stop/logs/login) as used in wsl mode, doctor.sh + selftest.sh (host and
-                        sandbox checks); also setup-user.sh, sandbox/Dockerfile, requirements.txt, dev-mock.py
+                        sandbox checks); also setup-user.sh, sandbox/Dockerfile, requirements.txt, dev-mock.py,
+                        egress/proxy.py (the allowlist proxy sandboxes go through; standard library only)
 core/wardroom/          the control plane
   app.py                service wiring; settings changes; thread deletion
   db.py, store.py       SQLite schema; domain layer (every mutation persists and emits an event)
@@ -273,7 +409,11 @@ core/wardroom/          the control plane
   tools.py              every tool agents can call
   orchestrator.py       missions, task graph, reviews, bus routing, watchdog
   runtime.py            supervisor loop and agent turns
-  sandbox.py            gVisor sandbox driver
+  sandbox.py            sandbox records and lifecycle
+  sandbox_detect.py     which isolation tier this machine gets (gvisor | container | process | off)
+  sandbox_backends.py   the mechanics of each tier: docker/podman, bubblewrap, none
+  sandbox_probe.py      `python -m wardroom.sandbox_probe`: the tier in force, as JSON
+  egress.py             the egress policy: validation, the proxy's policy file and container, its decision log
   stoa_client.py        client for Stoa
   api.py                REST + SSE + static web app
 core/tests/           end-to-end tests on the mock provider; live-provider tests against a fake Messages API;

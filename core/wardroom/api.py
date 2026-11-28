@@ -117,6 +117,8 @@ def create_app(cfg: Config) -> FastAPI:
         if fields:
             core.store.touch_thread(thread_id, **fields)
         if isinstance(body.get("settings"), dict):
+            if body["settings"].get("egress_allow") is not None:     # extra hosts this thread's sandboxes may reach
+                core.sandboxes.egress.set_thread_allow(thread_id, body["settings"]["egress_allow"])
             core.apply_thread_settings(thread_id, body["settings"], actor="user")
         return core.store.thread_obj(thread_id)
 
@@ -367,6 +369,17 @@ def create_app(cfg: Config) -> FastAPI:
     async def destroy_sandbox(sandbox_id: str):
         return core.sandboxes.obj(await core.sandboxes.destroy(sandbox_id))
 
+    # ---------------------------------------------------------------- sandbox network (egress) decisions
+    @r.get("/egress/log")
+    async def egress_log(thread_id: str | None = None, action: str | None = None, limit: int = 200):
+        """What the egress proxy decided, newest first: `[{id, ts, thread_id, sandbox_id, host, port, action, reason}]`."""
+        return core.sandboxes.egress.log_rows(thread_id or None, action or None, limit)
+
+    @r.get("/egress/blocked")
+    async def egress_blocked(thread_id: str | None = None):
+        """Distinct hosts that were refused, newest first, with counts: what the user may want to allow."""
+        return core.sandboxes.egress.blocked(thread_id or None)
+
     # ---------------------------------------------------------------- memory & notes
     @r.get("/memory")
     async def memory(kind: str | None = None, scope: str | None = None, thread_id: str | None = None, q: str | None = None):
@@ -434,6 +447,7 @@ def create_app(cfg: Config) -> FastAPI:
                      + [{"id": role.id, "label": role.label, "description": role.description} for role in prompts.ROLES.values()],
             "profile": core.store.profile(), "defaults": core.store.defaults(), "limits": core.store.limits(),
             "sandbox": await core.sandboxes.probe(),
+            "egress": await core.sandboxes.egress.describe(),
             "stoa": {"available": bool(health), "base_url": cfg.stoa_public_url},
             "version": __version__,
         }
