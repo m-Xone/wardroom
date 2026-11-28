@@ -339,11 +339,14 @@ class WatchdogMixin:
             self._inspection_unavailable(m, f"the inspector did not deliver a verdict, though it was prompted {MAX_NUDGES} times")
             return
         if not m["director_agent_id"]:
-            # A solo order: there is nobody between the specialist and the lead to prompt.
-            if self._hold(m, "stalled", "its specialist is not active and prompts changed nothing"):
-                who = self.db.val("SELECT name FROM agents WHERE id=?", self._steward(m) or "") or "its specialist"
-                self._tell_lead(m, f"Solo order \"{m['title']}\" has gone quiet: {who} is not active and did not act on "
-                                   f"{MAX_NUDGES} prompts. Nothing was cancelled.\n\n{self._board(m['id'])}\n\n"
+            # A solo order: there is nobody between the specialist (or its reviewers) and the lead to prompt.
+            if self._hold(m, "stalled", "nobody on it is active and prompts changed nothing"):
+                stuck = [r["name"] for r in self.db.all(
+                    "SELECT a.name FROM tasks t JOIN agents a ON a.id = t.assignee_agent_id WHERE t.mission_id=? AND "
+                    "t.status='running' ORDER BY t.created_at, t.rowid", m["id"])]
+                who = ", ".join(stuck) or self.db.val("SELECT name FROM agents WHERE id=?", self._steward(m) or "") or "its specialist"
+                self._tell_lead(m, f"Solo order \"{m['title']}\" has gone quiet: {who} did not act on {MAX_NUDGES} prompts and "
+                                   f"nobody on it is active. Nothing was cancelled.\n\n{self._board(m['id'])}\n\n"
                                    f"Message {who} to get it moving again, or cancel the mission (and resubmit it as a crew "
                                    "mission if it needs someone to plan around a problem). Tell the user if they are waiting "
                                    "on this work.")

@@ -105,6 +105,8 @@ def test_sent_back_then_accepted(tmp_path):
     assert (m["status"], m["acceptance"]["state"], m["acceptance"]["round"]) == ("done", "accepted", 2)
     assert m["report"].startswith(REPORT + " Fixed.") and "> CHECKED-AGAIN: metres now." in m["report"]
     assert F1 not in m["report"] and "Not independently accepted" not in m["report"]  # resolved findings are not held against it
+    stored = app.store.mission_data(c["mid"])["acceptance"]
+    assert (stored["unresolved"], stored["findings"]) == (False, "CHECKED-AGAIN: metres now.") and "report" not in stored
     assert acceptance_states(app, c["mid"]) == [None, "pending", "sent_back", "pending", "accepted"]
     assert len(items(app, c["lead"], "mission_report")) == 1 and len(items(app, c["director"], "legacy")) == 1
 

@@ -120,6 +120,27 @@ def test_the_bound_on_rounds_still_ends_the_loop(tmp_path):
     with pytest.raises(OrchestrationError):
         app.orch.complete_task(agent(app, writer), "draft 3")
 
+    # The director decides: it reopens the task. That is new work, reviewed afresh, and what was unresolved before
+    # is not held against a result that now passes.
+    app.orch.update_task(agent(app, c["director"]), "doc", status="reopen", note="take the reviewer's second point")
+    assert "review_unresolved" not in json.loads(task(app, c["mid"], "doc")["data"])
+    app.orch.complete_task(agent(app, writer), "draft 3")
+    assert review(app, c, "doc.r3.reviewer", "approve") != reviewer
+    row = task(app, c["mid"], "doc")
+    assert (row["status"], row["attempt"]) == ("done", 3) and "review_unresolved" not in json.loads(row["data"])
+    assert "is done and passed review (attempt 3)" in last(app, c["director"], "task_update")["body"]
+
+    # A task cancelled while it was back with its author, then reopened, also starts its reviews afresh.
+    two, author = reviewed(app, c, "two", reviewers=("reviewer", "challenger"))
+    app.orch.complete_task(agent(app, author), "draft")
+    objector = review(app, c, "two.r1.reviewer", "revise")
+    review(app, c, "two.r1.challenger", "approve")
+    app.orch.update_task(agent(app, c["director"]), "two", status="cancelled")
+    app.orch.update_task(agent(app, c["director"]), "two", status="reopen", note="after all")
+    app.orch.complete_task(agent(app, author), "draft, again")
+    assert {k for k in reviews(app, c, "two") if ".r3." in k} == {"two.r3.reviewer", "two.r3.challenger"}     # every role, not the objector alone
+    assert assignee(app, c["mid"], "two.r3.reviewer")["id"] != objector
+
 
 def test_a_reviewer_that_cannot_be_reused_is_replaced_and_its_stand_in_is_told(tmp_path):
     app = make_app(tmp_path)

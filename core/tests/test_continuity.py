@@ -199,6 +199,10 @@ def test_a_follow_up_follows_the_seat_through_a_succession(tmp_path):
     assert [t["key"] for t in app.orch.queued_for(heir["id"])] == ["f1"] and app.orch.queued_for(old) == []
     text, err = call(app, old, "complete_task", result="still here")      # the retired agent can hand nothing in
     assert err and "You have retired" in text and task(app, c["mid"], "w0")["status"] == "running"
+    with pytest.raises(OrchestrationError, match="is not assigned to you any more"):     # nor behind the tools' back:
+        app.orch.complete_task(agent(app, old), "still here")                           # the task is its heir's now
+    app.orch.abandon_task(agent(app, old), "gave up")
+    assert task(app, c["mid"], "w0")["status"] == "running" and task(app, c["mid"], "w0")["assignee_agent_id"] == heir["id"]
     app.orch.complete_task(agent(app, heir["id"]), "RESULT-W0")
     f1 = task(app, c["mid"], "f1")
     assert (f1["status"], f1["assignee_agent_id"], agent(app, heir["id"])["task_id"]) == ("running", heir["id"], f1["id"])

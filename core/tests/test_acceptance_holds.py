@@ -193,3 +193,21 @@ def test_cancelled_and_failed_missions_have_no_check(tmp_path):
     inspect(app, s, 1, "revise", F1)
     app.orch.fail_mission(s["mid"], "gave up")
     assert mission(app, s["mid"])["acceptance"] == {"state": "sent_back", "round": 1, "findings": F1}
+
+
+def test_a_verdict_for_a_check_the_mission_has_moved_past_changes_nothing(tmp_path):
+    app = make_app(tmp_path)
+    c, inspector = pending(app)
+    # However it came about, the mission is no longer waiting on this check: its record says the work was sent back.
+    app.store.patch_mission_data(c["mid"], acceptance={"state": "sent_back", "round": 1, "findings": F1, "unresolved": True})
+    app.orch.submit_review(agent(app, inspector["id"]), "approve", "a late approval")
+    m = mission(app, c["mid"])
+    assert (m["status"], m["report"], m["acceptance"]["state"]) == ("running", None, "sent_back")
+    assert not items(app, c["lead"], "mission_report") and task(app, c["mid"], "accept.1")["status"] == "done"
+    # Nor does a verdict from an earlier round count for a later one.
+    hand_in(app, c)
+    app.db.update("tasks", task(app, c["mid"], "accept.1")["id"], status="running")
+    app.orch.submit_review(agent(app, inspector["id"]), "approve", "the first inspector, again")
+    assert mission(app, c["mid"])["status"] == "running" and mission(app, c["mid"])["acceptance"] == {"state": "pending", "round": 2, "findings": F1}
+    inspect(app, c, 2, "approve", "the second inspector")
+    assert mission(app, c["mid"])["status"] == "done" and "> the second inspector" in mission(app, c["mid"])["report"]
