@@ -1,11 +1,15 @@
 // Wardroom web app entry: shell (nav rail), router and boot sequence.
-import { html, render, useEffect, useErrorBoundary } from './lib/preact.js';
+import { html, render, useCallback, useEffect, useErrorBoundary, useState } from './lib/preact.js';
 import { Icon } from './lib/icons.js';
 import { installCopyHandler } from './lib/markdown.js';
+import { plural } from './lib/format.js';
+import { systemStatus } from './lib/status.js';
 import { useTheme } from './lib/theme.js';
 import { actions, connect, useStore } from './store.js';
 import { links, useRoute } from './router.js';
 import { OverlayHost } from './components/overlays.js';
+import { CommandPalette } from './components/palette.js';
+import { ShortcutsHelp, useGlobalKeys } from './components/shortcuts.js';
 import { Button, cx } from './components/ui.js';
 import { ThreadsPage } from './pages/threads.js';
 import { ActivityThreadPage } from './pages/activity-thread.js';
@@ -26,32 +30,11 @@ const NAV = [
   { id: 'apps', label: 'Apps', icon: 'apps', href: links.apps() },
   { id: 'settings', label: 'Settings', icon: 'settings', href: links.settings() },
 ];
+const PAGE_NAMES = { threads: 'Threads', activity: 'Activity', agent: 'Agent', feed: 'Feed', memory: 'Memory', lineage: 'Lineage',
+  apps: 'Apps', settings: 'Settings' };
+const MOD = /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘' : 'Ctrl+';
 
-function systemStatus(conn, settings, settingsError) {
-  const notes = [];
-  let tone = 'ok';
-  if (conn === 'down') { tone = 'err'; notes.push('Live connection lost, retrying'); }
-  else if (conn === 'connecting') { tone = 'warn'; notes.push('Connecting to live stream'); }
-  if (settingsError && !settings) { tone = 'err'; notes.push('Server unreachable'); }
-  if (settings) {
-    if (settings.llm && settings.llm.mode === 'live' && settings.llm.api_key && !settings.llm.api_key.present) {
-      if (tone === 'ok') tone = 'warn';
-      notes.push('No API key configured');
-    }
-    const sandbox = settings.sandbox;
-    if (sandbox && (sandbox.mode === 'off' || sandbox.available === false)) {
-      if (tone === 'ok') tone = 'warn';
-      notes.push('Code execution unavailable');
-    } else if (sandbox && sandbox.reduced === true) {
-      // A calm note, not a warning: agents still run code, at a weaker isolation tier than gVisor (see Settings).
-      notes.push('Sandbox isolation reduced');
-    }
-  }
-  if (!notes.length) notes.push('All systems normal');
-  return { tone, text: notes.join(' · ') };
-}
-
-function Rail({ route }) {
+function Rail({ route, onJump }) {
   const conn = useStore((s) => s.conn);
   const settings = useStore((s) => s.settings);
   const settingsError = useStore((s) => s.settingsError);
@@ -65,6 +48,7 @@ function Rail({ route }) {
     for (const a of Object.values(s.agents)) if (a.status === 'running') n++;
     return n;
   });
+  const needs = useStore((s) => (s.attention ? s.attention.count : 0));
   const theme = useTheme();
   const status = systemStatus(conn, settings, settingsError);
   const mode = settings && settings.llm ? settings.llm.mode : null;
@@ -81,6 +65,11 @@ function Rail({ route }) {
           <circle cx="10.4" cy="23.8" r="1.550"/><circle cx="16.2" cy="23.8" r="1.550"/><circle cx="21.6" cy="22.5" r="1.550"/></g>
       </svg>
     </a>
+    <button type="button" class="rail-link rail-jump" onClick=${onJump} title=${`Jump to anything (${MOD}K, or /)`}
+      aria-label="Jump to a thread, an agent, a page or a setting" aria-keyshortcuts="Control+K Meta+K /">
+      <span class="rail-icon"><${Icon} name="search" size=${19} /></span>
+      <span class="rail-label">Jump</span>
+    </button>
     <ul class="rail-nav">
       ${NAV.map((n) => html`<li key=${n.id}>
         <a class=${cx('rail-link', current === n.id && 'is-active')} href=${n.href}
@@ -95,9 +84,15 @@ function Rail({ route }) {
       </li>`)}
     </ul>
     <div class="rail-foot">
-      ${mode ? html`<a href=${links.settings()} class=${cx('mode-badge', mode === 'live' ? 'is-live' : 'is-mock')}
-        title=${mode === 'mock' ? 'LLM mode: mock (scripted offline provider)' : `LLM mode: ${mode}`}>${mode}</a>` : null}
-      <a href=${links.settings()} class="rail-status" title=${status.text + version} aria-label=${'System status: ' + status.text}>
+      ${needs > 0 ? html`<button type="button" class="rail-needs" onClick=${onJump}
+        title=${`${plural(needs, 'thing')} ${needs === 1 ? 'needs' : 'need'} you. Open the list.`}
+        aria-label=${`${plural(needs, 'thing')} ${needs === 1 ? 'needs' : 'need'} you. Open the list.`}>
+        <span class="need-dot" aria-hidden="true"></span><span class="rail-needs-n">${needs > 99 ? '99+' : needs}</span>
+        <span class="rail-needs-label">${needs === 1 ? 'needs you' : 'need you'}</span>
+      </button>` : null}
+      ${mode ? html`<a href=${links.settings('access')} class=${cx('mode-badge', mode === 'live' ? 'is-live' : 'is-mock')}
+        title=${mode === 'mock' ? 'Offline mock model: scripted answers, no real model calls' : 'Live: real model calls'}>${mode}</a>` : null}
+      <a href=${links.settings('system')} class="rail-status" title=${status.text + version} aria-label=${'System status: ' + status.text}>
         <span class=${cx('status-dot', `tone-${status.tone}`, status.tone !== 'ok' && 'is-pulsing')}></span>
       </a>
       <button type="button" class="icon-btn rail-theme" aria-label=${theme.resolved === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
@@ -133,7 +128,7 @@ function Page({ route }) {
     case 'lineage': return html`<${LineagePage} role=${route.role} query=${route.query} />`;
     case 'memory': return html`<${MemoryPage} query=${route.query} />`;
     case 'apps': return html`<${AppsPage} />`;
-    case 'settings': return html`<${SettingsPage} />`;
+    case 'settings': return html`<${SettingsPage} section=${route.section} />`;
     default: return html`<${ThreadsPage} threadId=${route.threadId} isNew=${!!route.isNew} />`;
   }
 }
@@ -142,21 +137,32 @@ function App() {
   const route = useRoute();
   const conn = useStore((s) => s.conn);
   const epoch = useStore((s) => s.epoch);
+  const needs = useStore((s) => (s.attention ? s.attention.count : 0));
+  const threadTitle = useStore((s) => (route.threadId && s.threads[route.threadId] ? s.threads[route.threadId].title : ''));
+  const agentName = useStore((s) => (route.agentId && s.agents[route.agentId] ? s.agents[route.agentId].name : ''));
+  const [palette, setPalette] = useState(false);
+  const [help, setHelp] = useState(false);
+
+  const openPalette = useCallback((toggle) => { setHelp(false); setPalette((open) => (toggle ? !open : true)); }, []);
+  const openHelp = useCallback(() => { setPalette(false); setHelp(true); }, []);
+  useGlobalKeys({ onPalette: openPalette, onHelp: openHelp });
 
   useEffect(() => {
     actions.loadSettings();
     actions.loadThreads(false);
+    actions.loadAttention();
   }, [epoch]);
 
+  // The tab's title says where you are, and how many things wait on you, so it can be read from another window.
   useEffect(() => {
-    const names = { threads: 'Threads', activity: 'Activity', agent: 'Agent', feed: 'Feed', memory: 'Memory', lineage: 'Lineage',
-      apps: 'Apps', settings: 'Settings' };
-    document.title = `${names[route.page] || 'Wardroom'} · Wardroom`;
-  }, [route.page]);
+    const where = route.page === 'agent' && agentName ? agentName
+      : (route.page === 'threads' || route.page === 'activity') && threadTitle ? threadTitle : PAGE_NAMES[route.page] || 'Wardroom';
+    document.title = `${needs ? `(${needs}) ` : ''}${where} · Wardroom`;
+  }, [route.page, threadTitle, agentName, needs]);
 
   return html`<div class="shell">
     <button type="button" class="skip-link" onClick=${() => { const m = document.getElementById('main'); if (m) m.focus(); }}>Skip to content</button>
-    <${Rail} route=${route} />
+    <${Rail} route=${route} onJump=${() => openPalette(false)} />
     <main class="main" id="main" tabindex="-1">
       ${conn === 'down' ? html`<div class="conn-banner" role="status">
         <${Icon} name="alert" size=${14} /> Live connection lost. Reconnecting; what you see may be stale.
@@ -164,6 +170,8 @@ function App() {
       <${PageBoundary} route=${route}><${Page} route=${route} /><//>
     </main>
     <${OverlayHost} />
+    ${palette ? html`<${CommandPalette} onClose=${() => setPalette(false)} onHelp=${openHelp} />` : null}
+    ${help ? html`<${ShortcutsHelp} onClose=${() => setHelp(false)} />` : null}
   </div>`;
 }
 

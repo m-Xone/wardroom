@@ -8,7 +8,7 @@ import { SaveRow, Section, Switch, useSlice } from './common.js';
 
 const LIMITS = [
   ['max_concurrent_agents', 'Concurrent agents', 'Agents running at the same time, across all threads'],
-  ['max_agents_per_mission', 'Agents per mission', 'Largest crew a director may staff'],
+  ['max_agents_per_mission', 'Agents per mission', 'Agents working at once on one mission; further tasks wait their turn'],
   ['max_concurrent_missions', 'Concurrent missions', 'Missions running at once; the rest wait in the queue'],
   ['max_review_rounds', 'Review rounds', 'How many times a task can bounce through review'],
   ['mission_budget_usd', 'Mission budget ($)', 'A mission pauses once its crew has spent this much, until you raise it. 0 for no limit'],
@@ -20,19 +20,24 @@ const MONEY = ['mission_budget_usd', 'daily_budget_usd'];
 const ZERO_OK = [...MONEY, 'question_reminder_minutes'];
 // These three have a section of their own (below).
 const LINEAGE = ['lifespan_tokens', 'estate_size', 'legacy_reflection'];
+// 0 | 1 limits are switches, not number fields.
+const SWITCHES = ['acceptance'];
 
 const numberOrNull = (text) => (text === '' ? null : Number(text));
 const isNumber = (v) => typeof v === 'number' && Number.isFinite(v);
 
 export function LimitsSection({ settings }) {
   const known = LIMITS.map((l) => l[0]);
+  const limits = settings.limits || {};
   // Any other numeric limit the server has (a newer backend) gets a plain field, so it is never hidden.
-  const extraKeys = Object.keys(settings.limits || {}).filter((k) => !known.includes(k) && !LINEAGE.includes(k) && typeof settings.limits[k] === 'number');
-  const keys = known.filter((k) => k in (settings.limits || {})).concat(extraKeys);
-  const labels = Object.fromEntries(LIMITS.map(([k, label]) => [k, label]));
+  const extraKeys = Object.keys(limits).filter((k) => !known.includes(k) && !LINEAGE.includes(k) && !SWITCHES.includes(k) && typeof limits[k] === 'number');
+  const switches = SWITCHES.filter((k) => k in limits);
+  const numeric = known.filter((k) => k in limits).concat(extraKeys);
+  const keys = numeric.concat(switches);
+  const labels = { ...Object.fromEntries(LIMITS.map(([k, label]) => [k, label])), acceptance: 'Independent check' };
   const s = useSlice(settings, 'limits', keys, labels);
   const rows = LIMITS.filter(([k]) => keys.includes(k)).concat(extraKeys.map((k) => [k, roleLabel(k), '']));
-  const bad = keys.filter((k) => !isNumber(s.form[k]) || s.form[k] < (ZERO_OK.includes(k) ? 0 : 1) || (!MONEY.includes(k) && !Number.isInteger(s.form[k])));
+  const bad = numeric.filter((k) => !isNumber(s.form[k]) || s.form[k] < (ZERO_OK.includes(k) ? 0 : 1) || (!MONEY.includes(k) && !Number.isInteger(s.form[k])));
   const valid = !bad.length;
   return html`<${Section} id="set-limits" title="Limits" desc="Guard rails on how much work runs at once and what it may cost, and when to be reminded. Costs are estimated at list prices.">
     <form class="set-form" onSubmit=${(e) => { e.preventDefault(); if (valid) s.save(); }}>
@@ -44,6 +49,9 @@ export function LimitsSection({ settings }) {
             onInput=${(e) => s.patch({ [k]: numberOrNull(e.target.value) })} />
         <//>`)}
       </div>
+      ${switches.includes('acceptance') ? html`<${Switch} checked=${s.form.acceptance === 1} label="Check every crew mission independently before its report is delivered"
+        hint="An inspector that took no part in the work checks the result against the brief. It can send the mission back to its director once; a report that still does not pass after the second check is delivered anyway, clearly marked as not accepted. Switched off, reports are delivered as the director wrote them. Solo orders are never checked."
+        onChange=${(on) => s.patch({ acceptance: on ? 1 : 0 })} />` : null}
       ${!valid ? html`<${ErrorBox} error="Every limit needs a value. Counts are whole numbers of 1 or more; the spending limits and the question reminder may be 0." compact />` : null}
       <${SaveRow} s=${{ ...s, dirty: s.dirty && valid }} />
     </form>

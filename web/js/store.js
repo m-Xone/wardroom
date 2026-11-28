@@ -37,6 +37,7 @@ export const state = {
   egressVersion: 0,               // bumps on egress.event → blocked-request views refetch
   appsVersion: 0,
   schedVersion: {},               // threadId → n
+  attention: null,                // last GET /attention: {items, count, threads: {threadId → n}}; null until first loaded
 };
 
 // ---- subscriptions -----------------------------------------------------
@@ -239,20 +240,50 @@ function removeThread(id) {
   drop('sandboxes', (s) => s.thread_id === id);
 }
 
+// ---- attention ---------------------------------------------------------
+// Where the user is needed (GET /attention) has no event of its own: it is refetched, quietly and at most a couple
+// of times a second, when something it is built from changes in a way that could add or remove an item.
+let attentionTimer = null;
+let attentionBusy = false;
+let attentionAgain = false;
+
+function touchAttention(delay = 450) {
+  clearTimeout(attentionTimer);
+  attentionTimer = setTimeout(() => { actions.loadAttention(); }, delay);
+}
+
+/** Whether an update to a thread, mission or agent could change what needs the user. */
+function mattersToAttention(slice, next) {
+  if (!next || !next.id) return false;
+  const prev = state[slice][next.id];
+  if (!prev) return true;
+  if (slice === 'threads') return prev.unread !== next.unread || prev.open_questions !== next.open_questions || prev.archived !== next.archived || prev.title !== next.title;
+  if (slice === 'missions') {
+    return prev.status !== next.status || ((prev.hold || {}).reason !== (next.hold || {}).reason)
+      || ((prev.acceptance || {}).state !== (next.acceptance || {}).state);
+  }
+  return prev.status !== next.status;
+}
+
+function upsertWatched(slice, obj) {
+  if (mattersToAttention(slice, obj)) touchAttention();
+  upsert(slice, obj);
+}
+
 const handlers = {
   'thread.created': (d) => upsert('threads', d.thread),
-  'thread.updated': (d) => upsert('threads', d.thread),
-  'thread.deleted': (d) => removeThread(d.thread_id),
+  'thread.updated': (d) => upsertWatched('threads', d.thread),
+  'thread.deleted': (d) => { removeThread(d.thread_id); touchAttention(); },
   'message.created': (d) => addMessage(d.message),
-  'message.updated': (d) => updateMessage(d.message),
+  'message.updated': (d) => { updateMessage(d.message); touchAttention(); },
   'agent.created': (d) => upsert('agents', d.agent),
-  'agent.updated': (d) => upsert('agents', d.agent),
+  'agent.updated': (d) => upsertWatched('agents', d.agent),
   'agent.turn_started': (d, env) => { clearLive(d.agent_id); noteTurnStart(d.agent_id, env && env.ts); },
   'agent.delta': (d) => appendDelta(d),
   'agent.step': (d) => commitStep(d.agent_id, d.item),
   'agent.turn_finished': (d) => clearLive(d.agent_id),
   'mission.created': (d) => upsert('missions', d.mission),
-  'mission.updated': (d) => upsert('missions', d.mission),
+  'mission.updated': (d) => upsertWatched('missions', d.mission),
   'task.created': (d) => upsert('tasks', d.task),
   'task.updated': (d) => upsert('tasks', d.task),
   'task.deleted': (d) => removeKey('tasks', d.task_id),
@@ -261,13 +292,13 @@ const handlers = {
   'sandbox.output': (d) => appendSandboxOutput(d),
   'memory.changed': () => set({ memoryVersion: state.memoryVersion + 1 }),
   'lineage.changed': () => set({ lineageVersion: state.lineageVersion + 1 }),
-  'egress.event': () => set({ egressVersion: state.egressVersion + 1 }),
+  'egress.event': () => { set({ egressVersion: state.egressVersion + 1 }); touchAttention(); },
   'schedule.changed': (d, env) => {
     const tid = (d && d.thread_id) || env.thread_id;
     if (tid) set({ schedVersion: { ...state.schedVersion, [tid]: (state.schedVersion[tid] || 0) + 1 } });
   },
   'app.changed': () => set({ appsVersion: state.appsVersion + 1 }),
-  'settings.changed': () => { actions.loadSettings(); },
+  'settings.changed': () => { actions.loadSettings(); touchAttention(); },     // an allowed site, a raised daily limit
 };
 
 // ---- live stream -------------------------------------------------------
@@ -347,6 +378,23 @@ export const actions = {
   },
 
   setSettings(s) { if (s) set({ settings: s }); },
+
+  /** Where the user is needed. One request at a time; a change that arrives meanwhile asks once more afterwards. */
+  async loadAttention() {
+    if (attentionBusy) { attentionAgain = true; return; }
+    attentionBusy = true;
+    try {
+      const a = await api.attention();
+      if (a && Array.isArray(a.items)) set({ attention: a });
+    } catch (e) {
+      // keep what was known: a failed refresh must not make the signal vanish (the connection banner says why)
+    } finally {
+      attentionBusy = false;
+      if (attentionAgain) { attentionAgain = false; touchAttention(200); }
+    }
+  },
+
+  touchAttention,
 
   async loadThreads(includeArchived) {
     try {

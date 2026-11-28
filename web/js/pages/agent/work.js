@@ -8,7 +8,8 @@ import { links } from '../../router.js';
 import { AgentLink, Markdown, cx } from '../../components/ui.js';
 import { holdText } from '../../components/mission-hold.js';
 import { Clamp } from './data.js';
-import { TERMINAL, acceptanceWords, gist, missionProgress, tasksOf, taskRef, verdictOf, verdictWords } from './words.js';
+import { acceptanceWarning, acceptanceWords, checkVerdictWords, isSolo, rejectedInReview } from '../../lib/missions.js';
+import { TERMINAL, gist, missionProgress, tasksOf, taskRef, verdictOf, verdictWords } from './words.js';
 
 const NONE = [];
 const TASK_WORDS = { blocked: 'waiting for other tasks', ready: 'next up', running: 'in progress', review: 'in review', done: 'done',
@@ -25,26 +26,31 @@ function Who({ id, role, agentsById }) {
 }
 
 /** One task this agent holds or held: what it is, where it stands, what it waits on, who reviews it and what they said. */
-function TaskRows({ task: t, agent, tasks, agentsById, threadId, current }) {
+function TaskRows({ task: t, agent, tasks, agentsById, threadId, current, mission }) {
   const byId = (id) => tasks.find((x) => x.id === id);
   const target = t.review_of ? byId(t.review_of) : null;
   const deps = (t.depends_on || []).map(byId).filter(Boolean);
   const reviews = tasks.filter((x) => x.review_of === t.id).sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
-  const verdict = t.review_of ? verdictOf(t) : null;
+  const check = t.kind === 'acceptance';
+  const verdict = t.review_of || check ? verdictOf(t) : null;
   const review = !!(t.review_of || t.kind === 'review');
-  const kind = review ? 'Review' : t.kind === 'acceptance' ? 'Acceptance check' : 'Task';
+  const kind = review ? 'Review' : check ? 'Independent check' : 'Task';
   const mine = t.assignee_agent_id === agent.id;
+  // A follow-up meant for this agent that it has not been given yet: it waits until its current task is settled.
+  const waiting = !t.assignee_agent_id && t.assign_to === agent.id;
+  const checked = check ? mission : null;
   return html`<div class=${cx('wk-task', !current && 'is-past')}>
     <p class="wk-title">
-      <a href=${links.threadActivity(threadId, { mission: t.mission_id })} title="Open its mission in mission control">${kind}${review ? '' : ` ${t.key || ''}`}</a>
-      <span class="wk-name">${review && target ? `of ${taskRef(target)}` : t.title}</span>
+      <a href=${links.threadActivity(threadId, { mission: t.mission_id })} title="Open its mission in mission control">${kind}${review || check ? '' : ` ${t.key || ''}`}</a>
+      <span class="wk-name">${review && target ? `of ${taskRef(target)}` : check ? `of ${checked ? `“${checked.title}”` : 'the mission’s report'}` : t.title}</span>
     </p>
     <p class="wk-line wk-facts">
-      <${State} status=${t.status} words=${TASK_WORDS[t.status]} />
+      <${State} status=${t.status} words=${waiting ? 'waiting for it to be free' : check && t.status === 'done' ? 'checked' : rejectedInReview(t) ? 'rejected in review' : TASK_WORDS[t.status]} />
       ${t.attempt > 1 ? html`<span>attempt ${t.attempt}</span>` : null}
-      ${verdict ? html`<span class=${cx('verdict', `is-${verdict}`)}>${verdictWords(verdict)}</span>` : null}
+      ${verdict ? html`<span class=${cx('verdict', `is-${verdict}`)}>${check ? checkVerdictWords(verdict, t.status) : verdictWords(verdict)}</span>` : null}
       ${!mine && t.assignee_agent_id ? html`<span>now held by <${Who} id=${t.assignee_agent_id} agentsById=${agentsById} /></span>` : null}
     </p>
+    ${waiting ? html`<p class="wk-line muted">A follow-up to work it did earlier. It starts once what it is on now is settled.</p>` : null}
     ${target ? html`<p class="wk-line">The work is by <${Who} id=${target.assignee_agent_id} role=${target.role} agentsById=${agentsById} />${
       target.attempt > 1 ? `, on attempt ${target.attempt}` : ''}.</p>` : null}
     ${deps.length ? html`<p class="wk-line">Depends on ${deps.map((d, i) => html`${i ? ', ' : ''}<span key=${d.id}>${taskRef(d)} (${TASK_WORDS[d.status] || statusLabel(d.status)})</span>`)}</p>` : null}
@@ -69,7 +75,7 @@ function missionLine(m, now, all) {
   const c = missionProgress(m, all);
   const took = m.started_at ? elapsed(m.started_at, m.finished_at, now) : '';
   const tasks = c.total ? `${c.done} of ${plural(c.total, 'task')} done${c.running ? `, ${c.running} under way` : ''}${c.failed ? `, ${c.failed} failed` : ''}` : 'no tasks filed yet';
-  if (m.status === 'queued') return 'Queued: waiting for a director to pick it up.';
+  if (m.status === 'queued') return isSolo(m) ? 'Queued: its specialist has not started yet.' : 'Queued: waiting for a director to pick it up.';
   if (m.status === 'running') return `${m.hold ? 'Open' : 'Running'}${took ? ` for ${took}` : ''}; ${tasks}.`;
   if (m.status === 'done') return `Done${took ? ` in ${took}` : ''}; ${tasks}.`;
   return `${m.status === 'failed' ? 'Failed' : 'Cancelled'}${took ? ` after ${took}` : ''}; ${tasks}.`;
@@ -78,17 +84,19 @@ function missionLine(m, now, all) {
 function MissionRows({ mission: m, tasks, now, threadId, agentsById, showDirector }) {
   const open = m.status === 'queued' || m.status === 'running';
   const acceptance = acceptanceWords(m);
+  const unchecked = acceptanceWarning(m);
   const budget = m.budget_usd ? `${fmtCost(m.spent_usd)} of a ${fmtCost(m.budget_usd)} budget spent.` : m.spent_usd ? `${fmtCost(m.spent_usd)} spent; no budget set.` : '';
   return html`<div class="wk-task">
     <p class="wk-title">
-      <a href=${links.threadActivity(threadId, { mission: m.id })} title="Open it in mission control">Mission</a>
+      <a href=${links.threadActivity(threadId, { mission: m.id })} title="Open it in mission control">${isSolo(m) ? 'Solo order' : 'Mission'}</a>
       <span class="wk-name">${m.title}</span>
     </p>
     <p class="wk-line">${missionLine(m, now, tasks)} ${budget}</p>
     ${showDirector ? html`<p class="wk-line">${m.director_agent_id ? html`Directed by <${Who} id=${m.director_agent_id} agentsById=${agentsById} />.`
-      : m.mode === 'solo' || m.status !== 'queued' ? 'No director: its specialist reports straight to the lead.' : 'No director yet.'}</p>` : null}
+      : isSolo(m) ? 'A solo order: one specialist does all of it and reports straight to the lead. No director, no crew.'
+      : m.status !== 'queued' ? 'No director.' : 'No director yet.'}</p>` : null}
     ${open && m.hold ? html`<p class="wk-line wk-hold">On hold. ${holdText(m)}</p>` : null}
-    ${acceptance ? html`<p class="wk-line">It is ${acceptance}.</p>` : null}
+    ${unchecked ? html`<p class="wk-line wk-hold">${unchecked}</p>` : acceptance ? html`<p class="wk-line">Its report ${open ? 'is' : 'was'} ${acceptance}.</p>` : null}
     ${m.done_when ? html`<p class="wk-line"><span class="muted">Done when:</span> ${gist(m.done_when, 200)}</p>` : null}
   </div>`;
 }
@@ -123,7 +131,7 @@ export function Work({ ctx, now }) {
   } else if (mine.length) {
     body = html`
       ${mine.map((t, i) => html`<${TaskRows} key=${t.id} task=${t} agent=${agent} tasks=${tasks} agentsById=${agentsById} threadId=${threadId}
-        current=${i === 0} />`)}
+        current=${i === 0} mission=${mission && mission.id === t.mission_id ? mission : null} />`)}
       ${mission ? html`<p class="wk-line wk-foot">Part of <a href=${links.threadActivity(threadId, { mission: mission.id })}>${mission.title}</a>${
         mission.director_agent_id && mission.director_agent_id !== agent.id ? html`, directed by <${Who} id=${mission.director_agent_id} agentsById=${agentsById} />` : ''}.</p>` : null}`;
   } else {

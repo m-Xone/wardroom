@@ -9,6 +9,8 @@ import { links } from '../../router.js';
 import { ErrorBox, Loading } from '../../components/ui.js';
 import { useAgentsSignature, useThrottled } from '../memory/live.js';
 
+const NO_ROLES = [];
+
 function sentence(f) {
   const lessons = (f.lessons.family || 0) + (f.lessons.thread || 0);
   const known = lessons ? plural(lessons, 'lesson') : 'no lessons yet';
@@ -36,9 +38,12 @@ export function LineageIndex() {
     return out;
   }, [data]);
 
+  const roles = useStore((s) => (s.settings && s.settings.roles) || NO_ROLES);
+  const legacy = useMemo(() => new Set(roles.filter((r) => r.legacy).map((r) => r.id)), [roles]);
   const families = data ? data.families : [];
   const withLife = families.filter((f) => f.agents || f.lessons.family || f.lessons.thread);
-  const empty = families.filter((f) => !(f.agents || f.lessons.family || f.lessons.thread));
+  // Retired roles (planner, creator) get no new agents: a family of theirs is listed only if it ever had members.
+  const empty = families.filter((f) => !(f.agents || f.lessons.family || f.lessons.thread) && !legacy.has(f.role));
   const agents = withLife.reduce((n, f) => n + f.agents, 0);
   const living = withLife.reduce((n, f) => n + f.living, 0);
   const deepest = withLife.reduce((best, f) => (f.generations > (best ? best.generations : 0) ? f : best), null);

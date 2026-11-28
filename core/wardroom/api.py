@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__, models, prompts
 from . import agent_view
 from .app import App
+from .attention import attention
 from .config import Config
 from .db import dumps, now
 from .feed import Feed
@@ -269,6 +270,16 @@ def create_app(cfg: Config) -> FastAPI:
                            + db.val("SELECT COUNT(*) FROM missions WHERE status='queued'"),
         }
 
+    @r.get("/agents")
+    async def list_agents(living: int = 1, limit: int = 500):
+        """Agents of every thread that is not archived, most recently active first, in brief: what a "jump to an
+        agent" list needs. `living=1` (the default) leaves retired agents out."""
+        where = "WHERE t.archived=0" + (" AND a.status != 'retired'" if living else "")
+        return core.db.all(
+            "SELECT a.id, a.name, a.role, a.status, a.generation, a.thread_id, t.title AS thread_title, a.mission_id "
+            f"FROM agents a JOIN threads t ON t.id = a.thread_id {where} "
+            "ORDER BY a.last_active_at DESC, a.rowid DESC LIMIT ?", max(1, min(limit, 2000)))
+
     @r.get("/agents/{agent_id}")
     async def get_agent(agent_id: str):
         return core.store.agent_obj(agent_id)
@@ -334,6 +345,11 @@ def create_app(cfg: Config) -> FastAPI:
     async def activity_turns():
         """When the turn each running agent is in began, for "working for 2m" in the activity views."""
         return agent_view.running_turns(core)
+
+    @r.get("/attention")
+    async def attention_route():
+        """Where the user is needed, across every thread that is not archived (docs/API.md §1.3)."""
+        return attention(core)
 
     @r.get("/missions/{mission_id}")
     async def get_mission(mission_id: str):

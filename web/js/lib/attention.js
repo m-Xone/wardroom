@@ -1,0 +1,61 @@
+// Where the user is needed, in words. One vocabulary and one link for each kind of item of GET /attention, used
+// by the rail, the thread list, the conversation header and the command palette, so the same thing is called the
+// same thing everywhere and always leads to the same place.
+import { clip } from './format.js';
+import { links } from '../router.js';
+
+const NONE = [];
+
+/**
+ * @returns {{label: string, text: string, href: string}}
+ *   label  two or three words for a row of a thread ("question for you")
+ *   text   one sentence that stands on its own in a list of everything that needs the user
+ *   href   where to go to deal with it
+ */
+export function attentionWords(item) {
+  const mission = item.title ? `“${clip(item.title, 70)}”` : 'A mission';
+  const inMission = () => links.threadActivity(item.thread_id, { mission: item.mission_id });
+  switch (item.kind) {
+    case 'question':
+      return { label: 'question for you', text: item.detail ? `The lead asks: ${item.detail}` : 'The lead has a question for you.', href: links.thread(item.thread_id) };
+    case 'budget':
+      return { label: 'paused at its budget', text: `${mission} is paused at its budget (${item.detail || 'nothing was cancelled'}). Raise it to continue.`, href: inMission() };
+    case 'stalled':
+      return { label: 'gone quiet', text: `${mission} has gone quiet: no agent is active.`, href: inMission() };
+    case 'error':
+      return { label: 'stopped on an error', text: `${mission} stopped on an error.${item.detail ? ` ${item.detail}` : ''}`, href: inMission() };
+    case 'unchecked':
+      return { label: item.state === 'unavailable' ? 'report not checked' : 'report not accepted',
+        text: item.state === 'unavailable' ? `${mission} was delivered unchecked: the independent check could not be carried out.`
+          : `${mission} was delivered without passing its independent check.`, href: inMission() };
+    case 'agent_error':
+      return { label: 'agent stopped on an error', text: `${item.title || 'An agent'} stopped on an error.${item.detail ? ` ${item.detail}` : ''}`,
+        href: item.agent_id ? links.agent(item.agent_id) : links.thread(item.thread_id) };
+    case 'blocked':
+      return { label: 'site blocked', text: `A sandbox was refused ${item.host || item.title}${item.count > 1 ? ` ${item.count} times` : ''}. Allow it if the work needs it.`,
+        href: links.settings('blocked') };
+    case 'daily_limit':
+      return { label: 'daily limit reached', text: `Today’s spending limit is reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
+        href: links.settings('limits') };
+    default:
+      return { label: String(item.kind || 'needs you').replace(/[_-]+/g, ' '), text: item.detail || item.title || 'Something needs you.',
+        href: item.thread_id ? links.thread(item.thread_id) : links.activity() };
+  }
+}
+
+/** The attention items of one thread (stable empty list when there are none). */
+export function threadAttention(attention, threadId) {
+  if (!attention || !attention.threads || !attention.threads[threadId]) return NONE;
+  return attention.items.filter((i) => i.thread_id === threadId);
+}
+
+/** "question for you · paused at its budget": what one thread needs, for its row in the thread list. */
+export function threadAttentionLine(items) {
+  const seen = new Set();
+  const out = [];
+  for (const i of items) {
+    const { label } = attentionWords(i);
+    if (!seen.has(label)) { seen.add(label); out.push(label); }
+  }
+  return out.join(' · ');
+}

@@ -10,8 +10,9 @@ import { elapsed } from '../../lib/time.js';
 import { useStore } from '../../store.js';
 import { AgentLink, IconButton, Markdown, Progress, cx } from '../../components/ui.js';
 import { RaiseBudget, holdText, holdTone } from '../../components/mission-hold.js';
+import { acceptanceOf, acceptanceWarning, checkVerdictWords, isSolo, rejectedInReview, workersWords } from '../../lib/missions.js';
 import { Clamp } from '../agent/data.js';
-import { acceptanceWords, verdictOf } from '../agent/words.js';
+import { verdictOf } from '../agent/words.js';
 import { Timeline } from './timeline.js';
 
 const TERMINAL = ['done', 'failed', 'cancelled'];
@@ -66,8 +67,18 @@ function taskLine(t, { agents, byId, reviews }) {
     const deps = (t.depends_on || []).map((id) => byId[id]).filter((d) => d && d.status !== 'done');
     return join(deps.length ? `waits for: ${deps.map((d) => d.title).join('; ')}` : 'waiting');
   }
-  if (t.status === 'ready') return join('next up');
-  if (t.status === 'failed') return join((t.result || 'failed').split('\n')[0].slice(0, 160));
+  if (t.status === 'ready') {
+    // Follow-up work goes to the agent that did the original: it waits until that agent has settled what it is on.
+    const meant = t.assign_to && !t.assignee_agent_id ? agents[t.assign_to] : null;
+    return join(meant ? ['waiting for ', html`<${AgentLink} agent=${meant} />`, ' to be free'] : 'next up');
+  }
+  if (t.status === 'failed') {
+    if (rejectedInReview(t)) {
+      const by = reviews.filter((r) => verdictOf(r) === 'reject');
+      return join(by.length ? ['rejected in review by ', ...people(by, agents)] : 'rejected in review', again);
+    }
+    return join(gist(t.result) || 'failed', again);
+  }
   if (t.status === 'cancelled') return join('cancelled');
   if (t.status === 'done') {
     const current = reviews.filter((r) => r.status === 'done');
@@ -106,7 +117,9 @@ function LiveLines({ agentId, lines = 3 }) {
 function PlanRow({ task: t, ctx, open, onToggle, onOpenAgent }) {
   const { agents, reviewsOf } = ctx;
   const assignee = t.assignee_agent_id ? agents[t.assignee_agent_id] : null;
+  const meant = !assignee && t.assign_to ? agents[t.assign_to] : null;
   const all = reviewsOf[t.id] || [];
+  const rounds = new Set(all.map((r) => (/\.r(\d+)\./.exec(r.key || '') || [])[1])).size;
   // Review tasks are keyed "<task>.r<attempt>.<role>"; the one-line summary only counts the current attempt's.
   const attemptOf = (r) => { const m = /\.r(\d+)\./.exec(r.key || ''); return m ? Number(m[1]) : null; };
   const reviews = all.filter((r) => attemptOf(r) == null || attemptOf(r) === t.attempt);
@@ -120,7 +133,7 @@ function PlanRow({ task: t, ctx, open, onToggle, onOpenAgent }) {
         </button>
         ${line.length ? html`<p class="plan-line">${line}</p>` : null}
       </div>
-      ${assignee ? html`<${AgentLink} agent=${assignee} class="plan-who" />`
+      ${assignee || meant ? html`<${AgentLink} agent=${assignee || meant} class="plan-who" />`
         : html`<span class="plan-who" style=${`--rh:${roleHue(t.role)}`}>${roleLabel(t.role)}</span>`}
     </div>
     ${open ? html`<div class="plan-detail">
@@ -130,9 +143,12 @@ function PlanRow({ task: t, ctx, open, onToggle, onOpenAgent }) {
       ${all.map((r) => {
         const reviewer = agents[r.assignee_agent_id];
         const verdict = verdictOf(r);
+        // One reviewer may review several rounds: say which round each verdict belongs to when there is more than one.
+        const round = rounds > 1 ? (/\.r(\d+)\./.exec(r.key || '') || [])[1] : null;
         return html`<details class="plan-review" key=${r.id}>
           <summary>${reviewer ? html`<${AgentLink} agent=${reviewer} class="role-text" />`
             : html`<span class="role-text" style=${`--rh:${roleHue(r.role)}`}>${roleLabel(r.role)}</span>`}
+            ${round ? html` <span class="muted">round ${round}</span>` : null}
             ${verdict ? html` <span class=${cx('verdict', `is-${verdict}`)}>${verdict === 'approve' ? 'approved' : verdict === 'revise' ? 'asked for changes' : 'rejected'}</span>`
               : html` <span class="muted">${r.status === 'failed' ? 'could not review' : 'reviewing'}</span>`}</summary>
           ${r.result ? html`<${Markdown} text=${r.result} class="md-compact" />` : html`<${LiveLines} agentId=${r.assignee_agent_id} lines=${4} />`}
@@ -145,20 +161,61 @@ function PlanRow({ task: t, ctx, open, onToggle, onOpenAgent }) {
   </li>`;
 }
 
-function missionSummary(m, work, now) {
+/** Where a mission stands, as the parts of one line. `who` is the specialist of a solo order, when known. */
+function missionSummary(m, work, now, who) {
   const done = work.filter((t) => t.status === 'done').length;
   const review = work.filter((t) => t.status === 'review').length;
   const failed = work.filter((t) => t.status === 'failed').length;
   const took = m.started_at ? elapsed(m.started_at, m.finished_at, now) : '';
-  const of = work.length ? `${done} of ${plural(work.length, 'task')} done` : 'planning';
+  const solo = isSolo(m);
   const cost = m.spent_usd ? fmtCost(m.spent_usd) : '';
   const spend = cost && m.budget_usd ? `${cost} of a ${fmtCost(m.budget_usd)} budget` : cost ? `${cost} spent` : '';
-  const acceptance = acceptanceWords(m);
-  if (m.status === 'queued') return m.mode === 'solo' ? 'Queued: waiting for its specialist to start' : 'Queued: waiting for a director to pick it up';
-  if (m.status === 'running') return [`${m.hold ? 'Open' : 'Running'} for ${took}`, of, review ? `${review} in review` : '', failed ? `${failed} failed` : '', acceptance, spend].filter(Boolean).join(' · ');
-  if (m.status === 'done') return [`Done in ${took}`, work.length ? plural(work.length, 'task') : 'no tasks delegated', failed ? `${failed} failed` : '', cost].filter(Boolean).join(' · ');
-  if (m.status === 'failed') return `Failed after ${took}`;
-  return `Cancelled after ${took}`;
+  const check = acceptanceOf(m);
+  const alone = solo ? [' by ', who ? html`<${AgentLink} agent=${who} />` : workersWords(m), ', working alone'] : [];
+  const tail = (...parts) => parts.filter(Boolean).map((p) => ` · ${p}`);
+  if (m.status === 'queued') return [solo ? 'Solo order, queued: its specialist has not started yet' : 'Queued: waiting for a director to pick it up'];
+  if (m.status === 'running') {
+    if (solo) return [`${m.hold ? 'Open' : 'Running'} for ${took}`, ...(who ? [': ', html`<${AgentLink} agent=${who} />`, ' is doing it alone'] : [': one specialist is doing it alone']), ...tail(spend)];
+    const of = work.length ? `${done} of ${plural(work.length, 'task')} done` : 'planning';
+    return [`${m.hold ? 'Open' : 'Running'} for ${took}`, ...tail(of, review ? `${review} in review` : '', failed ? `${failed} failed` : '', check ? check.words : '', spend)];
+  }
+  if (m.status === 'done') {
+    if (solo) return [`Done in ${took}`, ...alone, ...tail(cost)];
+    return [`Done in ${took}`, ...tail(work.length ? plural(work.length, 'task') : 'no tasks delegated', failed ? `${failed} failed` : '',
+      check && !check.attention ? check.words : '', cost)];
+  }
+  return [`${m.status === 'failed' ? 'Failed' : 'Cancelled'} after ${took}`, ...alone, ...tail(cost)];
+}
+
+/**
+ * The independent check of a crew mission's report: each check an inspector ran, oldest first, with what it
+ * found. Shown apart from the plan because it is not work the director planned; it is what was done to the result.
+ */
+function Checks({ mission: m, checks, agents }) {
+  const warning = acceptanceWarning(m);
+  const state = acceptanceOf(m);
+  if (!checks.length && !state) return null;
+  return html`<div class="mission-part">
+    <h3 class="part-label">Independent check</h3>
+    ${warning ? html`<p class="mission-hold is-warn" role="status">${warning}</p>` : null}
+    ${checks.length ? html`<ol class="checks">
+      ${checks.map((c, i) => {
+        const inspector = agents[c.assignee_agent_id];
+        const verdict = verdictOf(c);
+        const words = checkVerdictWords(verdict, c.status);
+        const findings = String(c.result || '').replace(/^\s*\**verdict:?\**:?\s*\**\w+\**\s*/i, '').trim();
+        return html`<li key=${c.id} class="check-row">
+          <p class="check-line">
+            <${Mark} status=${verdict === 'approve' ? 'done' : verdict ? 'failed' : TERMINAL.includes(c.status) ? c.status : 'running'} />
+            <span>${checks.length > 1 ? `${i === 0 ? 'First' : i === 1 ? 'Second' : `Check ${i + 1}`}: ` : ''}${inspector ? html`<${AgentLink} agent=${inspector} />` : 'an inspector'}
+              ${' '}<span class=${cx('verdict', verdict && `is-${verdict}`)}>${words}</span></span>
+          </p>
+          ${findings ? html`<${Clamp} height=${120}><${Markdown} text=${findings} class="md-compact check-findings" /><//>` : null}
+        </li>`;
+      })}
+    </ol>` : state && !warning ? html`<p class="muted">The report is ${state.words}.</p>` : null}
+    ${!checks.length && state && state.findings ? html`<${Clamp} height=${120}><${Markdown} text=${state.findings} class="md-compact check-findings" /><//>` : null}
+  </div>`;
 }
 
 export function MissionSection({ mission: m, tasks, agents, now, onOpenAgent, onCancel, startCollapsed }) {
@@ -171,26 +228,35 @@ export function MissionSection({ mission: m, tasks, agents, now, onOpenAgent, on
     for (const t of tasks) if (t.review_of) (reviewsOf[t.review_of] = reviewsOf[t.review_of] || []).push(t);
     return { byId, reviewsOf, agents };
   }, [tasks, agents]);
-  // Plan order is the order the director filed the tasks in; reviews are folded into the task they gate.
-  const work = useMemo(() => tasks.filter((t) => t.kind !== 'review')
-    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || ''))), [tasks]);
+  // Plan order is the order the director filed the tasks in; reviews are folded into the task they gate, and the
+  // independent check of the finished report is not part of the plan at all: it has its own section.
+  const byCreated = (a, b) => String(a.created_at || '').localeCompare(String(b.created_at || ''));
+  const work = useMemo(() => tasks.filter((t) => t.kind !== 'review' && t.kind !== 'acceptance' && !t.review_of).sort(byCreated), [tasks]);
+  const checks = useMemo(() => tasks.filter((t) => t.kind === 'acceptance').sort(byCreated), [tasks]);
   const done = work.filter((t) => t.status === 'done').length;
   const open = m.status === 'queued' || m.status === 'running';
+  const solo = isSolo(m);
+  const crew = Object.values(agents).filter((a) => a.mission_id === m.id);
+  const specialist = solo ? (crew.find((a) => a.status !== 'retired') || crew[0] || null) : null;
+  const check = acceptanceOf(m);
   const head = html`<header class="mission-head">
     <div class="mission-head-row">
       <h2 class="mission-title">${startCollapsed
         ? html`<button type="button" class="mission-toggle" aria-expanded=${String(!collapsed)} onClick=${() => setCollapsed(!collapsed)}>${m.title}</button>`
         : m.title}</h2>
-      ${open && onCancel ? html`<button type="button" class="link-btn text-err" onClick=${() => onCancel(m)}>Cancel mission</button>` : null}
+      ${open && onCancel ? html`<button type="button" class="link-btn text-err" onClick=${() => onCancel(m)}>${solo ? 'Cancel order' : 'Cancel mission'}</button>` : null}
     </div>
-    <p class="mission-state"><${Mark} status=${m.status === 'queued' || (open && m.hold) ? 'ready' : m.status} /> ${missionSummary(m, work, now)}</p>
+    <p class="mission-state"><${Mark} status=${m.status === 'queued' || (open && m.hold) ? 'ready' : m.status} /> <span>${missionSummary(m, work, now, specialist)}</span></p>
+    ${!open && check && check.attention ? html`<p class="mission-hold is-warn" role="status">${acceptanceWarning(m)}</p>` : null}
     ${open && m.hold ? html`<p class=${cx('mission-hold', holdTone(m) && `is-${holdTone(m)}`)} role="status">${holdText(m)}</p>
       <${RaiseBudget} mission=${m} />` : null}
-    ${open && work.length ? html`<${Progress} value=${done} max=${work.length} label="Tasks done" />` : null}
+    ${open && work.length && !solo ? html`<${Progress} value=${done} max=${work.length} label="Tasks done" />` : null}
   </header>`;
   if (collapsed) return html`<section class=${cx('mission is-collapsed', `is-${m.status}`)} aria-label=${m.title}>${head}</section>`;
   // Changes whenever anyone on the crew starts or ends a turn, so the timeline refetches at once.
-  const liveKey = Object.values(agents).filter((a) => a.mission_id === m.id).map((a) => `${a.id}:${a.status}:${a.turns}`).join('|');
+  const liveKey = crew.map((a) => `${a.id}:${a.status}:${a.turns}`).join('|');
+  // A finished solo order is one task whose result IS the report: listing it again under the report adds nothing.
+  const showWork = !(solo && !open && m.report && work.length <= 1);
   return html`<section class=${cx('mission', `is-${m.status}`)} aria-label=${m.title}>
     ${head}
     ${m.status !== 'queued' ? html`<${Timeline} mission=${m} liveKey=${liveKey} onOpenAgent=${onOpenAgent} />` : null}
@@ -198,15 +264,25 @@ export function MissionSection({ mission: m, tasks, agents, now, onOpenAgent, on
       <h3 class="part-label">${m.status === 'done' ? 'Outcome' : 'Report'}</h3>
       <${Clamp} height=${260}><${Markdown} text=${m.report} /><//>
     </div>` : null}
-    <div class="mission-part">
-      <h3 class="part-label">Plan</h3>
+    ${solo ? null : html`<${Checks} mission=${m} checks=${checks} agents=${agents} />`}
+    ${showWork ? html`<div class="mission-part">
+      <h3 class="part-label">${solo ? 'The work' : 'Plan'}</h3>
       ${work.length ? html`<ol class="plan">
         ${work.map((t) => html`<${PlanRow} key=${t.id} task=${t} ctx=${ctx} open=${openId === t.id}
           onToggle=${() => setOpenId(openId === t.id ? null : t.id)} onOpenAgent=${onOpenAgent} />`)}
-      </ol>` : html`<p class="muted">${open ? (m.director_agent_id ? 'The director is still planning; tasks appear here as they are filed.' : 'Tasks appear here as they are filed.')
+      </ol>` : html`<p class="muted">${open ? (solo ? 'Its one task appears here when the specialist starts.'
+          : m.director_agent_id ? 'The director is still planning; tasks appear here as they are filed.' : 'Tasks appear here as they are filed.')
         : 'This was handled without delegating any tasks.'}</p>`}
-    </div>
-    ${m.brief ? html`<details class="mission-brief"><summary>The brief the crew was given</summary><${Markdown} text=${m.brief} class="md-compact" /></details>` : null}
+    </div>` : null}
+    ${m.done_when && !solo ? html`<div class="mission-part mission-donewhen">
+      <h3 class="part-label">Done when</h3>
+      <${Clamp} height=${96}><${Markdown} text=${m.done_when} class="md-compact" /><//>
+    </div>` : null}
+    ${m.brief || (m.done_when && solo) ? html`<details class="mission-brief">
+      <summary>${solo ? `The order ${workersWords(m)} was given` : 'The brief the director was given'}</summary>
+      ${m.brief ? html`<${Markdown} text=${m.brief} class="md-compact" />` : null}
+      ${m.done_when && solo ? html`<p class="part-label">Done when</p><${Markdown} text=${m.done_when} class="md-compact" />` : null}
+    </details>` : null}
   </section>`;
 }
 

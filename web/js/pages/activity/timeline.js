@@ -31,10 +31,13 @@ function Lane({ lane, t0, total, now, onOpen }) {
       data-tip=${`${what} · ${span(secs)}${s.end ? '' : ' so far'} · at +${span((a - t0) / 1000)}`}></span>`;
   });
   const tools = lane.spans.filter((s) => s.kind === 'tool').length;
+  // One agent may hold several tasks in a row (follow-up work goes back to whoever did the original): name them all.
+  const held = (lane.tasks || []).map((t) => t.title).filter(Boolean);
   const summary = lane.spans.length
-    ? `${lane.name}: active ${span(busy)}, ${tools} tool ${tools === 1 ? 'run' : 'runs'}${lane.status === 'running' ? ', working now' : ''}`
+    ? `${lane.name}: active ${span(busy)}, ${tools} tool ${tools === 1 ? 'run' : 'runs'}${lane.status === 'running' ? ', working now' : ''}${held.length > 1 ? `, ${held.length} tasks in a row` : ''}`
     : `${lane.name}: has not started`;
-  return html`<div class="tl-lane" title=${lane.task || null}>
+  const what = held.length > 1 ? `${held.length} tasks in a row: ${held.join(', then ')}` : (held[0] || lane.task || null);
+  return html`<div class="tl-lane" title=${what}>
     <${AgentLink} id=${lane.agent_id} name=${lane.name} agent=${{ id: lane.agent_id, name: lane.name, role: lane.role }} class="tl-name truncate" />
     <button type="button" class="tl-track" onClick=${() => onOpen(lane.agent_id)} aria-label=${`${summary}. Quick look.`}>${bars}</button>
     <span class="tl-busy">${lane.spans.length ? span(busy) : ''}</span>
@@ -68,7 +71,7 @@ export function Timeline({ mission, liveKey, onOpenAgent }) {
 
   if (!data || !frame || !data.lanes.length) return null;
   return html`<div class="mission-part">
-    <h3 class="part-label">Crew timeline</h3>
+    <h3 class="part-label">${mission.mode === 'solo' ? 'Timeline' : 'Crew timeline'}</h3>
     <div class="tl" style=${`--ticks:${frame.ticks.length}`}>
       <div class="tl-axis" aria-hidden="true">
         <span></span>

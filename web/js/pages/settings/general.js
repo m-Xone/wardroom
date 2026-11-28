@@ -39,13 +39,17 @@ export function DefaultsSection({ settings }) {
     if (model) next[role] = model; else delete next[role];
     s.patch({ role_models: next });
   };
-  const roles = (settings.roles || []).slice();
+  // Retired roles (planner, creator) are no longer staffed, so they are not offered; one that still carries an
+  // override from before stays listed so that the override can be seen and cleared.
+  const saved = (settings.defaults && settings.defaults.role_models) || {};
+  const roles = (settings.roles || []).filter((r) => !r.legacy || saved[r.id] || roleModels[r.id]);
   for (const r of Object.keys(roleModels)) if (!roles.some((x) => x.id === r)) roles.push({ id: r, label: roleLabel(r) });
+  const KIND_NOTE = { review: 'judges work, read-only', system: 'staffed by Wardroom' };
   const price = (id) => {
     const m = (settings.models || []).find((x) => x.id === id);
     return m && m.input_per_mtok != null ? `$${m.input_per_mtok} in / $${m.output_per_mtok} out per million tokens` : null;
   };
-  return html`<${Section} id="set-models" title="Models" desc="Defaults for new threads and missions. Per-role overrides apply to crew members of that role.">
+  return html`<${Section} id="set-models" title="Models" desc="Defaults for new threads and missions. A per-role override applies to every agent of that role, in a crew or working alone.">
     <form class="set-form" onSubmit=${s.save}>
       <div class="field-row">
         <${Field} label="Lead model" hint=${price(s.form.lead_model)}><${Select} value=${s.form.lead_model || ''} onChange=${(v) => s.patch({ lead_model: v })} options=${models} /><//>
@@ -60,6 +64,7 @@ export function DefaultsSection({ settings }) {
         <ul class="role-rows">
           ${roles.map((r) => html`<li key=${r.id} class="role-row">
             <div class="role-row-id"><${RoleChip} role=${r.id} label=${r.label} />
+              ${r.legacy ? html`<span class="muted role-row-kind">retired role</span>` : KIND_NOTE[r.kind] ? html`<span class="muted role-row-kind">${KIND_NOTE[r.kind]}</span>` : null}
               ${r.description ? html`<span class="muted role-row-desc">${r.description}</span>` : null}</div>
             <${Select} value=${roleModels[r.id] || ''} onChange=${(v) => setRole(r.id, v)} aria-label=${`Model for ${r.label || r.id}`}
               options=${[{ value: '', label: 'Use crew default' }].concat(models)} />
