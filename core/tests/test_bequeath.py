@@ -249,14 +249,16 @@ class Looper:
     """A model that calls a harmless tool on every request until `stop_after` requests have been made."""
     mode = "mock"
 
-    def __init__(self, stop_after: int):
-        self.requests, self.stop_after = 0, stop_after
+    def __init__(self, stop_after: int, during: dict | None = None):
+        self.requests, self.stop_after, self.during = 0, stop_after, during or {}
 
     def credentials(self) -> dict:
         return {"present": True, "source": "mock", "kind": "none", "detail": ""}
 
     async def complete(self, req, on_delta) -> LLMResult:
         self.requests += 1
+        if self.requests in self.during:               # something that happens while this request is in flight
+            self.during[self.requests]()
         usage = {"input_tokens": 10, "output_tokens": 5}
         if self.requests > self.stop_after:
             return LLMResult([{"type": "text", "text": "Done."}], "end_turn", usage, req.model)
@@ -290,4 +292,13 @@ def test_a_turn_woken_only_for_a_legacy_is_capped_at_six_model_calls(tmp_path):
         await settled(app)
         assert app.provider.requests == 10 and len(items(app, c["director"], "legacy")) == 1
         assert_valid_transcript(app, c["director"])
+
+        # Nor does one that begins as a reflection and is handed real work part-way through.
+        app.store.patch_agent_state(c["worker"], legacy_asked=False)
+        app.provider = Looper(stop_after=9, during={2: lambda: app.store.push(
+            c["worker"], "message", "While you are at it.", sender="Director (director)")})
+        assert app.lineage.ask_legacy(c["worker"], "again, for the test")
+        await settled(app)
+        assert app.provider.requests == 10 and app.store.agent_row(c["worker"])["turns"] == 3
+        assert_valid_transcript(app, c["worker"])
     run(tmp_path, scenario)

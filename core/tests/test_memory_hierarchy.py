@@ -280,8 +280,15 @@ def test_deleting_a_thread_takes_its_thread_and_mission_memory_with_it(tmp_path)
     goes = [app.store.memory_create(kind="note", scope="thread", thread_id=c["tid"], title="Thread note"),
             lesson(app, "engineer", "Thread lesson", scope="thread", thread_id=c["tid"]),
             memory(app, call(app, c["worker"], "memory_save", kind="memory", scope="mission", title="Mission note", content="x")[0]["id"])]
+    out, _ = call(app, c["worker"], "bequeath", lessons=[{"action": "add", "scope": "family", "title": "Bequeathed here", "content": "x"},
+                                                         {"action": "add", "scope": "thread", "title": "Bequeathed for here", "content": "x"}])
+    stays.append(memory(app, out["recorded"][0]["id"]))
+    goes.append(memory(app, out["recorded"][1]["id"]))
     asyncio.run(app.delete_thread(c["tid"]))
     assert {m["title"] for m in app.store.memory_list(status="all")} == {m["title"] for m in stays}
+    # A family lesson outlives the thread its author worked in, and still says who wrote it.
+    assert memory(app, stays[-1]["id"])["author"] == {"agent_id": c["worker"], "name": "Engineer 1", "generation": 1}
+    assert app.db.val("SELECT COUNT(*) FROM agents WHERE id=?", c["worker"]) == 0
     for m in goes:
         assert app.db.val("SELECT COUNT(*) FROM memory_events WHERE memory_id=?", m["id"]) == 0
     for m in stays:

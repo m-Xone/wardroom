@@ -65,8 +65,9 @@ def test_an_agent_past_its_lifespan_with_work_ahead_becomes_an_elder(tmp_path):
     assert elder(app, lead) and len(asked) == 1 and asked[0]["wake"] == 1 and "1,000 tokens" in asked[0]["body"]
     assert "`testament`" in asked[0]["body"] and "at least 200 characters" in asked[0]["body"]
     assert app.store.agent_obj(lead)["age"]["pct"] == 100.0 and app.store.agent_row(lead)["status"] == "queued"
-    app.lineage.after_turn(lead, "end_turn")
-    assert len(items(app, lead, "succession")) == 1          # asked once
+    for _ in range(3):                                       # the turn in which it was asked is not held against it,
+        app.lineage.after_turn(lead, "end_turn")             # however often that turn's end is looked at
+    assert len(items(app, lead, "succession")) == 1 and app.store.agent_row(lead)["status"] != "retired"
 
     app.db.update("tasks", c["tasks"][1], status="review")
     app.db.update("tasks", c["tasks"][2], status="done")
@@ -161,8 +162,10 @@ def test_a_lead_and_a_director_hand_over_what_they_hold(tmp_path):
     app = make_app(tmp_path)
     c = crew(app)
     tid, lead = c["tid"], c["lead"]
-    app.store.add_message(tid, "user", "Please build the importer. " + "blah " * 400)
     question = app.ask_user(app.store.agent_row(lead), "CSV or XLSX first?", ["CSV", "XLSX"], mission_id=c["mid"])
+    for n in range(35):
+        app.store.add_message(tid, "user", f"note-{n:02}")
+    app.store.add_message(tid, "user", "Please build the importer. " + "blah " * 400)
     app.store.create_task(tid, "Send the weekly digest", kind="todo", status="ready", created_by=lead)
     app.db.insert("schedules", {"id": "sc_test", "thread_id": tid, "agent_id": lead, "note": "digest", "next_run_at": now(86400),
                                 "every_seconds": None, "created_at": now()})
@@ -175,6 +178,8 @@ def test_a_lead_and_a_director_hand_over_what_they_hold(tmp_path):
     body = items(app, heir["id"], "inheritance")[0]["body"]
     assert "## Testament from Lead\n" + TESTAMENT in body
     assert "- [user, " in body and "Please build the importer." in body and "blah " * 400 not in body      # clipped
+    assert "(the last 30 of 37 messages, oldest first)" in body and "] note-06\n" in body and "note-05" not in body
+    assert body.index("] note-06") < body.index("] note-34") < body.index("] Please build the importer.")
     assert f"({question['id']}) CSV or XLSX first? Options: CSV | XLSX" in body
     assert f"- {c['mid']} \"Crew mission\": running" in body and "0 of 1 tasks done" in body
     assert "[ready] Send the weekly digest" in body and "[[silent]]" in body
@@ -215,6 +220,7 @@ def test_an_elder_that_does_not_hand_over_is_succeeded_by_the_system(tmp_path):
     was = app.store.agent_row(lead)
     heir = app.store.agent_row(was["heir_id"])
     assert (was["status"], was["testament"], heir["name"]) == ("retired", None, "Lead II")
+    assert (heir["parent_id"], heir["generation"]) == (lead, 2)          # its heir all the same, though it left no bequest
     assert app.store.thread_obj(c["tid"])["lead_agent_id"] == heir["id"] and "bequeathed_at" not in state(app, lead)
     item = items(app, heir["id"], "inheritance")[0]
     assert "## No testament" in item["body"] and "left no testament" in item["body"] and "## Testament" not in item["body"]
@@ -274,7 +280,13 @@ def test_a_retired_agent_stays_retired_and_its_seat_answers_for_it(tmp_path, cap
     app.store.push(old, "message", "Sent to the old id")
     app.orch.user_message_to_agent(old, "From the user, to the old id")
     assert [i["body"] for i in items(app, heir) if not i["delivered_at"]] == ["Sent to the old id", "From the user, to the old id"]
+    said = app.db.one("SELECT to_addr, to_name FROM bus WHERE thread_id=? ORDER BY rowid DESC", c["tid"])
+    assert (said["to_addr"], said["to_name"]) == (heir, "Engineer 1 II")           # and the bus shows who really got it
     assert unchanged() and app.store.wakeable_agents() == [heir]
+    app.db.insert("inbox", {"agent_id": old, "thread_id": c["tid"], "kind": "message", "body": "Slipped past push", "wake": 1,
+                            "created_at": now(), "available_at": now()})
+    assert app.store.wakeable_agents() == [heir]                                   # even with work in its queue, it is not woken
+    app.db.run("UPDATE inbox SET delivered_at=? WHERE agent_id=?", now(), old)
     assert app.orch._agent_by_ref(c["tid"], "Engineer 1")["id"] == heir and app.orch._agent_by_ref(c["tid"], old)["id"] == heir
     assert app.orch.send(director, "role:engineer", "To the engineers")["delivered_to"] == ["Engineer 2", "Engineer 1 II"]
     assert app.orch.send(director, "all", "To everyone")["delivered_to"] == ["Engineer 2", "Engineer 1 II"]

@@ -137,6 +137,93 @@ def test_an_elder_that_ignores_the_request_is_succeeded_after_two_more_turns(tmp
     run(tmp_path, scenario)
 
 
+class Leaver:
+    """A model that hands over when asked and then does `afterwards`: say goodbye, or keep calling tools."""
+    mode = "mock"
+
+    def __init__(self, afterwards: str, during_first=None):
+        self.afterwards, self.requests, self.during_first = afterwards, {}, during_first
+
+    def credentials(self) -> dict:
+        return {"present": True, "source": "mock", "kind": "none", "detail": ""}
+
+    async def complete(self, req, on_delta) -> LLMResult:
+        h = req.hints
+        me = h["agent"]["id"]
+        self.requests[me] = n = self.requests.get(me, 0) + 1
+        if self.during_first and sum(self.requests.values()) == 1:       # something that happens while the first request is in flight
+            self.during_first()
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        if any(i["kind"] == "succession" for i in h["inbox"]):
+            call = {"type": "tool_use", "id": f"toolu_{me}_{n}", "name": "bequeath", "input": {"lessons": [], "testament": "t" * 240}}
+        elif h["agent"]["name"].endswith(" II") or self.afterwards == "goodbye":
+            text = "[[silent]]" if h["agent"]["name"].endswith(" II") else "Over to my successor."
+            return LLMResult([{"type": "text", "text": text}], "end_turn", usage, req.model)
+        else:
+            call = {"type": "tool_use", "id": f"toolu_{me}_{n}", "name": "todo_add", "input": {"title": f"Still here {n}"}}
+        return LLMResult([call], "tool_use", usage, req.model)
+
+
+def test_what_is_left_of_the_turn_after_a_hand_over(tmp_path):
+    async def scenario(app: App):
+        # A lead that says goodbye: its closing words are posted, as any lead's final text is.
+        app.provider = Leaver("goodbye")
+        polite = app.store.create_thread("Polite")
+        old = polite["lead_agent_id"]
+        app.lineage.retire_by_user(old)
+        await until(lambda: app.store.agent_row(old)["status"] == "retired", what="the hand-over")
+        await settled(app)
+        said = app.db.all("SELECT agent_id, content FROM messages WHERE thread_id=? AND role='agent'", polite["id"])
+        assert [(m["agent_id"], m["content"]) for m in said] == [(old, "Over to my successor.")]
+        assert app.provider.requests[old] == 2 and app.store.agent_row(old)["status"] == "retired"
+
+        # A lead that will not stop: every tool is refused once it has retired, and its turn is ended for it.
+        app.provider = Leaver("cling")
+        clingy = app.store.create_thread("Clingy")
+        old = clingy["lead_agent_id"]
+        app.lineage.retire_by_user(old)
+        await until(lambda: app.store.agent_row(old)["status"] == "retired", what="the hand-over")
+        await settled(app)
+        was, heir = app.store.agent_row(old), app.store.agent_row(app.store.agent_row(old)["heir_id"])
+        assert app.provider.requests[old] == 3                           # the bequest, then two more calls and no further
+        assert (was["status"], was["error"], was["turns"], heir["status"], heir["turns"]) == ("retired", None, 1, "idle", 1)
+        assert tool_calls(app, old) == ["bequeath", "todo_add", "todo_add"]
+        assert app.db.val("SELECT COUNT(*) FROM tasks WHERE thread_id=? AND kind='todo'", clingy["id"]) == 0      # none took effect
+        last = json.loads(app.db.one("SELECT content FROM transcript WHERE agent_id=? ORDER BY seq DESC", old)["content"])
+        assert last[0]["is_error"] and "You have retired" in last[0]["content"]
+        stops = [json.loads(e["data"])["stop"] for e in app.db.all("SELECT data FROM events WHERE type='agent.turn_finished' AND agent_id=?", old)]
+        assert stops == ["end_turn"] and not agent_messages(app, clingy["id"])
+        for agent_id in (old, heir["id"]):
+            assert_valid_transcript(app, agent_id)
+    run(tmp_path, scenario)
+
+
+def test_a_spending_limit_hit_after_a_hand_over_is_not_passed_to_the_heir(tmp_path):
+    async def scenario(app: App):
+        thread = app.store.create_thread("Ceiling")
+        tid, old = thread["id"], thread["lead_agent_id"]
+        # The daily ceiling is reached by the very request in which the lead hands over.
+        app.provider = Leaver("cling", during_first=lambda: app.db.set_setting("limits", {**app.store.limits(), "daily_budget_usd": 0.00001}))
+        app.lineage.retire_by_user(old)
+        await until(lambda: app.store.agent_row(old)["status"] == "retired" and not app.runtime.turns, what="the hand-over")
+        heir = app.store.agent_row(old)["heir_id"]
+        assert app.provider.requests == {old: 1}                         # the ceiling stopped it before another call
+        assert [n["kind"] for n in notices(app, tid)] == ["succession", "daily_limit"]
+        # "Continue where you left off" is for an agent that will run again, and the retired one will not; its heir
+        # must not be told to resume a turn it never had. It waits for the ceiling with its inheritance, like anyone.
+        assert [i["kind"] for i in items(app, heir)] == ["inheritance"] and app.store.agent_row(heir)["turns"] == 0
+        assert not [i for i in items(app, old) if not i["delivered_at"]]
+        app.db.set_setting("limits", {**app.store.limits(), "daily_budget_usd": 0})
+        app.orch._daily = None
+        app.runtime.poke()
+        await until(lambda: app.store.agent_row(heir)["turns"] == 1, what="the heir to start once the ceiling lifts")
+        await settled(app)
+        assert app.store.agent_row(heir)["status"] == "idle" and app.store.agent_row(old)["status"] == "retired"
+        for agent_id in (old, heir):
+            assert_valid_transcript(app, agent_id)
+    run(tmp_path, scenario)
+
+
 def test_a_director_hands_over_mid_mission_and_the_mission_still_completes(tmp_path):
     async def scenario(app: App):
         thread = app.store.create_thread("Director retires")

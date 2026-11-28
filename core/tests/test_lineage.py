@@ -56,6 +56,8 @@ def test_a_newborn_descends_from_the_latest_agent_of_its_role_that_left_a_beques
     c = app.store.create_thread("C")
     assert lineage_of(app, born(app, c["id"])["id"]) == (b["worker"], 3)        # ... else the most recent anywhere
     assert lineage_of(app, c["lead_agent_id"]) == (None, 1)
+    app.store.patch_agent_state(b["worker"], bequeathed_at=None)                # only a bequest actually left counts
+    assert lineage_of(app, born(app, c["id"])["id"]) == (e3, 3)
 
 
 def test_a_parent_that_no_longer_exists_is_tolerated_everywhere(tmp_path):
@@ -95,10 +97,11 @@ def test_a_newborn_is_shown_its_estate_ranked_and_capped(tmp_path):
     tid, worker = c["tid"], c["worker"]
     app.store.memory_create(kind="memory", scope="global", title="About the user", content="metric")
     app.store.memory_create(kind="note", scope="thread", thread_id=tid, title="Project note", content="x")
-    low = lesson(app, "engineer", "Kept once", kept=1, last_generation=9)
-    contested = lesson(app, "engineer", "Kept four, dropped one", kept=4, dropped=1, last_generation=2, locked=True)
+    # Created in this order, so that recency alone would rank them the other way round.
     fresh = lesson(app, "engineer", "Kept three, lately", kept=3, last_generation=5, content="Pin the  port\nbefore starting.")
     app.db.update("memory", fresh["id"], stats=dumps({"kept": 3, "revised": 1, "dropped": 0, "last_generation": 5}))
+    contested = lesson(app, "engineer", "Kept four, dropped one", kept=4, dropped=1, last_generation=2, locked=True)
+    low = lesson(app, "engineer", "Kept once", kept=1, last_generation=9)
     lesson(app, "engineer", "Unproven and outside the cap")
     lesson(app, "writer", "For writers")
     gone = lesson(app, "engineer", "Retired", kept=50)
