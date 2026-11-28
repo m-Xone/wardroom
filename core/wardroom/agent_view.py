@@ -55,11 +55,12 @@ class _Roster:
         sender = row["sender"] or "system"
         if sender == "user":
             return YOU
-        low = sender.lower()
         found = self.peer(data.get("from_agent_id"))
-        if not found and low == "lead":
+        # The system names the two seats in lower case. "Lead" and "Director" are agents' names, and after a
+        # hand-over the agent called "Director" is no longer the mission's director.
+        if not found and sender == "lead":
             found = self.peer(self.lead_id)
-        if not found and low == "director":
+        if not found and sender == "director":
             found = self.director(data.get("mission_id"))
         if not found:
             name = sender.rsplit(" (", 1)[0] if sender.endswith(")") and " (" in sender else sender      # "Engineer 2 (engineer)"

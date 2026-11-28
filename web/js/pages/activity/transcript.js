@@ -66,8 +66,8 @@ export function countShown(items, view, lead, consumed, afterSeq) {
   return n;
 }
 
-function Who({ name, who }) {
-  const w = whoIs(name, who);
+function Who({ name, who, address }) {
+  const w = whoIs(name, who, address);
   if (w.kind === 'user') return html`<strong>you</strong>`;
   if (w.kind === 'agent') return html`<${AgentLink} agent=${w.agent} class="role-text" />`;
   return html`<span>${w.name}</span>`;
@@ -114,7 +114,7 @@ function addressee(to, who) {
   const low = raw.toLowerCase();
   if (low === 'all' || low === 'crew' || low === 'everyone') return 'everyone on the crew';
   if (low.startsWith('role:')) return `every ${roleLabel(low.slice(5)).toLowerCase()}`;
-  return html`<${Who} name=${raw} who=${who} />`;
+  return html`<${Who} name=${raw} who=${who} address />`;
 }
 
 function delivery(result) {
@@ -235,6 +235,8 @@ export const StreamItems = memo(function StreamItems({ items, results, consumed,
 /** The streaming blocks of the turn in progress that belong to a view. */
 export function liveBlocks(live, view, lead) {
   return ((live && live.blocks) || []).filter((b) => {
+    // text that is (so far) nothing but the "I have nothing to say" marker is not shown arriving
+    if (b.kind === 'text' && (!spoken(b.text) || SILENT.startsWith(b.text.trim()))) return false;
     if (view === 'thoughts') return b.kind === 'thinking';
     if (view === 'tools') return b.kind === 'tool_input';
     if (view === 'messages') return (b.kind === 'tool_input' && MESSAGE_TOOLS.includes(b.name)) || (b.kind === 'text' && lead);

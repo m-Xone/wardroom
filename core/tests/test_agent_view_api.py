@@ -124,6 +124,13 @@ def test_traffic_of_a_lead_includes_the_conversation_and_resolves_roles(tmp_path
     kickoff = traffic(api, director)["items"][0]
     assert brief(kickoff) == ("in", "queue", "mission_kickoff", lead_row["name"], lead, "Work order.")
 
+    # Once a seat has changed hands, "director" (the seat) and "Director" (the agent of that name) differ.
+    heir = hand_over(app, director)
+    app.store.push(c["worker"], "task_assignment", "From the one who held the seat then.", sender=director_name); tick()
+    app.store.push(lead, "mission_report", "From whoever holds it now.", sender="director", data={"mission_id": c["mid"]}); tick()
+    assert traffic(api, c["worker"])["items"][0]["peer"] == {"agent_id": director, "name": director_name, "kind": "agent"}
+    assert traffic(api, lead)["items"][0]["peer"] == {"agent_id": heir["id"], "name": heir["name"], "kind": "agent"}
+
     # A sender's name that two agents of the thread share is not guessed at.
     app.db.update("agents", c["worker"], name=director_name)
     app.store.push(lead, "notice", "From whom?", sender=director_name)

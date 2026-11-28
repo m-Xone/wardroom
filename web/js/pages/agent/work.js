@@ -31,12 +31,13 @@ function TaskRows({ task: t, agent, tasks, agentsById, threadId, current }) {
   const deps = (t.depends_on || []).map(byId).filter(Boolean);
   const reviews = tasks.filter((x) => x.review_of === t.id).sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
   const verdict = t.review_of ? verdictOf(t) : null;
-  const kind = t.review_of || t.kind === 'review' ? 'Review' : t.kind === 'acceptance' ? 'Acceptance check' : 'Task';
+  const review = !!(t.review_of || t.kind === 'review');
+  const kind = review ? 'Review' : t.kind === 'acceptance' ? 'Acceptance check' : 'Task';
   const mine = t.assignee_agent_id === agent.id;
   return html`<div class=${cx('wk-task', !current && 'is-past')}>
     <p class="wk-title">
-      <a href=${links.threadActivity(threadId, { mission: t.mission_id })} title="Open its mission in mission control">${kind} ${t.key || ''}</a>
-      <span class="wk-name">${t.title}</span>
+      <a href=${links.threadActivity(threadId, { mission: t.mission_id })} title="Open its mission in mission control">${kind}${review ? '' : ` ${t.key || ''}`}</a>
+      <span class="wk-name">${review && target ? `of ${taskRef(target)}` : t.title}</span>
     </p>
     <p class="wk-line wk-facts">
       <${State} status=${t.status} words=${TASK_WORDS[t.status]} />
@@ -44,7 +45,8 @@ function TaskRows({ task: t, agent, tasks, agentsById, threadId, current }) {
       ${verdict ? html`<span class=${cx('verdict', `is-${verdict}`)}>${verdictWords(verdict)}</span>` : null}
       ${!mine && t.assignee_agent_id ? html`<span>now held by <${Who} id=${t.assignee_agent_id} agentsById=${agentsById} /></span>` : null}
     </p>
-    ${target ? html`<p class="wk-line">Reviewing ${taskRef(target)} by <${Who} id=${target.assignee_agent_id} role=${target.role} agentsById=${agentsById} /></p>` : null}
+    ${target ? html`<p class="wk-line">The work is by <${Who} id=${target.assignee_agent_id} role=${target.role} agentsById=${agentsById} />${
+      target.attempt > 1 ? `, on attempt ${target.attempt}` : ''}.</p>` : null}
     ${deps.length ? html`<p class="wk-line">Depends on ${deps.map((d, i) => html`${i ? ', ' : ''}<span key=${d.id}>${taskRef(d)} (${TASK_WORDS[d.status] || statusLabel(d.status)})</span>`)}</p>` : null}
     ${reviews.length ? html`<ul class="wk-reviews">
       ${reviews.map((r) => {
@@ -58,7 +60,7 @@ function TaskRows({ task: t, agent, tasks, agentsById, threadId, current }) {
       })}
     </ul>` : !t.review_of && (t.reviewers || []).length && !TERMINAL.includes(t.status) ? html`<p class="wk-line muted">
       To be reviewed by ${t.reviewers.map((r) => `a ${roleLabel(r).toLowerCase()}`).join(' and ')}.</p>` : null}
-    ${t.result && current ? html`<details class="wk-more"><summary>What it handed in</summary>
+    ${t.result && current ? html`<details class="wk-more"><summary>${review ? 'What it found' : 'What it handed in'}</summary>
       <${Clamp} height=${260}><${Markdown} text=${t.result} class="md-compact" /><//></details>` : null}
   </div>`;
 }
@@ -68,7 +70,7 @@ function missionLine(m, now, all) {
   const took = m.started_at ? elapsed(m.started_at, m.finished_at, now) : '';
   const tasks = c.total ? `${c.done} of ${plural(c.total, 'task')} done${c.running ? `, ${c.running} under way` : ''}${c.failed ? `, ${c.failed} failed` : ''}` : 'no tasks filed yet';
   if (m.status === 'queued') return 'Queued: waiting for a director to pick it up.';
-  if (m.status === 'running') return `Running${took ? ` for ${took}` : ''}; ${tasks}.`;
+  if (m.status === 'running') return `${m.hold ? 'Open' : 'Running'}${took ? ` for ${took}` : ''}; ${tasks}.`;
   if (m.status === 'done') return `Done${took ? ` in ${took}` : ''}; ${tasks}.`;
   return `${m.status === 'failed' ? 'Failed' : 'Cancelled'}${took ? ` after ${took}` : ''}; ${tasks}.`;
 }

@@ -72,7 +72,7 @@ export function AgentStream({ agent, who, heir, view = 'all', onView, testament,
   const lastSeq = items.length ? items[items.length - 1].seq : 0;
   const firstSeq = items.length ? items[0].seq : 0;
   const { ref, onScroll, atBottom, toBottom } = useStickyScroll(`${lastSeq}:${liveLen}:${runChars}:${view}:${agent.status}:${testament ? 1 : 0}`, agentId);
-  const older = useRef(null);       // {height, top} captured before older entries are prepended
+  const older = useRef(null);       // the reader's place, captured before older entries are prepended
   const place = useRef(null);       // the reader's place, captured before the view changes
   const seen = useRef(0);
   const [leftAt, setLeftAt] = useState(null);     // the last entry that was on screen when the reader scrolled up
@@ -85,17 +85,26 @@ export function AgentStream({ agent, who, heir, view = 'all', onView, testament,
 
   useEffect(() => { setLeftAt(atBottom ? null : seen.current); }, [atBottom]);
 
+  // Put the reader back where they were. Entries that have just mounted settle their height (long ones clamp)
+  // right after this commit, so the place is restored now, to avoid a flash, and again once they have.
+  const settle = (where) => {
+    const again = () => {
+      const el = ref.current;
+      if (el && where) restorePlace(el, where);
+      onScroll();      // a narrower view may fit without scrolling: then the reader is at the bottom
+    };
+    again();
+    Promise.resolve().then(again);
+    setTimeout(again, 0);
+  };
+
   useLayoutEffect(() => {
-    const el = ref.current;
-    if (el && older.current) {
-      el.scrollTop = older.current.top + (el.scrollHeight - older.current.height);
-      older.current = null;
-    }
+    if (older.current) settle(older.current);
+    older.current = null;
   }, [firstSeq]);
 
   useLayoutEffect(() => {
-    const el = ref.current;
-    if (el && place.current) restorePlace(el, place.current);
+    settle(place.current);
     place.current = null;
   }, [view]);
 
@@ -113,7 +122,7 @@ export function AgentStream({ agent, who, heir, view = 'all', onView, testament,
   const loadOlder = () => {
     const el = ref.current;
     if (!t || t.loading || !t.hasMore || !el) return;
-    older.current = { height: el.scrollHeight, top: el.scrollTop };
+    older.current = capturePlace(el);
     actions.loadOlderTranscript(agentId);
   };
   const handleScroll = (e) => {
@@ -129,7 +138,7 @@ export function AgentStream({ agent, who, heir, view = 'all', onView, testament,
 
   const fresh = leftAt == null ? 0 : countShown(items, view, lead, consumed, leftAt);
   const anyShown = useMemo(() => countShown(items, view, lead, consumed, -1) > 0, [items, view, lead, consumed]);
-  const streaming = !!(live && live.blocks.length);
+  const streaming = liveBlocks(live, 'all', lead).length > 0;
   const liveShown = liveBlocks(live, view, lead).length > 0;
 
   let body;

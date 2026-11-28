@@ -179,6 +179,6 @@ export function Steering({ ctx, traffic, compact }) {
         ${compact ? null : html`<${IconButton} icon="more" label="More ways to steer" onClick=${more} />`}
       </div>
     </div>
-    ${tuning ? html`<${TuneDialog} agent=${agent} onClose=${() => setTuning(false)} />` : null}
-  </div>`;
+  </div>
+  ${tuning ? html`<${TuneDialog} agent=${agent} onClose=${() => setTuning(false)} />` : null}`;
 }

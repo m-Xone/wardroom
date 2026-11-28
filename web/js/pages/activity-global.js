@@ -27,7 +27,7 @@ function AgentRow({ agent: a, titles, now }) {
     <span class="ga-who"><${AgentAvatar} agent=${a} size=${24} /><${AgentLink} agent=${a} class="role-text" /></span>
     <${ThreadLink} id=${a.thread_id} titles=${titles} />
     <span class="ga-doing">${doing}</span>
-    <span class="ga-for" title=${running ? 'How long the turn it is in has run' : 'How long since it last did anything'}>${since ? `${running ? 'for' : 'since'} ${elapsed(since, null, now)}` : ''}</span>
+    <span class="ga-for" title=${running ? 'How long the turn it is in has run' : 'How long it has been like this'}>${since ? `for ${elapsed(since, null, now)}` : ''}</span>
   </li>`;
 }
 

@@ -38,14 +38,18 @@ export function systemName(name) {
 /**
  * Who a name kept with a queue item refers to. `who` = {agents: Agent[] of the thread, leadId, directorId}.
  * Returns {kind: 'user'} | {kind: 'agent', agent} | {kind: 'system', name}. A name two agents share is not guessed at.
+ * The system writes the seats as lower-case "lead" and "director"; "Lead" and "Director" are agents' names, and
+ * after a hand-over they are not the same agent. Pass `address` for an address an agent typed, where any case
+ * means the seat.
  */
-export function whoIs(name, who) {
+export function whoIs(name, who, address) {
   const raw = String(name || 'system');
   const low = raw.toLowerCase();
   if (low === 'user' || low === 'you') return { kind: 'user', name: 'you' };
   const agents = (who && who.agents) || [];
   const byId = (id) => (id ? agents.find((a) => a.id === id) : null);
-  let agent = low === 'lead' ? byId(who && who.leadId) : low === 'director' ? byId(who && who.directorId) : null;
+  const key = address ? low : raw;
+  let agent = key === 'lead' ? byId(who && who.leadId) : key === 'director' ? byId(who && who.directorId) : null;
   if (!agent) {
     const bare = raw.replace(/ \([^)]*\)$/, '').toLowerCase();      // "Engineer 2 (engineer)"
     const matches = agents.filter((a) => String(a.name || '').toLowerCase() === bare);
@@ -136,9 +140,10 @@ export function stateSentence(agent, c) {
   if (agent.status === 'error') {
     out.push(open ? `Stopped on an error while working on ${taskRef(task)}` : 'Stopped on an error');
   } else if (agent.status === 'running') {
-    if (reviewing) out.push(`Reviewing ${target ? taskRef(target) : taskRef(task)}${doing}`);
-    else if (task) out.push(`Working on ${taskRef(task)}${doing}`);
-    else if (role === 'director' && mission) out.push(`Directing “${mission.title}”${doing}`);
+    // A task that is settled is no longer what it is working on (it may be reflecting on what to pass on).
+    if (reviewing && open) out.push(`Reviewing ${target ? taskRef(target) : taskRef(task)}${doing}`);
+    else if (open) out.push(`Working on ${taskRef(task)}${doing}`);
+    else if (role === 'director' && mission && !TERMINAL.includes(mission.status)) out.push(`Directing “${mission.title}”${doing}`);
     else out.push(`Working${doing}`);
   } else if (agent.status === 'queued') {
     out.push(agent.pending_inbox > 0 ? `Queued to run, with ${plural(agent.pending_inbox, 'item')} waiting in its queue` : 'Queued to run');
@@ -156,7 +161,13 @@ export function stateSentence(agent, c) {
   } else if (agent.status === 'idle') {
     if (role === 'lead' && thread && thread.open_questions > 0) out.push('Idle, waiting for your answer to a question');
     else if (role === 'lead' && thread && thread.open_missions > 0) out.push(`Idle while ${plural(thread.open_missions, 'mission')} ${thread.open_missions === 1 ? 'runs' : 'run'}`);
-    else if (task && task.status === 'done') out.push(`Idle. Finished ${taskRef(task)}`);
+    else if (reviewing && TERMINAL.includes(task.status)) {
+      // a review task's own key and title are plumbing; what matters is whose work it reviewed and what it said
+      const verdict = verdictWords(verdictOf(task));
+      const what = target ? taskRef(target) : 'the work it was given';
+      out.push(task.status === 'done' ? `Idle. Reviewed ${what}${verdict ? ` and ${verdict === 'approved' ? 'approved it' : verdict}` : ''}`
+        : `Idle. Its review of ${what} ${task.status === 'failed' ? 'failed' : 'was cancelled'}`);
+    } else if (task && task.status === 'done') out.push(`Idle. Finished ${taskRef(task)}`);
     else if (task && task.status === 'failed') out.push(`Idle. ${taskRef(task)} failed`);
     else if (task && task.status === 'cancelled') out.push(`Idle. ${taskRef(task)} was cancelled`);
     else if (role === 'director' && mission && TERMINAL.includes(mission.status)) out.push(`Idle. Its mission ${mission.status === 'done' ? 'is done' : mission.status === 'failed' ? 'failed' : 'was cancelled'}`);

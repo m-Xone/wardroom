@@ -16,9 +16,9 @@ function stateWords(a) {
 }
 
 function edgeLabel(e) {
-  const n = e.count ? `${e.count} ${e.count === 1 ? 'message' : 'messages'}` : 'no messages yet';
-  const other = e.kinds.filter((k) => k !== 'conversation');
-  return `${e.fromName} to ${e.toName}: ${n}${other.length ? `; ${edgeWords({ kinds: other })}` : ''}`;
+  const other = edgeWords({ kinds: e.kinds.filter((k) => k !== 'conversation') });
+  const said = e.count ? `${e.count} ${e.count === 1 ? 'message' : 'messages'}` : '';
+  return `${e.fromName} to ${e.toName}: ${[said, other].filter(Boolean).join('; ') || 'no messages yet'}`;
 }
 
 /** Edges that a message has just travelled along, each for one beat. */

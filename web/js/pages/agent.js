@@ -41,6 +41,8 @@ function AgentView({ ctx, query }) {
 
 export function AgentPage({ agentId, query }) {
   const ctx = useAgentContext(agentId);
+  const known = !!ctx.agent;
+  useEffect(() => { if (!known) document.title = 'Agent · Wardroom'; }, [agentId, known]);
   if (!ctx.agent) {
     return html`<div class="page">${ctx.missing
       ? html`<${Empty} icon="agents" title=${ctx.missing.status === 404 ? 'No such agent' : 'Could not load this agent'}

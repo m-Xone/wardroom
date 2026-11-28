@@ -20,7 +20,7 @@ function Age({ age }) {
     title=${`Its latest prompt was ${age.tokens.toLocaleString()} tokens; it is asked to hand over at ${age.lifespan.toLocaleString()} (Settings).`}>
     <span class="agh-age-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.min(100, pct)}
       aria-label="Share of its lifespan used"><i style=${`width:${Math.min(100, Math.max(2, age.pct))}%`}></i></span>
-    ${over ? `past its lifespan (${pct}%)` : `${pct}% of its lifespan`}
+    ${over ? `past its lifespan (${pct}%)` : `${pct < 1 ? 'under 1' : pct}% of its lifespan`}
   </span>`;
 }
 
@@ -79,7 +79,7 @@ export function AgentHeader({ ctx, lineage, compact, children }) {
       <span>generation ${agent.generation || 1}${parent ? html`, ${parent.heir_id === agent.id ? 'heir of' : 'descended from'}
         ${' '}<${AgentLink} agent=${parent} />` : agent.parent_id ? ', of a parent that no longer exists' : ''}</span>
       <${Age} age=${retired ? null : agent.age} />
-      ${!retired && agent.pending_inbox > 0 ? html`<span class="text-warn">${plural(agent.pending_inbox, 'item')} waiting in its queue</span>` : null}
+      ${!retired && agent.pending_inbox > 0 && agent.status !== 'queued' ? html`<span class="text-warn">${plural(agent.pending_inbox, 'item')} waiting in its queue</span>` : null}
     </p>
     ${notes.map((n, i) => html`<p key=${i} class=${cx('agh-alert', `is-${n.tone}`)} role=${n.tone === 'err' ? 'alert' : 'status'}>${n.text}</p>`)}
   </header>`;

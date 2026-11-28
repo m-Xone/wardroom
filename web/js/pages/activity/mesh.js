@@ -79,7 +79,7 @@ function Between({ model, pair, agentsById, threadId, onClose }) {
 function Connections({ model, agentsById, selected, onSelect, now }) {
   if (!model.edges.length) return html`<p class="muted">No connections yet.</p>`;
   return html`<div class="mesh-table-wrap"><table class="mesh-table">
-    <caption class="sr-only">Connections: who sends to whom, why, how many messages, and when the last one passed</caption>
+    <caption class="mesh-caption">Connections<span class="sr-only">: who sends to whom, why, how many messages, and when the last one passed</span></caption>
     <thead><tr><th scope="col">From</th><th scope="col">To</th><th scope="col">What joins them</th>
       <th scope="col" class="num">Messages</th><th scope="col" class="num">Last</th><th scope="col"><span class="sr-only">Read</span></th></tr></thead>
     <tbody>

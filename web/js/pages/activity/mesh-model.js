@@ -49,7 +49,18 @@ export function buildMesh({ agents, missions, tasks, bus, leadId, missionId = ''
     }
     return a && drawn.has(a.id) ? a.id : null;
   };
-  const lead = seat(leadId) || (agents.filter((a) => a.role === 'lead' && drawn.has(a.id) && a.status !== 'retired').sort(byCreated)[0] || {}).id || null;
+  // A seat changes hands over time. Who a mission reported to, who assigned a task and who "lead" or "director"
+  // meant in a message is whoever held the seat at that moment, not whoever holds it now.
+  const heldAt = (holders, ts, fallback) => {
+    const t = String(ts || '');
+    const hit = t ? holders.find((a) => String(a.created_at || '') <= t && (!a.retired_at || a.retired_at > t)) : null;
+    return (hit && hit.id) || fallback || null;
+  };
+  const leads = agents.filter((a) => a.role === 'lead').sort(byCreated);
+  const leadAt = (ts) => seat(heldAt(leads, ts, leadId));
+  const directorsOf = (m) => agents.filter((a) => a.mission_id === m.id && (a.role === 'director' || a.id === m.director_agent_id)).sort(byCreated);
+  const directorAt = (m, ts) => seat(heldAt(directorsOf(m), ts, m.director_agent_id));
+  const lead = seat(leadId) || (leads.filter((a) => drawn.has(a.id) && a.status !== 'retired')[0] || {}).id || null;
 
   // ---- edges
   const edges = new Map();
@@ -69,9 +80,15 @@ export function buildMesh({ agents, missions, tasks, bus, leadId, missionId = ''
     if (note && !e.notes.includes(note)) e.notes.push(note);
   };
 
-  if (lead) {
-    mark(edge(YOU, lead), 'you', `You talk with ${name(lead)} in the conversation`);
-    mark(edge(lead, YOU), 'you');
+  for (const l of leads) {
+    const who = seat(l.id);
+    if (!who) continue;
+    mark(edge(YOU, who), 'you', who === lead ? `You talk with ${name(who)} in the conversation` : `You talked with ${name(who)} in the conversation`);
+    mark(edge(who, YOU), 'you');
+  }
+  for (const a of agents) {
+    const heir = a.heir_id ? byId.get(a.heir_id) : null;
+    if (heir) mark(edge(seat(a.id), seat(heir.id)), 'succession', `${a.name} handed its seat to ${heir.name}`);
   }
   const holders = new Map();        // task id → agents that hold or held it
   for (const a of agents) if (a.task_id) holders.set(a.task_id, (holders.get(a.task_id) || []).concat(a.id));
@@ -79,14 +96,19 @@ export function buildMesh({ agents, missions, tasks, bus, leadId, missionId = ''
   for (const t of tasks) {
     const m = missionById.get(t.mission_id);
     if (!m || (missionId && m.id !== missionId)) continue;
-    const director = m.director_agent_id ? seat(m.director_agent_id) : null;
-    const boss = director || lead;          // a solo mission has no director: its specialist answers to the lead
+    const director = directorAt(m, t.created_at);
+    const solo = !director && !m.director_agent_id;      // no director: its specialist answers to the lead
+    const boss = director || (solo ? leadAt(t.created_at) : null);
     const held = new Set(holders.get(t.id) || []);
     if (t.assignee_agent_id) held.add(t.assignee_agent_id);
     for (const h of held) {
       const who = seat(h);
-      if (who && boss) mark(edge(boss, who), 'assignment', `${name(boss)} assigned ${taskRef(t)} to ${name(who)}`);
-      if (who && !director && lead) mark(edge(who, lead), 'report', `${name(who)} reports to ${name(lead)} on ${taskRef(t)}`);
+      const reviewed = t.review_of ? taskById.get(t.review_of) : null;
+      if (who && boss) {
+        mark(edge(boss, who), 'assignment', reviewed ? `${name(boss)} asked ${name(who)} to review ${taskRef(reviewed)}`
+          : `${name(boss)} assigned ${taskRef(t)} to ${name(who)}`);
+      }
+      if (who && solo && lead) mark(edge(who, lead), 'report', `${name(who)} reports to ${name(lead)} on ${taskRef(t)}`);
     }
     const target = t.review_of ? taskById.get(t.review_of) : null;
     if (target && t.assignee_agent_id && target.assignee_agent_id) {
@@ -98,7 +120,8 @@ export function buildMesh({ agents, missions, tasks, bus, leadId, missionId = ''
   for (const m of missions) {
     if (missionId && m.id !== missionId) continue;
     const director = m.director_agent_id ? seat(m.director_agent_id) : null;
-    if (director && lead) mark(edge(director, lead), 'report', `${name(director)} reports to ${name(lead)} on “${m.title}”`);
+    const to = m.finished_at ? leadAt(m.finished_at) : lead;
+    if (director && to) mark(edge(director, to), 'report', `${name(director)} ${m.finished_at ? 'reported' : 'reports'} to ${name(to)} on “${m.title}”`);
   }
 
   const recipients = (b) => {
@@ -106,10 +129,10 @@ export function buildMesh({ agents, missions, tasks, bus, leadId, missionId = ''
     const crew = (pred) => agents.filter((a) => a.mission_id && a.mission_id === b.mission_id && a.status !== 'retired'
       && a.id !== b.from_agent_id && pred(a)).map((a) => a.id);
     if (to === 'all') return { ids: crew(() => true), broadcast: true };
-    if (to === 'lead') return { ids: leadId ? [leadId] : [], broadcast: false };
+    if (to === 'lead') return { ids: [heldAt(leads, b.created_at, leadId)].filter(Boolean), broadcast: false };
     if (to === 'director') {
       const m = missionById.get(b.mission_id);
-      return { ids: m && m.director_agent_id ? [m.director_agent_id] : [], broadcast: false };
+      return { ids: m ? [heldAt(directorsOf(m), b.created_at, m.director_agent_id)].filter(Boolean) : [], broadcast: false };
     }
     if (to.startsWith('role:')) return { ids: crew((a) => a.role === to.slice(5)), broadcast: true };
     return { ids: byId.has(to) ? [to] : [], broadcast: false };
@@ -142,7 +165,7 @@ export function buildMesh({ agents, missions, tasks, bus, leadId, missionId = ''
     nodeIds.clear();
     if (byId.has(focusId)) nodeIds.add(focusId);
     for (const e of kept) { nodeIds.add(e.from); nodeIds.add(e.to); }
-  } else if (lead) nodeIds.add(YOU);
+  } else if (kept.some((e) => e.from === YOU || e.to === YOU)) nodeIds.add(YOU);
   const has = (id) => nodeIds.has(id);
 
   // ---- layout: blocks of lines, each line a list of {id, x in slots from the block's left edge}
@@ -210,22 +233,22 @@ export function buildMesh({ agents, missions, tasks, bus, leadId, missionId = ''
   }
   if (shelf.blocks.length) shelves.push(shelf);
 
-  const leads = agents.filter((a) => has(a.id) && a.role === 'lead').sort(byCreated).map((a) => a.id);
-  const total = Math.max(1, leads.length, ...shelves.map((s) => s.w));
+  const leadRow = leads.filter((a) => has(a.id)).map((a) => a.id);
+  const total = Math.max(1, leadRow.length, ...shelves.map((s) => s.w));
   const pos = new Map();
   const labels = [];
   const labelled = blocks.filter((b) => b.title).length > 1;
   let y = GEOM.padTop + GEOM.r;
   const put = (line, left, at) => { for (const n of line) pos.set(n.id, { x: GEOM.padX + (left + n.x + 0.5) * GEOM.slot, y: at }); };
   if (has(YOU)) { put(centre([YOU], total), 0, y); y += GEOM.row; }
-  if (leads.length) { put(centre(leads, total), 0, y); y += GEOM.row; }
+  if (leadRow.length) { put(centre(leadRow, total), 0, y); y += GEOM.row; }
   for (const s of shelves) {
     let left = (total - s.w) / 2;
     const top = y + (labelled ? GEOM.label : 0);
     let bottom = top;
     for (const b of s.blocks) {
       if (labelled && b.title) {
-        labels.push({ x: GEOM.padX + (left + b.width / 2) * GEOM.slot, y: top - GEOM.r - 9, text: clip(b.title, Math.max(16, Math.round(b.width * 15))) });
+        labels.push({ x: GEOM.padX + (left + b.width / 2) * GEOM.slot, y: top - GEOM.r - 9, text: clip(b.title, Math.max(12, Math.round(b.width * 13))) });
       }
       b.lines.forEach((line, i) => put(line, left, top + i * GEOM.row));
       bottom = Math.max(bottom, top + b.lines.length * GEOM.row);
@@ -253,7 +276,8 @@ export function buildMesh({ agents, missions, tasks, bus, leadId, missionId = ''
   };
 }
 
-const KIND_WORDS = { conversation: 'messages', assignment: 'assigns work', review: 'reviews', report: 'reports', you: 'the conversation' };
+const KIND_WORDS = { conversation: 'messages', assignment: 'assigns work', review: 'reviews', report: 'reports', you: 'the conversation',
+  succession: 'handed over its seat' };
 
 /** What joins two parties along one edge, in words: "messages, assigns work". */
 export function edgeWords(e) {
