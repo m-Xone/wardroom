@@ -220,7 +220,9 @@ export function useFeed(scope, atTop) {
       } else if (env.type === 'bus.message' && d.message && d.message.reply_to) {
         st.dirty.add(d.message.reply_to);
       } else if (env.type === 'memory.changed' && d.memory && d.memory.author && d.memory.author.agent_id) {
-        st.dirty.add(`${d.memory.author.agent_id}#legacy`);
+        // An agent may leave lessons more than once; each time is a post of its own ("<agent>#legacy.<n>").
+        const mine = `${d.memory.author.agent_id}#legacy`;
+        for (const map of [st.posts, st.pending, st.context]) for (const id of map.keys()) if (id.startsWith(mine)) st.dirty.add(id);
       }
       schedule();
     });

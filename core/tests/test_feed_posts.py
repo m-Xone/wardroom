@@ -29,6 +29,18 @@ def everything(app: App, **scope) -> list[dict]:
     return page["posts"][::-1]
 
 
+def deliver(app: App, c: dict, report: str, verdict: str = "approve", findings: str = "Checked against the brief.") -> str:
+    """The director hands the mission's report in and the inspector gives its verdict (what the two of them do,
+    without a runtime). Returns the id of the acceptance task, which is also the id of the verdict's post."""
+    time.sleep(0.03)
+    app.orch.complete_mission(app.store.agent_row(c["director"]), report, abandon_open_tasks=True)
+    check = app.db.one("SELECT * FROM tasks WHERE mission_id=? AND kind='acceptance' AND status='running'", c["mid"])
+    time.sleep(0.03)
+    app.orch.submit_review(app.store.agent_row(check["assignee_agent_id"]), verdict, findings)
+    time.sleep(0.03)
+    return check["id"]
+
+
 def consistent(posts: list[dict]) -> None:
     """`reply_to`, `root` and `reply_count` of a complete set of posts agree with one another."""
     by_id = {p["id"]: p for p in posts}
@@ -89,7 +101,7 @@ def test_results_that_were_never_recorded_still_get_their_post(tmp_path):
                                    review_of=sent_back, data={"attempt": 1})
     app.db.update("tasks", review["id"], created_at="2026-03-01T11:00:00.000Z", updated_at="2026-03-01T11:30:00.000Z",
                   result="**Verdict: revise**\n\nNot yet.")
-    app.db.update("tasks", odd, kind="acceptance", status="failed", result="Could not verify.", key="T9",
+    app.db.update("tasks", odd, kind="survey", status="failed", result="Could not verify.", key="T9",
                   updated_at="2026-03-01T13:00:00.000Z")
     posts = everything(app, thread_id=c["tid"], types=["handoff", "review"])
     consistent(posts)
@@ -99,7 +111,7 @@ def test_results_that_were_never_recorded_still_get_their_post(tmp_path):
         (review["id"], "11:30", "Asked for changes to Work 1"),
         (f"{odd}#1", "13:00", "Could not finish T9 Work 2")]         # an unknown kind reads as work
     assert posts[2]["reply_to"] == f"{sent_back}#1" and posts[2]["body"] == "Not yet."
-    assert posts[3]["meta"]["task"]["kind"] == "acceptance"
+    assert posts[3]["meta"]["task"]["kind"] == "survey"
 
 
 def test_the_conversation_threads_by_exchange(tmp_path):
@@ -121,23 +133,23 @@ def test_the_conversation_threads_by_exchange(tmp_path):
     typed = app.post_user_message(tid, "8443 please")["id"]
     fresh = app.post_user_message(tid, "8443 please")["id"]           # the same words again, with nothing open
     c = crew(app, tid=tid, title="Port")
-    app.orch.complete_mission(app.store.agent_row(c["director"]), "## Report\nAll good.")
+    check = deliver(app, c, "## Report\nAll good.")
     relay = say("The mission finished.")
     app.store.add_message(tid, "notice", "Settings changed", meta={"kind": "settings_changed"})
     posts = {p["id"]: p for p in everything(app, thread_id=tid)}
     consistent(list(posts.values()))
     start, end = f"{c['mid']}#start", f"{c['mid']}#end"
-    assert set(posts) == {hello, hi, more, question, answer, thanks, second, typed, fresh, relay, start, end}
+    assert set(posts) == {hello, hi, more, question, answer, thanks, second, typed, fresh, relay, start, end, check}
     parents = {i: p["reply_to"] for i, p in posts.items()}
     assert parents == {hello: None, hi: hello, more: hello,           # both of the lead's replies answer your message
                        question: None, answer: question, thanks: answer,
                        second: None, typed: second, fresh: None,
-                       start: None, end: start, relay: end}
+                       start: None, check: start, end: check, relay: end}
     assert posts[question]["type"] == "question" and posts[question]["meta"]["question"]["meta"]["status"] == "answered"
     assert posts[question]["lead_in"] == "Asked you a question" and posts[question]["to"] == [{"name": "you"}]
     assert posts[hello]["author"]["kind"] == "user" and posts[hello]["to"] == [{"agent_id": lead, "name": "Lead", "role": "lead"}]
     assert posts[hi]["author"]["agent_id"] == lead and posts[hi]["to"] == [{"name": "you"}] and posts[hi]["type"] == "conversation"
-    assert (posts[hello]["reply_count"], posts[question]["reply_count"], posts[start]["reply_count"]) == (2, 2, 2)
+    assert (posts[hello]["reply_count"], posts[question]["reply_count"], posts[start]["reply_count"]) == (2, 2, 3)
     assert posts[relay]["mission_id"] == c["mid"] and posts[end]["lead_in"] == "Delivered: Port mission"
     assert posts[end]["author"]["name"] == "Director" and posts[start]["author"]["name"] == "Lead"
     assert posts[start]["lead_in"] == "Commissioned a crew: Port mission" and posts[start]["meta"]["mission"]["status"] == "done"
@@ -150,7 +162,7 @@ def test_the_conversation_threads_by_exchange(tmp_path):
     posts = {p["id"]: p for p in everything(app, thread_id=tid)}
     consistent(list(posts.values()))
     assert posts[reply]["reply_to"] == end and posts[noted]["reply_to"] == reply and posts[noted]["root"] == start
-    assert posts[start]["reply_count"] == 4 and posts[fresh]["reply_to"] is None
+    assert posts[start]["reply_count"] == 5 and posts[fresh]["reply_to"] is None
 
 
 def test_the_lead_answers_what_it_had_read_not_what_arrived_meanwhile(tmp_path):
@@ -173,7 +185,7 @@ def test_the_lead_answers_what_it_had_read_not_what_arrived_meanwhile(tmp_path):
     read()                                                   # now it is handed the other two, together
     to_third = say("Answer to the second and third")
     c = crew(app, tid=tid, title="Side")
-    app.orch.complete_mission(app.store.agent_row(c["director"]), "Report.")           # the report waits in the queue
+    check = deliver(app, c, "Report.")                       # accepted and delivered: the report waits in the lead's queue
     before_report = say("One more word on your questions")
     read()
     relay = say("The mission finished.")
@@ -188,7 +200,7 @@ def test_the_lead_answers_what_it_had_read_not_what_arrived_meanwhile(tmp_path):
     assert (posts[first]["reply_count"], posts[second]["reply_count"], posts[third]["reply_count"], posts[never]["reply_count"]) == (2, 0, 2, 0)
     assert [p["id"] for p in Feed(app).thread(first)["replies"]] == [to_first, unread]          # found from above, too
     assert [p["id"] for p in Feed(app).thread(third)["replies"]] == [to_third, before_report]
-    assert [p["id"] for p in Feed(app).thread(relay)["replies"]] == [end, relay, late]
+    assert [p["id"] for p in Feed(app).thread(relay)["replies"]] == [check, end, relay, late]
     # A message the lead was never handed (no queue item at all) is answered by nothing.
     app.db.run("DELETE FROM inbox WHERE thread_id=? AND kind='user_message'", tid)
     again = {p["id"]: p for p in everything(app, thread_id=tid)}

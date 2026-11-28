@@ -7,8 +7,16 @@ A work task and its reviews form one small thread:
         hand-in of attempt 2                 (answers the review that sent the work back; with several, the latest)
           review of attempt 2 ...
 
+A reviewer may be the same agent in every round (only those who objected look again), and one specialist may hold
+several tasks in a row: posts are per task and per attempt, never per agent. A rejection in review closes the task
+as failed; the hand-in keeps the text its author wrote and the rejection is the reviewer's post.
+
+Two kinds of task read differently. The one task of a solo order (key `solo`) answers the mission's opening post,
+because it is the whole mission. A task of kind `acceptance` is the independent check of a mission's report: one
+post by the inspector, a review of the mission itself, also under the opening post.
+
 This is the half of `Posts` (feed_posts.py) that reads the `tasks` table; a mixin only to keep the files small.
-Task kinds are an open set: anything that is neither a review nor a to-do item reads as work.
+Task kinds are an open set: anything else that is neither a review nor a to-do item reads as work.
 """
 from __future__ import annotations
 
@@ -89,7 +97,35 @@ class TaskPosts:
                 self._clusters[work_id] = self._task_thread(work_id, work.get(work_id), reviews.get(work_id, []))
         return {i: self._clusters[i] for i in asked}
 
+    def _check_post(self, t: dict) -> list[dict]:
+        """The independent check of a mission's report (a task of kind `acceptance`): the inspector's verdict, as
+        a review of the mission itself. It answers the mission's opening post."""
+        if t["status"] not in ("done", "failed") or t["result"] is None:
+            return []
+        data = _data(t)
+        entry = (data.get("handoffs") or [{}])[-1]
+        entry = entry if isinstance(entry, dict) else {}
+        mission = self.mission(t["mission_id"])
+        text = t["result"] or ""
+        said = VERDICT_LINE.match(text)
+        verdict = None if t["status"] == "failed" else str(data.get("verdict") or (said.group(1) if said else "")).lower() or None
+        lead_in = {"approve": "Checked the mission independently: accepted",
+                   "revise": "Checked the mission independently: sent it back"}.get(
+            verdict, "Could not check the mission independently" if t["status"] == "failed" else "Checked the mission independently")
+        by = entry.get("agent_id") or t["assignee_agent_id"]
+        director = mission["director_agent_id"] if mission else None
+        return [self.make(
+            t["id"], "review", min(entry.get("ts") or t["updated_at"], t["updated_at"]), t["thread_id"], self.author(by),
+            VERDICT_LINE.sub("", text, count=1), src=t["id"], mission_id=t["mission_id"], lead_in=lead_in,
+            reply_to=f"{mission['id']}#start" if mission else None, to=[self.addressee(director)] if director else [],
+            extra={"_work": t["id"], "_attempt": 1},
+            meta={"task": {"id": t["id"], "key": t["key"], "title": t["title"], "kind": t["kind"], "status": t["status"],
+                           "attempt": t["attempt"]},
+                  "review": {"verdict": verdict}, "acceptance": {"round": data.get("round")}})]
+
     def _task_thread(self, work_id: str, work: dict | None, reviews: list[dict]) -> list[dict]:
+        if work and work["kind"] == "acceptance":
+            return self._check_post(work)
         log = handoff_log(work, reviews) if work else []
         logged = {r["id"]: (_data(r).get("handoffs") or [{}])[-1] for r in reviews}
         self.agents([e.get("agent_id") for e in log] + [r["assignee_agent_id"] for r in reviews]
@@ -133,6 +169,9 @@ class TaskPosts:
             if verdict and verdict != "approve":
                 verdicts.setdefault(attempt, []).append(post)
         attempts = sorted(handoffs)
+        if attempts and work["key"] == "solo" and self.solo(work["mission_id"]):
+            # A solo order is one task and nothing else: its hand-in answers the post that dispatched it.
+            handoffs[attempts[0]]["reply_to"] = f"{work['mission_id']}#start"
         for before, attempt in zip(attempts, attempts[1:]):
             sent_back = verdicts.get(before)
             handoffs[attempt]["reply_to"] = max(sent_back, key=lambda p: (p["ts"], p["id"]))["id"] if sent_back \
