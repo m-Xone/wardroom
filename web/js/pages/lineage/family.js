@@ -9,7 +9,7 @@ import { Button, ErrorBox, Loading, Segmented, Select, cx } from '../../componen
 import { Modal } from '../../components/overlays.js';
 import { MemoryEditor } from '../../components/memory-editor.js';
 import { MemoryRows } from '../memory/row.js';
-import { memoryLink, roleName } from '../memory/levels.js';
+import { aRole, memoryLink, roleName } from '../memory/levels.js';
 import { useAgentsSignature, useThreadTitles, useThrottled } from '../memory/live.js';
 import { FamilyTree } from './tree.js';
 import { FamilyTable } from './table.js';
@@ -115,7 +115,7 @@ export function FamilyPage({ role, query = {} }) {
             <h2 class="part-label">What the family knows</h2>
             <${Button} size="sm" icon="plus" onClick=${() => setCreating(true)}>New lesson<//>
           </div>
-          ${!active.length ? html`<p class="lin-empty">No lessons yet. When a ${label.toLowerCase()} finishes its work it is asked what it would pass on;
+          ${!active.length ? html`<p class="lin-empty">No lessons yet. When ${aRole(label)} finishes its work it is asked what it would pass on;
             what it writes appears here and is shown to the next ${label.toLowerCase()} when it starts. You can also write one yourself.</p>` : null}
           ${everywhere.length ? html`<div class="mm-group">
             ${here.length || threadId ? html`<h3 class="mm-group-title"><span>In every thread</span><span class="mm-group-count">${everywhere.length}</span></h3>` : null}

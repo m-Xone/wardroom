@@ -21,7 +21,7 @@ export function scopesFor(kind) {
 
 /** What a scope means for a given kind, in the words the editor and the move dialog use. */
 export function scopeChoice(scope, kind) {
-  if (scope === 'global') return { label: 'Every thread', hint: kind === 'note' ? 'A document any agent can read' : 'Something every agent is told about you' };
+  if (scope === 'global') return { label: 'Every thread', hint: kind === 'note' ? 'A document any agent can look up' : 'Something every agent is told about you' };
   if (scope === 'family') return { label: 'Every thread', hint: 'Agents of this role inherit it wherever they work' };
   if (scope === 'thread') {
     return { label: 'One thread', hint: kind === 'lesson' ? 'Only agents of this role in that thread inherit it' : 'Only that thread’s agents see it' };
@@ -50,6 +50,12 @@ export function rolePlural(role, roles) {
   const known = (roles || []).find((r) => r.id === role);
   const label = String((known && known.label) || roleLabel(role)).toLowerCase();
   return /s$/.test(label) ? label : label + 's';
+}
+
+/** "a writer", "an engineer": a role's label in lower case with its article, for use inside a sentence. */
+export function aRole(label) {
+  const word = String(label || 'agent').toLowerCase();
+  return `${/^[aeiou]/.test(word) ? 'an' : 'a'} ${word}`;
 }
 
 export function roleName(role, roles) {

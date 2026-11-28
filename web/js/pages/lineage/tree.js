@@ -7,7 +7,10 @@ import { links } from '../../router.js';
 import { AgentAvatar, cx } from '../../components/ui.js';
 import { edgePath, layoutFamily } from './layout.js';
 
-const OVERSCAN = 6;         // rows drawn beyond each edge of the viewport
+const STEP_X = 220;         // the window moves in steps of about one column and two rows
+const STEP_Y = 96;
+const OVER_X = 480;         // how far beyond each edge of the viewport is kept in the page
+const OVER_Y = 300;
 
 export function bequestWords(b) {
   const parts = [];
@@ -88,30 +91,35 @@ function HoverCard({ agent, anchor, parent, byId }) {
  */
 export function FamilyTree({ agents, role, selectedId, onSelect, mode }) {
   const [open, setOpen] = useState(() => new Set());
-  const [view, setView] = useState({ top: 0, height: 640 });
+  const [view, setView] = useState({ top: -OVER_Y, bottom: 700 + OVER_Y, left: -OVER_X, right: 1600 + OVER_X });
   const [hover, setHover] = useState(null);       // {id, anchor}
   const scroller = useRef(null);
-  const frame = useRef(0);
 
   const lay = useMemo(() => layoutFamily(agents, { mode, open, keep: selectedId }), [agents, mode, open, selectedId]);
   const byId = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const M = lay.metrics;
 
+  // The part of the canvas near the viewport, snapped to a coarse grid so that scrolling only re-renders when
+  // something is about to come into view (a browser sends at most one scroll event per frame, so this needs
+  // no throttling of its own). A long line of descent is wide, a bushy family is tall: both axes are windowed.
   const measure = () => {
     const el = scroller.current;
     if (!el) return;
-    setView((v) => (v.top === el.scrollTop && v.height === el.clientHeight ? v : { top: el.scrollTop, height: el.clientHeight }));
+    const top = Math.floor(el.scrollTop / STEP_Y) * STEP_Y - OVER_Y;
+    const bottom = Math.ceil((el.scrollTop + el.clientHeight) / STEP_Y) * STEP_Y + OVER_Y;
+    const left = Math.floor(el.scrollLeft / STEP_X) * STEP_X - OVER_X;
+    const right = Math.ceil((el.scrollLeft + el.clientWidth) / STEP_X) * STEP_X + OVER_X;
+    setView((v) => (v.top === top && v.bottom === bottom && v.left === left && v.right === right ? v : { top, bottom, left, right }));
   };
   const onScroll = () => {
     if (hover) setHover(null);
-    if (frame.current) return;
-    frame.current = requestAnimationFrame(() => { frame.current = 0; measure(); });
+    measure();
   };
   useLayoutEffect(measure, [lay.height, mode]);
   useEffect(() => {
     window.addEventListener('resize', measure);
-    return () => { window.removeEventListener('resize', measure); if (frame.current) cancelAnimationFrame(frame.current); };
-  }, []);
+    return () => window.removeEventListener('resize', measure);
+  }, [mode]);
 
   // Bring the selected agent into view when the selection changes from outside the tree (the table, a link).
   useEffect(() => {
@@ -120,14 +128,13 @@ export function FamilyTree({ agents, role, selectedId, onSelect, mode }) {
     if (!el || !n) return;
     if (n.y < el.scrollTop + M.padY || n.y + M.nodeH > el.scrollTop + el.clientHeight) el.scrollTop = Math.max(0, n.y - el.clientHeight / 2);
     if (n.x < el.scrollLeft || n.x + M.nodeW > el.scrollLeft + el.clientWidth) el.scrollLeft = Math.max(0, n.x - 40);
+    measure();
   }, [selectedId, mode]);
 
-  const first = Math.floor((view.top - M.padY) / M.rowH) - OVERSCAN;
-  const last = Math.ceil((view.top + view.height - M.padY) / M.rowH) + OVERSCAN;
-  const inView = (row) => row >= first && row <= last;
-  const nodes = lay.nodes.filter((n) => inView(n.row));
-  const folds = lay.folds.filter((f) => inView(f.row));
-  const edges = lay.edges.filter((e) => e.row1 <= last && e.row2 >= first);
+  const near = (x1, y1, x2, y2) => x2 >= view.left && x1 <= view.right && y2 >= view.top && y1 <= view.bottom;
+  const nodes = lay.nodes.filter((n) => near(n.x, n.y, n.x + M.nodeW, n.y + M.nodeH));
+  const folds = lay.folds.filter((f) => near(f.x, f.y, f.x + 240, f.y + M.nodeH));
+  const edges = lay.edges.filter((e) => near(Math.min(e.x1, e.x2), Math.min(e.y1, e.y2), Math.max(e.x1, e.x2), Math.max(e.y1, e.y2)));
 
   const toggle = (key) => setOpen((cur) => {
     const next = new Set(cur);

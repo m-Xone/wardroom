@@ -75,8 +75,9 @@ function audience(form, roles, threadTitle, missionTitle) {
     return form.scope === 'thread' ? `New ${who} in ${where} are shown this when they start.` : `New ${who} are shown this when they start, in every thread.`;
   }
   if (form.scope === 'mission') return `The crew of ${missionTitle ? `“${missionTitle}”` : 'the chosen mission'} and the thread’s lead can read this.`;
-  if (form.scope === 'thread') return `Agents working in ${where} can read this.`;
-  return form.kind === 'note' ? 'Every lead can read this, in every thread.' : 'Every agent is told this, in every thread.';
+  if (form.scope === 'thread') return `Every agent working in ${where} is told this when it starts.`;
+  return form.kind === 'note' ? 'Every agent is shown this note’s title when it starts and can look the note up, in every thread.'
+    : 'Every agent is told this when it starts, in every thread.';
 }
 
 /** Where an item lives: the level, then the role, thread and mission that level needs. Used by the editor and the move dialog. */

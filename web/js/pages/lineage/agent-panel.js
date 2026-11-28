@@ -54,8 +54,9 @@ export function AgentPanel({ agentId, summary, onClose }) {
     body = html`
       <p class="lin-panel-line">Generation ${a.generation || 1}${thread ? html` · in <a href=${links.thread(a.thread_id)}>${thread}</a>` : null}</p>
       <p class="lin-panel-line muted">${livedWords({ ...a, retired_at: a.retired_at })} · ${plural(a.turns || 0, 'turn')} · ${fmtCost((a.usage || {}).cost_usd)}</p>
-      ${fresh.ancestors.length ? html`<p class="lin-panel-line">${a.parent_id && fresh.ancestors[0] && fresh.ancestors[0].heir_id === a.id ? 'Took over from ' : 'Descends from '}
-        <${Names} agents=${fresh.ancestors} max=${4} /></p>`
+      ${fresh.ancestors.length ? html`<p class="lin-panel-line">${fresh.ancestors[0].heir_id === a.id ? 'Took over the seat of ' : 'Descends from '}
+        <${AgentLink} agent=${fresh.ancestors[0]} />${fresh.ancestors.length > 1
+          ? html`<span class="muted">, and before that <${Names} agents=${fresh.ancestors.slice(1)} max=${3} /></span>` : null}</p>`
         : a.parent_id ? html`<p class="lin-panel-line muted">Its parent is no longer on record.</p>` : html`<p class="lin-panel-line muted">The first of its line.</p>`}
       ${heir ? html`<p class="lin-panel-line">Handed its seat to <${AgentLink} agent=${heir} /></p>` : null}
       ${others.length ? html`<p class="lin-panel-line">${plural(others.length, 'direct descendant')}: <${Names} agents=${others} /></p>` : null}
@@ -72,7 +73,8 @@ export function AgentPanel({ agentId, summary, onClose }) {
           <span class="lin-bq-text"><span class="lin-bq-title">${e.title || 'a lesson that has since been deleted'}</span>
             ${e.note && !/^changed:/.test(e.note) && e.note !== 'dropped by successors' ? html`<span class="lin-bq-note"> — ${e.note}</span>` : null}</span>
         </li>`))}
-      </ul>` : html`<p class="muted lin-panel-line">Nothing yet. An agent is asked what it would pass on when its work has settled.</p>`}
+      </ul>` : html`<p class="muted lin-panel-line">${retired ? 'It left no lessons of its own, and passed no verdict on the ones it was given.'
+        : 'Nothing yet. An agent is asked what it would pass on when its work has settled.'}</p>`}
 
       ${fresh.estate.length ? html`<details class="lin-estate">
         <summary>It was given ${plural(fresh.estate.length, 'lesson')} at birth</summary>

@@ -12,7 +12,7 @@ import { links, setQuery } from '../router.js';
 import { Button, ErrorBox, Loading, Segmented, cx } from '../components/ui.js';
 import { Modal } from '../components/overlays.js';
 import { MemoryEditor } from '../components/memory-editor.js';
-import { LEVELS, LEVEL_IDS, KIND_LABEL, defaultsFor, levelOf, matches, queriesFor, roleName } from './memory/levels.js';
+import { LEVELS, LEVEL_IDS, KIND_LABEL, aRole, defaultsFor, levelOf, matches, queriesFor, roleName } from './memory/levels.js';
 import { Outline, OutlineSelect, outlineEntries } from './memory/outline.js';
 import { MemoryRows } from './memory/row.js';
 import { useThreadTitles, useThrottled } from './memory/live.js';
@@ -50,10 +50,10 @@ function emptyText(sel, status, names, legacyOff) {
   if (status === 'retired') {
     return ['Nothing is retired here', 'A lesson that successors drop more often than they keep, or that is displaced from a full estate, is kept here with the reason, and can be restored. So is anything you retire yourself.'];
   }
-  if (sel.level === 'notes') return ['No notes yet', 'Notes are longer documents any lead can read: a style guide, a glossary, standing instructions. Leads write them when you ask, and you can add your own.'];
+  if (sel.level === 'notes') return ['No notes yet', 'Notes are longer documents: a style guide, a glossary, standing instructions. Every agent is shown their titles and can look one up when it needs it. Leads write them when you ask, and you can add your own.'];
   if (sel.level === 'family') {
     const off = legacyOff ? ' Asking for lessons is switched off in Settings, so none will arrive until it is switched on.' : '';
-    return sel.role ? [`The ${names.role} family has no lessons yet`, `When a ${names.role.toLowerCase()} finishes its work it is asked what it would pass on. What it writes appears here, and the next ${names.role.toLowerCase()} is shown it when it starts.${off}`]
+    return sel.role ? [`The ${names.role} family has no lessons yet`, `When ${aRole(names.role)} finishes its work it is asked what it would pass on. What it writes appears here, and the next ${names.role.toLowerCase()} is shown it when it starts.${off}`]
       : ['No lessons yet', `When an agent finishes its work it is asked what it would pass on to the next agent of its role. Those lessons appear here, each with a record of who kept, revised or dropped it.${off}`];
   }
   if (sel.level === 'thread') {
@@ -176,7 +176,7 @@ export function MemoryPage({ query = {} }) {
   let heading = { title: level.title, line: level.line };
   if (sel.q) heading = { title: `Results for “${sel.q}”`, line: 'Searched across every level: titles, content and tags.' };
   else if (sel.level === 'family' && sel.role) {
-    heading = { title: `${names.role} family`, hue: roleHue(sel.role), line: `Lessons every new ${names.role.toLowerCase()} inherits, wherever it works.`,
+    heading = { title: `${names.role} family`, hue: roleHue(sel.role), line: `Lessons that every new ${names.role.toLowerCase()} inherits, wherever it works.`,
       link: { href: links.lineage(sel.role), label: 'Family tree' } };
   } else if (sel.level === 'thread' && sel.mission) {
     heading = { title: missionTitle(sel.mission) || 'Mission', line: `Working knowledge of this mission’s crew, in “${names.thread(sel.thread) || 'a thread'}”.`,

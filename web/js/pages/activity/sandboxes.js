@@ -3,11 +3,14 @@ import { html, useEffect, useMemo, useState } from '../../lib/preact.js';
 import { Icon } from '../../lib/icons.js';
 import { useNow, useStickyScroll } from '../../lib/hooks.js';
 import { ago } from '../../lib/time.js';
-import { safeHref } from '../../lib/format.js';
+import { plural, safeHref } from '../../lib/format.js';
 import { api } from '../../api.js';
 import { actions, useStore } from '../../store.js';
-import { Badge, Button, Empty, StatusPill, cx } from '../../components/ui.js';
+import { links } from '../../router.js';
+import { Button, Empty, StatusPill, cx } from '../../components/ui.js';
 import { attempt, confirmDialog } from '../../components/overlays.js';
+import { tierWords } from '../settings/sandbox.js';
+import { BlockedRows, EgressLog, useThreadRefusals } from '../settings/blocked.js';
 
 const NONE = [];
 
@@ -43,7 +46,16 @@ function Terminal({ sandbox }) {
   </div>`;
 }
 
-function SandboxRow({ sandbox: sb, selected, onSelect, now }) {
+/** How a sandbox's network is wired, in words. `sb.egress` is the route it was given; the policy says what that route lets through. */
+function routeWords(sb, policyMode) {
+  const route = sb.egress || (sb.network === 'none' ? 'none' : 'direct');
+  if (route === 'none') return 'no network';
+  if (route === 'direct') return 'public internet through the firewall';
+  if (route === 'proxy') return policyMode === 'public' ? 'public internet through the proxy' : 'allowlisted network through the proxy';
+  return `${route} network`;
+}
+
+function SandboxRow({ sandbox: sb, selected, onSelect, now, refusals, policyMode, onRefusalsChanged, onOpenLog }) {
   const creator = useStore((s) => (sb.created_by ? s.agents[sb.created_by] : null));
   const hasOutput = useStore((s) => {
     const runs = s.sbOutput[sb.id];
@@ -75,16 +87,21 @@ function SandboxRow({ sandbox: sb, selected, onSelect, now }) {
         <span class="grow"></span>
         <${StatusPill} status=${sb.status} />
       </span>
-      <span class="row-wrap sb-meta">
-        <${Badge} tone=${sb.network === 'egress' ? 'info' : 'neutral'} title="Network policy">
-          <${Icon} name=${sb.network === 'egress' ? 'globe' : 'shield'} size=${11} /> ${sb.network === 'egress' ? 'egress' : sb.network === 'none' ? 'no network' : sb.network}<//>
-        <${Badge} title="Container runtime">${sb.runtime || 'runtime?'}<//>
-        <span class="muted truncate">${sb.image}</span>
+      <span class="sb-meta sb-words" title=${[sb.runtime && `runtime ${sb.runtime}`, sb.image && `image ${sb.image}`].filter(Boolean).join(' · ') || null}>
+        ${tierWords(sb.mode, sb.runtime)} · ${routeWords(sb, policyMode)}
       </span>
       <span class="sb-foot muted truncate">
         ${creator ? `by ${creator.name} · ` : ''}${sb.last_used_at ? `used ${ago(sb.last_used_at, now)}` : `created ${ago(sb.created_at, now)}`}
       </span>
     </button>
+    ${refusals && refusals.length ? html`<div class="sb-refused">
+      <div class="sb-refused-head">
+        <span>Refused ${plural(refusals.length, 'site')}</span>
+        <button type="button" class="link-btn" onClick=${onOpenLog}>Network log</button>
+      </div>
+      <${BlockedRows} rows=${refusals.slice(0, 4)} now=${now} showThread=${false} onChanged=${onRefusalsChanged} />
+      ${refusals.length > 4 ? html`<button type="button" class="link-btn sb-refused-more" onClick=${onOpenLog}>and ${refusals.length - 4} more in the log</button>` : null}
+    </div>` : null}
     ${(sb.previews || []).length ? html`<div class="sb-previews">
       ${sb.previews.map((p) => html`<a key=${p.port} class="sb-preview" href=${safeHref(p.url)} target="_blank" rel="noopener noreferrer">
         <${Icon} name="external" size=${12} /> Preview :${p.port}</a>`)}
@@ -104,18 +121,29 @@ export function SandboxesView({ sandboxes }) {
     return ga - gb || String(a.created_at || '').localeCompare(String(b.created_at || ''));
   }), [sandboxes]);
   const [sel, setSel] = useState(null);
+  const [log, setLog] = useState(false);
   useEffect(() => {
     if ((!sel || !sorted.some((s) => s.id === sel)) && sorted.length) setSel(sorted[0].id);
   }, [sorted, sel]);
   const current = sorted.find((s) => s.id === sel) || null;
+  const settings = useStore((s) => s.settings);
+  const sbx = (settings && settings.sandbox) || null;
+  const policyMode = settings && settings.egress ? settings.egress.mode : 'allowlist';
+  const threadId = sorted.length ? sorted[0].thread_id : null;
+  const { bySandbox, reload } = useThreadRefusals(threadId);
 
   if (!sorted.length) {
-    return html`<${Empty} icon="box" title="No sandboxes">Agents create gVisor sandboxes when they need to run code. They are listed here with live output.<//>`;
+    const off = sbx && (sbx.mode === 'off' || sbx.available === false);
+    return html`<${Empty} icon="box" title=${off ? 'Code cannot be run on this machine' : 'No sandboxes'}>${off
+      ? html`${sbx.isolation || 'No sandbox is available.'} <a href=${links.settings()}>See Settings</a> for what to install.`
+      : `Agents create a sandbox (${sbx ? tierWords(sbx.mode, sbx.runtime) : 'an isolated container'}) when they need to run code. Each is listed here with how it is isolated, what it can reach, and its live output.`}<//>`;
   }
   return html`<section class="sandboxes" aria-label="Sandboxes">
     <ul class="sb-list">
-      ${sorted.map((sb) => html`<${SandboxRow} key=${sb.id} sandbox=${sb} selected=${sb.id === sel} onSelect=${setSel} now=${now} />`)}
+      ${sorted.map((sb) => html`<${SandboxRow} key=${sb.id} sandbox=${sb} selected=${sb.id === sel} onSelect=${setSel} now=${now}
+        refusals=${bySandbox[sb.id]} policyMode=${policyMode} onRefusalsChanged=${reload} onOpenLog=${() => setLog(true)} />`)}
     </ul>
     ${current ? html`<${Terminal} key=${current.id} sandbox=${current} />` : null}
+    ${log ? html`<${EgressLog} threadId=${threadId} onClose=${() => setLog(false)} />` : null}
   </section>`;
 }

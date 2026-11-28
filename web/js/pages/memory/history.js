@@ -15,6 +15,14 @@ function Who({ e }) {
     ? html`<span class="muted">, generation ${e.generation},</span>` : null}`;
 }
 
+const FIELD = { scope: 'where it applies', thread_id: 'thread', mission_id: 'mission', source_ref: 'source', role: 'role', kind: 'kind',
+  pinned: 'pinned', locked: 'locked', title: 'title', content: 'content', tags: 'tags' };
+/** "scope, thread_id" → "where it applies, thread" (each named once). */
+function fieldWords(list) {
+  const words = String(list).split(',').map((f) => FIELD[f.trim()] || f.trim().replace(/_/g, ' '));
+  return Array.from(new Set(words)).join(', ');
+}
+
 /** One event as a sentence. Returns {text: vnode, tone, detail}. */
 function describe(e) {
   const who = html`<${Who} e=${e} />`;
@@ -24,7 +32,7 @@ function describe(e) {
     case 'kept': return { text: html`${who} kept it`, tone: 'ok' };
     case 'revised': return { text: html`${who} revised it`, tone: 'info' };
     case 'dropped': return { text: html`${who} dropped it`, tone: 'warn' };
-    case 'edited': return { text: html`${who} edited it`, detail: edited ? `Changed: ${edited[1].replace(/_/g, ' ')}` : null, tone: 'info' };
+    case 'edited': return { text: html`${who} edited it`, detail: edited ? `Changed: ${fieldWords(edited[1])}` : null, tone: 'info' };
     case 'retired': return { text: !e.agent_id ? 'You retired it'
       : e.note === 'dropped by successors' ? html`Retired when ${who} dropped it: successors had dropped it more often than they kept it`
       : html`${who} retired it`, tone: 'warn' };
