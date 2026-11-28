@@ -247,9 +247,15 @@ def acquire_lock(path: Path, attempts: int = 1):
 
 
 def supervisor_running(ctx: Context) -> bool:
-    handle = acquire_lock(ctx.lock_path) if ctx.home.is_dir() else None
+    """Whether a supervisor holds the run lock of this data directory. Looking never creates the directory."""
+    if not ctx.home.is_dir():
+        return False
+    try:
+        handle = acquire_lock(ctx.lock_path)
+    except OSError:         # the lock file cannot even be opened (permissions): nothing of ours is running from here
+        return False
     if handle is None:
-        return ctx.home.is_dir()
+        return True
     handle.close()
     return False
 
@@ -327,9 +333,12 @@ class Supervisor:
 
     def log(self, message: str) -> None:
         line = f"{datetime.now().astimezone().isoformat(timespec='seconds')} {message}"
-        self.ctx.logs_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.ctx.logs_dir / "supervisor.log", "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        try:
+            self.ctx.logs_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.ctx.logs_dir / "supervisor.log", "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except OSError:         # a full disk must not stop the supervisor from supervising, or from stopping
+            pass
         if self.echo:
             say(line)
 
@@ -345,11 +354,13 @@ class Supervisor:
             write_atomic(ctx.pid_path, f"{os.getpid()}\n")
             self._handle_signals()
             self.log(f"supervisor started (pid {os.getpid()}{', scripted model' if self.mock else ''})")
-            while not (self.stop_requested or ctx.stop_path.exists()):
-                for service in self.services:
-                    self._tend(service)
-                time.sleep(self.poll)
-            self._shutdown()
+            try:
+                while not (self.stop_requested or ctx.stop_path.exists()):
+                    for service in self.services:
+                        self._tend(service)
+                    time.sleep(self.poll)
+            finally:
+                self._shutdown()        # whatever ended the loop, services are never left running unsupervised
         finally:
             ctx.pid_path.unlink(missing_ok=True)
             ctx.stop_path.unlink(missing_ok=True)
@@ -463,12 +474,18 @@ def not_installed(ctx: Context) -> str | None:
     return f"Wardroom is not installed yet (no Python environment at {ctx.python}). Run:  {ctx.cli} install"
 
 
+def another_install(platform: str | None = None) -> str:
+    """Words for a Wardroom this launcher does not own. Only on Windows can that be an install inside WSL."""
+    platform = sys.platform if platform is None else platform
+    return "another install, for example one inside WSL" if platform == "win32" else "another copy of Wardroom on this computer"
+
+
 def port_problem(port: int, variable: str, state: str) -> str | None:
     if state == "free":
         return None
     if state in ("wardroom", "stoa"):
         return (f"Port {port} is already serving a Wardroom {'core' if state == 'wardroom' else 'app host (Stoa)'} that this "
-                f"launcher did not start with this data directory (another install, for example one inside WSL). "
+                f"launcher did not start with this data directory ({another_install()}). "
                 f"Stop that one first, or set {variable} to another port.")
     if state == "other":
         return f"Port {port} is in use by another program. Stop it, or set {variable} to another port."
@@ -509,12 +526,15 @@ def cmd_start(ctx: Context, mock: bool = False, foreground: bool = False, browse
     launch_supervisor(ctx, mock)
     started = time.monotonic()
 
-    def settled() -> bool:      # up, or the supervisor has already given up
-        return core_is_up(ctx) or (time.monotonic() - started > 5 and not supervisor_running(ctx))
+    def settled() -> bool:      # up, or the supervisor is gone (given long enough to have taken its lock first)
+        return core_is_up(ctx) or (time.monotonic() - started > 15 and not supervisor_running(ctx))
 
     wait_until(settled, START_TIMEOUT, 0.5)
     if not core_is_up(ctx):
-        raise LauncherError(f"Wardroom did not come up within {START_TIMEOUT:g} seconds. See why with:  {ctx.cli} logs")
+        if supervisor_running(ctx):
+            raise LauncherError(f"Wardroom has not answered on port {ctx.port} after {START_TIMEOUT:g} seconds; its supervisor "
+                                f"is still trying. See why with:  {ctx.cli} logs   (and stop it with:  {ctx.cli} stop)")
+        raise LauncherError(f"Wardroom's supervisor stopped before the web app came up. See why with:  {ctx.cli} logs")
     say(f"Wardroom is up: {ctx.url}{'   (scripted model: nothing is sent to the API)' if mock else ''}")
     if browser:
         open_browser(ctx)
@@ -567,7 +587,7 @@ def cmd_stop(ctx: Context) -> int:
         ports = serving()
         if ports:
             raise LauncherError(f"No Wardroom started by this launcher is running here, but port {ports[0]} is serving one "
-                                f"(another install, for example one inside WSL). Stop it where it was started.")
+                                f"({another_install(ctx.platform)}). Stop it where it was started.")
         say("Wardroom is not running.")
         return 0
     wait_until(lambda: read_pid(ctx.pid_path) is not None, 3.0, 0.1)
@@ -830,7 +850,21 @@ def venv_commands(ctx: Context) -> list[list[str]]:
             [python, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", str(REPO / "ops" / "requirements.txt")]]
 
 
-def cmd_install(ctx: Context, run: Callable[..., Any] = subprocess.run) -> int:
+def build_environment(ctx: Context, run: Callable[..., Any] = subprocess.run) -> None:
+    """Create the virtualenv if there is none and install the requirements into it. A failed pip is only a
+    warning here (there may be no network); whether the packages are really there is checked afterwards."""
+    for command in venv_commands(ctx):
+        if run(command).returncode == 0:
+            continue
+        if command[2] == "venv":
+            # What a failed creation leaves behind looks enough like an environment to be taken for one next time.
+            shutil.rmtree(ctx.venv_dir, ignore_errors=True)
+            hint = "  On Debian and Ubuntu:  sudo apt install python3-venv" if ctx.platform.startswith("linux") else ""
+            raise LauncherError(f"could not create a virtual environment with:  {show(command)}\n{hint}".rstrip())
+        say(f"WARNING: this did not succeed (no network?):  {show(command)}")
+
+
+def cmd_install(ctx: Context) -> int:
     problem = python_problem()
     if problem:
         raise LauncherError(problem)
@@ -840,13 +874,7 @@ def cmd_install(ctx: Context, run: Callable[..., Any] = subprocess.run) -> int:
         say(f"Using the interpreter WARDROOM_PYTHON names, as it is: {ctx.python}")
     else:
         say("Setting up the Python environment (this can take a minute the first time)...")
-        for command in venv_commands(ctx):
-            if run(command).returncode == 0:
-                continue
-            if command[2] == "venv":
-                hint = "  On Debian and Ubuntu:  sudo apt install python3-venv" if ctx.platform.startswith("linux") else ""
-                raise LauncherError(f"could not create a virtual environment with:  {show(command)}\n{hint}".rstrip())
-            say(f"WARNING: this did not succeed (no network?):  {show(command)}")
+        build_environment(ctx)
     ready, detail = modules_report(ctx)
     if not ready:
         raise LauncherError(f"the Python environment at {ctx.python} is missing packages ({detail}). "
@@ -897,8 +925,7 @@ def cmd_status(ctx: Context) -> int:
     settings = http_json(f"{ctx.probe_url}/api/settings", timeout=45)
     say(f"Wardroom {as_text(dig(settings, 'version')) or '(unknown version)'} is running at {ctx.url}")
     if not ours:
-        say("  note         : it was not started by this launcher with this data directory (another install, "
-            "for example one inside WSL)")
+        say(f"  note         : it was not started by this launcher with this data directory ({another_install(ctx.platform)})")
     say(f"  model access : {credential_line(settings)[1]}")
     lines = isolation_lines(dig(settings, "sandbox"), "the core did not answer")
     say(f"  sandboxes    : {lines[0]}")
@@ -956,7 +983,8 @@ def cmd_doctor(ctx: Context) -> int:
     row("engine", engine.describe())
     if engine.name and not engine.reachable and "permission denied" in engine.detail.lower():
         notes.append(f"{engine.name} is installed but refuses this session (permission denied). If your user was just "
-                     f"added to the docker group, log out and in again; then run '{ctx.cli} restart'.")
+                     f"given access to it (the docker group on Linux, docker-users on Windows), log out and in again; "
+                     f"then run '{ctx.cli} restart'.")
     elif engine.name and not engine.reachable:
         notes.append(f"Start {engine.name} (its daemon or desktop app is not answering) to get container isolation.")
     settings = http_json(f"{ctx.probe_url}/api/settings", timeout=45) if ours and core_is_up(ctx) else None
@@ -1132,6 +1160,9 @@ def main(argv: list[str] | None = None) -> int:
                   "login": cmd_login, "auth": cmd_auth}
         return simple[command](ctx)
     except LauncherError as exc:
+        print(f"wardroom: {exc}", file=sys.stderr, flush=True)
+        return 1
+    except OSError as exc:      # an unreadable or unwritable data directory, most likely: say so without a traceback
         print(f"wardroom: {exc}", file=sys.stderr, flush=True)
         return 1
     except KeyboardInterrupt:

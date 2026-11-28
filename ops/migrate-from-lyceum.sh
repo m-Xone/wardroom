@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One-time move of an install made under the project's former name, "Lyceum". No root needed; safe to re-run.
-# Run inside WSL as the normal user, with the service stopped:   bash ops/migrate-from-lyceum.sh
+# Run as the normal user on the Linux host (inside the distro, for WSL), with the service stopped:
+#   bash ops/migrate-from-lyceum.sh
 #
 #   data      ~/.local/share/lyceum  ->  ~/.local/share/wardroom   (threads, workspaces, saved credentials, logs)
 #   database  lyceum.db              ->  wardroom.db

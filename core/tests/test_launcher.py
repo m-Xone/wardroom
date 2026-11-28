@@ -137,6 +137,34 @@ def test_install_commands(tmp_path: Path) -> None:
         "/usr/bin/docker", "build", "-t", "wardroom-sandbox:latest", "--build-arg", "AGENT_UID=1001", sandbox]
 
 
+def test_environment_build_tolerates_a_failed_pip_but_not_a_failed_venv(tmp_path: Path, capsys) -> None:
+    ctx = context(tmp_path, "linux")
+    ran: list[str] = []
+
+    def run(failing: str):
+        def call(command, **_options):
+            ran.append(command[2] if command[2] == "venv" else command[-2])
+            if command[2] == "venv":       # what `python -m venv` leaves even when it fails for lack of ensurepip
+                ctx.python.parent.mkdir(parents=True, exist_ok=True)
+                ctx.python.write_text("")
+            return done(1 if ran[-1] == failing else 0)
+        return call
+
+    ctl.build_environment(ctx, run(failing="-r"))       # no network: a warning, and the caller checks the packages
+    assert ran == ["venv", "--upgrade", "-r"] and "WARNING: this did not succeed" in capsys.readouterr().out
+    ran.clear()
+    ctl.build_environment(ctx, run(failing="nothing"))
+    assert ran == ["--upgrade", "-r"]                   # the environment exists now: not created twice
+    ran.clear()
+    ctx.python.unlink()
+    with pytest.raises(ctl.LauncherError, match="python3-venv"):
+        ctl.build_environment(ctx, run(failing="venv"))
+    assert ran == ["venv"] and not ctx.venv_dir.exists()        # the half-made environment is gone, so a retry starts clean
+    with pytest.raises(ctl.LauncherError) as raised:
+        ctl.build_environment(context(tmp_path, "darwin"), run(failing="venv"))
+    assert "apt" not in str(raised.value)               # Debian advice only on Linux
+
+
 def test_image_is_built_only_when_missing_and_a_failed_build_is_not_fatal(tmp_path: Path, capsys) -> None:
     engine = ctl.Engine("docker", "/usr/bin/docker", True)
     calls: list[list[str]] = []
@@ -296,6 +324,9 @@ def test_port_states_and_what_to_do_about_them() -> None:
                          ("wardroom", "did not start"), ("stoa", "did not start")):
         problem = ctl.port_problem(7700, "WARDROOM_PORT", found)
         assert words in problem and "7700" in problem and "WARDROOM_PORT" in problem
+    # Messages must be true on every OS: only Windows can have a second install inside WSL.
+    assert "WSL" in ctl.another_install("win32")
+    assert "WSL" not in ctl.another_install("darwin") and "WSL" not in ctl.another_install("linux")
 
 
 def test_a_real_listener_makes_its_port_other_and_a_closed_one_free() -> None:
