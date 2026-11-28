@@ -35,14 +35,13 @@ YOU = {"name": "you"}
 EVERYONE = {"name": "everyone"}
 FINISHED = ("done", "failed", "cancelled")
 HANDED_IN = ("review", "done", "failed")
-# The message a later one from the lead is taken to answer: your last message, its own open question, or the
-# end of a mission (whose report it is then relaying).
-ANCHOR = ("(p.role='user' OR (p.role='agent' AND p.meta LIKE '%\"kind\":\"question\"%') "
-          "OR (p.role='notice' AND p.meta LIKE '%\"kind\":\"mission_finished\"%'))")
+# What a message from the lead may be answering: something you said, its own question, or the end of a mission
+# (whose report it is then relaying). Which of them it is, `Posts._anchor` decides.
+ANCHORS = ("SELECT id, thread_id, seq, role, content, meta, created_at FROM messages WHERE thread_id=? AND seq<? AND "
+           "(role='user' OR (role='agent' AND meta LIKE '%\"kind\":\"question\"%') "
+           "OR (role='notice' AND meta LIKE '%\"kind\":\"mission_finished\"%')) ORDER BY seq DESC LIMIT ? OFFSET ?")
 MESSAGES = (
     "SELECT m.*, m.created_at AS _ts, m.id AS _pid, "
-    "CASE WHEN m.role='agent' THEN (SELECT p.id FROM messages p WHERE p.thread_id=m.thread_id AND "
-    f"p.seq<m.seq AND {ANCHOR} ORDER BY p.seq DESC LIMIT 1) END AS anchor_id, "
     "CASE WHEN m.role='user' AND m.reply_to IS NULL THEN (SELECT p.id FROM messages p WHERE p.thread_id=m.thread_id "
     "AND p.seq<m.seq AND p.seq>=m.seq-40 AND p.role='agent' AND p.meta LIKE '%\"via\":\"message\"%' "
     "AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.thread_id=m.thread_id AND u.seq>p.seq AND u.seq<m.seq "
@@ -82,6 +81,7 @@ class Posts(TaskPosts):
         self._missions: dict[str, dict | None] = {}
         self._clusters: dict[str, list[dict]] = {}      # work task id -> the posts of that task
         self._seats: dict[tuple, list[dict]] = {}
+        self._read: dict[str, str | None] = {}          # message id -> when the lead was handed it
 
     # ------------------------------------------------------------------ shared lookups
     def _fetch(self, cache: dict, table: str, ids: Iterable) -> None:
@@ -176,8 +176,42 @@ class Posts(TaskPosts):
     def message_rows(self, where: str, *params) -> list[dict]:
         return self.db.all(MESSAGES + where, *params)
 
+    def _read_at(self, said: dict) -> str | None:
+        """When the lead was handed something said in the conversation (a message from you, a mission's report):
+        the moment its queue item was delivered. None while it is still waiting in the queue."""
+        if said["id"] not in self._read:
+            tid, meta = said["thread_id"], loads(said["meta"])
+            queued = "SELECT delivered_at, data FROM inbox WHERE thread_id=? AND kind=? AND created_at>=? "
+            if said["role"] == "notice":
+                rows = self.db.all(queued + "ORDER BY id LIMIT 8", tid, "mission_report", said["created_at"])
+                rows = [r for r in rows if loads(r["data"]).get("mission_id") == meta.get("mission_id")]
+            elif meta.get("kind") == "answer":
+                rows = self.db.all(queued + "AND sender='user' ORDER BY id LIMIT 8", tid, "user_message", said["created_at"])
+                rows = [r for r in rows if loads(r["data"]).get("question_id") == meta.get("question_id")]
+            else:
+                rows = self.db.all(queued + "AND sender='user' AND body=? ORDER BY id LIMIT 1", tid, "user_message",
+                                   said["created_at"], said["content"])
+            self._read[said["id"]] = rows[0]["delivered_at"] if rows else None
+        return self._read[said["id"]]
+
+    def _anchor(self, message: dict) -> dict | None:
+        """What a message from the lead answers: the latest thing said before it that the lead had been handed by
+        the time it spoke. A message of yours that arrived while the lead was still writing is not what it was
+        answering, however close above it sits; nor is a mission report the lead had not read yet."""
+        for limit, offset in ((3, 0), (9, 3)):           # nearly always the nearest one; look further back only if not
+            found = self.db.all(ANCHORS, message["thread_id"], message["seq"], limit, offset)
+            for said in found:
+                if said["role"] == "agent":
+                    return said                          # its own question: it certainly knew of that
+                read = self._read_at(said)
+                if read and read < message["created_at"]:
+                    return said
+            if len(found) < limit:
+                break
+        return None
+
     def message_posts(self, rows: list[dict]) -> list[dict]:
-        near = [r[k] for r in rows for k in ("anchor_id", "closed_id") if r.get(k)]
+        near = [r["closed_id"] for r in rows if r.get("closed_id")]
         related = {r["id"]: r for r in self.db.all(
             f"SELECT id, role, meta FROM messages WHERE id IN ({marks(near)})", *near)} if near else {}
         self.agents([r["agent_id"] for r in rows])
@@ -201,7 +235,10 @@ class Posts(TaskPosts):
                                      to=[YOU], lead_in="Asked you a question", mission_id=(meta.get("mission_ids") or [None])[0],
                                      meta={"question": self.store.message_obj(r)}, **common))
             elif r["role"] == "agent":
-                anchor = related.get(r.get("anchor_id"))
+                if r["id"] in self.posts:                # built already in this request: do not look its answer up again
+                    out.append(self.posts[r["id"]])
+                    continue
+                anchor = self._anchor(r)
                 parent = mission_id = None
                 if anchor and anchor["role"] == "notice":
                     mission_id = loads(anchor["meta"]).get("mission_id")
@@ -209,7 +246,8 @@ class Posts(TaskPosts):
                 elif anchor:
                     parent = anchor["id"]
                 out.append(self.make(r["id"], "conversation", r["created_at"], tid, self.author(r["agent_id"]), r["content"],
-                                     to=[YOU], reply_to=parent, mission_id=mission_id, **common))
+                                     to=[YOU], reply_to=parent, mission_id=mission_id, src=r["id"],
+                                     extra={"_seq": r["seq"], "_anchor_seq": anchor["seq"] if anchor else 0}))
             elif kind in ("mission_hold", "mission_resumed") and self.mission(meta.get("mission_id")):
                 m = self.mission(meta["mission_id"])
                 detail = {"mission": self.mission_meta(m)}

@@ -106,7 +106,12 @@ def test_the_conversation_threads_by_exchange(tmp_path):
     app = make_app(tmp_path)
     thread = app.store.create_thread("Talk")
     tid, lead = thread["id"], thread["lead_agent_id"]
-    say = lambda text: app.store.add_message(tid, "agent", text, lead)["id"]          # noqa: E731
+
+    def say(text: str) -> str:
+        """The lead reads its queue, then says something (what a turn does, without a runtime)."""
+        app.store.claim_inbox(app.store.thread_row(tid)["lead_agent_id"])
+        time.sleep(0.03)
+        return app.store.add_message(tid, "agent", text, lead)["id"]
     hello = app.post_user_message(tid, "Hello")["id"]
     hi, more = say("Hi."), say("One more thing.")
     question = app.ask_user(app.store.agent_row(lead), "Which database?", OPTIONS)["id"]
@@ -146,6 +151,48 @@ def test_the_conversation_threads_by_exchange(tmp_path):
     consistent(list(posts.values()))
     assert posts[reply]["reply_to"] == end and posts[noted]["reply_to"] == reply and posts[noted]["root"] == start
     assert posts[start]["reply_count"] == 4 and posts[fresh]["reply_to"] is None
+
+
+def test_the_lead_answers_what_it_had_read_not_what_arrived_meanwhile(tmp_path):
+    """You send a second message while the lead is still writing its answer to the first; a mission finishes while
+    it is answering you. Each reply is filed under what the lead had actually been handed when it spoke."""
+    app = make_app(tmp_path)
+    thread = app.store.create_thread("Overlap")
+    tid, lead = thread["id"], thread["lead_agent_id"]
+    read = lambda: (app.store.claim_inbox(lead), time.sleep(0.03))                     # noqa: E731
+
+    def say(text: str) -> str:
+        time.sleep(0.03)                                     # each message at its own moment, as real turns are
+        return app.store.add_message(tid, "agent", text, lead)["id"]
+    first = app.post_user_message(tid, "First question")["id"]
+    read()                                                   # the lead starts its turn on the first message
+    second = app.post_user_message(tid, "Second question")["id"]      # arrives while it is writing
+    third = app.post_user_message(tid, "Third question")["id"]
+    to_first = say("Answer to the first")                    # written after both, about the first
+    unread = say("Still on the first")
+    read()                                                   # now it is handed the other two, together
+    to_third = say("Answer to the second and third")
+    c = crew(app, tid=tid, title="Side")
+    app.orch.complete_mission(app.store.agent_row(c["director"]), "Report.")           # the report waits in the queue
+    before_report = say("One more word on your questions")
+    read()
+    relay = say("The mission finished.")
+    never = app.post_user_message(tid, "Never read")["id"]
+    late = say("Unprompted")                                 # nothing new had reached it: still about the mission
+    posts = {p["id"]: p for p in everything(app, thread_id=tid)}
+    consistent(list(posts.values()))
+    end = f"{c['mid']}#end"
+    assert {i: posts[i]["reply_to"] for i in (to_first, unread, to_third, before_report, relay, late)} == {
+        to_first: first, unread: first, to_third: third, before_report: third, relay: end, late: end}
+    assert [posts[i]["reply_to"] for i in (first, second, third, never)] == [None] * 4
+    assert (posts[first]["reply_count"], posts[second]["reply_count"], posts[third]["reply_count"], posts[never]["reply_count"]) == (2, 0, 2, 0)
+    assert [p["id"] for p in Feed(app).thread(first)["replies"]] == [to_first, unread]          # found from above, too
+    assert [p["id"] for p in Feed(app).thread(third)["replies"]] == [to_third, before_report]
+    assert [p["id"] for p in Feed(app).thread(relay)["replies"]] == [end, relay, late]
+    # A message the lead was never handed (no queue item at all) is answered by nothing.
+    app.db.run("DELETE FROM inbox WHERE thread_id=? AND kind='user_message'", tid)
+    again = {p["id"]: p for p in everything(app, thread_id=tid)}
+    assert [again[i]["reply_to"] for i in (to_first, unread, to_third, before_report)] == [None] * 4 and again[relay]["reply_to"] == end
 
 
 def test_a_budget_pause_and_its_lifting_are_posts(tmp_path):

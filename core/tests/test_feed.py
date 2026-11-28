@@ -111,7 +111,22 @@ def test_the_most_recent_candidate_wins():
     assert answers(history[:3], ENG, DIRECTOR) == "2"
 
 
+def test_a_message_the_sender_has_not_read_is_not_what_it_answers():
+    """The director's question is still in the engineer's queue when the engineer writes: it is not the answer."""
+    history = [sent("1", "D", "E"), {**sent("2", "D", "E"), "unread": True}]
+    assert answers(history, ENG, DIRECTOR) == "1"          # the one it had read
+    assert answers(history[1:], ENG, DIRECTOR) is None
+    assert answers([{**sent("1", "D", "all"), "unread": True}], ENG, DIRECTOR) is None
+    assert answers([{**sent("1", "D", "all"), "unread": False}], ENG, DIRECTOR) == "1"
+
+
 # ---------------------------------------------------------------------- applied to real traffic
+def send(app, sender: dict, to: str, body: str) -> None:
+    """One agent reads its queue, then sends (what a turn does, without a runtime)."""
+    app.store.claim_inbox(sender["id"])
+    app.orch.send(sender, to, body)
+
+
 def bus(app, thread_id: str) -> list[dict]:
     return app.db.all("SELECT * FROM bus WHERE thread_id=? ORDER BY rowid", thread_id)
 
@@ -124,15 +139,15 @@ def test_the_store_threads_what_agents_send(tmp_path):
     seen: list[dict] = []
     sub = app.events.subscribe(c["tid"])
 
-    app.orch.send(director, first["name"], "Which port does the prototype use?")
-    app.orch.send(first, "director", "8443.")
-    app.orch.send(director, "all", "Heads up: the API is paginated.")
-    app.orch.send(first, "director", "Noted, I will page through it.")
-    app.orch.send(second, director["id"], "Does that change my task?")
-    app.orch.send(director, second["name"], "No.")
-    app.orch.send(first, "lead", "Should the report cover Europe?")
-    app.orch.send(lead, first["name"], "US only.")
-    app.orch.send(lead, "director", "Budget is fine, carry on.")
+    send(app, director, first["name"], "Which port does the prototype use?")
+    send(app, first, "director", "8443.")
+    send(app, director, "all", "Heads up: the API is paginated.")
+    send(app, first, "director", "Noted, I will page through it.")
+    send(app, second, director["id"], "Does that change my task?")
+    send(app, director, second["name"], "No.")
+    send(app, first, "lead", "Should the report cover Europe?")
+    send(app, lead, first["name"], "US only.")
+    send(app, lead, "director", "Budget is fine, carry on.")
     rows = bus(app, c["tid"])
     ids = [r["id"] for r in rows]
     assert [r["reply_to"] for r in rows] == [None, ids[0], None, ids[2], ids[2], ids[4], None, ids[6], None]
@@ -143,6 +158,21 @@ def test_the_store_threads_what_agents_send(tmp_path):
     assert [m["reply_to"] for m in seen] == [r["reply_to"] for r in rows]       # the API object carries it
     assert app.store.bus_obj(rows[1])["reply_to"] == ids[0]
 
+    # Sent without having read what is waiting: the director's two questions are still in the engineer's queue
+    # when it writes, so its message answers neither; once it has read them, its next one answers the later.
+    send(app, director, first["name"], "And which host?")
+    app.orch.send(director, first["name"], "And is TLS on?")
+    app.orch.send(first, "director", "By the way, the build is green.")
+    send(app, director, first["name"], "Good.")
+    app.orch.send(director, first["name"], "Still need the host.")
+    send(app, first, "director", "localhost, and TLS is on.")
+    late = bus(app, c["tid"])[9:]
+    assert [r["reply_to"] for r in late] == [ids[3], None, None, late[2]["id"], None, late[4]["id"]]
+    # A broadcast is not pushed onto anyone, so it stays unread until its recipient next runs.
+    send(app, director, "all", "Stand-up in five.")
+    app.orch.send(second, "director", "Unrelated: my task is done.")
+    assert bus(app, c["tid"])[-1]["reply_to"] is None
+
 
 def test_the_lead_answers_the_right_mission(tmp_path):
     """The lead belongs to no mission and its messages are filed under the most recent one. What it tells a
@@ -152,15 +182,15 @@ def test_the_lead_answers_the_right_mission(tmp_path):
     two = crew(app, title="Two", tid=one["tid"])
     app.db.update("missions", one["mid"], created_at="2020-01-01T00:00:00.000Z")       # unmistakably the older one
     lead, old, new = (app.store.agent_row(i) for i in (one["lead"], one["director"], two["director"]))
-    app.orch.send(old, "lead", "Question from the first mission")
-    app.orch.send(new, "lead", "Question from the second mission")
-    app.orch.send(lead, old["id"], "Answer to the first")             # filed under mission two, meant for mission one
-    app.orch.send(lead, "director", "Answer to the second")           # "director" is the latest mission's
+    send(app, old, "lead", "Question from the first mission")
+    send(app, new, "lead", "Question from the second mission")
+    send(app, lead, old["id"], "Answer to the first")                 # filed under mission two, meant for mission one
+    send(app, lead, "director", "Answer to the second")               # "director" is the latest mission's
     rows = bus(app, one["tid"])
     assert rows[2]["mission_id"] == two["mid"] and rows[2]["reply_to"] == rows[0]["id"]
     assert rows[3]["to_addr"] == "director" and rows[3]["reply_to"] == rows[1]["id"]
-    app.orch.send(lead, old["id"], "One more thing")                  # already answered: a new topic
-    app.orch.send(old, "lead", "Understood")
+    send(app, lead, old["id"], "One more thing")                      # already answered: a new topic
+    send(app, old, "lead", "Understood")
     rows = bus(app, one["tid"])
     assert rows[4]["reply_to"] is None and rows[5]["reply_to"] == rows[4]["id"]
     assert bus_reply_to(app.db, one["tid"], one["mid"], None, old["id"]) is None
@@ -223,6 +253,27 @@ def test_every_hand_in_is_recorded_and_keeps_its_text(tmp_path):
     kept = json.loads(app.store.task_row(c["task"])["data"])["handoffs"]
     assert long["result"] == "x" * 9000 and len(kept[2]["body"]) == 4000 and kept[2]["truncated"] is True
     assert [e["attempt"] for e in kept] == [1, 2, 3, 4]
+
+
+def test_a_fault_in_the_feed_never_stops_the_work(tmp_path, monkeypatch):
+    """Threading and the hand-in record are niceties: if either breaks, the message and the result still land."""
+    from wardroom import feed
+    app = make_app(tmp_path)
+    c = crew(app)
+    director, worker = app.store.agent_row(c["director"]), app.store.agent_row(c["worker"])
+    send(app, director, worker["name"], "Status?")
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(feed, "reply_target", broken)
+    send(app, worker, "director", "On it.")
+    assert [(r["body"], r["reply_to"]) for r in bus(app, c["tid"])] == [("Status?", None), ("On it.", None)]
+    assert app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND kind='message'", c["director"]) == 1
+    app.db.update("tasks", c["task"], data="not json at all")
+    row = app.store.set_task(c["task"], status="done", result="Finished anyway.")
+    assert (row["status"], row["result"], row["data"]) == ("done", "Finished anyway.", "not json at all")
+    app.db.update("tasks", c["task"], data='["a list, not an object"]')
+    assert app.store.set_task(c["task"], result="Again.")["data"] == '["a list, not an object"]'
 
 
 def test_an_older_database_gains_the_columns(tmp_path):

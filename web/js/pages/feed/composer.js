@@ -1,6 +1,6 @@
 // Posting from the feed: the channel composer (plain text goes to the lead, a message that opens with an
 // @mention goes straight to that agent) and the reply box under a post.
-import { html, useEffect, useMemo, useRef, useState } from '../../lib/preact.js';
+import { html, useEffect, useMemo, useState } from '../../lib/preact.js';
 import { Icon } from '../../lib/icons.js';
 import { agentHandle, roleLabel, sortAgents } from '../../lib/format.js';
 import { useAutoGrow } from '../../lib/hooks.js';

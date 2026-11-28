@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterator
 
 from .feed import sort_key
-from .feed_posts import MESSAGES, POSTED, Posts, loads, marks
+from .feed_posts import MESSAGES, POSTED, Posts, marks
 
 CHUNK = 80                     # rows read from one source at a time
 SCAN_CAP = 1500                # posts one filtered request looks at before answering "there may be more"
@@ -217,8 +217,8 @@ class Walk(Posts):
         for p in parents:
             src, tid = p["_src"], p["thread_id"]
             if p["type"] == "question" or (p["type"] == "conversation" and p["author"]["kind"] == "user"):
-                found += self._said_after(tid, p["_seq"])
-                asked = p["meta"].get("question", {}).get("meta", {}) if p["type"] == "question" else {}
+                found += self._said_after(src)
+                asked =p["meta"].get("question", {}).get("meta", {}) if p["type"] == "question" else {}
                 if asked.get("status") == "answered":      # its answer: chosen (it names the question), or typed
                     found += self.message_posts(self.message_rows(
                         "m.thread_id=? AND m.seq>? AND m.role='user' AND (m.meta LIKE ? OR m.created_at<=?) "
@@ -228,9 +228,9 @@ class Walk(Posts):
                 found += self.message_posts(self.message_rows(
                     f"m.thread_id=? AND m.role='notice' AND m.meta LIKE ? AND {POSTED}", tid, f'%"mission_id":"{src}"%'))
             elif p["type"] == "mission" and p["id"] == f"{src}#end":
-                for notice in self.db.all("SELECT seq FROM messages WHERE thread_id=? AND role='notice' AND meta LIKE ? "
+                for notice in self.db.all("SELECT id FROM messages WHERE thread_id=? AND role='notice' AND meta LIKE ? "
                                           "AND meta LIKE '%\"kind\":\"mission_finished\"%'", tid, f'%"mission_id":"{src}"%'):
-                    found += self._said_after(tid, notice["seq"])
+                    found += self._said_after(notice["id"])
                 found += self.legacy_posts(r["id"] for r in self.db.all(
                     "SELECT id FROM agents WHERE mission_id=? AND role='director'", src))
             elif p["type"] in ("handoff", "review"):
@@ -239,12 +239,22 @@ class Walk(Posts):
         seen: set[str] = set()
         return [c for c in found if c["reply_to"] in ids and not (c["id"] in seen or seen.add(c["id"]))]
 
-    def _said_after(self, thread_id: str, seq: int) -> list[dict]:
-        """What was said in a conversation after one message, up to the user's next: where its answers are."""
-        upto = self.db.val("SELECT MIN(seq) FROM messages WHERE thread_id=? AND seq>? AND role='user'", thread_id, seq)
-        return self.message_posts(self.message_rows(
-            "m.thread_id=? AND m.seq>? AND m.seq<=? AND m.role IN ('user','agent') ORDER BY m.seq LIMIT 200",
-            thread_id, seq, upto if upto is not None else 1 << 60))
+    def _said_after(self, message_id: str) -> list[dict]:
+        """What the lead said that could be answering one message of a conversation: from the moment it was handed
+        that message, up to its first reply to something later. (Once the lead has been handed something newer,
+        nothing it says afterwards goes back to the older message; and before it was handed this one, nothing it
+        said was about it.)"""
+        said = self.db.one("SELECT id, thread_id, seq, role, content, meta, created_at FROM messages WHERE id=?", message_id)
+        read = said and (said["created_at"] if said["role"] == "agent" else self._read_at(said))
+        out: list[dict] = []
+        at = said["seq"] if read else None
+        while at is not None and len(out) < 400:
+            rows = self.message_rows("m.thread_id=? AND m.seq>? AND m.created_at>? AND m.role='agent' ORDER BY m.seq LIMIT 20",
+                                     said["thread_id"], at, read)
+            posts = self.message_posts(rows)
+            out += posts
+            at = None if len(rows) < 20 or any(p.get("_anchor_seq", 0) > said["seq"] for p in posts) else rows[-1]["seq"]
+        return out
 
     def decorate(self, posts: list[dict]) -> list[dict]:
         """Work out `root` and `reply_count` for these posts and everything in their threads of replies. Returns

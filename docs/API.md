@@ -448,14 +448,17 @@ the post it answers. Nothing is stored as a post; they are built on request from
 
 **What a conversation message answers.** A message from the user starts a new thread of replies, unless it was sent
 as a reply to a post (`reply_to` on the request), is the answer to a question (it then answers the question), or
-was typed while a question was open and closed it. A message from the lead answers the user's latest message or
-its own latest question, whichever came last; or, when a mission has finished since, that mission's `#end` post
-(it is relaying the report). So an exchange is one level deep: every reply of the lead sits under what prompted it.
+was typed while a question was open and closed it. A message from the lead answers the latest of: something the
+user said, its own question, or the end of a mission (`#end`: it is relaying the report), counting only what the
+lead had been handed (its queue item delivered) before it spoke. A message the user sends while the lead is still
+writing is therefore not what that reply answers, and neither is a report the lead has not read yet. So an exchange
+is one level deep: every reply of the lead sits under what prompted it, and one that nothing prompted stands alone.
 
 **What a bus message answers** (`BusMessage.reply_to`, decided when it is written). When B sends to A, it is the
 most recent earlier message of the same mission that A sent and B received (directly, as `lead` or `director`, by
-role, or by a broadcast to the crew), unless B has already sent A anything since: then that question has had its
-answer and this is a new topic. A message to a role or to everyone answers nothing. "The same mission" is the
+role, or by a broadcast to the crew) and has read, unless B has already sent A anything since: then that question
+has had its answer and this is a new topic. A message still waiting in B's queue when B writes is not what B is
+answering. A message to a role or to everyone answers nothing. "The same mission" is the
 mission the exchange belongs to: the lead belongs to none, so what it says to a crew member counts as part of that
 member's mission. The 200 most recent messages between the two are considered.
 

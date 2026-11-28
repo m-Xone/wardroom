@@ -88,7 +88,8 @@ export function useFeed(scope, atTop) {
       Object.assign(st, { newest: res.newest, oldest: res.oldest, hasMore: res.has_more, status: 'ready', error: null });
     } catch (e) {
       if (ref.current !== st) return;
-      Object.assign(st, { status: st.status === 'ready' ? 'ready' : 'error', error: e });
+      // What was on screen stays there through a hiccup; a 404 means the thread (or agent, or mission) is gone.
+      Object.assign(st, { status: st.status === 'ready' && e.status !== 404 ? 'ready' : 'error', error: e });
     }
     bump();
     if (st.again) { st.again = false; schedule(); }
@@ -125,6 +126,7 @@ export function useFeed(scope, atTop) {
 
   const sync = useCallback(async () => {
     const st = ref.current;
+    if (st.status === 'error') return;               // nothing on screen to keep current; Retry, or a reconnect, loads again
     if (st.syncing || st.status === 'loading') { st.again = true; return; }
     if (!st.newest) { st.dirty = new Set(); await load(); return; }       // nothing on screen yet: start over
     st.syncing = true;
@@ -163,7 +165,12 @@ export function useFeed(scope, atTop) {
       }
       st.error = null;
     } catch (e) {
-      for (const id of dirty) st.dirty.add(id);      // keep what was to be refreshed for the next round
+      if (e && e.status === 404) {
+        Object.assign(st, { status: 'error', error: e });       // what this view was of has been deleted
+      } else {
+        for (const id of dirty) st.dirty.add(id);    // keep what was to be refreshed, and try again shortly
+        setTimeout(() => { if (ref.current === st) schedule(); }, 3000);
+      }
     } finally {
       st.syncing = false;
       if (ref.current === st) {
@@ -188,6 +195,8 @@ export function useFeed(scope, atTop) {
       if (!LIVE.has(env.type)) return;
       if (env.type === 'thread.deleted') {
         for (const map of [st.posts, st.pending, st.context]) for (const [id, p] of map) if (p.thread_id === d.thread_id) map.delete(id);
+        // The channel being read is itself gone: the page says so (as it would had the server answered 404).
+        if (st.scope.threadId === d.thread_id) Object.assign(st, { status: 'error', error: { status: 404, message: 'This thread was deleted.' }, hasMore: false });
         bump();
         return;
       }

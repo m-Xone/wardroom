@@ -182,6 +182,7 @@ class DB:
                            ("messages_created", "messages (created_at)"),
                            ("messages_thread_created", "messages (thread_id, created_at)"),
                            ("messages_reply", "messages (reply_to) WHERE reply_to IS NOT NULL"),
+                           ("inbox_thread_kind", "inbox (thread_id, kind, created_at)"),
                            ("tasks_updated", "tasks (updated_at)"), ("tasks_review_of", "tasks (review_of) WHERE review_of IS NOT NULL"),
                            ("missions_created", "missions (created_at)"),
                            ("missions_finished", "missions (finished_at) WHERE finished_at IS NOT NULL"),

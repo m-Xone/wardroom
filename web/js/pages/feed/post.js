@@ -104,7 +104,11 @@ export function Post({ post, reply }) {
   const ctx = useContext(FeedContext);
   const roles = useStore((s) => s.settings && s.settings.roles);
   const [replying, setReplying] = useState(false);
-  const a = post.author || { kind: 'system', name: 'Wardroom' };
+  const author = post.author || { kind: 'system', name: 'Wardroom' };
+  // The post says how its author stood when it was fetched; the page may know better by now.
+  const liveStatus = useStore((s) => (author.agent_id && s.agents[author.agent_id] ? s.agents[author.agent_id].status : null));
+  const liveTitle = useStore((s) => (s.threads[post.thread_id] ? s.threads[post.thread_id].title : null));
+  const a = liveStatus ? { ...author, status: liveStatus } : author;
   const isAgent = a.kind === 'agent';
   const known = roles && roles.find((r) => r.id === a.role);
   const open = openTarget(post);
@@ -130,7 +134,7 @@ export function Post({ post, reply }) {
         ${isAgent && a.generation > 1 ? html`<span class="post-quiet" title=${`Generation ${a.generation} of its role's family`}>generation ${a.generation}</span>` : null}
         ${isAgent && a.status === 'retired' ? html`<span class="post-quiet">retired</span>` : null}
         <${Time} value=${post.ts} now=${ctx.now} />
-        ${ctx.showChannel && !reply ? html`<a class="post-channel truncate" href=${links.feed(post.thread_id)}>#${post.thread_title || 'untitled'}</a>` : null}
+        ${ctx.showChannel && !reply ? html`<a class="post-channel truncate" href=${links.feed(post.thread_id)}>#${liveTitle || post.thread_title || 'untitled'}</a>` : null}
       </header>
       <${Addressing} to=${post.to} />
       ${post.lead_in && post.type !== 'question' ? html`<p class="post-leadin">${post.lead_in}</p>` : null}

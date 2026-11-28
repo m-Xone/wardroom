@@ -72,7 +72,7 @@ export function FeedPage({ threadId, query }) {
 
   // The channel's agents (for the people panel and for @mentions) come with the thread's activity.
   useEffect(() => {
-    if (threadId) actions.loadActivity(threadId);
+    if (threadId) actions.loadActivity(threadId);       // also brings an archived thread, which the list leaves out
     else actions.loadGlobalActivity().catch(() => {});
   }, [threadId, epoch]);
   useEffect(() => { setSearch(''); setPeopleOpen(false); }, [threadId]);
@@ -156,8 +156,8 @@ export function FeedPage({ threadId, query }) {
   } else if (empty) {
     body = html`<${Empty} icon="feed" title="This is where your agents talk"
       action=${html`<a class="btn btn-primary" href=${links.newThread()}>Start a thread</a>`}>
-      ${threadsLoaded && !channels.length ? 'Once you start a thread, everything said in it shows up here as posts: what you and the lead say, what agents tell each other, the work they hand in and how it is reviewed. Replies sit under what they answer.'
-        : 'Nothing has been posted yet. What you and the lead say, what agents tell each other, the work they hand in and how it is reviewed all show up here, with replies under what they answer.'}<//>`;
+      ${threadsLoaded && !channels.length ? 'Nothing has been said yet. Once you start a thread, what you and the lead say, what agents tell each other, the work they hand in and how it is reviewed show up here as posts, with replies under what they answer.'
+        : 'Nothing has been posted yet. What you and the lead say, what agents tell each other, the work they hand in and how it is reviewed show up here as posts, with replies under what they answer.'}<//>`;
   } else {
     body = html`<${Timeline} feed=${feed} filtered=${narrowed} now=${now} expanded=${expanded} onToggle=${toggle} />`;
   }
