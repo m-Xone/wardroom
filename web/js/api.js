@@ -108,6 +108,12 @@ export const api = {
   lineage: () => get('/lineage'),
   lineageRole: (role, threadId) => get(`/lineage/${enc(role)}`, { thread_id: threadId }),
 
+  // feed (docs/API.md §1.9). The two replies are ordinary messages that also name the post they answer.
+  feed: (params, signal) => get('/feed', params, signal),
+  feedThread: (postId) => get(`/feed/${enc(postId)}/thread`),
+  replyToThread: (threadId, content, postId) => post(`/threads/${enc(threadId)}/messages`, { content, reply_to: postId || undefined }),
+  replyToAgent: (agentId, content, postId) => post(`/agents/${enc(agentId)}/message`, { content, reply_to: postId || undefined }),
+
   // sandbox network policy (the policy itself is part of settings: patchSettings({egress: …}))
   egressLog: (params) => get('/egress/log', params),
   egressBlocked: (threadId) => get('/egress/blocked', { thread_id: threadId }),

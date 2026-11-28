@@ -1,1 +1,145 @@
 /* Styles for the feed. Use the tokens in tokens.css; never hard-code colours. */
+
+/* ---- layout: channels | timeline | thread or people ---- */
+.feed { flex-direction: row; background: var(--bg); }
+.feed-left { width: 228px; flex: none; min-height: 0; overflow-y: auto; padding: 18px 8px 24px; border-right: 1px solid var(--border); background: var(--surface); }
+.feed-main { flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; outline: none; }
+.feed-col { max-width: 728px; margin: 0 auto; padding: 22px 24px 72px; }
+.feed-right { width: 400px; flex: none; min-height: 0; overflow-y: auto; border-left: 1px solid var(--border); background: var(--surface); }
+.feed.is-narrow .feed-col { padding: 16px 18px 64px; }
+
+/* ---- channels ---- */
+.feed-left .part-label { padding: 0 10px; }
+.channel-list { display: flex; flex-direction: column; gap: 1px; }
+.channel {
+  display: flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 10px; border-radius: var(--r); min-width: 0;
+  color: var(--text-2); text-decoration: none !important;
+}
+.channel:hover { background: var(--hover); color: var(--text); }
+.channel.is-active { background: var(--accent-soft); color: var(--accent-text); font-weight: 650; }
+.channel-mark { width: 16px; flex: none; display: grid; place-items: center; color: var(--text-3); font-weight: 500; }
+.channel.is-active .channel-mark { color: inherit; }
+.channel-name { flex: 1; }
+.channel-live { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--accent-text); color: var(--accent-text); }
+.channel-note { flex: none; font-size: var(--fs-xs); font-weight: 600; color: var(--warn); }
+.channel-empty { padding: 8px 10px; color: var(--text-3); font-size: var(--fs-sm); }
+.feed-switch {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; padding: 2px 8px; margin-left: -8px;
+  border-radius: var(--r-sm); font-weight: 650; letter-spacing: inherit; color: var(--text);
+}
+.feed-switch:hover { background: var(--hover); }
+
+/* ---- above the timeline ---- */
+.feed-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; margin-bottom: 14px; }
+.feed-title { flex: 1 1 auto; min-width: 0; font-size: var(--fs-xl); font-weight: 650; letter-spacing: -0.015em; overflow-wrap: anywhere; }
+.feed-hash { margin-right: 3px; color: var(--text-3); font-weight: 500; }
+.feed-who { flex: none; font-size: var(--fs-sm); }
+.feed-sentence { flex: 1 1 100%; color: var(--text-2); }
+.feed-pick { margin-bottom: 14px; color: var(--text-3); }
+.feed-composer { position: relative; margin-bottom: 14px; }
+.feed-composer-hint { margin-top: 5px; padding-left: 2px; color: var(--text-3); font-size: var(--fs-sm); }
+.mention-menu {
+  position: absolute; z-index: 30; margin-top: 4px; min-width: 300px; max-width: min(440px, calc(100vw - 48px)); padding: 4px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); box-shadow: var(--shadow-2);
+}
+.mention-item { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 8px; border-radius: 5px; cursor: pointer; min-width: 0; }
+.mention-item.is-active { background: var(--hover); }
+.mention-name { font-weight: 600; white-space: nowrap; }
+.mention-handle { color: var(--text-3); font-size: var(--fs-sm); white-space: nowrap; }
+.mention-state { margin-left: auto; padding-left: 10px; color: var(--text-3); font-size: var(--fs-sm); }
+.feed-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.feed-search { flex: 1 1 190px; max-width: 280px; margin-left: auto; }
+.feed-scope { padding: 10px 0; border-bottom: 1px solid var(--border); color: var(--text-2); }
+.feed-new-wrap { position: sticky; top: 10px; z-index: 5; height: 0; display: flex; justify-content: center; }
+.feed-new {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; margin-top: 6px; padding: 0 14px; border-radius: 15px;
+  background: var(--accent); color: var(--accent-fg); box-shadow: var(--shadow-2); font-size: var(--fs-sm); font-weight: 650; white-space: nowrap;
+  animation: pop-in 0.16s ease;
+}
+.feed-new:hover { background: var(--accent-hover); }
+
+/* ---- the timeline: conversations separated by hairlines ---- */
+.feed-list { list-style: none; margin: 0; padding: 0; }
+.convo { padding: 16px 0 14px; border-bottom: 1px solid var(--border); }
+.convo-replies {
+  list-style: none; margin: 12px 0 0 16px; padding: 2px 0 2px 18px; border-left: 2px solid var(--border);
+  display: flex; flex-direction: column; gap: 14px;
+}
+.convo-answering { color: var(--text-3); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.convo-answering .agent-link { color: var(--text-2); }
+.convo-answering + .convo-replies { margin-top: 8px; }
+.convo-more { margin: 10px 0 0 36px; padding: 2px 0; color: var(--accent-text); font-size: var(--fs-sm); font-weight: 600; text-align: left; }
+.convo-more:hover { text-decoration: underline; }
+.convo-latest { color: var(--text-3); font-weight: 400; }
+.convo-wait { display: flex; align-items: center; gap: 7px; margin: 10px 0 0 36px; color: var(--text-3); font-size: var(--fs-sm); }
+.feed-older { display: flex; justify-content: center; padding: 20px 0 0; }
+.feed-older-wait { display: inline-flex; align-items: center; gap: 8px; color: var(--text-3); }
+.feed-end { padding: 20px 0 0; text-align: center; color: var(--text-3); font-size: var(--fs-sm); }
+
+/* ---- a post ---- */
+.post { position: relative; display: grid; grid-template-columns: 34px minmax(0, 1fr); column-gap: 12px; }
+.post.is-reply { grid-template-columns: 26px minmax(0, 1fr); column-gap: 10px; }
+.post.is-focused::before { content: ""; position: absolute; left: -11px; top: 0; bottom: 0; width: 3px; border-radius: 2px; background: var(--accent); }
+.post-main { min-width: 0; }
+.post-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; min-width: 0; line-height: 1.4; }
+.post-name { font-size: var(--fs-md); font-weight: 650; color: var(--text); }
+.post-handle, .post-quiet { color: var(--text-3); font-size: var(--fs-sm); white-space: nowrap; }
+.post-role { color: hsl(var(--rh) var(--role-s) var(--role-l)); font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; }
+.post-head .time::before { content: "·"; margin-right: 8px; }
+.post-channel { flex: 0 1 auto; margin-left: auto; max-width: 45%; color: var(--text-3); font-size: var(--fs-sm); }
+.post-to { margin-top: 1px; color: var(--text-3); font-size: var(--fs-sm); }
+.post-mention, .post-mention-plain[style] { color: hsl(var(--rh) var(--role-s) var(--role-l)); font-weight: 600; }
+.post-leadin { margin-top: 5px; font-size: var(--fs-md); font-weight: 600; overflow-wrap: anywhere; }
+.post-body { margin-top: 4px; font-size: var(--fs-md); }
+.post-body-inner { overflow: hidden; }
+.post-body.is-clamped .post-body-inner { -webkit-mask-image: linear-gradient(#000 76%, transparent); mask-image: linear-gradient(#000 76%, transparent); }
+.post-more { margin-top: 4px; font-size: var(--fs-sm); font-weight: 600; }
+.post-note { margin-top: 6px; color: var(--text-3); font-size: var(--fs-sm); }
+.post-state { display: flex; align-items: baseline; gap: 7px; margin-top: 8px; color: var(--text-2); font-size: var(--fs-sm); }
+.post-state.is-warn { color: var(--warn); }
+.post-state.is-err { color: var(--err); }
+.post-mission .raise-budget { margin-top: 8px; }
+.post-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; margin: 7px 0 0 -6px; }
+.post-action {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 6px; border-radius: var(--r-sm);
+  color: var(--text-3); font-size: var(--fs-sm); white-space: nowrap; text-decoration: none !important;
+}
+.post-action:hover, .post-action[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.post-replies { color: var(--accent-text); font-weight: 600; }
+.post-reply { margin-top: 8px; }
+.post-reply .composer-box { border-radius: 10px; padding: 4px 4px 4px 10px; }
+/* A question is drawn by the conversation's own component; the post already says who asked and when. */
+.post-question .msg { font-size: var(--fs-md); }
+.post-question .msg-head { margin: 3px 0 2px; }
+.post-question .msg-head .time { display: none; }
+
+/* ---- beside the timeline ---- */
+.feed-thread, .feed-people { padding: 18px 20px 40px; }
+.feed-thread-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; margin-bottom: 14px; }
+.feed-side-title { font-size: var(--fs-md); font-weight: 650; }
+.feed-side-count { color: var(--text-3); font-weight: 400; }
+.feed-back { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.feed-thread-none { margin: 14px 0 0 46px; font-size: var(--fs-sm); }
+.feed-people-sentence { margin-bottom: 10px; color: var(--text-2); }
+.people { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--border); }
+.person { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); min-width: 0; }
+.person-text { flex: 1; display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
+.person-posts { flex: none; font-size: var(--fs-sm); opacity: 0; }
+.person:hover .person-posts, .person-posts:focus-visible { opacity: 1; }
+@media (hover: none) { .person-posts { opacity: 1; } }
+.person-state { display: flex; align-items: center; gap: 6px; color: var(--text-3); font-size: var(--fs-sm); }
+.person-thread { color: var(--text-3); font-size: var(--fs-sm); }
+.feed-people-note { margin-top: 12px; color: var(--text-3); font-size: var(--fs-sm); line-height: 1.5; }
+.feed-people-drawer .feed-people { padding-top: 12px; }
+
+/* ---- saving a post, and the confirmation that links to Memory ---- */
+.save-memory-text { min-height: 180px; }
+.feed-toasts .toast { pointer-events: auto; }
+.feed-toasts a { color: inherit; font-weight: 650; text-decoration: underline; text-underline-offset: 2px; }
+
+@media (max-width: 700px) {
+  .feed.is-narrow .feed-col { padding: 12px 12px 48px; }
+  .feed-search { max-width: none; }
+  .post-channel { display: none; }
+  .mention-menu { min-width: 0; left: 12px; right: 12px; }
+}

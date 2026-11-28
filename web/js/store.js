@@ -275,10 +275,19 @@ let es = null;
 let everOpened = false;
 let reopenTimer = null;
 
+// Views that keep their own data (the feed) listen to the stream itself: every persisted or ephemeral event,
+// as its envelope, after the store has applied it. Returns the function that stops listening.
+const taps = new Set();
+export function onLiveEvent(fn) {
+  taps.add(fn);
+  return () => taps.delete(fn);
+}
+
 function onEvent(ev) {
   let env;
   try { env = JSON.parse(ev.data); } catch (e) { return; }
   if (!env) return;
+  if (taps.size) setTimeout(() => { for (const tap of Array.from(taps)) { try { tap(env); } catch (e) { console.error('event tap failed', env.type, e); } } }, 0);
   const fn = handlers[env.type || ev.type];
   if (!fn) return;
   try { fn(env.data || {}, env); } catch (e) { console.error('event handler failed', env.type, e); }

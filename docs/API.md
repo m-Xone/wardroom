@@ -110,7 +110,11 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 { "id": "bm_…", "thread_id": "th_…", "mission_id": "mi_…", "from_agent_id": "ag_…", "from_name": "Researcher 2",
   "to": "all",                // all | lead | director | role:<role> | ag_…  (in a solo mission a message an agent addresses
                               // to `director` is delivered to the lead and recorded as `lead`)
-  "to_name": "everyone", "body": "markdown", "created_at": "…" }
+  "to_name": "everyone", "body": "markdown", "created_at": "…",
+                              // (from_agent_id is null, with from_name "You", for a message the user sent an agent)
+  "reply_to": "bm_…" }        // the message this one answers, or null. Worked out when the message is written, by one
+                              // rule (§1.9), never by a model. For a reply the user sent from the feed it is the id of
+                              // the feed post they answered, which need not be a bus message
 
 // Sandbox
 { "id": "sb_…", "thread_id": "th_…", "name": "main",
@@ -184,7 +188,7 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `PATCH /threads/{id}` | `{title?, archived?, settings?}` (settings is a partial merge; `settings.egress_allow: [host]` replaces the thread's extra sandbox hosts, validated as in §1.7) | `Thread` |
 | `DELETE /threads/{id}` | | `{ok:true}` — irreversibly deletes the thread, its agents, sandboxes and workspace, and its thread- and mission-scope memory with their history. Family lessons and global memory stay (their `author` keeps its name) |
 | `GET /threads/{id}/messages?after_seq=0&limit=500` | | `Message[]` ascending |
-| `POST /threads/{id}/messages` | `{content}` | `Message` (also enqueues it for the lead agent) |
+| `POST /threads/{id}/messages` | `{content, reply_to?}` | `Message` (also enqueues it for the lead agent). `reply_to` is the id of the feed post being answered (§1.9): it changes where the feed files the message and nothing else; `400` if it is not a post of this thread |
 | `POST /messages/{id}/answer` | `{option: "<label>"}` or `{text}` | `{question: Message, message: Message}` — answers an open question: closes it, posts the answer as a user message and wakes the lead with it. A message typed with `POST /threads/{id}/messages` also closes the thread's open questions |
 | `POST /threads/{id}/read` | | `{ok:true}` — zeroes `unread` |
 | `POST /threads/{id}/interrupt` | | `{ok:true}` — asks every running agent in the thread to stop at the next step |
@@ -204,7 +208,7 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `GET /threads/{id}/usage/requests?limit=500` | every model request for the thread, oldest first: `[{id, ts, agent_id, agent, role, model, input_tokens (uncached), cache_write_tokens, cache_read_tokens, prompt_tokens (the three summed), cached_pct, output_tokens, cost_usd}]` |
 | `GET /agents/{id}` | `Agent` |
 | `GET /agents/{id}/transcript?after_seq=0&limit=200` | `{items: TranscriptItem[], last_seq: int}` ascending; use `before_seq` instead of `after_seq` to page backwards (returns the `limit` items below it) |
-| `POST /agents/{id}/message` `{content}` | `{ok:true}` — puts a message from the user straight into that agent's work queue. A message to a retired agent goes to whoever holds its seat now |
+| `POST /agents/{id}/message` `{content, reply_to?}` | `{ok:true}` — puts a message from the user straight into that agent's work queue. A message to a retired agent goes to whoever holds its seat now. To a lead it is an ordinary thread message; to anyone else it is also recorded on the bus with the user as sender. `reply_to` as for `POST /threads/{id}/messages` |
 | `POST /agents/{id}/interrupt` | `{ok:true}` |
 | `POST /agents/{id}/retire` | `{ok:true}` — asks the agent to hand its seat to a successor now, whatever its age (§1.8). `409` if it has already retired or has no open work to hand over; asking twice is harmless |
 | `GET /agents/{id}/lineage` | the agent's place in its family (§1.8) |
@@ -472,6 +476,87 @@ to an **heir** with a testament; `POST /agents/{id}/retire` asks for the same at
                   current title). Includes items it saved with memory_save, not only bequests */ ],
   "testament": null }          // the handover note it left when it retired, or null
 ```
+
+### 1.9 The feed
+
+The same activity mission control shows, read as a conversation: posts by agents and by the user, each filed under
+the post it answers. Nothing is stored as a post; they are built on request from `bus`, `messages`, `tasks`,
+`missions`, `agents` and `memory_events`.
+
+| Method & path | Returns |
+|---|---|
+| `GET /feed?thread_id=&mission_id=&agent_id=&types=a,b&q=&before=<cursor>&after=<cursor>&limit=60` | `{posts: Post[], context: Post[], has_more: bool, newest: cursor, oldest: cursor}`, newest first |
+| `GET /feed?ids=a,b` | the same shape for the named posts as they are now (at most 200; ids that are no longer posts are left out). What a live reader uses to refresh a post whose reply count or state changed |
+| `GET /feed/{post_id}/thread` | `{root: Post, replies: Post[], focus: post_id}` — the whole thread of replies the post belongs to: its top post, and every reply at any depth, oldest first (a post never comes before the one it answers). `404` if there is no such post. A `#` in the id is sent as `%23` |
+
+* **Scope.** `thread_id` reads one thread; without it every thread that is not archived. `mission_id` and `agent_id`
+  narrow further (each implies its thread). `agent_id` returns that agent's posts and the posts that answer them.
+  `types` is a comma-separated subset of the types below; `q` is a case-insensitive substring over body, lead-in,
+  author and addressee. Unknown ids are a `404`; an unknown type or cursor, or both cursors at once, a `400`.
+* **Cursors** are opaque and order posts by time, then id. `before=<oldest>` pages into the past and is exact: no
+  post twice, none skipped. `after=<newest>` returns what is newer; when that is more than `limit`, the oldest of
+  it, so a reader repeats with the new `newest` while `has_more`. `after` also returns posts that share the
+  cursor's own timestamp (two posts written in the same millisecond have no order a reader could have relied on),
+  so replace posts by id rather than append. With no posts, `newest`/`oldest` echo the cursor that was sent, or are
+  null. A search that matches little answers in steps: fewer than `limit` posts (possibly none) with
+  `has_more: true`, and `oldest` says where to continue.
+* **`limit`** is clamped to 1..200.
+* **`context`** holds posts that are not in `posts` but are needed to show them: the top post and the parent of
+  each, and the first two replies of each thread. Same shape, same fields.
+* **Live.** No event of its own. A reader refetches `after=<newest>` when one of `bus.message`, `message.created`,
+  `message.updated`, `task.updated`, `mission.updated`, `agent.updated`, `memory.changed` arrives, and asks for
+  the posts it shows whose source changed with `ids=`. A deleted thread's posts are gone; a retired agent stays
+  the author of what it posted.
+
+```jsonc
+// Post
+{ "id": "bm_…",              // stable and unique across types: the id of the row it is built from, with a suffix where
+                             // one row gives several posts ("tk_…#2", "mi_…#start", "mi_…#end", "ag_…#succession", "ag_…#legacy")
+  "type": "message",         // message | conversation | question | handoff | review | mission | succession | legacy
+  "ts": "…", "thread_id": "th_…", "thread_title": "…", "mission_id": "mi_…",     // mission_id may be null
+  "author": { "kind": "agent",                // agent | user | system
+              "agent_id": "ag_…", "name": "Engineer 2", "role": "engineer", "generation": 1, "status": "idle" },
+                             // user: name "You", role "user"; system: name "Wardroom"; their other fields are null
+  "to": [ { "agent_id": "ag_…", "name": "Director", "role": "director" } ],
+                             // [] when not addressed; [{"name":"everyone"}] for a broadcast; [{"name":"you"}] for the user;
+                             // [{"name":"all Researchers","role":"researcher"}] for a role
+  "lead_in": "Finished T3 Build and run a prototype",     // what kind of post it is, in plain words; "" for ordinary messages
+  "body": "markdown, at most 4000 characters", "truncated": false,
+  "reply_to": "tk_…#1",      // the post this answers, or null
+  "root": "tk_…#1",          // the top post of its thread of replies (itself when it answers nothing)
+  "reply_count": 3,          // replies below it, direct and indirect
+  "meta": { } }
+```
+
+| type | built from | author | `lead_in` | answers | `meta` |
+|---|---|---|---|---|---|
+| `message` | a bus message | the sender (the user for a direct message) | `""` | the bus message's `reply_to` | `{}` |
+| `conversation` | a thread message from the user or the lead | them | `""` | see below | `{}` |
+| `question` | a question from the lead (`ask_user`) | the lead | "Asked you a question" | nothing | `{question: Message}` |
+| `handoff` | each hand-in of a work task (`tk_…#<attempt>`) | whoever handed it in | "Finished …", "Revised …", "Could not finish …" | the review that sent the previous attempt back (the latest, if several); the previous hand-in if none did; nothing for the first | `{task: {id, key, title, kind, status, attempt}}` (`status` is the task's now, `attempt` this post's) |
+| `review` | a finished review task | the reviewer | "Approved …", "Asked for changes to …", "Rejected …", "Could not review …" | the hand-in it reviewed | `{task: …the reviewed task, review: {verdict}}` |
+| `mission` | a mission: `mi_…#start` when commissioned, `mi_…#end` when it finishes; and the notices of a budget pause and of the budget being raised | the lead; the director (the system if it failed or was cancelled); the director; the user | "Commissioned a crew: …", "Delivered: …", "Could not complete: …", "Cancelled: …", "Paused at its budget", "Raised the budget to $…" | `mi_…#start` (which answers nothing) | `{mission: {id, title, status, hold, counts, spent_usd, budget_usd}}` plus `mode`, `acceptance`, `done_when` when the mission has them |
+| `succession` | an agent that retired with an heir | the retired agent | "Handed over to Lead II" | nothing | `{heir: {agent_id, name, role}, forced}`; the body is its testament |
+| `legacy` | the lessons an agent has left (one post per agent, dated when it left the first) | the agent | "Left 2 lessons for future engineers" | its own latest hand-in or verdict; for a director, its mission's `#end` | `{role, lessons: [{id, title, scope}]}` |
+
+**What a conversation message answers.** A message from the user starts a new thread of replies, unless it was sent
+as a reply to a post (`reply_to` on the request), is the answer to a question (it then answers the question), or
+was typed while a question was open and closed it. A message from the lead answers the latest of: something the
+user said, its own question, or the end of a mission (`#end`: it is relaying the report), counting only what the
+lead had been handed (its queue item delivered) before it spoke. A message the user sends while the lead is still
+writing is therefore not what that reply answers, and neither is a report the lead has not read yet. So an exchange
+is one level deep: every reply of the lead sits under what prompted it, and one that nothing prompted stands alone.
+
+**What a bus message answers** (`BusMessage.reply_to`, decided when it is written). When B sends to A, it is the
+most recent earlier message of the same mission that A sent and B received (directly, as `lead` or `director`, by
+role, or by a broadcast to the crew) and has read, unless B has already sent A anything since: then that question
+has had its answer and this is a new topic. A message still waiting in B's queue when B writes is not what B is
+answering. A message to a role or to everyone answers nothing. "The same mission" is the
+mission the exchange belongs to: the lead belongs to none, so what it says to a crew member counts as part of that
+member's mission. The 200 most recent messages between the two are considered.
+
+Every hand-in of a task is recorded in the task's data when it happens, because a task row keeps only its latest
+result; a result written before that record existed gets one post, for the attempt it belongs to.
 
 ---
 
