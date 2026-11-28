@@ -212,7 +212,7 @@ export function MemoryPage({ query = {} }) {
       ${wide ? html`<${Outline} entries=${entries} sel=${sel} searching=${!!sel.q} onSelect=${select} />` : null}
       <section class="mm-main" aria-label=${heading.title}>
         ${!wide && !sel.q ? html`<${OutlineSelect} entries=${entries} sel=${sel} onSelect=${select} />` : null}
-        ${outline.error && !o ? html`<${ErrorBox} error=${outline.error} onRetry=${outline.reload} compact />` : null}
+        ${outline.error && !o && !(list.error && !fresh) ? html`<${ErrorBox} error=${outline.error} onRetry=${outline.reload} compact />` : null}
         <header class="mm-heading">
           <h2 class="mm-heading-title" style=${heading.hue != null ? `--rh:${heading.hue}` : null}>
             <span class=${heading.hue != null ? 'role-text' : null}>${heading.title}</span>
@@ -221,7 +221,7 @@ export function MemoryPage({ query = {} }) {
           <p class="mm-heading-line">${heading.line}${heading.link ? html` <a href=${heading.link.href}>${heading.link.label}</a>` : null}
             ${sel.q ? html` <button type="button" class="link-btn" onClick=${() => setQInput('')}>Clear the search</button>` : null}</p>
         </header>
-        ${list.error && !fresh ? html`<${ErrorBox} error=${list.error} onRetry=${list.reload} compact />` : null}
+        ${list.error && !fresh ? html`<${ErrorBox} error=${list.error} onRetry=${reload} compact />` : null}
         ${loading ? html`<${Loading} label="Loading memory…" />` : null}
         ${fresh && !count ? html`<div class="mm-empty">
           <p class="mm-empty-title">${emptyTitle}</p>
