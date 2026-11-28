@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import signal
 import sys
 
 from aiohttp import web
@@ -20,6 +21,10 @@ def main() -> int:
     except (ConfigError, RuntimeError) as exc:
         logging.getLogger("stoa").error("cannot start: %s", exc)
         return 2
+    if hasattr(signal, "SIGBREAK"):
+        # Windows has no SIGTERM to send: the launcher asks a service to stop with Ctrl+Break. Treat it like
+        # Ctrl+C, which aiohttp turns into a clean shutdown, instead of dying on the spot.
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     web.run_app(
         app,
         host=config.bind,

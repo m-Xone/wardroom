@@ -14,7 +14,7 @@ from typing import Any, Awaitable, Callable
 
 from aiohttp import web
 
-from .apps import AppManager
+from .apps import AppManager, choose_runtime, describe_isolation
 from .archive import extract_archive
 from .config import Config
 from .errors import ApiError
@@ -28,6 +28,13 @@ _NAME = r"(?P<name>[^/]{1,128})"
 _UPLOAD_CHUNK = 1024 * 1024
 _MAX_LOG_TAIL = 5000
 _HEADERS = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}
+#: The answer to ``POST /api/previews`` on hosts that cannot reach container addresses (``Config.publish``).
+PREVIEWS_UNSUPPORTED = (
+    "Previews of sandbox ports need a Linux host and are not available on this one: here containers are only "
+    "reachable through ports published when they are created (as on macOS and Windows, where they run inside the "
+    "engine's VM), and a port cannot be added to a sandbox that is already running. "
+    "Deploy the app instead; deployed apps work on every host."
+)
 
 
 def json_response(payload: Any, status: int = 200, headers: dict[str, str] | None = None) -> web.Response:
@@ -92,8 +99,15 @@ class AdminApi:
 
     async def _health(self, request: web.Request, match: re.Match[str]) -> web.Response:
         info = await self._manager.docker_status()
-        runtime = self._config.runtime if info.available and self._config.runtime in info.runtimes else None
-        return json_response({"ok": True, "docker": info.available, "runtime": runtime})
+        return json_response(
+            {
+                "ok": True,
+                "docker": info.available,
+                # "runsc", another configured runtime, "default" (the engine's own), or null when service apps cannot run
+                "runtime": choose_runtime(self._config.runtime, info),
+                "isolation": describe_isolation(self._config.runtime, info),
+            }
+        )
 
     async def _list_apps(self, request: web.Request, match: re.Match[str]) -> web.Response:
         return json_response(self._manager.describe_all())
@@ -125,6 +139,10 @@ class AdminApi:
         return json_response({"text": await self._manager.logs(match["name"], tail)})
 
     async def _create_preview(self, request: web.Request, match: re.Match[str]) -> web.Response:
+        if self._config.publish:
+            # Here app ports are reached through ports published when the container is created; a sandbox that is
+            # already running cannot have one added, so there is nothing a preview could be routed to.
+            raise ApiError(501, PREVIEWS_UNSUPPORTED)
         return json_response(await self._previews.register(await _json_object(request)))
 
     async def _delete_preview(self, request: web.Request, match: re.Match[str]) -> web.Response:

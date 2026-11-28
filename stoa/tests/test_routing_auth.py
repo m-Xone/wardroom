@@ -142,7 +142,10 @@ async def test_malformed_or_duplicate_host_is_a_400(tmp_path: Path) -> None:
 
 async def test_docker_unavailable_is_reported_and_static_still_works(tmp_path: Path) -> None:
     async with running(tmp_path, docker=FakeDocker(available=False)) as stoa:
-        assert await stoa.api("GET", "/api/health") == (200, {"ok": True, "docker": False, "runtime": None})
+        status, health = await stoa.api("GET", "/api/health")
+        assert status == 200 and set(health) == {"ok", "docker", "runtime", "isolation"}
+        assert (health["ok"], health["docker"], health["runtime"]) == (True, False, None)
+        assert "No container engine" in health["isolation"]
         status, body = await stoa.deploy("svc", SERVICE)
         assert status == 503 and "Docker is not available" in body["error"]
         assert (await stoa.api("GET", "/api/apps/svc"))[0] == 404
@@ -152,8 +155,11 @@ async def test_docker_unavailable_is_reported_and_static_still_works(tmp_path: P
 
 
 async def test_missing_runtime_refuses_service_deploys(tmp_path: Path) -> None:
-    async with running(tmp_path, docker=FakeDocker(runtimes=("runc",))) as stoa:
-        assert await stoa.api("GET", "/api/health") == (200, {"ok": True, "docker": True, "runtime": None})
+    # A runtime configured by name is never substituted (only the default, "auto", falls back: see test_platforms).
+    async with running(tmp_path, docker=FakeDocker(runtimes=("runc",)), runtime="runsc") as stoa:
+        status, health = await stoa.api("GET", "/api/health")
+        assert status == 200 and (health["ok"], health["docker"], health["runtime"]) == (True, True, None)
+        assert "'runsc' is not registered" in health["isolation"]
         status, body = await stoa.deploy("svc", SERVICE)
         assert status == 503 and "'runsc' is not registered" in body["error"]
         assert stoa.docker.calls == []

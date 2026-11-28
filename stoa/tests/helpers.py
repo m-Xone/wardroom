@@ -36,6 +36,8 @@ class FakeDocker:
         self.silent_releases: set[int] = set()  # start but never open their port
         self.crashing_releases: set[int] = set()  # exit immediately, restart forever
         self.log_text = "Error: something broke\n"
+        self.networks: set[str] = {"stoa-apps"}
+        self.published: dict[str, int] = {}  # container -> loopback host port (containers run with publish=True)
         self._next_ip = 2
 
     def _check(self) -> None:
@@ -59,8 +61,24 @@ class FakeDocker:
             labels={"stoa.app": spec.app, "stoa.release": str(spec.release)},
         )  # fmt: skip
         self.specs[name] = spec
+        if spec.publish:
+            self.published[name] = 49000 + self._next_ip
         self._next_ip += 1
         return "c0ffee"
+
+    async def ensure_network(self, name: str) -> bool:
+        self._check()
+        self.calls.append(("ensure_network", name))
+        created = name not in self.networks
+        self.networks.add(name)
+        return created
+
+    async def published_port(self, name: str, port: int) -> int | None:
+        self._check()
+        spec = self.specs.get(name)
+        if name not in self.containers or spec is None or spec.port != port:
+            return None
+        return self.published.get(name)
 
     async def inspect(self, *names: str) -> dict[str, ContainerInfo]:
         self._check()
@@ -70,6 +88,7 @@ class FakeDocker:
         self._check()
         self.calls.append(("rm", name))
         self.containers.pop(name, None)
+        self.published.pop(name, None)
 
     async def stop(self, name: str, *, grace: int = 10) -> None:
         self._check()
@@ -91,6 +110,8 @@ class FakeDocker:
         for name, info in self.containers.items():
             if host in info.ips.values():
                 return self.specs[name].release not in self.silent_releases and self.specs[name].port == port
+            if host == "127.0.0.1" and self.published.get(name) == port:  # reached through its published port
+                return self.specs[name].release not in self.silent_releases
         return False
 
     def release_of(self, app: str) -> int | None:

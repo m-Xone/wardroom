@@ -2,10 +2,27 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def default_home(name: str, *, platform: str | None = None, env=None, home: Path | None = None) -> Path:
+    """Where durable state lives when WARDROOM_HOME / STOA_HOME are not set. `name` is "wardroom" or "stoa".
+
+    Linux: ~/.local/share/<name>. macOS: ~/Library/Application Support/<Name>. Windows: %LOCALAPPDATA%\\<Name>.
+    ops/wardroomctl.py and stoa/stoa/config.py compute the same paths.
+    """
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else home
+    if platform == "win32":
+        return Path(env.get("LOCALAPPDATA") or home / "AppData" / "Local") / name.capitalize()
+    if platform == "darwin":
+        return home / "Library" / "Application Support" / name.capitalize()
+    return home / ".local" / "share" / name
 
 
 @dataclass(frozen=True)
@@ -46,8 +63,8 @@ class Config:
 
 def load() -> Config:
     env = os.environ.get
-    home = Path(env("WARDROOM_HOME") or Path.home() / ".local" / "share" / "wardroom").expanduser().resolve()
-    stoa_home = Path(env("STOA_HOME") or Path.home() / ".local" / "share" / "stoa").expanduser()
+    home = Path(env("WARDROOM_HOME") or default_home("wardroom")).expanduser().resolve()
+    stoa_home = Path(env("STOA_HOME") or default_home("stoa")).expanduser()
     stoa_url = env("STOA_URL", "http://127.0.0.1:7800").rstrip("/")
     return Config(
         home=home,

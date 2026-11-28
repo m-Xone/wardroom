@@ -68,15 +68,23 @@ class UpstreamError(Exception):
 
 
 class DockerResolver:
-    """Resolves container IPs with ``docker inspect``, caching hits briefly and misses very briefly."""
+    """Resolves where a container port can be reached, caching hits briefly and misses very briefly.
 
-    def __init__(self, docker: Docker, *, ttl: float = 15.0, miss_ttl: float = 2.0) -> None:
+    Normally that is the container's own IP (``docker inspect``). With `publish` it is the loopback host port
+    the engine published the container port on (``docker port``), for hosts that cannot reach container IPs.
+    """
+
+    def __init__(self, docker: Docker, *, ttl: float = 15.0, miss_ttl: float = 2.0, publish: bool = False) -> None:
         self._docker = docker
         self._ttl = ttl
         self._miss_ttl = miss_ttl
+        self._publish = publish
         self._cache: dict[tuple[str, str | None], tuple[float, str | None]] = {}
+        self._ports: dict[tuple[str, int], tuple[float, int | None]] = {}
 
     async def resolve(self, target: Target) -> Upstream | None:
+        if self._publish:
+            return await self._resolve_published(target)
         key = (target.container, target.network)
         cached = self._cache.get(key)
         if cached is not None and cached[0] > time.monotonic():
@@ -89,6 +97,22 @@ class DockerResolver:
     def invalidate(self, container: str) -> None:
         for key in [key for key in self._cache if key[0] == container]:
             del self._cache[key]
+        for published in [key for key in self._ports if key[0] == container]:
+            del self._ports[published]
+
+    async def _resolve_published(self, target: Target) -> Upstream | None:
+        key = (target.container, target.port)
+        cached = self._ports.get(key)
+        if cached is not None and cached[0] > time.monotonic():
+            host_port = cached[1]
+        else:
+            try:
+                host_port = await self._docker.published_port(target.container, target.port)
+            except DockerError as exc:
+                log.warning("resolve failed", extra={"container": target.container, "error": str(exc)})
+                host_port = None
+            self._ports[key] = (time.monotonic() + (self._ttl if host_port else self._miss_ttl), host_port)
+        return Upstream("127.0.0.1", host_port) if host_port else None
 
     async def _lookup(self, target: Target) -> str | None:
         try:
