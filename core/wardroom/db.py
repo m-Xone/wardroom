@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS threads (
 
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, agent_id TEXT,
-  content TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);
+  content TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, reply_to TEXT);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id, seq);
 
 CREATE TABLE IF NOT EXISTS agents (
@@ -62,7 +62,7 @@ CREATE INDEX IF NOT EXISTS tasks_thread ON tasks (thread_id, mission_id);
 
 CREATE TABLE IF NOT EXISTS bus (
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mission_id TEXT, from_agent_id TEXT, from_name TEXT NOT NULL,
-  to_addr TEXT NOT NULL, to_name TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL);
+  to_addr TEXT NOT NULL, to_name TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, reply_to TEXT);
 CREATE INDEX IF NOT EXISTS bus_thread ON bus (thread_id, created_at);
 
 CREATE TABLE IF NOT EXISTS sandboxes (
@@ -159,6 +159,10 @@ class DB:
                        ("source_ref", "TEXT")],
             "agents": [("parent_id", "TEXT"), ("generation", "INTEGER NOT NULL DEFAULT 1"), ("heir_id", "TEXT"),
                        ("retired_at", "TEXT"), ("testament", "TEXT")],
+            # The feed (feed.py): which post a message answers. On the bus it is worked out when the message is
+            # written; on a conversation message it is set only when the user replies to a post from the feed.
+            "bus": [("reply_to", "TEXT")],
+            "messages": [("reply_to", "TEXT")],
         }
         for table, cols in added.items():
             have = columns(table)
@@ -172,6 +176,17 @@ class DB:
         self.conn.execute("CREATE INDEX IF NOT EXISTS agents_role ON agents (role, created_at)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS agents_parent ON agents (parent_id)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS memory_bucket ON memory (scope, role, thread_id, mission_id)")
+        # The feed reads each of its sources newest first, across threads or within one, and looks replies up by
+        # the post they answer.
+        for name, spec in (("bus_created", "bus (created_at)"), ("bus_reply", "bus (reply_to) WHERE reply_to IS NOT NULL"),
+                           ("messages_created", "messages (created_at)"),
+                           ("messages_thread_created", "messages (thread_id, created_at)"),
+                           ("messages_reply", "messages (reply_to) WHERE reply_to IS NOT NULL"),
+                           ("tasks_updated", "tasks (updated_at)"), ("tasks_review_of", "tasks (review_of) WHERE review_of IS NOT NULL"),
+                           ("missions_created", "missions (created_at)"),
+                           ("missions_finished", "missions (finished_at) WHERE finished_at IS NOT NULL"),
+                           ("agents_retired", "agents (retired_at) WHERE retired_at IS NOT NULL")):
+            self.conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {spec}")
 
     def all(self, sql: str, *params: Any) -> list[dict]:
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]

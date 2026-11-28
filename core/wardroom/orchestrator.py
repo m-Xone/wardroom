@@ -472,14 +472,16 @@ class Orchestrator:
             return self.store.living_heir(row["id"])
         return row
 
-    def user_message_to_agent(self, agent_id: str, body: str) -> None:
+    def user_message_to_agent(self, agent_id: str, body: str, reply_to: str | None = None) -> None:
+        """`reply_to` is the feed post the user was answering, if they replied to one there."""
         agent = self.store.agent_row(agent_id)
         if agent["status"] == "retired":
             heir = self.store.living_heir(agent_id)
             if not heir:
                 raise OrchestrationError(f"{agent['name']} has retired and nobody holds its seat")
             agent, agent_id = heir, heir["id"]
-        self.store.add_bus(agent["thread_id"], agent["mission_id"], None, "You", agent_id, agent["name"], body)
+        self.store.add_bus(agent["thread_id"], agent["mission_id"], None, "You", agent_id, agent["name"], body,
+                           reply_to=reply_to)
         self.store.push(agent_id, "user_message" if agent["role"] == "lead" else "message", body, sender="user",
                         data={"direct": True})
 

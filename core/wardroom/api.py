@@ -19,6 +19,7 @@ from . import __version__, models, prompts
 from .app import App
 from .config import Config
 from .db import dumps, now
+from .feed import Feed
 from .orchestrator import OrchestrationError
 from .sandbox import SandboxError, confine
 from .stoa_client import StoaError
@@ -52,6 +53,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     api = FastAPI(title="Wardroom", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     api.state.core = core
+    feed = Feed(core)
     r = APIRouter(prefix="/api")
 
     # ---------------------------------------------------------------- guards & errors
@@ -135,9 +137,20 @@ def create_app(cfg: Config) -> FastAPI:
                            thread_id, after_seq, max(1, min(limit, 2000)))
         return [core.store.message_obj(row) for row in rows]
 
+    def say(thread_id: str, body: dict) -> dict:
+        """Post a message from the user. `reply_to` (optional) is the feed post they were answering: it is checked,
+        then recorded on the message so the feed files it under that post. The lead is told nothing different."""
+        content = str(need(body, "content"))
+        core.store.thread_row(thread_id)
+        reply_to = feed.check_reply(body.get("reply_to"), thread_id)
+        message = core.post_user_message(thread_id, content)
+        if reply_to:
+            core.db.update("messages", message["id"], reply_to=reply_to)
+        return message
+
     @r.post("/threads/{thread_id}/messages")
     async def post_message(thread_id: str, body: dict = Body(...)):
-        return core.post_user_message(thread_id, str(need(body, "content")))
+        return say(thread_id, body)
 
     @r.post("/threads/{thread_id}/read")
     async def mark_read(thread_id: str):
@@ -275,11 +288,28 @@ def create_app(cfg: Config) -> FastAPI:
         agent = core.store.agent_row(agent_id)
         content = str(need(body, "content"))
         if agent["role"] == "lead":
-            core.post_user_message(agent["thread_id"], content)
+            say(agent["thread_id"], body)
         else:
-            core.orch.user_message_to_agent(agent_id, content)
+            core.orch.user_message_to_agent(agent_id, content, feed.check_reply(body.get("reply_to"), agent["thread_id"]))
             core.runtime.poke()
         return {"ok": True}
+
+    # ---------------------------------------------------------------- the feed
+    @r.get("/feed")
+    async def get_feed(thread_id: str | None = None, mission_id: str | None = None, agent_id: str | None = None,
+                       types: str | None = None, q: str | None = None, before: str | None = None,
+                       after: str | None = None, limit: int = 60, ids: str | None = None):
+        """The agents' activity as posts, newest first: `{posts, context, has_more, newest, oldest}` (API.md §1.9)."""
+        def listed(text: str | None) -> list[str]:
+            return [part.strip() for part in (text or "").split(",") if part.strip()]
+        return feed.page(thread_id=thread_id or None, mission_id=mission_id or None, agent_id=agent_id or None,
+                         types=listed(types) or None, q=q, before=before or None, after=after or None, limit=limit,
+                         ids=listed(ids) if ids is not None else None)
+
+    @r.get("/feed/{post_id}/thread")
+    async def feed_thread(post_id: str):
+        """The whole thread of replies a post belongs to: `{root, replies (oldest first), focus}`."""
+        return feed.thread(post_id)
 
     @r.post("/agents/{agent_id}/interrupt")
     async def interrupt_agent(agent_id: str):

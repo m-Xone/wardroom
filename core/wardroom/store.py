@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from . import models, prompts
+from . import feed, models, prompts
 from .db import DB, Conflict, NotFound, dumps, new_id, now  # noqa: F401  (NotFound and Conflict are re-exported)
 from .events import Events
 from .memory import MemoryMixin
@@ -401,7 +401,9 @@ class Store(MemoryMixin):
         return full
 
     def set_task(self, task_id: str, **fields: Any) -> dict:
-        self.db.update("tasks", task_id, updated_at=now(), **fields)
+        stamp = now()
+        fields = feed.note_handoff(self.db, task_id, fields, stamp)       # a result being handed in is recorded for the feed
+        self.db.update("tasks", task_id, updated_at=stamp, **fields)
         row = self.task_row(task_id)
         self.events.emit("task.updated", {"task": self.task_obj(row)}, row["thread_id"])
         if row["status"] in TERMINAL_TASK and row["assignee_agent_id"]:
@@ -414,12 +416,18 @@ class Store(MemoryMixin):
     def bus_obj(row: dict) -> dict:
         return {"id": row["id"], "thread_id": row["thread_id"], "mission_id": row["mission_id"],
                 "from_agent_id": row["from_agent_id"], "from_name": row["from_name"], "to": row["to_addr"],
-                "to_name": row["to_name"], "body": row["body"], "created_at": row["created_at"]}
+                "to_name": row["to_name"], "body": row["body"], "created_at": row["created_at"],
+                "reply_to": row.get("reply_to")}
 
     def add_bus(self, thread_id: str, mission_id: str | None, from_agent_id: str | None, from_name: str,
-                to_addr: str, to_name: str, body: str) -> dict:
+                to_addr: str, to_name: str, body: str, reply_to: str | None = None) -> dict:
+        """`reply_to` is given only for a message the user sent as a reply to a post in the feed. For everything
+        else the message this one answers is worked out here, by one rule (feed.reply_target), never by a model."""
+        if reply_to is None:
+            reply_to = feed.bus_reply_to(self.db, thread_id, mission_id, from_agent_id, to_addr)
         row = {"id": new_id("bm"), "thread_id": thread_id, "mission_id": mission_id, "from_agent_id": from_agent_id,
-               "from_name": from_name, "to_addr": to_addr, "to_name": to_name, "body": body, "created_at": now()}
+               "from_name": from_name, "to_addr": to_addr, "to_name": to_name, "body": body, "created_at": now(),
+               "reply_to": reply_to}
         self.db.insert("bus", row)
         obj = self.bus_obj(row)
         self.events.emit("bus.message", {"message": obj}, thread_id, from_agent_id)
