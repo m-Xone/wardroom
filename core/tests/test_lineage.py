@@ -199,17 +199,23 @@ def test_reviewed_work_is_settled_only_when_the_reviews_are(tmp_path):
     assert not items(app, writer, "legacy") and items(app, writer, "review_feedback")
     app.orch.complete_task(app.store.agent_row(writer), "second draft")
     second = reviewer_of(app, task)
-    assert second != first and not items(app, writer, "legacy")
+    assert second == first and not items(app, writer, "legacy")                  # the reviewer who objected looks again itself
     app.orch.submit_review(app.store.agent_row(second), "approve", "Good.")
     assert app.store.task_row(task)["status"] == "done"
-    assert len(items(app, writer, "legacy")) == 1 and len(items(app, second, "legacy")) == 1 and len(items(app, first, "legacy")) == 1
+    assert len(items(app, writer, "legacy")) == 1                                # the author: once, when its reviews are settled
+    assert len(items(app, first, "legacy")) == 2                                 # the reviewer: once for each review it handed in
+    assert app.db.val("SELECT COUNT(*) FROM agents WHERE role='reviewer'") == 1
 
 
 def test_a_director_is_asked_when_its_mission_completes_or_fails(tmp_path):
     app = make_app(tmp_path)
     c = crew(app)
-    app.orch.complete_mission(app.store.agent_row(c["director"]), "report")
+    app.orch.complete_mission(app.store.agent_row(c["director"]), "report", abandon_open_tasks=True)
+    assert not items(app, c["director"], "legacy")                               # handed in is not complete: the check is pending
+    inspector = app.db.val("SELECT assignee_agent_id FROM tasks WHERE mission_id=? AND kind='acceptance'", c["mid"])
+    app.orch.submit_review(app.store.agent_row(inspector), "approve", "Checked.")
     assert len(items(app, c["director"], "legacy")) == 1 and "is complete" in items(app, c["director"], "legacy")[0]["body"]
+    assert len(items(app, inspector, "legacy")) == 1                             # the inspector's own work is settled too
     assert not items(app, c["worker"], "legacy")                                 # its task was cancelled, not finished
     with pytest.raises(Exception, match="already done"):
         app.orch.complete_mission(app.store.agent_row(c["director"]), "again")
@@ -237,10 +243,11 @@ def test_no_legacy_for_cancelled_work_errors_or_when_switched_off(tmp_path):
     assert app.store.task_row(e["task"])["status"] == "failed" and app.store.agent_row(e["worker"])["status"] == "error"
     assert not items(app, e["worker"], "legacy")                                   # an agent that cannot run is not asked
 
-    app.apply_global_settings({"limits": {"legacy_reflection": 0}})
+    app.apply_global_settings({"limits": {"legacy_reflection": 0, "acceptance": 0}})     # no check either: the mission really ends
     off = crew(app, title="Off")
     app.orch.complete_task(app.store.agent_row(off["worker"]), "result")
     app.orch.complete_mission(app.store.agent_row(off["director"]), "report")
+    assert app.store.mission_row(off["mid"])["status"] == "done"
     assert not items(app, off["worker"], "legacy") and not items(app, off["director"], "legacy")
     assert app.lineage.ask_legacy(off["worker"], "asked directly") is False
 

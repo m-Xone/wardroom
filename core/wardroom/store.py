@@ -23,7 +23,10 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   # Lineage (lineage.py). lifespan_tokens: prompt size at which an agent is asked to hand its seat to
                   # an heir (0 = agents never retire of old age). estate_size: active lessons kept per bucket.
                   # legacy_reflection: 1 = an agent whose work has settled is asked once what to pass on; 0 = never.
-                  "lifespan_tokens": 120_000, "estate_size": 12, "legacy_reflection": 1}
+                  "lifespan_tokens": 120_000, "estate_size": 12, "legacy_reflection": 1,
+                  # 1 = a crew mission's report is checked by an independent inspector before it is delivered
+                  # (acceptance.py); 0 = it is delivered as soon as the director hands it in.
+                  "acceptance": 1}
 
 TERMINAL_TASK = ("done", "failed", "cancelled")
 OPEN_MISSION = ("queued", "running")
@@ -324,11 +327,21 @@ class Store(MemoryMixin):
         counts = {r["status"]: r["n"] for r in self.db.all(
             "SELECT status, COUNT(*) AS n FROM tasks WHERE mission_id=? GROUP BY status", row["id"])}
         data = json.loads(row.get("data") or "{}")
+        # acceptance: null, or where the independent check of the report stands (acceptance.py). A check that was
+        # still pending when the mission was cancelled or failed never happened, so it is not reported.
+        check = data.get("acceptance") or None
+        if check and check.get("state") == "pending" and row["status"] != "running":
+            check = None
         return {
             # hold: null, or {reason: budget | waiting | stalled | error | paused, since, detail} while the mission
             # is open but deliberately not being driven forward.
             "spent_usd": self.mission_spent(row["id"]), "budget_usd": data.get("budget_usd") or 0,
             "hold": data.get("hold") if row["status"] in OPEN_MISSION else None,
+            # mode: crew (a director plans and staffs) | solo (one specialist of `role`, no director)
+            "mode": data.get("mode") or "crew", "role": data.get("role") or None,
+            "done_when": data.get("done_when") or None,
+            "acceptance": {"state": check.get("state"), "round": int(check.get("round") or 0),
+                           "findings": check.get("findings") or None} if check else None,
             "id": row["id"], "thread_id": row["thread_id"], "title": row["title"], "brief": row["brief"],
             "status": row["status"], "director_agent_id": row["director_agent_id"], "created_at": row["created_at"],
             "started_at": row["started_at"], "finished_at": row["finished_at"], "report": row["report"],
@@ -372,6 +385,12 @@ class Store(MemoryMixin):
             raise NotFound(f"task {task_id} not found")
         return row
 
+    def open_task_of(self, agent_id: str, other_than: str | None = None) -> dict | None:
+        """The task this agent is working on or has out for review, if any. An agent holds at most one open task at
+        a time, and `agents.task_id` names it; with none open, `task_id` names the last one it held."""
+        return self.db.one("SELECT * FROM tasks WHERE assignee_agent_id=? AND status IN ('running','review') AND id != ? "
+                           "ORDER BY updated_at DESC LIMIT 1", agent_id, other_than or "")
+
     @staticmethod
     def task_obj(row: dict) -> dict:
         return {
@@ -381,6 +400,8 @@ class Store(MemoryMixin):
             "depends_on": json.loads(row["depends_on"]), "review_of": row["review_of"],
             "reviewers": json.loads(row["reviewers"]), "attempt": row["attempt"], "result": row["result"],
             "created_by": row["created_by"], "created_at": row["created_at"], "updated_at": row["updated_at"],
+            # set while a task is meant for an agent that already exists (follow-up work, a second review round)
+            "assign_to": json.loads(row.get("data") or "{}").get("assign_to"),
         }
 
     def create_task(self, thread_id: str, title: str, *, mission_id: str | None = None, kind: str = "work",
@@ -404,7 +425,9 @@ class Store(MemoryMixin):
         self.db.update("tasks", task_id, updated_at=now(), **fields)
         row = self.task_row(task_id)
         self.events.emit("task.updated", {"task": self.task_obj(row)}, row["thread_id"])
-        if row["status"] in TERMINAL_TASK and row["assignee_agent_id"]:
+        # An agent may hold several tasks over its life (follow-up work goes to whoever did the original). A change
+        # to one that is finished must not release it from another that is still open.
+        if row["status"] in TERMINAL_TASK and row["assignee_agent_id"] and not self.open_task_of(row["assignee_agent_id"]):
             self._release(row["assignee_agent_id"])
         if row["mission_id"]:
             self.events.emit("mission.updated", {"mission": self.mission_obj(row["mission_id"])}, row["thread_id"])

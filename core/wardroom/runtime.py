@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from . import prompts, tools
 from .db import now
 from .llm import SILENT, LLMError, LLMRequest, LLMResult
+from .orch_common import finish_tool
 
 if TYPE_CHECKING:
     from .app import App
@@ -278,6 +279,10 @@ class Runtime:
         if agent["mission_id"]:
             hints["mission"] = self.store.mission_obj(agent["mission_id"])
             hints["open_tasks"] = self.app.orch.open_task_count(agent["mission_id"])
+            if agent["role"] == "director":       # the scripted director reads the board instead of calling list_tasks
+                hints["board"] = self.app.db.all(
+                    "SELECT t.key, t.role, t.kind, t.status, a.name AS assignee FROM tasks t LEFT JOIN agents a "
+                    "ON a.id = t.assignee_agent_id WHERE t.mission_id=? ORDER BY t.created_at, t.rowid", agent["mission_id"])
         return LLMRequest(
             model=agent["model"], effort=agent["effort"],
             system=prompts.system_blocks(agent["role"]),
@@ -474,9 +479,10 @@ class Runtime:
                 if data.get("nudges", 0) < 2:
                     data["nudges"] = data.get("nudges", 0) + 1
                     self.app.db.update("tasks", task["id"], data=json.dumps(data))
+                    how = "call `submit_review` with your verdict" if finish_tool(task) == "submit_review" else \
+                        "call `complete_task` (status 'failed' with an explanation if you cannot)"
                     store.push(agent_id, "nudge", f"You ended your turn but task {task['key']} is still open and you are not "
-                               "waiting on anyone. Finish it and call `complete_task` (status 'failed' with an explanation if "
-                               "you cannot), or message whoever you need.", delay=1)
+                               f"waiting on anyone. Finish it and {how}, or message whoever you need.", delay=1)
         if retired:
             store.events.emit("thread.updated", {"thread": store.thread_obj(agent["thread_id"])}, agent["thread_id"])
             return

@@ -53,11 +53,19 @@ def agent_spans(app: "App", agent: dict) -> list[dict]:
 def mission_timeline(app: "App", mission_id: str) -> dict:
     mission = app.store.mission_row(mission_id)
     agents = app.db.all("SELECT * FROM agents WHERE mission_id=? ORDER BY created_at, rowid", mission_id)
-    titles = {t["id"]: t["title"] for t in app.db.all("SELECT id, title FROM tasks WHERE mission_id=?", mission_id)}
+    rows = app.db.all("SELECT id, key, title, assignee_agent_id FROM tasks WHERE mission_id=? ORDER BY created_at, rowid", mission_id)
+    titles = {t["id"]: t["title"] for t in rows}
+    # An agent can hold several tasks over a mission (follow-up work goes to whoever did the original). `task` is
+    # the one it holds now, or held last; `tasks` is all of them in order, so nothing is credited to the wrong one.
+    held: dict[str, list[dict]] = {}
+    for t in rows:
+        if t["assignee_agent_id"]:
+            held.setdefault(t["assignee_agent_id"], []).append({"id": t["id"], "key": t["key"], "title": t["title"]})
     return {
         "mission_id": mission_id,
         "start": mission["started_at"] or mission["created_at"],
         "end": mission["finished_at"],
         "lanes": [{"agent_id": a["id"], "name": a["name"], "role": a["role"], "status": a["status"],
-                   "task": titles.get(a["task_id"], ""), "spans": agent_spans(app, a)} for a in agents],
+                   "task": titles.get(a["task_id"], ""), "tasks": held.get(a["id"], []),
+                   "spans": agent_spans(app, a)} for a in agents],
     }

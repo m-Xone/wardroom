@@ -15,7 +15,7 @@ from wardroom.app import App  # noqa: E402
 from wardroom.db import Conflict, now  # noqa: E402
 from wardroom.llm import LLMError  # noqa: E402
 
-from helpers_lineage import call, crew, items, state  # noqa: E402
+from helpers_lineage import call, close_mission, crew, items, state  # noqa: E402
 from test_bequeath import ADD  # noqa: E402
 from test_holds import LONG_AGO  # noqa: E402
 from test_lineage import reviewed_task, reviewer_of  # noqa: E402
@@ -75,7 +75,7 @@ def test_an_agent_past_its_lifespan_with_work_ahead_becomes_an_elder(tmp_path):
     app.orch.complete_task(app.store.agent_row(writer), "draft")
     reviewer = reviewer_of(app, app.store.agent_row(writer)["task_id"])
     done = crew(app, title="Done")
-    app.orch.complete_mission(app.store.agent_row(done["director"]), "report")
+    close_mission(app, done)                                 # handed in and accepted: this director has nothing ahead
     expect = {c["director"]: True, running: True, in_review: True,           # a running mission; a task running or in review
               finished: False, done["director"]: False, reviewer: False}     # nothing ahead; a review role never
     for agent_id, becomes in expect.items():
@@ -246,7 +246,7 @@ def test_only_an_agent_with_work_ahead_can_be_asked_to_retire(tmp_path):
     app.lineage.retire_by_user(heir["id"])
     app.lineage.retire_by_user(heir["id"])                    # asking twice asks once
     assert len(items(app, heir["id"], "succession")) == 1
-    app.orch.complete_mission(app.store.agent_row(c["director"]), "report")
+    close_mission(app, c)
     with pytest.raises(Conflict, match="no open work"):
         app.lineage.retire_by_user(c["director"])
     assert not items(app, finished, "succession") and not items(app, c["director"], "succession")

@@ -479,8 +479,8 @@ def create_app(cfg: Config) -> FastAPI:
             "models": [{"id": m.id, "label": m.label, "input_per_mtok": m.input, "output_per_mtok": m.output}
                        for m in models.CATALOG.values()],
             "efforts": models.EFFORTS,
-            "roles": [{"id": "lead", "label": prompts.LEAD_LABEL, "description": "The thread's permanent agent; talks to you and commissions crews."}]
-                     + [{"id": role.id, "label": role.label, "description": role.description} for role in prompts.ROLES.values()],
+            # every role, legacy ones included: {id, label, description, kind: working | review | system, legacy}
+            "roles": prompts.role_catalogue(),
             "profile": core.store.profile(), "defaults": core.store.defaults(), "limits": core.store.limits(),
             "sandbox": await core.sandboxes.probe(),
             "egress": await core.sandboxes.egress.describe(),

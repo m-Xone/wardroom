@@ -239,7 +239,9 @@ class App:
                       "question_reminder_minutes": (0, 43_200),
                       # lineage: prompt size at which an agent hands over (0 = never of old age), lessons kept per
                       # bucket of the estate, and whether settled agents are asked for a legacy (0 | 1)
-                      "lifespan_tokens": (0, 2_000_000), "estate_size": (3, 40), "legacy_reflection": (0, 1)}
+                      "lifespan_tokens": (0, 2_000_000), "estate_size": (3, 40), "legacy_reflection": (0, 1),
+                      # 1 = a crew mission's report is checked by an independent inspector before delivery (0 | 1)
+                      "acceptance": (0, 1)}
             for key, (lo, hi) in bounds.items():
                 if patch["limits"].get(key) is not None:
                     limits[key] = max(lo, min(int(patch["limits"][key]), hi))

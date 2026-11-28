@@ -44,6 +44,17 @@ def crew(app: App, role: str = "engineer", title: str = "Crew", tid: str | None 
     return out
 
 
+def close_mission(app: App, c: dict, report: str = "report") -> str:
+    """The director hands its report in, abandoning whatever is still open, and the independent inspector accepts
+    it, so that the mission is really over. Returns the inspector's id."""
+    app.orch.complete_mission(app.store.agent_row(c["director"]), report, abandon_open_tasks=True)
+    inspector = app.db.val("SELECT assignee_agent_id FROM tasks WHERE mission_id=? AND kind='acceptance' "
+                           "ORDER BY created_at DESC, rowid DESC", c["mid"])
+    app.orch.submit_review(app.store.agent_row(inspector), "approve", "Checked against the brief.")
+    assert app.store.mission_row(c["mid"])["status"] == "done"
+    return inspector
+
+
 def lesson(app: App, role: str, title: str, scope: str = "family", thread_id: str | None = None, kept: int = 0,
            dropped: int = 0, last_generation: int | None = None, content: str = "content", **extra) -> dict:
     """A lesson written by the user, with a track record set directly."""

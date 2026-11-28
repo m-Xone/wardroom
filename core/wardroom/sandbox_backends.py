@@ -21,6 +21,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -30,13 +31,18 @@ if TYPE_CHECKING:
 
 CONTAINER_MODES = ("gvisor", "container")
 SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc")
+# A read-only sandbox (the one review roles run in) mounts the workspace read-only and gets this path to write in:
+# an in-memory filesystem in a container, a directory of its own in the process tier.
+SCRATCH = "/scratch"
+SCRATCH_TMPFS = f"{SCRATCH}:rw,exec,nosuid,nodev,size=2g,mode=1777"
 # The whole environment of a command in the process tier. The service's own environment (which may hold API
 # credentials) is never passed through.
 BWRAP_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/workspace/.home",
              "LANG": "C.UTF-8", "TERM": "dumb"}
-PROCESS_JOB_NOTE = ("Started. Read the log with fs_read. On this machine each command runs in its own process "
-                    "namespace, so the job cannot be signalled from another command: it runs until it exits or "
-                    "until the sandbox is destroyed with sandbox_destroy.")
+PROCESS_JOB_LIFETIME = ("On this machine each command runs in its own process "
+                        "namespace, so the job cannot be signalled from another command: it runs until it exits or "
+                        "until the sandbox is destroyed with sandbox_destroy.")
+PROCESS_JOB_NOTE = "Started. Read the log with fs_read. " + PROCESS_JOB_LIFETIME
 
 
 class SandboxError(Exception):
@@ -132,6 +138,7 @@ class RunSpec:
     dns: tuple[str, ...] = ()
     resolv_conf: str = ""             # host file mounted over /etc/resolv.conf
     env: tuple[str, ...] = ()
+    read_only: bool = False           # mount the workspace read-only and give the sandbox /scratch to write in
 
 
 def run_args(spec: RunSpec) -> list[str]:
@@ -146,7 +153,12 @@ def run_args(spec: RunSpec) -> list[str]:
              "--user", spec.user]
     if spec.engine == "podman":
         args += ["--userns=keep-id"]          # rootless Podman: keep the host user's ownership of the workspace
-    args += ["-v", f"{spec.workspace}:/workspace", "-w", "/workspace"]
+    if spec.read_only:
+        # Nothing run here can change the work: the workspace is mounted read-only, and the only place to write is
+        # the sandbox's own in-memory /scratch.
+        args += ["-v", f"{spec.workspace}:/workspace:ro", "-w", "/workspace", "--tmpfs", SCRATCH_TMPFS]
+    else:
+        args += ["-v", f"{spec.workspace}:/workspace", "-w", "/workspace"]
     for label in spec.labels:
         args += ["--label", label]
     if spec.route == "none":
@@ -171,25 +183,30 @@ def run_args(spec: RunSpec) -> list[str]:
         for item in spec.env:
             args += ["-e", item]
     if spec.image != spec.default_image:
-        args += ["-e", "HOME=/workspace/.home"]
+        args += ["-e", f"HOME={SCRATCH}" if spec.read_only else "HOME=/workspace/.home"]
     return args + [spec.image, "sleep", "infinity"]
 
 
 def bwrap_args(bwrap: str, workspace: Path | str, workdir: str = "/workspace",
-               exists: Callable[[str], bool] = os.path.exists) -> list[str]:
+               exists: Callable[[str], bool] = os.path.exists, scratch: Path | str | None = None) -> list[str]:
     """The bubblewrap command line up to (not including) the command to run.
 
     Every namespace is unshared, the network included, so there is no network at all. System directories are
     read-only; /tmp and /home are empty in-memory filesystems (the user's home directory is not visible); the
     thread workspace is the only thing on disk the command can write.
+
+    With `scratch` (a host directory belonging to one sandbox) the sandbox is a read-only one: the workspace is
+    bound read-only as well, and that directory, at /scratch, is the only thing on disk the command can write.
     """
     args = [bwrap, "--die-with-parent", "--unshare-all", "--new-session"]
     for directory in SYSTEM_DIRS:
         if exists(directory):
             args += ["--ro-bind", directory, directory]
-    return args + ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home",
-                   "--bind", str(workspace), "/workspace", "--chdir", workdir,
-                   "--setenv", "HOME", "/workspace/.home"]
+    args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home"]
+    if scratch is None:
+        return args + ["--bind", str(workspace), "/workspace", "--chdir", workdir, "--setenv", "HOME", "/workspace/.home"]
+    return args + ["--ro-bind", str(workspace), "/workspace", "--bind", str(scratch), SCRATCH,
+                   "--chdir", workdir, "--setenv", "HOME", SCRATCH]
 
 
 def timeout_argv(timeout: int, shell: str, command: str) -> list[str]:
@@ -197,11 +214,27 @@ def timeout_argv(timeout: int, shell: str, command: str) -> list[str]:
     return ["timeout", "--signal=TERM", "--kill-after=10", str(timeout), shell, "-c", command]
 
 
-def background_script(workdir: str, command: str, log: str, detach: bool) -> str:
-    start = f"mkdir -p /workspace/.wardroom/jobs && cd {shlex.quote(workdir)} && "
+def background_script(workdir: str, command: str, log: str, detach: bool, base: str = "/workspace") -> str:
+    """`base` is where the job's log goes: the workspace, or /scratch in a sandbox that cannot write the workspace."""
+    start = f"mkdir -p {base}/.wardroom/jobs && cd {shlex.quote(workdir)} && "
     if detach:
-        return start + f"nohup sh -c {shlex.quote(command)} > /workspace/{log} 2>&1 & echo $!"
-    return start + f"exec nohup sh -c {shlex.quote(command)} > /workspace/{log} 2>&1"
+        return start + f"nohup sh -c {shlex.quote(command)} > {base}/{log} 2>&1 & echo $!"
+    return start + f"exec nohup sh -c {shlex.quote(command)} > {base}/{log} 2>&1"
+
+
+def read_only(row: dict) -> bool:
+    """Whether a sandbox row is a read-only one (the workspace cannot be changed from inside it)."""
+    return bool(row.get("ro"))
+
+
+def job_paths(row: dict, job: str) -> tuple[str, str, dict]:
+    """Where a background job's log goes: (base directory in the sandbox, log path under it, what to tell the agent)."""
+    log = f".wardroom/jobs/{job}.log"
+    if not read_only(row):
+        return "/workspace", log, {"log_path": log}
+    return SCRATCH, log, {"log_path": f"{SCRATCH}/{log}",
+                          "note": "Started. The workspace is read-only in this sandbox, so the log is in its scratch "
+                                  f"space: read it with sandbox_exec (`cat {SCRATCH}/{log}`), not fs_read."}
 
 
 # ====================================================================== backends
@@ -225,12 +258,12 @@ class ContainerBackend:
 
     async def exec_background(self, row: dict, command: str, workdir: str) -> dict:
         job = secrets.token_hex(4)
-        log = f".wardroom/jobs/{job}.log"
+        base, log, told = job_paths(row, job)
         rc, out, err = await self.engine.run("exec", row["container"], "sh", "-c",
-                                             background_script(workdir, command, log, detach=True), timeout=30)
+                                             background_script(workdir, command, log, detach=True, base=base), timeout=30)
         if rc != 0:
             raise SandboxError(f"could not start background job: {err.strip()[-500:]}")
-        return {"job": job, "pid": out.strip(), "log_path": log}
+        return {"job": job, "pid": out.strip(), **told}
 
     async def stop(self, row: dict) -> None:
         await self.engine.run("stop", "-t", "3", row["container"], timeout=60)
@@ -250,8 +283,23 @@ class ProcessBackend:
 
     def _workspace(self, row: dict) -> Path:
         workspace = self.cfg.workspace(row["thread_id"])
-        (workspace / ".home").mkdir(parents=True, exist_ok=True)
+        if read_only(row):
+            workspace.mkdir(parents=True, exist_ok=True)      # nothing is created inside it on a reviewer's behalf
+        else:
+            (workspace / ".home").mkdir(parents=True, exist_ok=True)
         return workspace
+
+    def scratch(self, row: dict) -> Path | None:
+        """The host directory a read-only sandbox may write, at /scratch; None for an ordinary sandbox. It is
+        beside the thread's workspace, never inside it, and goes when the sandbox is destroyed."""
+        if not read_only(row):
+            return None
+        path = self.cfg.threads_dir / row["thread_id"] / "scratch" / row["id"]
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _env(self, row: dict) -> dict:
+        return {**BWRAP_ENV, "HOME": SCRATCH} if read_only(row) else dict(BWRAP_ENV)
 
     async def state(self, row: dict) -> str:
         return "running" if row["status"] == "running" else "stopped"
@@ -261,16 +309,18 @@ class ProcessBackend:
 
     def exec_argv(self, row: dict, command: str, timeout: int, workdir: str, shell: str) -> tuple[list[str], dict | None]:
         shell = "bash" if os.path.exists("/bin/bash") or os.path.exists("/usr/bin/bash") else "sh"
-        return bwrap_args(self.bwrap, self._workspace(row), workdir) + timeout_argv(timeout, shell, command), dict(BWRAP_ENV)
+        return (bwrap_args(self.bwrap, self._workspace(row), workdir, scratch=self.scratch(row))
+                + timeout_argv(timeout, shell, command), self._env(row))
 
     async def exec_background(self, row: dict, command: str, workdir: str) -> dict:
         job = secrets.token_hex(4)
-        log = f".wardroom/jobs/{job}.log"
-        argv = bwrap_args(self.bwrap, self._workspace(row)) + ["sh", "-c", background_script(workdir, command, log, detach=False)]
+        base, log, told = job_paths(row, job)
+        argv = bwrap_args(self.bwrap, self._workspace(row), scratch=self.scratch(row)) + [
+            "sh", "-c", background_script(workdir, command, log, detach=False, base=base)]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL, env=dict(BWRAP_ENV))
+                stderr=asyncio.subprocess.DEVNULL, env=self._env(row))
         except (OSError, NotImplementedError, ValueError) as e:
             raise SandboxError(f"could not start background job: {e}") from e
         jobs = self.jobs.setdefault(row["id"], [])
@@ -282,7 +332,8 @@ class ProcessBackend:
                 jobs.remove(proc)
 
         asyncio.ensure_future(reap())
-        return {"job": job, "pid": str(proc.pid), "log_path": log, "note": PROCESS_JOB_NOTE}
+        note = f"{told['note']} {PROCESS_JOB_LIFETIME}" if "note" in told else PROCESS_JOB_NOTE
+        return {"job": job, "pid": str(proc.pid), **told, "note": note}
 
     async def stop(self, row: dict) -> None:
         for proc in self.jobs.pop(row["id"], []):
@@ -290,6 +341,8 @@ class ProcessBackend:
 
     async def remove(self, row: dict) -> None:
         await self.stop(row)
+        if read_only(row):
+            shutil.rmtree(self.cfg.threads_dir / row["thread_id"] / "scratch" / row["id"], ignore_errors=True)
 
 
 class NullBackend:
