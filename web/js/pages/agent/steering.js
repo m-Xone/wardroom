@@ -67,7 +67,8 @@ function Waiting({ items, now }) {
     <span class="steer-queue-label">${items.length === 1 ? 'Waiting in its queue' : `${items.length} waiting in its queue`}</span>
     <ul>
       ${shown.map((i) => html`<li key=${i.id} class="truncate">
-        <span class="steer-queue-kind">${kindWords(i.kind, i.peer.kind, 'in')}${i.peer.kind === 'agent' ? ` from ${i.peer.name}`
+        <span class="steer-queue-kind">${kindWords(i.kind, i.peer.kind, 'in')}${i.peer.kind === 'agent'
+          ? html` from <${AgentLink} id=${i.peer.agent_id} name=${i.peer.name} />`
           : i.peer.kind === 'system' && i.peer.name !== 'system' ? ` from ${systemName(i.peer.name)}` : ''}</span>
         <span class="steer-queue-gist">${gist(i.body, 110)}</span>
         <span class="time">${ago(i.ts, now)}</span>
@@ -142,7 +143,7 @@ export function Steering({ ctx, traffic, compact }) {
     const ho = handOver(agent, ctx);
     openMenu(e.currentTarget, [
       { label: 'Change model or effort…', icon: 'settings', onSelect: () => setTuning(true) },
-      { label: ho.ok ? 'Hand over to a successor…' : ho.why, icon: 'lineage', disabled: !ho.ok, onSelect: retire },
+      { label: ho.ok ? 'Hand over to a successor…' : `Can’t hand over: ${ho.why}`, icon: 'lineage', disabled: !ho.ok, onSelect: retire },
     ]);
   };
   const onKey = (e) => {

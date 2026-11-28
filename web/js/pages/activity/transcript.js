@@ -117,13 +117,14 @@ function addressee(to, who) {
   return html`<${Who} name=${raw} who=${who} address />`;
 }
 
-function delivery(result) {
+function delivery(result, who) {
   if (!result) return null;
   if (result.is_error) return { error: true, text: result.text || 'It was not delivered.' };
   try {
     const out = JSON.parse(result.text);
-    if (out && Array.isArray(out.delivered_to)) {
-      return { text: `Delivered to ${out.delivered_to.join(', ')}${out.wakes_recipients === false ? '; they read it when they next run' : ''}.` };
+    if (out && Array.isArray(out.delivered_to) && out.delivered_to.length) {
+      const names = out.delivered_to.map((n, i) => html`${i ? ', ' : ''}<${Who} key=${i} name=${n} who=${who} />`);
+      return { text: html`Delivered to ${names}${out.wakes_recipients === false ? '; they read it when they next run' : ''}.` };
     }
   } catch (e) { /* not JSON: nothing worth adding */ }
   return null;
@@ -144,7 +145,7 @@ function Sent({ block, result, who }) {
     head = html`<span class="st-msg-what">Message to you</span>`;
     body = input.text;
   }
-  const note = block.name === 'send_message' ? delivery(result) : result && result.is_error ? { error: true, text: result.text } : null;
+  const note = block.name === 'send_message' ? delivery(result, who) : result && result.is_error ? { error: true, text: result.text } : null;
   const options = block.name === 'ask_user' && Array.isArray(input.options) ? input.options : [];
   return html`<div class="st-msg st-out">
     <div class="st-msg-head"><span class="st-arrow" aria-hidden="true">→</span>${head}</div>

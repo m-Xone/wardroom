@@ -23,10 +23,34 @@ function Mark({ status }) {
 }
 
 /** The one-line account of a task that you would otherwise have to open it to learn. */
+/** The reviewers of some review tasks, each once, as links; a role's label where nobody holds the review yet. */
+function people(reviews, agents) {
+  const seen = new Set();
+  const out = [];
+  for (const r of reviews) {
+    const a = agents[r.assignee_agent_id];
+    const key = a ? a.id : `role:${r.role}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (out.length) out.push(', ');
+    out.push(a ? html`<${AgentLink} agent=${a} />` : roleLabel(r.role));
+  }
+  return out;
+}
+
+/** Returns the parts of the line (text and links), already separated; empty when there is nothing to say. */
 function taskLine(t, { agents, byId, reviews }) {
   const assignee = t.assignee_agent_id ? agents[t.assignee_agent_id] : null;
   const again = t.attempt > 1 ? `attempt ${t.attempt}` : '';
-  const join = (...parts) => parts.filter(Boolean).join(' · ');
+  const join = (...parts) => {
+    const out = [];
+    for (const p of parts) {
+      if (!p || (Array.isArray(p) && !p.length)) continue;
+      if (out.length) out.push(' · ');
+      out.push(p);
+    }
+    return out;
+  };
   if (t.status === 'running') {
     const doing = assignee && assignee.status === 'running' ? (assignee.activity || 'working')
       : assignee && assignee.status === 'error' ? 'stopped on an error'
@@ -36,24 +60,22 @@ function taskLine(t, { agents, byId, reviews }) {
   }
   if (t.status === 'review') {
     const open = reviews.filter((r) => !TERMINAL.includes(r.status));
-    const names = open.map((r) => (agents[r.assignee_agent_id] || {}).name || roleLabel(r.role));
-    return join(names.length ? `being reviewed by ${names.join(', ')}` : 'in review', again);
+    return join(open.length ? ['being reviewed by ', ...people(open, agents)] : 'in review', again);
   }
   if (t.status === 'blocked') {
     const deps = (t.depends_on || []).map((id) => byId[id]).filter((d) => d && d.status !== 'done');
-    return deps.length ? `waits for: ${deps.map((d) => d.title).join('; ')}` : 'waiting';
+    return join(deps.length ? `waits for: ${deps.map((d) => d.title).join('; ')}` : 'waiting');
   }
-  if (t.status === 'ready') return 'next up';
-  if (t.status === 'failed') return (t.result || 'failed').split('\n')[0].slice(0, 160);
-  if (t.status === 'cancelled') return 'cancelled';
+  if (t.status === 'ready') return join('next up');
+  if (t.status === 'failed') return join((t.result || 'failed').split('\n')[0].slice(0, 160));
+  if (t.status === 'cancelled') return join('cancelled');
   if (t.status === 'done') {
     const current = reviews.filter((r) => r.status === 'done');
     const approved = current.filter((r) => verdictOf(r) === 'approve');
-    const who = approved.map((r) => (agents[r.assignee_agent_id] || {}).name || roleLabel(r.role));
     const tries = t.attempt > 1 ? `${t.attempt} attempts` : '';
-    return join(gist(t.result), who.length ? `approved by ${[...new Set(who)].join(', ')}` : '', tries);
+    return join(gist(t.result), approved.length ? ['approved by ', ...people(approved, agents)] : '', tries);
   }
-  return '';
+  return [];
 }
 
 /** The first real sentence of a hand-off, so a finished task says what it produced without being opened. */
@@ -91,13 +113,13 @@ function PlanRow({ task: t, ctx, open, onToggle, onOpenAgent }) {
   const line = taskLine(t, { agents, byId: ctx.byId, reviews });
   return html`<li class=${cx('plan-row', `is-${t.status}`, open && 'is-open')}>
     <div class="plan-head">
-      <button type="button" class="plan-main" aria-expanded=${String(open)} onClick=${onToggle}>
-        <${Mark} status=${t.status} />
-        <span class="plan-text">
+      <div class="plan-what">
+        <button type="button" class="plan-main" aria-expanded=${String(open)} onClick=${onToggle}>
+          <${Mark} status=${t.status} />
           <span class="plan-title">${t.title}</span>
-          ${line ? html`<span class="plan-line">${line}</span>` : null}
-        </span>
-      </button>
+        </button>
+        ${line.length ? html`<p class="plan-line">${line}</p>` : null}
+      </div>
       ${assignee ? html`<${AgentLink} agent=${assignee} class="plan-who" />`
         : html`<span class="plan-who" style=${`--rh:${roleHue(t.role)}`}>${roleLabel(t.role)}</span>`}
     </div>

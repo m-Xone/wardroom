@@ -66,9 +66,9 @@ export function AgentHeader({ ctx, lineage, compact, children }) {
           <${RoleChip} role=${agent.role} label=${roleLabel(agent.role)} />
           ${children}
         </div>
-        <p class="agh-state" role="status">
+        <p class="agh-state">
           <span class=${cx('status-dot', `tone-${tone}`, running && 'is-pulsing')} aria-hidden="true"></span>
-          <span>${sentence}${running && turnStart ? html`<span class="agh-for"> · for ${elapsed(turnStart, null, now)}</span>` : null}</span>
+          <span><span role="status">${sentence}</span>${running && turnStart ? html`<span class="agh-for"> · for ${elapsed(turnStart, null, now)}</span>` : null}</span>
         </p>
       </div>
     </div>

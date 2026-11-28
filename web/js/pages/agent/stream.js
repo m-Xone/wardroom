@@ -159,7 +159,7 @@ export function AgentStream({ agent, who, heir, view = 'all', onView, testament,
         ${' '}<button type="button" class="link-btn" onClick=${() => changeView('all')}>Show everything</button></p>` : null}
       ${view === 'all' || view === 'tools' ? html`<${LiveRuns} agentId=${agentId} />` : null}
       <${LiveTurn} live=${live} view=${view} lead=${lead} />
-      ${running && !streaming ? html`<div class="st-row st-live st-working" role="status">
+      ${running && !streaming ? html`<div class="st-row st-live st-working">
         <span class="st-when st-live-tag">live</span>
         <div class="st-blocks"><span class="st-working-text"><span class="crew-dot is-running is-pulsing" aria-hidden="true"></span>
           ${agent.activity || 'working'}…</span></div>

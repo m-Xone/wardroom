@@ -182,13 +182,13 @@ export function stateSentence(agent, c) {
 
 /** Whether "hand over to a successor" would be accepted, and if not, why (mirrors the server's rule). */
 export function handOver(agent, { task, mission, thread }) {
-  if (agent.status === 'retired') return { ok: false, why: 'Already retired' };
-  if (agent.elder) return { ok: false, why: 'Hand-over already requested' };
+  if (agent.status === 'retired') return { ok: false, why: 'it has retired' };
+  if (agent.elder) return { ok: false, why: 'already asked' };
   let seat = false;
   if (agent.role === 'lead') seat = !thread || thread.lead_agent_id === agent.id;
   else if (agent.role === 'director') seat = !!mission && mission.status === 'running' && mission.director_agent_id === agent.id;
   else seat = !!task && (task.status === 'running' || task.status === 'review') && task.assignee_agent_id === agent.id;
-  return seat ? { ok: true, why: '' } : { ok: false, why: 'No open work to hand over' };
+  return seat ? { ok: true, why: '' } : { ok: false, why: 'no open work' };
 }
 
 /** What happens to a message sent to this agent right now, truthfully. */
