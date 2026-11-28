@@ -264,9 +264,13 @@ def test_probe_failures_never_fail_the_caller(tmp_path: Path) -> None:
 
 
 def test_isolation_report_for_every_shape_of_answer() -> None:
-    lines = ctl.isolation_lines({**TIERED, "egress": {"mode": "filtered"}})
+    lines = ctl.isolation_lines({**TIERED, "egress": {"mode": "allowlist", "enforced_by": "proxy", "detail": "Through the proxy."}})
     assert lines[0] == "tier container (reduced isolation): an ordinary container"
-    assert "engine: docker, runtime: runc" in lines and 'egress: {"mode": "filtered"}' in lines
+    assert "engine: docker, runtime: runc" in lines
+    assert "network: allowlist (only listed sites), enforced by the proxy. Through the proxy." in lines
+    # an unknown mode is shown as given, never as raw JSON; nothing is enforced when no sandbox can run
+    assert "network: filtered" in ctl.isolation_lines({**TIERED, "egress": {"mode": "filtered", "enforced_by": "none"}})
+    assert not any(line.startswith("network") for line in ctl.isolation_lines({**TIERED, "egress": {}}))
     assert "to improve: install gVisor; run ops/provision.sh" in lines
     assert ctl.isolation_lines({"mode": "gvisor", "isolation": "gVisor", "reduced": False, "improve": ""}) == ["tier gvisor: gVisor"]
     off = ctl.isolation_lines({"available": False, "mode": "off", "isolation": "none", "improve": "install Docker", "detail": "no engine"})

@@ -657,8 +657,19 @@ def isolation_lines(sandbox: dict | None, why_not: str = "") -> list[str]:
         lines.append(f"engine: {as_text(sandbox.get('engine')) or 'none'}, runtime: {as_text(sandbox.get('runtime')) or 'none'}")
     if not sandbox.get("available", True) and sandbox.get("detail"):
         lines.append(f"not ready: {as_text(sandbox.get('detail'))}")
-    if sandbox.get("egress") not in (None, "", [], {}):
-        lines.append(f"egress: {sandbox['egress'] if isinstance(sandbox['egress'], str) else json.dumps(sandbox['egress'])}")
+    egress = sandbox.get("egress")
+    if isinstance(egress, dict) and as_text(egress.get("mode")):
+        # The network policy for sandboxes: which mode, how it is enforced, and the core's own sentence about it.
+        named = {"allowlist": "allowlist (only listed sites)", "public": "public internet (not this computer or your network)"}
+        how = as_text(egress.get("enforced_by"))
+        line = f"network: {named.get(as_text(egress['mode']), as_text(egress['mode']))}"
+        if how and how != "none":
+            line += f", enforced by the {how}"
+        if as_text(egress.get("detail")):
+            line += f". {as_text(egress['detail'])}"
+        lines.append(line)
+    elif isinstance(egress, str) and egress:
+        lines.append(f"network: {egress}")
     if as_text(sandbox.get("improve")):
         lines.append(f"to improve: {as_text(sandbox.get('improve'))}")
     return lines
