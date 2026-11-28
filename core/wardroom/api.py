@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, models, prompts
+from . import agent_view
 from .app import App
 from .config import Config
 from .db import dumps, now
@@ -286,6 +287,22 @@ def create_app(cfg: Config) -> FastAPI:
         core.store.agent_row(agent_id)
         core.runtime.user_stop(agent_id)
         return {"ok": True}
+
+    @r.get("/agents/{agent_id}/traffic")
+    async def agent_traffic(agent_id: str, limit: int = 200, before: str | None = None):
+        """What reached this agent's work queue and what it sent, newest first: `{items, has_more}`."""
+        return agent_view.agent_traffic(core, agent_id, limit, before or None)
+
+    @r.patch("/agents/{agent_id}")
+    async def patch_agent(agent_id: str, body: dict = Body(...)):
+        """Change the model or effort one agent runs on (`{model?, effort?}`), from its next model call. 409 once
+        it has retired. A lead's change is the thread's settings change, so the two stay in step."""
+        return agent_view.retune_agent(core, agent_id, body.get("model"), body.get("effort"))
+
+    @r.get("/activity/turns")
+    async def activity_turns():
+        """When the turn each running agent is in began, for "working for 2m" in the activity views."""
+        return agent_view.running_turns(core)
 
     @r.get("/missions/{mission_id}")
     async def get_mission(mission_id: str):
