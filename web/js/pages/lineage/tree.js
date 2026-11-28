@@ -7,7 +7,8 @@ import { links } from '../../router.js';
 import { AgentAvatar, cx } from '../../components/ui.js';
 import { edgePath, layoutFamily } from './layout.js';
 
-const STEP_X = 220;         // the window moves in steps of about one column and two rows
+const EDGE_ORDER = { fold: 0, descent: 1, heir: 2 };
+const STEP_X = 220;        // the window moves in steps of about one column and two rows
 const STEP_Y = 96;
 const OVER_X = 480;         // how far beyond each edge of the viewport is kept in the page
 const OVER_Y = 300;
@@ -41,7 +42,7 @@ export function agentFacts(a, parent, byId) {
   return lines;
 }
 
-function Node({ n, role, selected, M, byId, onSelect, onHover }) {
+function Node({ n, role, selected, M, byId, down, onSelect, onHover }) {
   const a = n.agent;
   const retired = a.status === 'retired';
   const facts = agentFacts(a, n.parent, byId);
@@ -58,7 +59,7 @@ function Node({ n, role, selected, M, byId, onSelect, onHover }) {
     <span class="lin-node-text">
       <a class="lin-node-name" href=${links.agent(a.id)} title=${`Open ${a.name}`} onClick=${(e) => e.stopPropagation()}
         onFocus=${hover} onBlur=${leave}>${a.name}</a>
-      <span class="lin-node-thread">${a.thread_title || 'thread deleted'}</span>
+      <span class="lin-node-thread">${down ? `Generation ${a.generation || 1} · ` : ''}${a.thread_title || 'thread deleted'}</span>
     </span>
   </div>`;
 }
@@ -134,7 +135,9 @@ export function FamilyTree({ agents, role, selectedId, onSelect, mode }) {
   const near = (x1, y1, x2, y2) => x2 >= view.left && x1 <= view.right && y2 >= view.top && y1 <= view.bottom;
   const nodes = lay.nodes.filter((n) => near(n.x, n.y, n.x + M.nodeW, n.y + M.nodeH));
   const folds = lay.folds.filter((f) => near(f.x, f.y, f.x + 240, f.y + M.nodeH));
-  const edges = lay.edges.filter((e) => near(Math.min(e.x1, e.x2), Math.min(e.y1, e.y2), Math.max(e.x1, e.x2), Math.max(e.y1, e.y2)));
+  // Lighter connectors first, so the heavy line of a succession is drawn over the stretch they share with it.
+  const edges = lay.edges.filter((e) => near(Math.min(e.x1, e.x2), Math.min(e.y1, e.y2), Math.max(e.x1, e.x2), Math.max(e.y1, e.y2)))
+    .sort((a, b) => EDGE_ORDER[a.kind] - EDGE_ORDER[b.kind]);
 
   const toggle = (key) => setOpen((cur) => {
     const next = new Set(cur);
@@ -153,7 +156,7 @@ export function FamilyTree({ agents, role, selectedId, onSelect, mode }) {
       <svg class="lin-edges" width=${lay.width} height=${lay.height} aria-hidden="true" focusable="false">
         ${edges.map((e) => html`<path key=${e.key} class=${`lin-edge is-${e.kind}`} d=${edgePath(e, mode)} />`)}
       </svg>
-      ${nodes.map((n) => html`<${Node} key=${n.agent.id} n=${n} role=${role} M=${M} byId=${byId} selected=${n.agent.id === selectedId}
+      ${nodes.map((n) => html`<${Node} key=${n.agent.id} n=${n} role=${role} M=${M} byId=${byId} down=${mode === 'down'} selected=${n.agent.id === selectedId}
         onSelect=${onSelect} onHover=${(id, anchor) => setHover(id ? { id, anchor } : null)} />`)}
       ${folds.map((f) => html`<button type="button" key=${f.key} class="lin-fold" style=${`left:${f.x}px;top:${f.y}px;height:${M.nodeH}px`}
         aria-expanded=${String(f.open)} onClick=${() => toggle(f.key)}

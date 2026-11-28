@@ -38,8 +38,10 @@ export function FamilyPage({ role, query = {} }) {
   const [showRetired, setShowRetired] = useState(false);
   const [creating, setCreating] = useState(false);
 
-  const { data, error, loading, reload } = useAsync(() => api.lineageRole(role, threadId), [role, threadId, version, epoch]);
-  const detail = data && data.role === role ? data : null;
+  const { data, error, loading, reload } = useAsync(() => api.lineageRole(role, threadId).then((d) => ({ ...d, forThread: threadId })),
+    [role, threadId, version, epoch]);
+  // Only what was fetched for this role and this thread filter: never another thread's lessons under this heading.
+  const detail = data && data.role === role && data.forThread === threadId ? data : null;
   useEffect(() => { setSelected(null); setShowRetired(false); }, [role]);
 
   const all = detail ? detail.agents : [];

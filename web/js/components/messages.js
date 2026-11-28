@@ -9,6 +9,21 @@ import { Markdown, Progress, cx } from './ui.js';
 import { RaiseBudget, holdText, holdTone } from './mission-hold.js';
 import { Question } from './question.js';
 
+/**
+ * A mission's independent acceptance check in words, when the mission carries one ({state, round}; newer
+ * backends only). The set of states is open, so an unknown one is shown as it is named.
+ */
+function acceptanceWords(mission) {
+  const a = mission && mission.acceptance;
+  if (!a || !a.state) return '';
+  const state = String(a.state).toLowerCase();
+  const again = a.round > 1 ? ` (round ${a.round})` : '';
+  if (/reject|sent_back|revise|fail|return/.test(state)) return `sent back by the inspector${again}`;
+  if (/accept|pass|approv/.test(state)) return 'accepted by the inspector';
+  if (/pend|check|run|review|progress|wait|queue/.test(state)) return `being checked independently${again}`;
+  return `acceptance: ${state.replace(/[_-]+/g, ' ')}${again}`;
+}
+
 function MissionNotice({ message }) {
   const meta = message.meta || {};
   const mission = useStore((s) => s.missions[meta.mission_id]);
@@ -24,10 +39,14 @@ function MissionNotice({ message }) {
   const tone = held ? holdTone(mission) : '';
   const took = mission && mission.started_at ? elapsed(mission.started_at, mission.finished_at) : '';
   const tasksDone = counts ? `${counts.done || 0} of ${counts.tasks || 0} tasks done` : '';
-  const state = held ? held : status === 'queued' ? 'Queued for a director'
-    : status === 'running' ? ['Crew working', tasksDone, took].filter(Boolean).join(' · ')
-    : status === 'done' ? ['Crew finished', took && `in ${took}`].filter(Boolean).join(' ')
-    : status === 'failed' ? 'Mission failed' : 'Mission cancelled';
+  const checked = acceptanceWords(mission);
+  // A mission may have no director (a solo mission: one specialist reporting to the lead).
+  const solo = mission && (mission.mode === 'solo' || (mission.director_agent_id == null && mission.mode !== 'crew' && status !== 'queued'));
+  const who = solo ? 'Specialist' : 'Crew';
+  const state = held ? held : status === 'queued' ? (solo ? 'Queued' : 'Queued for a director')
+    : status === 'running' ? [`${who} working`, tasksDone, took, checked].filter(Boolean).join(' · ')
+    : status === 'done' ? [[`${who} finished`, took && `in ${took}`].filter(Boolean).join(' '), checked].filter(Boolean).join(' · ')
+    : status === 'failed' ? ['Mission failed', checked].filter(Boolean).join(' · ') : 'Mission cancelled';
   return html`<div class=${cx('notice notice-mission', `is-${status}`)}>
     <div class="notice-line">
       <span class=${cx('crew-dot', running && !held && 'is-pulsing', `is-${status}`)} aria-hidden="true"></span>
@@ -36,9 +55,9 @@ function MissionNotice({ message }) {
     </div>
     <div class="notice-sub">
       <span class=${status === 'failed' || tone === 'err' ? 'text-err' : tone === 'warn' ? 'text-warn' : null}>${state}</span>
-      <a href=${href}>${running ? 'Watch the crew' : 'What the crew did'}</a>
+      <a href=${href}>${solo ? (running ? 'Watch the work' : 'What was done') : (running ? 'Watch the crew' : 'What the crew did')}</a>
       ${!running && mission && mission.report ? html`<button type="button" class="link-btn" aria-expanded=${String(open)}
-        onClick=${() => setOpen(!open)}>${open ? 'Hide their report' : 'Read their report'}</button>` : null}
+        onClick=${() => setOpen(!open)}>${open ? (solo ? 'Hide the report' : 'Hide their report') : (solo ? 'Read the report' : 'Read their report')}</button>` : null}
     </div>
     ${running && !held && counts && counts.tasks ? html`<${Progress} value=${counts.done || 0} max=${counts.tasks} label="Mission progress" />` : null}
     ${open && mission && mission.report ? html`<div class="notice-report"><${Markdown} text=${mission.report} class="md-compact" /></div>` : null}

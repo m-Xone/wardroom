@@ -5,6 +5,7 @@ import { html, useEffect, useMemo, useState } from '../lib/preact.js';
 import { api } from '../api.js';
 import { useAsync } from '../lib/hooks.js';
 import { fullTime } from '../lib/time.js';
+import { roleLabel } from '../lib/format.js';
 import { useStore } from '../store.js';
 import { ALLOWED, KIND_LABEL, kindWord, rolePlural, scopeChoice, scopesFor } from '../pages/memory/levels.js';
 import { Button, ErrorBox, Field, Markdown, Segmented, Select, cx } from './ui.js';
@@ -88,10 +89,15 @@ export function WhereFields({ form, patch, fixedThread }) {
   const needMissions = form.scope === 'mission' && !!form.thread_id;
   const missions = useAsync(() => (needMissions ? api.threadActivity(form.thread_id).then((a) => a.missions || []) : Promise.resolve(null)),
     [needMissions ? form.thread_id : '']);
-  const missionOptions = (missions.data || []).map((m) => ({ value: m.id, label: m.title || 'Untitled mission' }));
+  const missionList = (missions.data || []).map((m) => ({ value: m.id, label: m.title || 'Untitled mission' }));
   const threadTitle = (threadOptions.find((t) => t.value === form.thread_id) || {}).label;
-  const missionTitle = (missionOptions.find((m) => m.value === form.mission_id) || {}).label;
-  const roleOptions = roles.map((r) => ({ value: r.id, label: r.label || r.id }));
+  const missionTitle = (missionList.find((m) => m.value === form.mission_id) || {}).label;
+  // A value that is not among the choices (an archived thread, a mission still loading, a role from a newer
+  // backend) is listed in words, never as a bare id.
+  const withCurrent = (options, value, label) => (value && !options.some((o) => o.value === value) ? options.concat({ value, label }) : options);
+  const threadChoices = withCurrent(threadOptions, form.thread_id, 'A thread that is archived or no longer exists');
+  const missionOptions = withCurrent(missionList, form.mission_id, missions.data ? 'A mission that no longer exists' : 'Loading…');
+  const roleOptions = withCurrent(roles.map((r) => ({ value: r.id, label: r.label || r.id })), form.role, roleLabel(form.role));
 
   // A mission belongs to one thread: changing the thread forgets a mission chosen in another.
   const setThread = (thread_id) => patch({ thread_id: thread_id || null, mission_id: null });
@@ -114,10 +120,10 @@ export function WhereFields({ form, patch, fixedThread }) {
     </fieldset>` : null}
     ${(form.scope === 'thread' || form.scope === 'mission') && !fixedThread ? html`<${Field} label="Thread">
       <${Select} value=${form.thread_id || ''} onChange=${setThread} aria-label="Thread"
-        options=${[{ value: '', label: 'Choose a thread…' }].concat(threadOptions)} />
+        options=${[{ value: '', label: 'Choose a thread…' }].concat(threadChoices)} />
     <//>` : null}
     ${form.scope === 'mission' && form.thread_id ? html`<${Field} label="Mission"
-      hint=${missions.data && !missionOptions.length ? 'This thread has no missions yet, so there is nothing to attach this to. Keep it with the thread instead.' : null}>
+      hint=${missions.data && !missionList.length ? 'This thread has no missions yet, so there is nothing to attach this to. Keep it with the thread instead.' : null}>
       ${missions.error ? html`<${ErrorBox} error=${missions.error} onRetry=${missions.reload} compact />`
         : html`<${Select} value=${form.mission_id || ''} onChange=${(mission_id) => patch({ mission_id: mission_id || null })} aria-label="Mission"
             disabled=${!missions.data}

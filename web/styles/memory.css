@@ -74,11 +74,11 @@
 /* ---- an item's history: a compact timeline ---- */
 .mm-history { margin: 6px 0 4px; padding: 2px 0 2px 2px; display: flex; flex-direction: column; }
 .mm-history-empty { font-size: var(--fs-sm); }
-.mm-event { --tone: var(--text-3); position: relative; display: grid; grid-template-columns: 9px minmax(0, 1fr); gap: 10px; padding-bottom: 10px; }
+.mm-event { position: relative; display: grid; grid-template-columns: 9px minmax(0, 1fr); gap: 10px; padding-bottom: 10px; }
 .mm-event:last-child { padding-bottom: 2px; }
 .mm-event::before { content: ""; position: absolute; left: 4px; top: 12px; bottom: -4px; width: 1px; background: var(--border); }
 .mm-event:last-child::before { display: none; }
-.mm-event-dot { width: 9px; height: 9px; border-radius: 50%; margin-top: 5px; background: var(--bg); box-shadow: inset 0 0 0 2px var(--tone); position: relative; }
+.mm-event-dot { width: 9px; height: 9px; border-radius: 50%; margin-top: 5px; background: var(--bg); box-shadow: inset 0 0 0 2px var(--tone, var(--text-3)); position: relative; }
 .mm-event-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: var(--fs-sm); }
 .mm-event-line { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .mm-event-text { color: var(--text); overflow-wrap: anywhere; }
