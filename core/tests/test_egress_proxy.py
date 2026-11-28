@@ -237,9 +237,12 @@ def test_ip_literals_are_refused_unless_that_address_is_listed(tmp_path):
         h.write_policy(allow=["127.0.0.1"])
         assert status(await h.connect("127.0.0.1")) == 200
         assert h.resolved == []                         # a literal is never looked up
-        # Even in public mode a bare address must be listed.
+        # Even in public mode a bare address must be listed, however it is spelled.
         h.write_policy(allow=[], mode="public")
-        assert status(await h.connect("127.0.0.1")) == 403
+        for target in ("127.0.0.1", "[::1]", "2130706433", "0x7f.0.0.1", "127.1", "017700000001"):
+            assert status(await h.send(f"CONNECT {target}:{h.uport} HTTP/1.1\r\n\r\n".encode())) == 403, target
+            assert status(await h.send(f"GET http://{target}:{h.uport}/ HTTP/1.1\r\n\r\n".encode())) == 403, target
+        assert h.resolved == [] and len(h.connected) == 1
     run(tmp_path, scenario)
 
 

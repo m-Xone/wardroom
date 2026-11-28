@@ -395,6 +395,13 @@ class Egress:
                 and (config.get("Labels") or {}).get("wardroom.egress.rev") == rev
                 and attached.get("IPAddress") == PROXY_IP)
 
+    def _proxy_user(self, host: str) -> str:
+        """The proxy only has to write its log directory, which this process created: on Linux run it as this
+        process's own user (never root); elsewhere as the image's user, like the sandboxes."""
+        if host == "linux" and hasattr(os, "getuid") and os.getuid() != 0:
+            return f"{os.getuid()}:{os.getgid()}"
+        return container_user(host, self.cfg.sandbox_uid)
+
     async def ensure_proxy(self, d: "Detection", force: bool = False) -> None:
         """Make sure the internal network and the proxy container are up. Raises SandboxError if they cannot be;
         the caller must then not start the sandbox."""
@@ -415,7 +422,7 @@ class Egress:
                 await engine.run("rm", "-f", PROXY_CONTAINER, timeout=60)
                 servers = tuple(s.strip() for s in os.environ.get("WARDROOM_SANDBOX_DNS", "").split(",") if s.strip())
                 create = proxy_create_args(engine=engine.kind, image=self.cfg.sandbox_image, rev=rev, dns=servers,
-                                           user=container_user(d.host, self.cfg.sandbox_uid), bin_dir=self.bin_dir,
+                                           user=self._proxy_user(d.host), bin_dir=self.bin_dir,
                                            policy_dir=self.policy_dir, log_dir=self.log_dir)
                 # Created, attached to the internal network at its fixed address, and only then started.
                 for args in (create, ["network", "connect", "--ip", PROXY_IP, INT_NETWORK, PROXY_CONTAINER],

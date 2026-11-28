@@ -19,7 +19,9 @@ Errors: non-2xx with `{"error": "human readable message"}`.
   "lead_agent_id": "ag_…",
   "settings": { "model": "claude-opus-5-5", "effort": "medium",       // effort: low|medium|high|xhigh|max
                 "verbosity": "normal",                               // terse|normal|detailed
-                "tone": "", "instructions": "" },                    // free text, may be empty
+                "tone": "", "instructions": "",                      // free text, may be empty
+                "egress_allow": ["api.example.com"] },               // optional: extra hosts this thread's sandboxes may
+                                                                     //   reach (§1.7); absent or [] = none
   "state": "idle",            // idle | working (any agent running/queued) | waiting (open mission, nobody running)
   "unread": 0, "open_missions": 0, "active_agents": 0,
   "open_questions": 0,        // questions from the lead (ask_user) that the user has not answered
@@ -69,8 +71,13 @@ Errors: non-2xx with `{"error": "human readable message"}`.
   "to_name": "everyone", "body": "markdown", "created_at": "…" }
 
 // Sandbox
-{ "id": "sb_…", "thread_id": "th_…", "name": "main", "image": "wardroom-sandbox:latest", "runtime": "runsc",
-  "network": "egress",        // egress | none
+{ "id": "sb_…", "thread_id": "th_…", "name": "main",
+  "image": "wardroom-sandbox:latest",   // "" in the process tier, which has no image
+  "runtime": "runsc",         // the container runtime (runsc, runc, crun, kata-fc, …), or "bwrap" in the process tier
+  "mode": "gvisor",           // the isolation tier it was created in: gvisor | container | process (ARCHITECTURE §6.1)
+  "network": "egress",        // egress | none: what was asked for
+  "egress": "proxy",          // how it is actually wired: direct (firewalled bridge, public internet) |
+                              //   proxy (only the allowlist proxy is reachable) | none (no network)
   "status": "running",        // creating | running | stopped | destroyed | error
   "created_by": "ag_…", "created_at": "…", "last_used_at": "…",
   "previews": [ { "port": 3000, "url": "http://p-ab12cd.localhost:7800/" } ] }
@@ -108,7 +115,7 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `GET /threads?archived=0` | | `Thread[]`, most recently updated first |
 | `POST /threads` | `{title?, message?}` | `Thread` (creates its lead agent; if `message` is given it is posted as the first user message) |
 | `GET /threads/{id}` | | `Thread` |
-| `PATCH /threads/{id}` | `{title?, archived?, settings?}` (settings is a partial merge) | `Thread` |
+| `PATCH /threads/{id}` | `{title?, archived?, settings?}` (settings is a partial merge; `settings.egress_allow: [host]` replaces the thread's extra sandbox hosts, validated as in §1.7) | `Thread` |
 | `DELETE /threads/{id}` | | `{ok:true}` — irreversibly deletes the thread, its agents, sandboxes and workspace |
 | `GET /threads/{id}/messages?after_seq=0&limit=500` | | `Message[]` ascending |
 | `POST /threads/{id}/messages` | `{content}` | `Message` (also enqueues it for the lead agent) |
@@ -171,7 +178,7 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | Method & path | Body | Returns |
 |---|---|---|
 | `GET /settings` | | `Settings` |
-| `PATCH /settings` | partial `Settings` (only `profile`, `defaults`, `limits` are writable) | `Settings` |
+| `PATCH /settings` | partial `Settings` (only `profile`, `defaults`, `limits` and `egress` are writable; `egress` as in §1.7) | `Settings` |
 | `PUT /settings/api-key` | `{key}` | `Settings` |
 | `DELETE /settings/api-key` | | `Settings` |
 | `PUT /settings/auth-token` | `{token}` | `Settings` (saves an OAuth bearer token; used when no API key is saved) |
@@ -199,10 +206,66 @@ Errors: non-2xx with `{"error": "human readable message"}`.
                 "max_review_rounds": 3,
                 "mission_budget_usd": 20.0, "daily_budget_usd": 100.0,        // spending ceilings at list prices; 0 = none
                 "question_reminder_minutes": 0 },                             // remind the user once of an unanswered question; 0 = never
-  "sandbox":  { "available": true, "runtime": "runsc", "image": "wardroom-sandbox:latest", "detail": "…" },
+  "sandbox":  { "available": true,              // false = no code can be run on this machine (mode "off")
+                "mode": "gvisor",               // the isolation tier in force: gvisor | container | process | off
+                "configured": "auto",           // WARDROOM_SANDBOX_MODE: auto, or a forced tier. A forced tier that is
+                                                //   not available gives mode "off"; it never falls back to another
+                "engine": "docker",             // docker | podman | null (process and off tiers)
+                "runtime": "runsc",             // container runtime in use, "bwrap" for process, "" for off
+                "image": "wardroom-sandbox:latest",
+                "isolation": "one sentence for the user: what separates agent code from this machine",
+                "reduced": false,               // true whenever the tier is anything but gvisor
+                "improve": "one sentence: what to install to reach a stronger tier, or ''",
+                "detail": "what was found, and why a stronger tier is not in use",
+                "network_modes": ["egress", "none"],   // sandbox network choices that work here; process: ["none"]; off: []
+                "egress": { "mode": "public", "configured_mode": null, "default_mode": "public",
+                            "direct_available": true, "enforced_by": "firewall", "detail": "…" } },   // as in `egress` below
+  "egress":   { "mode": "allowlist",            // the policy in force: allowlist | public
+                "configured_mode": null,        // what the user chose; null = this machine's default
+                "default_mode": "allowlist",    // public where the firewalled bridge exists, else allowlist
+                "direct_available": false,      // the firewalled bridge of a provisioned Linux host is present
+                "defaults": ["pypi.org", "…"],  // the built-in package-registry hosts (read-only)
+                "use_defaults": true,           // whether `defaults` are part of the allowlist
+                "allow": ["example.com", "*.example.org"],   // the user's hosts, added to the defaults
+                "ports": [80, 443],             // ports reachable in allowlist mode
+                "enforced_by": "proxy",         // proxy | firewall | none (no sandbox network on this machine)
+                "detail": "one sentence describing how the policy is enforced here" },
   "stoa":     { "available": true, "base_url": "http://localhost:7800" },
   "version": "0.1.0" }
 ```
+
+`python -m wardroom.sandbox_probe` (run from `core/`, or with `core/` on `PYTHONPATH`) prints the `sandbox` object
+above as JSON and exits 0 whatever it finds. It starts nothing and writes nothing, so a launcher can call it
+before the service is up.
+
+### 1.7 Sandbox network policy (egress)
+
+What sandboxes may reach on the network (ARCHITECTURE §6.2). It is the user's: these endpoints are the only way to
+change it, and no agent tool does.
+
+`PATCH /settings` with `{"egress": {mode?, allow?, ports?, use_defaults?}}` (each key optional; a key that is
+present replaces that part of the policy):
+
+| Key | Accepts |
+|---|---|
+| `mode` | `"allowlist"`, `"public"`, or `null` to return to this machine's default |
+| `allow` | up to 200 hosts. Each is lower-cased and must be a host name (`example.com`), a subdomain wildcard (`*.example.com`: matches `a.example.com` and `a.b.example.com`, not `example.com` itself), or a public IP address. No scheme, port or path; no bare top-level names (`localhost`, `*.com`); private, loopback and link-local addresses are rejected |
+| `ports` | 1 to 20 integers in 1..65535 |
+| `use_defaults` | boolean: include the built-in package-registry list |
+
+Anything invalid is a `400` and nothing is stored. A change takes effect at once: the proxy re-reads its policy,
+and sandboxes wired for the previous route are stopped and rebuilt on next use. `PATCH /threads/{id}` with
+`{"settings": {"egress_allow": [host]}}` sets extra hosts for one thread's sandboxes, with the same validation.
+
+| Method & path | Returns |
+|---|---|
+| `GET /egress/log?thread_id=&action=&limit=200` | decisions of the egress proxy, newest first: `[{id, ts, thread_id, sandbox_id, host, port, action: "allow"\|"deny", reason}]`. `thread_id` and `action` filter; `limit` is 1..1000. The newest 5,000 decisions are kept. `thread_id`/`sandbox_id` are null when the proxy did not recognise the caller |
+| `GET /egress/blocked?thread_id=` | distinct hosts that were refused, most recently refused first: `[{host, count, last_ts, port, reason, thread_id, sandbox_id, allowed}]`. `port`, `reason`, `thread_id` and `sandbox_id` are those of the latest refusal; `allowed` says whether the host is on the allowlist now (for `thread_id` if given, otherwise for the thread of the latest refusal), so a host the user has since allowed can be shown as such |
+
+`reason` is one of: `listed`, `public` (allowed; a suffix such as `; connection failed` or `; name did not resolve`
+means the request was permitted but did not reach the host); `host not on the allowlist`, `port not allowed`,
+`ip address not listed` (the three the user can fix by changing the policy); `private address` (the host is, or
+resolves to, an address sandboxes may never reach); `unknown client`, `invalid host`, `invalid port`, `no policy`.
 
 ---
 
@@ -240,7 +303,8 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `memory.changed` | `{op: "created"\|"updated"\|"deleted", memory?: Memory, id}` | |
 | `schedule.changed` | `{thread_id}` | refetch schedules |
 | `app.changed` | `{name}` | refetch apps |
-| `settings.changed` | `{}` | refetch settings |
+| `settings.changed` | `{}` | refetch settings (also sent when the egress policy or a thread's `egress_allow` changes) |
+| `egress.event` | `{thread_id, sandbox_id, host, port, action: "deny", reason, ts}` | the egress proxy refused a request from a sandbox (§1.7). Sent for denials only, at most once per distinct host, port and reason in each second or so of log; `thread_id` is null when the caller was not recognised |
 
 ---
 

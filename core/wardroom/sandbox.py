@@ -235,6 +235,8 @@ class Sandboxes:
     async def _create(self, d: Detection, thread_id: str, name: str, created_by: str | None, image: str, network: str) -> dict:
         if network not in ("egress", "none"):
             raise SandboxError("network must be 'egress' or 'none'")
+        if d.mode not in (*CONTAINER_MODES, "process"):
+            raise SandboxError(self.cannot_run(d))       # no tier, no sandbox: there is nothing weaker to create
         if d.mode == "process":
             network, image = "none", ""              # no network and no image in this tier, whatever was asked for
         workspace = self.cfg.workspace(thread_id)
