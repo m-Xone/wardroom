@@ -38,9 +38,13 @@ function systemStatus(conn, settings, settingsError) {
       if (tone === 'ok') tone = 'warn';
       notes.push('No API key configured');
     }
-    if (settings.sandbox && settings.sandbox.available === false) {
+    const sandbox = settings.sandbox;
+    if (sandbox && (sandbox.mode === 'off' || sandbox.available === false)) {
       if (tone === 'ok') tone = 'warn';
-      notes.push('Sandbox runtime unavailable');
+      notes.push('Code execution unavailable');
+    } else if (sandbox && sandbox.reduced === true) {
+      // A calm note, not a warning: agents still run code, at a weaker isolation tier than gVisor (see Settings).
+      notes.push('Sandbox isolation reduced');
     }
   }
   if (!notes.length) notes.push('All systems normal');

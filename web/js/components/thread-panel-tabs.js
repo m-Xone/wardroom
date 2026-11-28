@@ -3,50 +3,79 @@ import { html, useEffect, useState } from '../lib/preact.js';
 import { Icon } from '../lib/icons.js';
 import { useAsync, useNow } from '../lib/hooks.js';
 import { duration, fullTime, inTime } from '../lib/time.js';
-import { plainSnippet } from '../lib/markdown.js';
 import { api } from '../api.js';
 import { actions, useStore } from '../store.js';
+import { links } from '../router.js';
 import { Badge, Button, Empty, ErrorBox, Field, IconButton, Loading, RoleChip, Select, cx } from './ui.js';
 import { Modal, attempt, confirmDialog, toast } from './overlays.js';
 import { MemoryEditor } from './memory-editor.js';
+import { MemoryRows } from '../pages/memory/row.js';
+import { memoryLink } from '../pages/memory/levels.js';
+import { useThrottled } from '../pages/memory/live.js';
+import { HostList } from '../pages/settings/network.js';
+import { allowHostForThread, removeHostForThread } from '../pages/settings/egress-lib.js';
 
+const NO_ROLES = [];
+
+/** What this thread's agents know: the thread's own items, then each mission's working notes. Same rows as the Memory page. */
 export function PanelMemory({ threadId }) {
-  const version = useStore((s) => s.memoryVersion);
+  const version = useThrottled(useStore((s) => s.memoryVersion), 350);
   const epoch = useStore((s) => s.epoch);
-  const { data, error, loading, reload } = useAsync(() => api.memory({ scope: 'thread', thread_id: threadId }), [threadId, version, epoch]);
-  const [editing, setEditing] = useState(null); // Memory | {new: kind} | null
-  const items = data || [];
-  const close = () => setEditing(null);
-  const done = () => { close(); reload(); };
+  const roles = useStore((s) => (s.settings && s.settings.roles) || NO_ROLES);
+  const missions = useStore((s) => s.missions);
+  const now = useNow();
+  const { data, error, loading, reload } = useAsync(() => api.memory({ thread_id: threadId }), [threadId, version, epoch]);
+  const [creating, setCreating] = useState(null);     // kind | null
+  const items = (data || []).filter((m) => m.thread_id === threadId);
+  const own = items.filter((m) => m.scope !== 'mission');
+  const byMission = new Map();
+  for (const m of items) if (m.scope === 'mission') { if (!byMission.has(m.mission_id)) byMission.set(m.mission_id, []); byMission.get(m.mission_id).push(m); }
+  const missionTitle = (id) => (missions[id] ? missions[id].title : null);
+  const ctx = { roles, now, threadTitle: () => null, missionTitle, hideThread: true, fixedThread: threadId };
+  const close = () => setCreating(null);
 
   return html`<div class="panel-section">
     <div class="row panel-actions">
-      <${Button} size="sm" icon="plus" onClick=${() => setEditing({ isNew: true, kind: 'memory' })}>Memory<//>
-      <${Button} size="sm" icon="plus" onClick=${() => setEditing({ isNew: true, kind: 'note' })}>Note<//>
+      <${Button} size="sm" icon="plus" onClick=${() => setCreating('memory')}>Memory<//>
+      <${Button} size="sm" icon="plus" onClick=${() => setCreating('note')}>Note<//>
+      <${Button} size="sm" icon="plus" onClick=${() => setCreating('lesson')}>Lesson<//>
       <span class="grow"></span>
-      <span class="muted panel-count">${items.length ? `${items.length} in this thread` : ''}</span>
+      <a class="panel-count" href=${memoryLink({ level: 'thread', thread: threadId })} title="Open this thread in Memory">All memory</a>
     </div>
-    ${error && !items.length ? html`<${ErrorBox} error=${error} onRetry=${reload} compact />` : null}
+    ${error && !data ? html`<${ErrorBox} error=${error} onRetry=${reload} compact />` : null}
     ${loading && !data ? html`<${Loading} />` : null}
     ${data && !items.length ? html`<${Empty} icon="memory" title="No thread memory yet">
-      Facts and notes that only matter inside this thread. Agents here read and maintain them.<//>` : null}
-    <ul class="pmem-list">
-      ${items.map((m) => html`<li key=${m.id}>
-        <button type="button" class="pmem" onClick=${() => setEditing(m)}>
-          <span class="row">
-            ${m.pinned ? html`<${Icon} name="pin" size=${13} class="pmem-pin" label="Pinned" />` : null}
-            <span class="pmem-title truncate">${m.title || 'Untitled'}</span>
-            <${Badge} tone=${m.kind === 'note' ? 'info' : 'neutral'}>${m.kind}<//>
-          </span>
-          <span class="pmem-snippet">${plainSnippet(m.content, 150) || 'No content'}</span>
-        </button>
-      </li>`)}
-    </ul>
-    ${editing ? html`<${Modal} size="lg" title=${editing.isNew ? `New thread ${editing.kind}` : 'Edit thread memory'} onClose=${close}>
-      <${MemoryEditor} item=${editing.isNew ? null : editing} lockScope
-        defaults=${{ kind: editing.kind || 'memory', scope: 'thread', thread_id: threadId }}
-        onSaved=${done} onDeleted=${done} onCancel=${close} />
+      Project knowledge that only matters inside this thread: what the lead saves, what each mission’s crew notes down,
+      and lessons for one role in this thread.<//>` : null}
+    ${own.length ? html`<section class="mm-group" aria-label="This thread">
+      ${byMission.size ? html`<h3 class="mm-group-title"><span>This thread</span><span class="mm-group-count">${own.length}</span></h3>` : null}
+      <${MemoryRows} items=${own} ctx=${ctx} onChanged=${reload} label="Memory of this thread" />
+    </section>` : null}
+    ${Array.from(byMission, ([id, list]) => html`<section key=${id} class="mm-group" aria-label=${missionTitle(id) || 'Mission'}>
+      <h3 class="mm-group-title"><span>Mission: ${missionTitle(id) || 'untitled'}</span><span class="mm-group-count">${list.length}</span></h3>
+      <${MemoryRows} items=${list} ctx=${{ ...ctx, hideMission: true }} onChanged=${reload} label="Memory of this mission" />
+    </section>`)}
+    ${creating ? html`<${Modal} size="lg" title=${`New ${creating} in this thread`} onClose=${close}>
+      <${MemoryEditor} key=${creating} item=${null} fixedThread=${threadId}
+        defaults=${{ kind: creating, scope: 'thread', thread_id: threadId }}
+        onSaved=${() => { close(); reload(); }} onCancel=${close} />
     <//>` : null}
+  </div>`;
+}
+
+/** The extra sites this thread's sandboxes may reach, on top of the global list (Settings). One request per change. */
+function ThreadNetwork({ thread }) {
+  const egress = useStore((s) => (s.settings ? s.settings.egress : null));
+  if (!egress) return null;
+  const hosts = (thread.settings && thread.settings.egress_allow) || [];
+  const idle = egress.mode === 'public';
+  return html`<div class="panel-net">
+    <h3 class="net-title">Sites this thread’s sandboxes may also reach <span class="net-count">${hosts.length}</span></h3>
+    <p class="panel-note">Added to <a href=${links.settings()}>your global list</a> for code run in this thread only. No agent can change it.
+      ${idle ? ' Not in use right now: sandboxes can reach the public internet.' : ''}</p>
+    <${HostList} hosts=${hosts} label="this thread’s extra sites" emptyText="None. This thread’s sandboxes reach what the global list allows."
+      addedText=${(h) => `${h} allowed for this thread`}
+      onAdd=${(h) => allowHostForThread(thread.id, h)} onRemove=${(h) => removeHostForThread(thread.id, h)} />
   </div>`;
 }
 
@@ -59,9 +88,11 @@ export function PanelSettings({ thread }) {
   const base = thread.settings || {};
   const [form, setForm] = useState(base);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { setForm(thread.settings || {}); }, [thread.id, JSON.stringify(thread.settings || {})]);
-
   const keys = ['model', 'effort', 'verbosity', 'tone', 'instructions'];
+  // Reset the form when one of ITS fields changes on the server, not when another part of the thread's settings
+  // does (adding a site below must not throw away what is being typed here).
+  useEffect(() => { setForm(thread.settings || {}); }, [thread.id, JSON.stringify(keys.map((k) => base[k] || ''))]);
+
   const changed = {};
   for (const k of keys) if ((form[k] || '') !== (base[k] || '')) changed[k] = form[k] || '';
   const dirty = Object.keys(changed).length > 0;
@@ -79,7 +110,8 @@ export function PanelSettings({ thread }) {
   const models = ((settings && settings.models) || []).map((m) => ({ value: m.id, label: m.label || m.id }));
   const efforts = ((settings && settings.efforts) || ['low', 'medium', 'high']).map((x) => ({ value: x, label: x }));
 
-  return html`<form class="panel-section panel-form" onSubmit=${save}>
+  return html`<div class="panel-section panel-settings">
+  <form class="panel-form" onSubmit=${save}>
     <p class="panel-note">Applies to this thread's lead agent from its next turn. Empty fields fall back to your global profile.</p>
     <${Field} label="Model"><${Select} value=${form.model || ''} onChange=${(model) => patch({ model })} options=${models} /><//>
     <div class="field-row">
@@ -97,7 +129,9 @@ export function PanelSettings({ thread }) {
       <${Button} variant="primary" type="submit" busy=${busy} disabled=${!dirty}>Save<//>
       <${Button} variant="ghost" disabled=${!dirty || busy} onClick=${() => setForm(base)}>Reset<//>
     </div>
-  </form>`;
+  </form>
+  <${ThreadNetwork} thread=${thread} />
+  </div>`;
 }
 
 export function PanelSchedule({ threadId }) {

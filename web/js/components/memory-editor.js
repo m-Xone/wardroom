@@ -1,10 +1,14 @@
-// Create/edit form for a memory item or note, with a markdown preview. Shared by the
-// Memory page and the thread side panel.
+// Create or edit a memory item, at any of the four levels. Shared by the Memory page, the Lineage page and the
+// thread panel. It only ever offers combinations the API accepts (pages/memory/levels.js), and names what is
+// still missing instead of letting a save fail.
 import { html, useEffect, useMemo, useState } from '../lib/preact.js';
 import { api } from '../api.js';
+import { useAsync } from '../lib/hooks.js';
 import { fullTime } from '../lib/time.js';
+import { roleLabel } from '../lib/format.js';
 import { useStore } from '../store.js';
-import { Badge, Button, ErrorBox, Field, Markdown, Segmented, Select, cx } from './ui.js';
+import { ALLOWED, KIND_LABEL, kindWord, rolePlural, scopeChoice, scopesFor } from '../pages/memory/levels.js';
+import { Button, ErrorBox, Field, Markdown, Segmented, Select, cx } from './ui.js';
 import { confirmDialog, toast } from './overlays.js';
 
 export function parseTags(s) {
@@ -17,17 +21,130 @@ export function parseTags(s) {
   return out;
 }
 
-function blank(defaults) {
-  return { kind: 'memory', scope: 'global', thread_id: null, title: '', content: '', tags: [], pinned: false, ...defaults };
+const BLANK = { kind: 'memory', scope: 'global', thread_id: null, mission_id: null, role: null, title: '', content: '',
+  tags: [], pinned: false, locked: false, source_ref: '' };
+
+/** Make a kind/scope pair one the API accepts, moving to the nearest level that holds this kind. */
+export function settle(form, fixedThread) {
+  const f = { ...form };
+  if (!ALLOWED[f.scope] || !ALLOWED[f.scope].includes(f.kind)) {
+    // A lesson cannot be global or belong to a mission; a memory or note cannot belong to a role family.
+    if (f.kind === 'lesson') f.scope = f.scope === 'mission' ? 'thread' : 'family';
+    else f.scope = 'global';
+  }
+  if (f.scope !== 'mission') f.mission_id = null;
+  if (fixedThread) {
+    f.thread_id = fixedThread;
+    if (f.scope === 'global' || f.scope === 'family') f.scope = 'thread';
+  }
+  return f;
+}
+
+/** What is still needed before this can be saved, as sentences. Empty when it is ready. */
+export function missing(form) {
+  const out = [];
+  if (form.kind === 'lesson' && !form.role) out.push('Choose the role this lesson is for.');
+  if (form.scope === 'thread' && !form.thread_id) out.push('Choose the thread it belongs to.');
+  if (form.scope === 'mission' && !form.thread_id) out.push('Choose the thread, then the mission.');
+  else if (form.scope === 'mission' && !form.mission_id) out.push('Choose the mission it belongs to.');
+  return out;
+}
+
+/** The part of a request body that says where an item lives. Only the keys its scope and kind carry. */
+export function shapeOf(form) {
+  const body = { kind: form.kind, scope: form.scope };
+  if (form.scope === 'thread') body.thread_id = form.thread_id;
+  if (form.scope === 'mission') body.mission_id = form.mission_id;
+  if (form.kind === 'lesson') body.role = form.role;
+  return body;
+}
+
+const sameShape = (a, b) => JSON.stringify(shapeOf(a)) === JSON.stringify(shapeOf(b));
+
+function useThreadOptions() {
+  const threads = useStore((s) => s.threads);
+  return useMemo(() => Object.values(threads)
+    .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
+    .map((t) => ({ value: t.id, label: (t.title || 'Untitled thread') + (t.archived ? ' (archived)' : '') })), [threads]);
+}
+
+/** In one sentence, who will see the item as the form now stands. */
+function audience(form, roles, threadTitle, missionTitle) {
+  const where = threadTitle ? `“${threadTitle}”` : 'the chosen thread';
+  if (form.kind === 'lesson') {
+    const who = form.role ? rolePlural(form.role, roles) : 'agents of the chosen role';
+    return form.scope === 'thread' ? `New ${who} in ${where} are shown this when they start.` : `New ${who} are shown this when they start, in every thread.`;
+  }
+  if (form.scope === 'mission') return `The crew of ${missionTitle ? `“${missionTitle}”` : 'the chosen mission'} and the thread’s lead can read this.`;
+  if (form.scope === 'thread') return `Every agent working in ${where} is told this when it starts.`;
+  return form.kind === 'note' ? 'Every agent is shown this note’s title when it starts and can look the note up, in every thread.'
+    : 'Every agent is told this when it starts, in every thread.';
+}
+
+/** Where an item lives: the level, then the role, thread and mission that level needs. Used by the editor and the move dialog. */
+export function WhereFields({ form, patch, fixedThread }) {
+  const roles = useStore((s) => (s.settings && s.settings.roles) || []);
+  const threadOptions = useThreadOptions();
+  const scopes = scopesFor(form.kind).filter((s) => !fixedThread || s === 'thread' || s === 'mission');
+  const needMissions = form.scope === 'mission' && !!form.thread_id;
+  const missions = useAsync(() => (needMissions ? api.threadActivity(form.thread_id).then((a) => a.missions || []) : Promise.resolve(null)),
+    [needMissions ? form.thread_id : '']);
+  const missionList = (missions.data || []).map((m) => ({ value: m.id, label: m.title || 'Untitled mission' }));
+  const threadTitle = (threadOptions.find((t) => t.value === form.thread_id) || {}).label;
+  const missionTitle = (missionList.find((m) => m.value === form.mission_id) || {}).label;
+  // A value that is not among the choices (an archived thread, a mission still loading, a role from a newer
+  // backend) is listed in words, never as a bare id.
+  const withCurrent = (options, value, label) => (value && !options.some((o) => o.value === value) ? options.concat({ value, label }) : options);
+  const threadChoices = withCurrent(threadOptions, form.thread_id, 'A thread that is archived or no longer exists');
+  const missionOptions = withCurrent(missionList, form.mission_id, missions.data ? 'A mission that no longer exists' : 'Loading…');
+  const roleOptions = withCurrent(roles.map((r) => ({ value: r.id, label: r.label || r.id })), form.role, roleLabel(form.role));
+
+  // A mission belongs to one thread: changing the thread forgets a mission chosen in another.
+  const setThread = (thread_id) => patch({ thread_id: thread_id || null, mission_id: null });
+  const setScope = (scope) => patch({ scope, mission_id: scope === 'mission' ? form.mission_id : null });
+
+  return html`<div class="mm-where">
+    ${form.kind === 'lesson' ? html`<${Field} label="Who it is for">
+      <${Select} value=${form.role || ''} onChange=${(role) => patch({ role: role || null })} aria-label="Role this lesson is for"
+        options=${[{ value: '', label: 'Choose a role…' }].concat(roleOptions)} />
+    <//>` : null}
+    ${scopes.length > 1 ? html`<fieldset class="mm-scopes">
+      <legend class="field-label">Where it applies</legend>
+      ${scopes.map((s) => {
+        const c = scopeChoice(s, form.kind);
+        return html`<label key=${s} class=${cx('mm-scope', form.scope === s && 'is-on')}>
+          <input type="radio" name="mm-scope" value=${s} checked=${form.scope === s} onChange=${() => setScope(s)} />
+          <span class="mm-scope-text"><span class="mm-scope-label">${c.label}</span><span class="mm-scope-hint">${c.hint}</span></span>
+        </label>`;
+      })}
+    </fieldset>` : null}
+    ${(form.scope === 'thread' || form.scope === 'mission') && !fixedThread ? html`<${Field} label="Thread">
+      <${Select} value=${form.thread_id || ''} onChange=${setThread} aria-label="Thread"
+        options=${[{ value: '', label: 'Choose a thread…' }].concat(threadChoices)} />
+    <//>` : null}
+    ${form.scope === 'mission' && form.thread_id ? html`<${Field} label="Mission"
+      hint=${missions.data && !missionList.length ? 'This thread has no missions yet, so there is nothing to attach this to. Keep it with the thread instead.' : null}>
+      ${missions.error ? html`<${ErrorBox} error=${missions.error} onRetry=${missions.reload} compact />`
+        : html`<${Select} value=${form.mission_id || ''} onChange=${(mission_id) => patch({ mission_id: mission_id || null })} aria-label="Mission"
+            disabled=${!missions.data}
+            options=${[{ value: '', label: missions.data ? 'Choose a mission…' : 'Loading missions…' }].concat(missionOptions)} />`}
+    <//>` : null}
+    <p class="mm-audience">${audience(form, roles, threadTitle, missionTitle)}</p>
+  </div>`;
 }
 
 /**
- * item: existing Memory, or null to create (seeded from `defaults`).
- * lockScope: hide scope controls (thread panel always writes thread scope).
+ * item: an existing Memory, or null to create one seeded from `defaults`.
+ * fixedThread: a thread id when the editor is opened inside a thread: only that thread's levels are offered.
  */
-export function MemoryEditor({ item, defaults, lockScope, onSaved, onDeleted, onCancel }) {
-  const threads = useStore((s) => s.threads);
-  const seed = useMemo(() => (item ? { ...blank(), ...item } : blank(defaults)), [item && item.id, item && item.updated_at]);
+export function MemoryEditor({ item, defaults, fixedThread, onSaved, onDeleted, onCancel }) {
+  const seed = useMemo(() => {
+    const base = item ? { ...BLANK, ...item, source_ref: item.source_ref || '' } : { ...BLANK, ...defaults };
+    return settle(base, fixedThread);
+  }, [item && item.id]);
+  // The form is a snapshot taken when it opened. If the item changes underneath (an agent revises it, another
+  // window edits it) what was typed here is kept, the user is told, and a save still sends only what they changed.
+  const changedUnderneath = !!item && item.updated_at !== seed.updated_at;
   const [form, setForm] = useState(seed);
   const [tagsText, setTagsText] = useState((seed.tags || []).join(', '));
   const [mode, setMode] = useState('write');
@@ -36,30 +153,39 @@ export function MemoryEditor({ item, defaults, lockScope, onSaved, onDeleted, on
 
   useEffect(() => { setForm(seed); setTagsText((seed.tags || []).join(', ')); setError(null); setMode('write'); }, [seed]);
 
-  const patch = (p) => setForm((f) => ({ ...f, ...p }));
+  const patch = (p) => setForm((f) => settle({ ...f, ...p }, fixedThread));
   const tags = parseTags(tagsText);
-  const dirty = !item || form.title !== seed.title || form.content !== seed.content || form.kind !== seed.kind
-    || form.scope !== seed.scope || (form.thread_id || null) !== (seed.thread_id || null) || !!form.pinned !== !!seed.pinned
-    || tags.join('\u0001') !== (seed.tags || []).join('\u0001');
-  const scopeOk = form.scope !== 'thread' || !!form.thread_id;
-  const valid = form.title.trim().length > 0 && scopeOk;
-
-  const threadOptions = Object.values(threads)
-    .sort((a, b) => String(a.title || '').localeCompare(String(b.title || '')))
-    .map((t) => ({ value: t.id, label: t.title || t.id }));
+  const gaps = missing(form);
+  const titled = form.title.trim().length > 0;
+  const shapeChanged = !item || !sameShape(form, seed);
+  const dirty = !item || shapeChanged || form.title !== seed.title || form.content !== seed.content
+    || !!form.pinned !== !!seed.pinned || !!form.locked !== !!seed.locked
+    || (form.source_ref || '') !== (seed.source_ref || '') || tags.join('\u0001') !== (seed.tags || []).join('\u0001');
+  const valid = titled && !gaps.length;
 
   const save = async (e) => {
     if (e) e.preventDefault();
-    if (!valid || busy) return;
+    if (!valid || busy || !dirty) return;
     setBusy(true);
     setError(null);
-    const body = {
-      kind: form.kind, scope: form.scope, thread_id: form.scope === 'thread' ? form.thread_id : null,
-      title: form.title.trim(), content: form.content, tags, pinned: !!form.pinned,
-    };
+    let body;
+    if (item) {
+      // Send only what changed: a field that is left out stays as it is.
+      body = {};
+      if (shapeChanged) Object.assign(body, shapeOf(form));
+      if (form.title !== seed.title) body.title = form.title.trim();
+      if (form.content !== seed.content) body.content = form.content;
+      if (tags.join('\u0001') !== (seed.tags || []).join('\u0001')) body.tags = tags;
+      if (!!form.pinned !== !!seed.pinned) body.pinned = !!form.pinned;
+      if (!!form.locked !== !!seed.locked) body.locked = !!form.locked;
+      if ((form.source_ref || '') !== (seed.source_ref || '')) body.source_ref = (form.source_ref || '').trim();
+    } else {
+      body = { ...shapeOf(form), title: form.title.trim(), content: form.content, tags, pinned: !!form.pinned, locked: !!form.locked };
+      if ((form.source_ref || '').trim()) body.source_ref = form.source_ref.trim();
+    }
     try {
       const saved = item ? await api.patchMemory(item.id, body) : await api.createMemory(body);
-      toast(item ? 'Saved' : form.kind === 'note' ? 'Note created' : 'Memory created', 'ok');
+      toast(item ? 'Saved' : `${KIND_LABEL[form.kind] || 'Item'} created`, 'ok');
       if (onSaved) onSaved(saved);
     } catch (err) {
       setError(err);
@@ -69,11 +195,7 @@ export function MemoryEditor({ item, defaults, lockScope, onSaved, onDeleted, on
   };
 
   const remove = async () => {
-    const ok = await confirmDialog({
-      title: `Delete this ${item.kind === 'note' ? 'note' : 'memory'}?`, danger: true, confirmLabel: 'Delete',
-      body: html`<p><strong>${item.title || 'Untitled'}</strong> will be removed for you and for every agent that relies on it.</p>`,
-    });
-    if (!ok) return;
+    if (!(await confirmDelete(item))) return;
     setBusy(true);
     try {
       await api.deleteMemory(item.id);
@@ -86,30 +208,25 @@ export function MemoryEditor({ item, defaults, lockScope, onSaved, onDeleted, on
     }
   };
 
-  return html`<form class="mem-editor" onSubmit=${save}>
+  const placeholder = form.kind === 'lesson' ? 'The lesson in a few words' : form.kind === 'note' ? 'Note title' : 'What should agents remember?';
+  const contentHint = form.kind === 'lesson'
+    ? 'Say what a capable successor would get wrong without it, and the case that taught it. Agents read this as a colleague’s advice, not an instruction.'
+    : null;
+
+  return html`<form class="mem-editor mm-editor" onSubmit=${save}>
     ${error ? html`<${ErrorBox} error=${error} compact />` : null}
-    <div class="mem-editor-top">
+    ${changedUnderneath ? html`<p class="text-warn mm-editor-gaps" role="status">This ${kindWord(item.kind)} was changed by someone else while you
+      had it open. What you typed is kept; saving sends only the fields you changed here.</p>` : null}
+    <div class="mm-editor-kind">
       <${Segmented} label="Kind" value=${form.kind} onChange=${(kind) => patch({ kind })}
-        options=${[{ value: 'memory', label: 'Memory' }, { value: 'note', label: 'Note' }]} />
-      <label class="check"><input type="checkbox" checked=${!!form.pinned} onChange=${(e) => patch({ pinned: e.target.checked })} /> Pinned</label>
-      ${item ? html`<${Badge} tone=${item.source === 'agent' ? 'review' : 'info'} title="Who wrote this entry">${item.source === 'agent' ? 'by agent' : 'by you'}<//>` : null}
+        options=${['memory', 'note', 'lesson'].map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
+      <span class="muted">${form.kind === 'lesson' ? 'Advice passed from one generation of a role to the next'
+        : form.kind === 'note' ? 'A longer document agents can read' : 'A fact or preference agents should know'}</span>
     </div>
+    <${WhereFields} form=${form} patch=${patch} fixedThread=${fixedThread} />
     <${Field} label="Title">
-      <input class="input" value=${form.title} data-autofocus placeholder=${form.kind === 'note' ? 'Note title' : 'What should agents remember?'}
+      <input class="input" value=${form.title} data-autofocus placeholder=${placeholder} maxlength="300"
         onInput=${(e) => patch({ title: e.target.value })} />
-    <//>
-    ${lockScope ? null : html`<div class="field-row">
-      <${Field} label="Scope">
-        <${Select} value=${form.scope} onChange=${(scope) => patch({ scope })}
-          options=${[{ value: 'global', label: 'Global (all threads)' }, { value: 'thread', label: 'One thread' }]} />
-      <//>
-      ${form.scope === 'thread' ? html`<${Field} label="Thread">
-        <${Select} value=${form.thread_id || ''} onChange=${(thread_id) => patch({ thread_id })}
-          options=${[{ value: '', label: 'Choose a thread…' }].concat(threadOptions)} />
-      <//>` : html`<span></span>`}
-    </div>`}
-    <${Field} label="Tags" hint="Comma separated">
-      <input class="input" value=${tagsText} placeholder="e.g. preferences, travel" onInput=${(e) => setTagsText(e.target.value)} />
     <//>
     <div class="mem-editor-content">
       <div class="mem-editor-bar">
@@ -122,13 +239,82 @@ export function MemoryEditor({ item, defaults, lockScope, onSaved, onDeleted, on
             placeholder="Markdown supported" onInput=${(e) => patch({ content: e.target.value })}></textarea>`
         : html`<div class="mem-editor-preview">${form.content.trim()
             ? html`<${Markdown} text=${form.content} />` : html`<span class="muted">Nothing to preview.</span>`}</div>`}
+      ${contentHint ? html`<span class="field-hint">${contentHint}</span>` : null}
+    </div>
+    <div class="field-row">
+      <${Field} label="Tags" hint="Comma separated">
+        <input class="input" value=${tagsText} placeholder="e.g. preferences, travel" onInput=${(e) => setTagsText(e.target.value)} />
+      <//>
+      <${Field} label="Source" hint="Optional: where this comes from (a file, a task)">
+        <input class="input" value=${form.source_ref || ''} maxlength="300" onInput=${(e) => patch({ source_ref: e.target.value })} />
+      <//>
+    </div>
+    <div class="mm-editor-flags">
+      <label class="check"><input type="checkbox" checked=${!!form.pinned} onChange=${(e) => patch({ pinned: e.target.checked })} />
+        <span>Pinned <span class="muted">· listed first${form.kind === 'lesson' ? ', and never displaced by a newer lesson' : ''}</span></span></label>
+      <label class="check"><input type="checkbox" checked=${!!form.locked} onChange=${(e) => patch({ locked: e.target.checked })} />
+        <span>Locked <span class="muted">· agents can endorse it but cannot change or drop it</span></span></label>
     </div>
     <div class="mem-editor-foot">
-      ${item ? html`<span class="mem-editor-times muted">Created ${fullTime(item.created_at)} · updated ${fullTime(item.updated_at)}</span>` : html`<span></span>`}
+      ${item ? html`<span class="mem-editor-times muted">Created ${fullTime(item.created_at)} · changed ${fullTime(item.updated_at)}</span>`
+        : html`<span class="mem-editor-times muted" role="status">${gaps.concat(titled ? [] : ['Give it a title.']).join(' ')}</span>`}
       <div class="row">
         ${item ? html`<${Button} variant="danger" icon="trash" onClick=${remove} disabled=${busy}>Delete<//>` : null}
         ${onCancel ? html`<${Button} variant="ghost" onClick=${onCancel}>${item ? 'Close' : 'Cancel'}<//>` : null}
-        <${Button} variant="primary" type="submit" busy=${busy} disabled=${!valid || !dirty}>${item ? 'Save changes' : 'Create'}<//>
+        <${Button} variant="primary" type="submit" busy=${busy} disabled=${!valid || !dirty}>${item ? 'Save changes' : `Create ${kindWord(form.kind)}`}<//>
+      </div>
+    </div>
+    ${item && gaps.length ? html`<p class="text-warn mm-editor-gaps" role="status">${gaps.join(' ')}</p>` : null}
+  </form>`;
+}
+
+export function confirmDelete(item) {
+  return confirmDialog({
+    title: `Delete this ${kindWord(item.kind)}?`, danger: true, confirmLabel: 'Delete',
+    body: html`<p><strong>${item.title || 'Untitled'}</strong> and its history will be removed for good, for you and for every agent that relies on it.
+      ${item.kind === 'lesson' && item.status !== 'retired' ? ' To stop agents seeing it but keep the record, retire it instead.' : ''}</p>`,
+  });
+}
+
+/** Move an item to another level without touching anything else about it. */
+export function MoveMemory({ item, onMoved, onCancel }) {
+  const seed = useMemo(() => settle({ ...BLANK, ...item }), [item.id, item.scope, item.kind, item.thread_id, item.mission_id, item.role]);
+  const [form, setForm] = useState(seed);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  useEffect(() => { setForm(seed); setError(null); }, [seed]);
+  const patch = (p) => setForm((f) => settle({ ...f, ...p }));
+  const gaps = missing(form);
+  const moved = !sameShape(form, seed);
+  const roles = useStore((s) => (s.settings && s.settings.roles) || []);
+
+  const save = async (e) => {
+    e.preventDefault();
+    if (gaps.length || !moved || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = await api.patchMemory(item.id, shapeOf(form));
+      toast('Moved', 'ok');
+      onMoved(saved);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return html`<form class="mm-editor" onSubmit=${save}>
+    ${error ? html`<${ErrorBox} error=${error} compact />` : null}
+    <p class="dialog-text"><strong>${item.title || 'Untitled'}</strong>${item.kind === 'lesson' && item.role
+      ? ` is a lesson for ${rolePlural(item.role, roles)}. A lesson lives with its role family, or with one thread.`
+      : ` is a ${kindWord(item.kind)}. It can live with every thread, one thread, or one mission.`}</p>
+    <${WhereFields} form=${form} patch=${patch} />
+    <div class="mem-editor-foot">
+      <span class="mem-editor-times muted" role="status">${gaps.join(' ') || (moved ? '' : 'This is where it lives now.')}</span>
+      <div class="row">
+        <${Button} variant="ghost" onClick=${onCancel}>Cancel<//>
+        <${Button} variant="primary" type="submit" busy=${busy} disabled=${!!gaps.length || !moved}>Move<//>
       </div>
     </div>
   </form>`;

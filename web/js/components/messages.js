@@ -2,12 +2,27 @@
 import { html, useState } from '../lib/preact.js';
 import { Icon } from '../lib/icons.js';
 import { clock, elapsed, fullTime } from '../lib/time.js';
-import { roleLabel, statusLabel } from '../lib/format.js';
+import { fmtTokens, roleHue, roleLabel, statusLabel } from '../lib/format.js';
 import { useStore } from '../store.js';
 import { links } from '../router.js';
-import { Markdown, Progress, RoleChip, cx } from './ui.js';
+import { Markdown, Progress, cx } from './ui.js';
 import { RaiseBudget, holdText, holdTone } from './mission-hold.js';
 import { Question } from './question.js';
+
+/**
+ * A mission's independent acceptance check in words, when the mission carries one ({state, round}; newer
+ * backends only). The set of states is open, so an unknown one is shown as it is named.
+ */
+function acceptanceWords(mission) {
+  const a = mission && mission.acceptance;
+  if (!a || !a.state) return '';
+  const state = String(a.state).toLowerCase();
+  const again = a.round > 1 ? ` (round ${a.round})` : '';
+  if (/reject|sent_back|revise|fail|return/.test(state)) return `sent back by the inspector${again}`;
+  if (/accept|pass|approv/.test(state)) return 'accepted by the inspector';
+  if (/pend|check|run|review|progress|wait|queue/.test(state)) return `being checked independently${again}`;
+  return `acceptance: ${state.replace(/[_-]+/g, ' ')}${again}`;
+}
 
 function MissionNotice({ message }) {
   const meta = message.meta || {};
@@ -24,10 +39,14 @@ function MissionNotice({ message }) {
   const tone = held ? holdTone(mission) : '';
   const took = mission && mission.started_at ? elapsed(mission.started_at, mission.finished_at) : '';
   const tasksDone = counts ? `${counts.done || 0} of ${counts.tasks || 0} tasks done` : '';
-  const state = held ? held : status === 'queued' ? 'Queued for a director'
-    : status === 'running' ? ['Crew working', tasksDone, took].filter(Boolean).join(' · ')
-    : status === 'done' ? ['Crew finished', took && `in ${took}`].filter(Boolean).join(' ')
-    : status === 'failed' ? 'Mission failed' : 'Mission cancelled';
+  const checked = acceptanceWords(mission);
+  // A mission may have no director (a solo mission: one specialist reporting to the lead).
+  const solo = mission && (mission.mode === 'solo' || (mission.director_agent_id == null && mission.mode !== 'crew' && status !== 'queued'));
+  const who = solo ? 'Specialist' : 'Crew';
+  const state = held ? held : status === 'queued' ? (solo ? 'Queued' : 'Queued for a director')
+    : status === 'running' ? [`${who} working`, tasksDone, took, checked].filter(Boolean).join(' · ')
+    : status === 'done' ? [[`${who} finished`, took && `in ${took}`].filter(Boolean).join(' '), checked].filter(Boolean).join(' · ')
+    : status === 'failed' ? ['Mission failed', checked].filter(Boolean).join(' · ') : 'Mission cancelled';
   return html`<div class=${cx('notice notice-mission', `is-${status}`)}>
     <div class="notice-line">
       <span class=${cx('crew-dot', running && !held && 'is-pulsing', `is-${status}`)} aria-hidden="true"></span>
@@ -36,9 +55,9 @@ function MissionNotice({ message }) {
     </div>
     <div class="notice-sub">
       <span class=${status === 'failed' || tone === 'err' ? 'text-err' : tone === 'warn' ? 'text-warn' : null}>${state}</span>
-      <a href=${href}>${running ? 'Watch the crew' : 'What the crew did'}</a>
+      <a href=${href}>${solo ? (running ? 'Watch the work' : 'What was done') : (running ? 'Watch the crew' : 'What the crew did')}</a>
       ${!running && mission && mission.report ? html`<button type="button" class="link-btn" aria-expanded=${String(open)}
-        onClick=${() => setOpen(!open)}>${open ? 'Hide their report' : 'Read their report'}</button>` : null}
+        onClick=${() => setOpen(!open)}>${open ? (solo ? 'Hide the report' : 'Hide their report') : (solo ? 'Read the report' : 'Read their report')}</button>` : null}
     </div>
     ${running && !held && counts && counts.tasks ? html`<${Progress} value=${counts.done || 0} max=${counts.tasks} label="Mission progress" />` : null}
     ${open && mission && mission.report ? html`<div class="notice-report"><${Markdown} text=${mission.report} class="md-compact" /></div>` : null}
@@ -73,6 +92,7 @@ function Notice({ message }) {
   const meta = message.meta || {};
   if (meta.kind === 'mission_started' || meta.kind === 'mission_finished') return html`<${MissionNotice} message=${message} />`;
   if (meta.kind === 'mission_hold') return html`<${HoldNotice} message=${message} />`;
+  if (meta.kind === 'succession') return html`<${SuccessionNotice} message=${message} />`;
   if (meta.kind === 'error') {
     return html`<div class="notice notice-error" role="alert">
       <div class="notice-icon"><${Icon} name="alert" size=${16} /></div>
@@ -98,10 +118,46 @@ function Notice({ message }) {
   </div>`;
 }
 
+/** An agent's name in its role's colour, linking to the agent. */
+function NameLink({ agent, id, name }) {
+  const agentId = (agent && agent.id) || id;
+  const label = (agent && (agent.name || roleLabel(agent.role))) || name || 'Agent';
+  if (!agentId) return html`<span>${label}</span>`;
+  return html`<a class=${cx('agent-link', agent && 'role-text')} style=${agent ? `--rh:${roleHue(agent.role)}` : null}
+    href=${links.agent(agentId)}>${label}</a>`;
+}
+
 function AgentName({ agentId }) {
   const agent = useStore((s) => (agentId ? s.agents[agentId] : null));
-  if (!agent) return html`<span class="msg-author">Wardroom</span>`;
-  return html`<span class="msg-author"><${RoleChip} role=${agent.role} label=${agent.name || roleLabel(agent.role)} plain /></span>`;
+  if (!agentId) return html`<span class="msg-author">Wardroom</span>`;
+  return html`<span class="msg-author"><${NameLink} agent=${agent} id=${agentId} /></span>`;
+}
+
+/** A seat changed hands: "Lead handed over to Lead II", both names links, and a quiet "why?" that opens in place. */
+function SuccessionNotice({ message }) {
+  const meta = message.meta || {};
+  const from = useStore((s) => (meta.from_agent_id ? s.agents[meta.from_agent_id] : null));
+  const to = useStore((s) => (meta.to_agent_id ? s.agents[meta.to_agent_id] : null));
+  const [open, setOpen] = useState(false);
+  // The names are in the notice text too, for when the agents themselves are not loaded.
+  const said = /^(.+) handed over to (.+)$/.exec(String(message.content || '').trim());
+  const fromName = (from && from.name) || (said && said[1]) || 'An agent';
+  const toName = (to && to.name) || (said && said[2]) || 'its successor';
+  const age = from && from.age;
+  const old = age && age.lifespan > 0 && age.tokens >= age.lifespan;
+  const why = `${old ? `${fromName}’s context had grown to ${fmtTokens(age.tokens)} tokens, past the ${fmtTokens(age.lifespan)} lifespan set in Settings.`
+    : 'An agent hands its seat over when its context has grown past the lifespan set in Settings, or when you ask it to retire.'}`
+    + ` ${toName} starts light, with the testament ${fromName} wrote and the seat’s records, and now receives everything addressed to ${fromName}.`;
+  const role = (from && from.role) || (to && to.role);
+  return html`<div class="notice notice-succession">
+    <div class="notice-inline">
+      <${Icon} name="lineage" size=${13} />
+      <span><${NameLink} agent=${from} id=${meta.from_agent_id} name=${fromName} /> handed over to <${NameLink} agent=${to} id=${meta.to_agent_id} name=${toName} /></span>
+      <button type="button" class="link-btn notice-why" aria-expanded=${String(open)} title=${why} onClick=${() => setOpen(!open)}>why?</button>
+      <time class="time" title=${fullTime(message.created_at)}>${clock(message.created_at)}</time>
+    </div>
+    ${open ? html`<p class="notice-why-text">${why}${role ? html` <a href=${links.lineage(role)}>See the ${roleLabel(role).toLowerCase()} family</a>` : null}</p>` : null}
+  </div>`;
 }
 
 export function MessageRow({ message: m }) {
@@ -143,7 +199,7 @@ export function LiveLead({ agentId }) {
   const doing = agent.activity || (tool && tool.name ? `Using ${tool.name}` : agent.status === 'queued' ? 'Queued' : 'Working');
   return html`<div class="msg msg-agent msg-live" aria-live="off">
     <div class="msg-head">
-      <span class="msg-author"><${RoleChip} role=${agent.role} label=${agent.name || roleLabel(agent.role)} plain /></span>
+      <span class="msg-author"><${NameLink} agent=${agent} /></span>
       <span class="live-activity" title=${doing}><span class="live-dots" aria-hidden="true"><i></i><i></i><i></i></span>
         <span class="truncate">${doing}</span></span>
     </div>
