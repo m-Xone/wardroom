@@ -59,6 +59,11 @@ def marks(values: Iterable) -> str:
     return ",".join("?" for _ in values)
 
 
+def plain(text: str | None) -> str:
+    """One line of plain text made safe to set inside Markdown."""
+    return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", " ".join((text or "").split()))
+
+
 def loads(text: str | None) -> dict:
     try:
         value = json.loads(text or "{}")
@@ -285,8 +290,8 @@ class Posts(TaskPosts):
                 continue                                 # its thread was deleted: the lessons stay, the post goes
             ts = lessons[0]["ts"]
             where = {"thread": " (for this thread)", "mission": " (for this mission)"}
-            body = "\n".join(f"- **{' '.join(x['title'].split())}**{where.get(x['scope'], '')}: "
-                             f"{clip(' '.join((x['content'] or '').split()), 300)[0]}" for x in lessons)
+            # The titles, as a list; what each lesson says is in Lineage. They are plain text set into Markdown.
+            body = "\n".join(f"- {plain(x['title'])}{where.get(x['scope'], '')}" for x in lessons)
             role = prompts.role_label(agent["role"]).lower()
             n = len(lessons)
             out.append(self.make(f"{agent_id}#legacy", "legacy", ts, agent["thread_id"], self.author(agent_id), body,
