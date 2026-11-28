@@ -48,6 +48,7 @@ const ROLE_HUES = {
   lead: 222, director: 268, planner: 192, architect: 244, researcher: 158,
   engineer: 26, analyst: 46, writer: 322, creator: 292, reviewer: 346,
   challenger: 10, fact_checker: 96, user: 222,
+  designer: 292, tester: 68, inspector: 200,
 };
 
 export function roleHue(role) {
@@ -63,8 +64,21 @@ export function roleLabel(role) {
   return String(role).replace(/[_-]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
 }
 
-export const ROLE_ORDER = ['lead', 'director', 'planner', 'architect', 'researcher', 'engineer', 'analyst',
-  'writer', 'creator', 'reviewer', 'challenger', 'fact_checker'];
+export const ROLE_ORDER = ['lead', 'director', 'planner', 'architect', 'researcher', 'analyst', 'engineer',
+  'designer', 'creator', 'writer', 'tester', 'reviewer', 'challenger', 'fact_checker', 'inspector'];
+
+/** "@engineer-2": a short handle for an agent's name, for the feed and for mentions. */
+export function agentHandle(name) {
+  const slug = String(name || 'agent').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return '@' + (slug || 'agent');
+}
+
+/** Two characters that identify an agent in an avatar: the role's initial and its number ("E2"), or "L" for a lead. */
+export function agentMonogram(name, role) {
+  const text = String(name || role || 'A');
+  const digits = (text.match(/\d+/) || [''])[0];
+  return (text.trim()[0] || 'A').toUpperCase() + digits.slice(0, 2);
+}
 
 /** Stable order (role, then creation) so rows never shuffle as statuses change. */
 export function sortAgents(list) {
@@ -80,7 +94,7 @@ export function sortAgents(list) {
 // ---- statuses ----------------------------------------------------------
 // tone: neutral | live | ok | warn | err | info | review
 const STATUS_TONE = {
-  idle: 'neutral', queued: 'warn', running: 'live', waiting: 'info', error: 'err',
+  idle: 'neutral', queued: 'warn', running: 'live', waiting: 'info', error: 'err', retired: 'neutral',
   working: 'live',
   blocked: 'neutral', ready: 'info', review: 'review', done: 'ok', failed: 'err', cancelled: 'neutral',
   creating: 'warn', stopped: 'neutral', destroyed: 'neutral',

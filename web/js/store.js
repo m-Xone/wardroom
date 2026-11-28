@@ -32,6 +32,8 @@ export const state = {
   tail: {},                       // agentId → {kind, name, text} last committed output (for cards)
   transcripts: {},                // agentId → {items, hasMore, loading, error}
   memoryVersion: 0,
+  lineageVersion: 0,              // bumps on lineage.changed → lineage views refetch
+  egressVersion: 0,               // bumps on egress.event → blocked-request views refetch
   appsVersion: 0,
   schedVersion: {},               // threadId → n
 };
@@ -253,6 +255,8 @@ const handlers = {
   'sandbox.updated': (d) => upsert('sandboxes', d.sandbox),
   'sandbox.output': (d) => appendSandboxOutput(d),
   'memory.changed': () => set({ memoryVersion: state.memoryVersion + 1 }),
+  'lineage.changed': () => set({ lineageVersion: state.lineageVersion + 1 }),
+  'egress.event': () => set({ egressVersion: state.egressVersion + 1 }),
   'schedule.changed': (d, env) => {
     const tid = (d && d.thread_id) || env.thread_id;
     if (tid) set({ schedVersion: { ...state.schedVersion, [tid]: (state.schedVersion[tid] || 0) + 1 } });

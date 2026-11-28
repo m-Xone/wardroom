@@ -2,7 +2,8 @@
 import { html, useMemo, useState } from '../lib/preact.js';
 import { Icon } from '../lib/icons.js';
 import { renderMarkdown } from '../lib/markdown.js';
-import { roleHue, roleLabel, statusLabel, statusTone, fmtTokens as fmtTok, fmtCost as fmtUsd } from '../lib/format.js';
+import { agentMonogram, roleHue, roleLabel, statusLabel, statusTone, fmtTokens as fmtTok, fmtCost as fmtUsd } from '../lib/format.js';
+import { links } from '../router.js';
 import { fullTime, relTime } from '../lib/time.js';
 
 export function cx(...parts) {
@@ -55,6 +56,25 @@ export function RoleChip({ role, label, plain }) {
   return html`<span class=${cx('role-chip', plain && 'is-plain')} style=${`--rh:${roleHue(role)}`}>
     <span class="role-dot" aria-hidden="true"></span>${label || roleLabel(role)}
   </span>`;
+}
+
+/** An agent's (or the user's) avatar: a role-coloured disc with a two-character monogram. Decorative: the name
+ *  is always written next to it. `agent` may be any object with {name, role, status}; pass `user` for the user. */
+export function AgentAvatar({ agent, user, size = 28, class: cls }) {
+  const role = user ? 'user' : (agent && agent.role) || '';
+  const text = user ? 'You' : agentMonogram(agent && agent.name, role);
+  return html`<span class=${cx('avatar', user && 'is-user', agent && agent.status === 'retired' && 'is-retired',
+    agent && agent.status === 'running' && 'is-running', cls)}
+    style=${`--rh:${roleHue(role)};--av:${size}px`} aria-hidden="true">${text}</span>`;
+}
+
+/** An agent's name as a link to its page. Falls back to plain text when there is no id (the user, the system). */
+export function AgentLink({ agent, id, name, class: cls }) {
+  const agentId = id || (agent && agent.id);
+  const label = name || (agent && agent.name) || 'Agent';
+  if (!agentId) return html`<span class=${cx('agent-link', cls)}>${label}</span>`;
+  return html`<a class=${cx('agent-link', cls)} href=${links.agent(agentId)}
+    style=${agent && agent.role ? `--rh:${roleHue(agent.role)}` : null}>${label}</a>`;
 }
 
 export function StatusPill({ status, label, title }) {

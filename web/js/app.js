@@ -10,6 +10,9 @@ import { Button, cx } from './components/ui.js';
 import { ThreadsPage } from './pages/threads.js';
 import { ActivityThreadPage } from './pages/activity-thread.js';
 import { ActivityGlobalPage } from './pages/activity-global.js';
+import { AgentPage } from './pages/agent.js';
+import { FeedPage } from './pages/feed.js';
+import { LineagePage } from './pages/lineage.js';
 import { MemoryPage } from './pages/memory.js';
 import { AppsPage } from './pages/apps.js';
 import { SettingsPage } from './pages/settings.js';
@@ -17,7 +20,9 @@ import { SettingsPage } from './pages/settings.js';
 const NAV = [
   { id: 'threads', label: 'Threads', icon: 'threads', href: links.home() },
   { id: 'activity', label: 'Activity', icon: 'activity', href: links.activity() },
+  { id: 'feed', label: 'Feed', icon: 'feed', href: links.feed() },
   { id: 'memory', label: 'Memory', icon: 'memory', href: links.memory() },
+  { id: 'lineage', label: 'Lineage', icon: 'lineage', href: links.lineage() },
   { id: 'apps', label: 'Apps', icon: 'apps', href: links.apps() },
   { id: 'settings', label: 'Settings', icon: 'settings', href: links.settings() },
 ];
@@ -61,6 +66,8 @@ function Rail({ route }) {
   const mode = settings && settings.llm ? settings.llm.mode : null;
   const version = settings && settings.version ? ` · v${settings.version}` : '';
 
+  const current = route.page === 'agent' ? 'activity' : route.page;   // an agent's page belongs to Activity
+
   return html`<nav class="rail" aria-label="Primary">
     <a class="rail-brand" href=${links.home()} aria-label="Wardroom, go to threads" title="Wardroom">
       <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
@@ -72,8 +79,8 @@ function Rail({ route }) {
     </a>
     <ul class="rail-nav">
       ${NAV.map((n) => html`<li key=${n.id}>
-        <a class=${cx('rail-link', route.page === n.id && 'is-active')} href=${n.href}
-          aria-current=${route.page === n.id ? 'page' : null} title=${n.label}>
+        <a class=${cx('rail-link', current === n.id && 'is-active')} href=${n.href}
+          aria-current=${current === n.id ? 'page' : null} title=${n.label}>
           <span class="rail-icon">
             <${Icon} name=${n.icon} size=${20} />
             ${n.id === 'threads' && unread > 0 ? html`<span class="rail-badge" aria-label=${`${unread} unread`}>${unread > 99 ? '99+' : unread}</span>` : null}
@@ -100,7 +107,7 @@ function Rail({ route }) {
 
 function PageBoundary({ route, children }) {
   const [error, reset] = useErrorBoundary((e) => console.error(e));
-  useEffect(() => { if (error) reset(); }, [route.page, route.threadId]);
+  useEffect(() => { if (error) reset(); }, [route.page, route.threadId, route.agentId, route.role]);
   if (error) {
     return html`<div class="page-crash" role="alert">
       <div class="state-title">This view hit an unexpected error</div>
@@ -117,7 +124,10 @@ function Page({ route }) {
       return route.threadId
         ? html`<${ActivityThreadPage} key=${route.threadId} threadId=${route.threadId} query=${route.query} />`
         : html`<${ActivityGlobalPage} />`;
-    case 'memory': return html`<${MemoryPage} />`;
+    case 'agent': return html`<${AgentPage} key=${route.agentId} agentId=${route.agentId} query=${route.query} />`;
+    case 'feed': return html`<${FeedPage} threadId=${route.threadId} query=${route.query} />`;
+    case 'lineage': return html`<${LineagePage} role=${route.role} query=${route.query} />`;
+    case 'memory': return html`<${MemoryPage} query=${route.query} />`;
     case 'apps': return html`<${AppsPage} />`;
     case 'settings': return html`<${SettingsPage} />`;
     default: return html`<${ThreadsPage} threadId=${route.threadId} isNew=${!!route.isNew} />`;
@@ -135,7 +145,8 @@ function App() {
   }, [epoch]);
 
   useEffect(() => {
-    const names = { threads: 'Threads', activity: 'Activity', memory: 'Memory', apps: 'Apps', settings: 'Settings' };
+    const names = { threads: 'Threads', activity: 'Activity', agent: 'Agent', feed: 'Feed', memory: 'Memory', lineage: 'Lineage',
+      apps: 'Apps', settings: 'Settings' };
     document.title = `${names[route.page] || 'Wardroom'} · Wardroom`;
   }, [route.page]);
 

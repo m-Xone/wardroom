@@ -80,6 +80,8 @@ export const api = {
   transcript: (id, params) => get(`/agents/${enc(id)}/transcript`, params),
   messageAgent: (id, content) => post(`/agents/${enc(id)}/message`, { content }),
   interruptAgent: (id) => post(`/agents/${enc(id)}/interrupt`),
+  retireAgent: (id) => post(`/agents/${enc(id)}/retire`),
+  agentLineage: (id) => get(`/agents/${enc(id)}/lineage`),
   cancelMission: (id) => post(`/missions/${enc(id)}/cancel`),
   setMissionBudget: (id, body) => post(`/missions/${enc(id)}/budget`, body),
   answerQuestion: (messageId, body) => post(`/messages/${enc(messageId)}/answer`, body),
@@ -95,6 +97,15 @@ export const api = {
   createMemory: (body) => post('/memory', body),
   patchMemory: (id, body) => patch(`/memory/${enc(id)}`, body),
   deleteMemory: (id) => del(`/memory/${enc(id)}`),
+  memoryHistory: (id) => get(`/memory/${enc(id)}/history`),
+
+  // lineage
+  lineage: () => get('/lineage'),
+  lineageRole: (role, threadId) => get(`/lineage/${enc(role)}`, { thread_id: threadId }),
+
+  // sandbox network policy (the policy itself is part of settings: patchSettings({egress: …}))
+  egressLog: (params) => get('/egress/log', params),
+  egressBlocked: (threadId) => get('/egress/blocked', { thread_id: threadId }),
 
   // apps (proxied to Stoa by core)
   apps: () => get('/apps'),

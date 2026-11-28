@@ -12,12 +12,13 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-home = Path(tempfile.gettempdir()) / "wardroom-dev-mock"
+port = os.environ.get("WARDROOM_DEV_PORT", "7711")
+home = Path(tempfile.gettempdir()) / f"wardroom-dev-mock-{port}"      # one folder per port: instances can run side by side
 shutil.rmtree(home, ignore_errors=True)
 
 os.environ.update({
     "WARDROOM_HOME": str(home),
-    "WARDROOM_PORT": os.environ.get("WARDROOM_DEV_PORT", "7711"),
+    "WARDROOM_PORT": port,
     "WARDROOM_LLM": "mock",
     "WARDROOM_MOCK_DELAY": os.environ.get("WARDROOM_MOCK_DELAY", "0.04"),     # slow enough to watch
     "WARDROOM_DOCKER": "docker-not-used-by-the-mock",

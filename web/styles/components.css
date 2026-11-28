@@ -345,3 +345,19 @@ button.tag:hover { border-color: var(--border-strong); color: var(--text); }
   .field-row { grid-template-columns: 1fr; }
   .overlay { padding: 10px; }
 }
+
+/* ---- agent identity: avatar and name link (shared by the agent page, the feed, the mesh and lineage) ---- */
+.avatar {
+  display: inline-grid; place-items: center; flex: none;
+  width: var(--av, 28px); height: var(--av, 28px); border-radius: 50%;
+  font-size: calc(var(--av, 28px) * 0.38); font-weight: 650; letter-spacing: -0.01em; line-height: 1;
+  color: hsl(var(--rh) var(--role-s) var(--role-l));
+  background: hsl(var(--rh) var(--role-s) var(--role-bg-l) / 0.22);
+  box-shadow: inset 0 0 0 1px hsl(var(--rh) var(--role-s) var(--role-bg-l) / 0.45);
+  user-select: none;
+}
+.avatar.is-user { font-size: calc(var(--av, 28px) * 0.3); color: var(--text); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); }
+.avatar.is-retired { opacity: 0.55; }
+.avatar.is-running { box-shadow: inset 0 0 0 1px hsl(var(--rh) var(--role-s) var(--role-bg-l) / 0.45), 0 0 0 2px hsl(var(--rh) var(--role-s) var(--role-bg-l) / 0.35); }
+.agent-link { color: inherit; font-weight: 600; text-decoration: none; }
+a.agent-link:hover, a.agent-link:focus-visible { text-decoration: underline; text-underline-offset: 2px; }
