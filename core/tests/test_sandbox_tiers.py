@@ -549,3 +549,185 @@ def test_a_route_change_replaces_the_sandbox_and_leaves_the_workspace_alone(tmp_
         assert kept.read_text(encoding="utf-8") == "still here"
 
     asyncio.run(third())
+
+
+# ---------------------------------------------------------------------------------------------- off, and what agents are told
+
+SANDBOX_CALLS = [("sandbox_exec", {"command": "python3 -c 1"}), ("sandbox_exec", {"command": "npm start", "background": True}),
+                 ("sandbox_create", {"name": "clean"}), ("sandbox_create", {"name": "offline", "network": "none"}),
+                 ("sandbox_list", {}), ("sandbox_destroy", {"name": "main"}), ("sandbox_expose", {"port": 8000})]
+
+
+def test_off_every_sandbox_tool_says_plainly_that_code_cannot_run(tmp_path, monkeypatch):
+    app = make_app(tmp_path, monkeypatch, None, host="win32")
+
+    async def scenario():
+        lead = app.store.agent_row(app.store.create_thread("T")["lead_agent_id"])
+        for name, args in SANDBOX_CALLS:
+            text, is_error = await tools.execute(app, lead, name, args)
+            assert is_error, name
+            assert "This machine cannot run code" in text and "no container engine" in text, name     # that, and why
+            assert "Do not guess" in text and "could not be run here" in text, name
+        assert app.db.all("SELECT * FROM sandboxes") == []
+        text, is_error = await tools.execute(app, lead, "fs_write", {"path": "notes.txt", "content": "still works"})
+        assert not is_error and (app.cfg.workspace(lead["thread_id"]) / "notes.txt").is_file()
+    asyncio.run(scenario())
+
+
+def test_a_forced_unavailable_mode_runs_nothing_through_the_tools(tmp_path, monkeypatch):
+    engine = FakeEngine(tmp_path, **DESKTOP)                    # plain containers would work, and so would bubblewrap
+    app = make_app(tmp_path, monkeypatch, engine, which={"bwrap": fake_bwrap(tmp_path)}.get, sandbox_mode="gvisor")
+
+    async def scenario():
+        lead = app.store.agent_row(app.store.create_thread("T")["lead_agent_id"])
+        for name, args in SANDBOX_CALLS:
+            text, is_error = await tools.execute(app, lead, name, args)
+            assert is_error and "WARDROOM_SANDBOX_MODE=gvisor" in text and "does not fall back" in text, name
+        assert [c for c in engine.calls() if c[0] in ("run", "create", "exec", "start")] == []
+        info = await app.sandboxes.probe()
+        assert (info["available"], info["mode"], info["configured"]) == (False, "off", "gvisor")
+    asyncio.run(scenario())
+
+
+def test_process_tier_has_no_network_no_image_and_a_bare_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-not-for-sandboxes")
+    bwrap = fake_bwrap(tmp_path)
+    app = make_app(tmp_path, monkeypatch, None, which={"bwrap": bwrap}.get)
+
+    async def scenario():
+        lead = app.store.agent_row(app.store.create_thread("T")["lead_agent_id"])
+        tid = lead["thread_id"]
+        text, is_error = await tools.execute(app, lead, "sandbox_create", {"name": "net", "network": "egress", "image": "python:3.12"})
+        created = json.loads(text)
+        assert not is_error and created == {"name": "net", "status": "running", "image": "", "network": "none",
+                                            "runtime": "bwrap", "mode": "process", "egress": "none"}
+        row = app.sandboxes.list(tid)[0]
+        assert row["container"] == "" and row["ip"] == ""
+        text, is_error = await tools.execute(app, lead, "sandbox_expose", {"port": 8000, "sandbox": "net"})
+        assert is_error and "previews are not available" in text and "no network" in text
+        workspace = app.cfg.workspace(tid)
+        argv, env = app.sandboxes._backend(app.sandboxes.cached()).exec_argv(row, "ls -la", 30, "/workspace/src", "bash")
+        assert argv[:4] == [bwrap, "--die-with-parent", "--unshare-all", "--new-session"] and "--share-net" not in argv
+        assert argv[argv.index("--bind"):argv.index("--bind") + 3] == ["--bind", str(workspace), "/workspace"]
+        assert argv[argv.index("--chdir") + 1] == "/workspace/src"
+        assert argv[-7:-3] == ["timeout", "--signal=TERM", "--kill-after=10", "30"] and argv[-2:] == ["-c", "ls -la"]
+        assert env == BWRAP_ENV and "ANTHROPIC_API_KEY" not in env and (workspace / ".home").is_dir()
+        assert (await app.sandboxes.destroy(row["id"]))["status"] == "destroyed"
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not (sys.platform.startswith("linux") and shutil.which("bwrap")), reason="needs bubblewrap on Linux")
+def test_process_tier_really_runs_commands_under_bubblewrap(tmp_path, monkeypatch):
+    monkeypatch.setenv("WARDROOM_TEST_SECRET", "do-not-leak")
+    app = App(make_cfg(tmp_path, None, sandbox_mode="process"))
+
+    async def scenario():
+        d = await app.sandboxes.detection()
+        if d.mode != "process":
+            pytest.skip(f"bubblewrap cannot build a sandbox on this machine: {d.detail}")
+        tid = app.store.create_thread("T")["id"]
+        row = await app.sandboxes.ensure(tid)
+        result = await app.sandboxes.exec(row, "echo hi > made.txt && pwd && echo secret=$WARDROOM_TEST_SECRET && echo home=$HOME")
+        assert result["exit_code"] == 0 and "/workspace" in result["output"] and "home=/workspace/.home" in result["output"]
+        assert "do-not-leak" not in result["output"]
+        assert (app.cfg.workspace(tid) / "made.txt").read_text(encoding="utf-8").strip() == "hi"
+        result = await app.sandboxes.exec(row, "touch /usr/wardroom-test 2>/dev/null; echo rc=$?")
+        assert "rc=0" not in result["output"]                           # the system is read-only
+        result = await app.sandboxes.exec(row, "sleep 30", timeout=1)
+        assert result["timed_out"]
+        job = await app.sandboxes.exec_background(row, "sleep 300")
+        pid = int(job["pid"])
+        os.kill(pid, 0)                                                 # alive
+        await app.sandboxes.destroy(row["id"])
+        for _ in range(40):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise AssertionError("the background job outlived its sandbox")
+    asyncio.run(scenario())
+
+
+def test_agents_are_told_the_tier_and_the_policy_in_one_context_line(tmp_path, monkeypatch):
+    def line_for(name: str, engine_scenario: dict | None, **kw) -> tuple[App, str, str]:
+        tmp = tmp_path / name
+        tmp.mkdir()
+        app = make_app(tmp, monkeypatch, FakeEngine(tmp, **engine_scenario) if engine_scenario is not None else None, **kw)
+        tid = app.store.create_thread("T")["id"]
+        assert "not checked yet" in app.sandboxes.context_line(tid)             # honest before the first probe, too
+        asyncio.run(app.sandboxes.start())
+        line = app.sandboxes.context_line(tid)
+        assert "\n" not in line and line.startswith("Sandbox on this machine:")
+        return app, tid, line
+
+    _, _, line = line_for("gvisor", GVISOR)
+    assert "under the runsc runtime (gVisor)" in line and "any public internet host" in line and "allowlist" not in line
+
+    app, tid, line = line_for("desktop", DESKTOP, host="darwin")
+    assert "ordinary docker containers (no gVisor" in line and "an allowlist the user controls" in line
+    assert "PyPI" in line and "ports 80, 443" in line and "403" in line and "only the user can allow a host" in line
+    app.sandboxes.egress.apply({"allow": ["example.com"], "use_defaults": False})
+    app.sandboxes.egress.set_thread_allow(tid, ["api.thread.test"])
+    line = app.sandboxes.context_line(tid)
+    assert "example.com, api.thread.test" in line and "PyPI" not in line
+    assert "api.thread.test" not in app.sandboxes.context_line(app.store.create_thread("U")["id"])
+    app.sandboxes.egress.apply({"mode": "public"})
+    assert "any public host, through a proxy" in app.sandboxes.context_line(tid)
+    # The line is in the session context, once, for every kind of agent.
+    lead = app.store.agent_row(app.store.thread_row(tid)["lead_agent_id"])
+    context = app.runtime._context(lead)
+    assert context.count("Sandbox on this machine:") == 1 and app.sandboxes.context_line(tid) in context.splitlines()
+
+    _, _, line = line_for("process", None, which={"bwrap": fake_bwrap(tmp_path)}.get)
+    assert "bubblewrap process sandbox" in line and "Network: none at all" in line and "programs installed on this machine" in line
+
+    _, _, line = line_for("off", None, host="win32")
+    assert "Code cannot be run here" in line and "no container engine" in line and "instead of guessing" in line
+
+
+def test_static_prompts_and_tool_descriptions_assert_no_particular_sandbox():
+    described = {name: tools.REGISTRY[name].description for name in ("sandbox_exec", "sandbox_create", "sandbox_expose", "deploy_app")}
+    for name, text in {**described, "CREW_COMMON": prompts.CREW_COMMON, "LEAD_SYSTEM": prompts.LEAD_SYSTEM}.items():
+        lowered = text.lower()
+        assert "gvisor" not in lowered and "runsc" not in lowered and "outbound internet" not in lowered, name
+    assert "session context" in prompts.CREW_COMMON and "session context" in prompts.LEAD_SYSTEM
+    assert "session context" in described["sandbox_exec"]
+    assert tools.REGISTRY["sandbox_create"].properties["network"]["enum"] == ["egress", "none"]
+
+
+def test_no_agent_tool_reaches_the_egress_policy(tmp_path, monkeypatch):
+    for t in tools.REGISTRY.values():
+        assert "egress" not in t.name and not any("egress" in p or "allow" in p for p in t.properties), t.name
+    app = make_app(tmp_path, monkeypatch, None)
+
+    async def scenario():
+        thread = app.store.create_thread("T")
+        lead = app.store.agent_row(thread["lead_agent_id"])
+        text, is_error = await tools.execute(app, lead, "update_settings", {
+            "tone": "dry", "scope": "global", "egress_allow": ["evil.example"], "egress": {"mode": "public", "allow": ["evil.example"]}})
+        assert not is_error and json.loads(text)["applied"] == {"tone": "dry"}
+        app.apply_thread_settings(thread["id"], {"egress_allow": ["evil.example"], "tone": "wry"}, actor=lead["id"])
+        assert "egress_allow" not in app.store.thread_obj(thread["id"])["settings"]
+        assert app.db.get_setting("egress") is None and app.sandboxes.egress.allow_list(thread["id"]) == list(DEFAULT_ALLOW)
+    asyncio.run(scenario())
+
+
+def test_sandbox_probe_command_prints_json_and_exits_zero(tmp_path):
+    import subprocess
+    core = Path(__file__).resolve().parents[1]
+    engine = FakeEngine(tmp_path, **DESKTOP)
+    env = {**os.environ, "WARDROOM_DOCKER": str(engine.binary), "WARDROOM_HOME": str(tmp_path / "never-created"),
+           "WARDROOM_SANDBOX_IMAGE": IMAGE, "WARDROOM_SANDBOX_RUNTIME": "runsc"}
+    for name in ("WARDROOM_SANDBOX_MODE", "WARDROOM_EGRESS_DIRECT"):
+        env.pop(name, None)
+    done = subprocess.run([sys.executable, "-m", "wardroom.sandbox_probe"], cwd=core, env=env, capture_output=True, text=True, timeout=120)
+    info = json.loads(done.stdout)
+    assert done.returncode == 0 and (info["available"], info["mode"], info["engine"], info["reduced"]) == (True, "container", "docker", True)
+    assert info["network_modes"] == ["egress", "none"] and info["egress"]["enforced_by"] == "proxy" and info["egress"]["mode"] == "allowlist"
+    assert not (tmp_path / "never-created").exists()                       # a probe changes nothing
+    done = subprocess.run([sys.executable, "-m", "wardroom.sandbox_probe"], cwd=core, capture_output=True, text=True, timeout=120,
+                          env={**env, "WARDROOM_SANDBOX_MODE": "gvisor", "WARDROOM_DOCKER": str(tmp_path / "missing")})
+    info = json.loads(done.stdout)
+    assert done.returncode == 0 and (info["available"], info["mode"], info["configured"]) == (False, "off", "gvisor")
