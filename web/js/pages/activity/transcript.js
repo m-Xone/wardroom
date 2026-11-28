@@ -1,100 +1,37 @@
-// Renderers for an agent's transcript: every TranscriptItem block type, plus the live buffer.
-import { html, useMemo, useState } from '../../lib/preact.js';
+// Renderers for an agent's stream: every TranscriptItem block, in the words of what happened (something arrived,
+// it thought, it said, it called a tool, a result came back), plus the view filter that narrows the stream.
+import { html, useState } from '../../lib/preact.js';
 import { Icon } from '../../lib/icons.js';
 import { clockSec, fullTime } from '../../lib/time.js';
-import { previewInput, prettyJson, statusLabel } from '../../lib/format.js';
-import { ClampedPre, Markdown, cx } from '../../components/ui.js';
+import { previewInput, prettyJson, roleLabel } from '../../lib/format.js';
+import { AgentLink, Markdown, cx } from '../../components/ui.js';
+import { Clamp, memo } from '../agent/data.js';
+import { MESSAGE_TOOLS, gist, kindWords, whoIs } from '../agent/words.js';
 
-const INBOX_LABELS = {
-  user_message: 'Message from you', mission_kickoff: 'Mission kickoff', task_assignment: 'Task assignment',
-  task_update: 'Task update', review_feedback: 'Review feedback', message: 'Bus message', mission_report: 'Mission report',
-  wakeup: 'Scheduled wake-up', nudge: 'Nudge', notice: 'Notice', context: 'Context',
-};
+export const STREAM_VIEWS = [
+  { value: 'all', label: 'Everything' }, { value: 'thoughts', label: 'Thoughts' },
+  { value: 'messages', label: 'Messages' }, { value: 'tools', label: 'Tools' },
+];
+const SILENT = '[[silent]]';
+const TOOL_TYPES = ['tool_use', 'tool_result', 'server_tool', 'server_tool_result'];
+// Queue items whose sender is implied by what they are; naming it adds nothing.
+const IMPLIED_SENDER = ['context', 'wakeup', 'legacy', 'succession', 'mission_hold', 'question_reminder'];
 
-function Thinking({ text, live }) {
-  const body = (text || '').trim();
-  return html`<details class="tx-thinking" open=${live ? true : null}>
-    <summary><${Icon} name="brain" size=${13} /> ${live ? 'Thinking…' : 'Thinking'}${!body && !live ? html` <span class="muted">(no summary)</span>` : null}</summary>
-    ${body ? html`<div class="tx-thinking-body">${body}</div>` : null}
-  </details>`;
-}
+const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+const spoken = (text) => String(text || '').replace(SILENT, '').trim();
 
-function ToolCall({ block, result, server, live }) {
-  const [open, setOpen] = useState(false);
-  const isErr = result && result.is_error;
-  const hasInput = block.input != null && !(typeof block.input === 'object' && !Object.keys(block.input).length);
-  return html`<div class=${cx('tx-tool', isErr && 'is-error', live && 'is-live')}>
-    <button type="button" class="tx-tool-head" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}>
-      <${Icon} name=${open ? 'chevron-down' : 'chevron-right'} size=${13} class="tx-chevron" />
-      <${Icon} name=${server ? 'globe' : 'wrench'} size=${13} />
-      <span class="tx-tool-name">${block.name || 'tool'}</span>
-      ${server ? html`<span class="badge tone-neutral">provider</span>` : null}
-      <span class="tx-tool-preview truncate">${typeof block.input === 'string' ? block.input : previewInput(block.input, 200)}</span>
-      ${live ? html`<span class="spinner" style="width:12px;height:12px"></span>`
-        : result ? html`<span class=${cx('badge', isErr ? 'tone-err' : 'tone-ok')}>${isErr ? 'error' : 'ok'}</span>`
-        : html`<span class="badge tone-neutral">no result yet</span>`}
-    </button>
-    ${open && hasInput ? html`<div class="tx-tool-input"><div class="tx-sub">Input</div>
-      <pre class="pre">${typeof block.input === 'string' ? block.input : prettyJson(block.input)}</pre></div>` : null}
-    ${result && (open || isErr || (result.text || '').length < 600) && result.text ? html`<div class="tx-tool-result">
-      <div class="tx-sub">${isErr ? 'Error' : 'Result'}</div>
-      <${ClampedPre} text=${result.text} lines=${open ? 40 : 8} />
-    </div>` : null}
-    ${result && !open && !isErr && (result.text || '').length >= 600 ? html`<button type="button" class="link-btn tx-tool-more"
-      onClick=${() => setOpen(true)}>Show result (${result.text.length.toLocaleString()} chars)</button>` : null}
-  </div>`;
-}
-
-function Inbox({ block }) {
-  const label = INBOX_LABELS[block.kind] || statusLabel(block.kind || 'item');
-  const text = String(block.text || '');
-  return html`<div class="tx-inbox">
-    <div class="tx-inbox-head">
-      <span class="tx-chip"><${Icon} name="inbox" size=${12} /> Delivered from queue</span>
-      <span class="tx-inbox-kind">${label}</span>
-      ${block.from ? html`<span class="muted">from <strong>${block.from}</strong></span>` : null}
-    </div>
-    ${text ? (text.length > 900 ? html`<${ClampedPre} text=${text} lines=${9} class="tx-inbox-pre" />`
-      : html`<${Markdown} text=${text} class="md-compact" />`) : null}
-  </div>`;
-}
-
-function Block({ block, results, consumed }) {
-  switch (block.type) {
-    case 'text':
-      return block.text ? html`<${Markdown} text=${block.text} class="md-compact tx-text" />` : null;
-    case 'thinking':
-      return html`<${Thinking} text=${block.text} />`;
-    case 'tool_use':
-      return html`<${ToolCall} block=${block} result=${results.get(block.id)} />`;
-    case 'tool_result':
-      if (consumed.has(block.tool_use_id)) return null; // shown under its call
-      return html`<div class=${cx('tx-tool', block.is_error && 'is-error')}>
-        <div class="tx-tool-head is-static"><${Icon} name="wrench" size=${13} />
-          <span class="tx-tool-name">Tool result</span>
-          <span class=${cx('badge', block.is_error ? 'tone-err' : 'tone-ok')}>${block.is_error ? 'error' : 'ok'}</span></div>
-        ${block.text ? html`<div class="tx-tool-result"><${ClampedPre} text=${block.text} lines=${8} /></div>` : null}
-      </div>`;
-    case 'server_tool':
-      return html`<${ToolCall} block=${block} server />`;
-    case 'server_tool_result':
-      return html`<div class="tx-tool">
-        <div class="tx-tool-head is-static"><${Icon} name="globe" size=${13} />
-          <span class="tx-tool-name">${block.name || 'provider tool'}</span><span class="badge tone-neutral">result</span></div>
-        ${block.text ? html`<div class="tx-tool-result"><${ClampedPre} text=${block.text} lines=${8} /></div>` : null}
-      </div>`;
-    case 'inbox':
-      return html`<${Inbox} block=${block} />`;
-    case 'system':
-      return html`<div class="tx-system"><${Icon} name="system" size=${13} />
-        <div><div class="tx-sub">Operator instruction</div><div class="tx-system-text">${block.text}</div></div></div>`;
-    case 'compaction':
-      return html`<div class="tx-compaction" role="separator"><span><${Icon} name="archive" size=${12} /> ${block.text || 'Context was compacted'}</span></div>`;
-    default:
-      return html`<div class="tx-tool"><div class="tx-tool-head is-static"><${Icon} name="info" size=${13} />
-        <span class="tx-tool-name">${block.type || 'unknown block'}</span></div>
-        <div class="tx-tool-result"><${ClampedPre} text=${block.text != null ? String(block.text) : prettyJson(block)} lines=${8} /></div></div>`;
+/** Whether a block belongs in a view. "Messages" is what it received and what it sent, nothing else. */
+export function blockShown(b, view, item, lead) {
+  if (view === 'thoughts') return b.type === 'thinking';
+  if (view === 'tools') return TOOL_TYPES.includes(b.type);
+  if (view === 'messages') {
+    if (b.type === 'inbox' || b.type === 'system') return true;
+    if (b.type === 'tool_use') return MESSAGE_TOOLS.includes(b.name);
+    // A lead's closing words of a turn are posted to the user: that is a message too.
+    if (b.type === 'text') return !!lead && item.role === 'assistant' && !item.blocks.some((x) => x.type === 'tool_use') && !!spoken(b.text);
+    return false;
   }
+  return true;
 }
 
 /** Pair tool results with their calls across the loaded window. */
@@ -112,47 +49,225 @@ export function indexResults(items) {
   return { results, consumed };
 }
 
-const ROLE_LABEL = { assistant: 'Agent', user: 'Input', system: 'System' };
+function shownBlocks(item, view, lead, consumed) {
+  const out = [];
+  (item.blocks || []).forEach((b, i) => {
+    if (!b || (b.type === 'tool_result' && consumed.has(b.tool_use_id))) return;      // shown under its call
+    if (b.type === 'text' && !spoken(b.text)) return;                                 // it chose to say nothing
+    if (blockShown(b, view, item, lead)) out.push([b, i]);
+  });
+  return out;
+}
 
-export function TranscriptItemView({ item, results, consumed, agentName }) {
-  const blocks = (item.blocks || []).filter((b) => !(b.type === 'tool_result' && consumed.has(b.tool_use_id)));
-  if (!blocks.length) return null;
-  const onlyMarkers = blocks.every((b) => b.type === 'compaction');
-  if (onlyMarkers) return html`<div class="tx-item tx-bare">${blocks.map((b, i) => html`<${Block} key=${i} block=${b} results=${results} consumed=${consumed} />`)}</div>`;
-  return html`<div class=${cx('tx-item', `tx-${item.role}`)}>
-    <div class="tx-gutter">
-      <span class="tx-role">${item.role === 'assistant' ? (agentName || 'Agent') : (ROLE_LABEL[item.role] || item.role)}</span>
-      <time class="time" title=${fullTime(item.created_at)}>${clockSec(item.created_at)}</time>
-      <span class="tx-seq muted">#${item.seq}</span>
+/** How many entries of `items` after `afterSeq` are visible in a view: the count on "Jump to latest". */
+export function countShown(items, view, lead, consumed, afterSeq) {
+  let n = 0;
+  for (const it of items) if (it.seq > afterSeq && shownBlocks(it, view, lead, consumed).length) n++;
+  return n;
+}
+
+function Who({ name, who, address }) {
+  const w = whoIs(name, who, address);
+  if (w.kind === 'user') return html`<strong>you</strong>`;
+  if (w.kind === 'agent') return html`<${AgentLink} agent=${w.agent} class="role-text" />`;
+  return html`<span>${w.name}</span>`;
+}
+
+/** Something delivered from the agent's work queue. */
+function Arrival({ block, who }) {
+  const [open, setOpen] = useState(false);
+  const from = whoIs(block.from, who);
+  const words = cap(kindWords(block.kind, from.kind, 'in'));
+  const raw = String(block.from || 'system').toLowerCase();
+  const named = from.kind === 'agent' || (from.kind === 'system' && raw !== 'system' && !IMPLIED_SENDER.includes(block.kind));
+  const text = String(block.text || '');
+  const folded = block.kind === 'context';      // long and the same for every agent: one line unless asked for
+  return html`<div class="st-msg st-in">
+    <div class="st-msg-head">
+      <span class="st-arrow" aria-hidden="true">←</span>
+      <span class="st-msg-what">${words}${from.kind === 'user' && !/ you$/.test(words) ? ' from you' : ''}</span>
+      ${named ? html`<span class="st-msg-who">from <${Who} name=${block.from} who=${who} /></span>` : null}
+      ${folded && text ? html`<button type="button" class="link-btn" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}>
+        ${open ? 'Hide' : 'Show'}</button>` : null}
     </div>
-    <div class="tx-blocks">
-      ${blocks.map((b, i) => html`<${Block} key=${i} block=${b} results=${results} consumed=${consumed} />`)}
-    </div>
+    ${text && (!folded || open) ? html`<${Clamp} height=${folded ? 420 : 190}><${Markdown} text=${text} class="md-compact" /><//>` : null}
   </div>`;
 }
 
-/** Streaming blocks for the turn in progress. */
-export function LiveBlocks({ live, agentName }) {
-  const blocks = (live && live.blocks) || [];
+/** Thinking: open while it is being produced, one line once the turn is over, one click either way. */
+function Thought({ id, text, openDefault, toggles, onToggle }) {
+  const body = String(text || '').trim();
+  if (!body) return html`<div class="st-thought is-empty"><${Icon} name="brain" size=${13} /> Thought, without sharing a summary</div>`;
+  const open = id in toggles ? toggles[id] : openDefault;
+  return html`<div class=${cx('st-thought', open && 'is-open')}>
+    <button type="button" class="st-thought-head" aria-expanded=${String(open)} onClick=${() => onToggle(id, !open)}>
+      <${Icon} name="brain" size=${13} />
+      <span class="st-thought-label">Thought</span>
+      ${open ? null : html`<span class="st-thought-gist truncate">${gist(body, 220) || body.slice(0, 220)}</span>`}
+    </button>
+    ${open ? html`<div class="st-thought-body">${body}</div>` : null}
+  </div>`;
+}
+
+function addressee(to, who) {
+  const raw = String(to || '').trim();
+  const low = raw.toLowerCase();
+  if (low === 'all' || low === 'crew' || low === 'everyone') return 'everyone on the crew';
+  if (low.startsWith('role:')) return `every ${roleLabel(low.slice(5)).toLowerCase()}`;
+  return html`<${Who} name=${raw} who=${who} address />`;
+}
+
+function delivery(result, who) {
+  if (!result) return null;
+  if (result.is_error) return { error: true, text: result.text || 'It was not delivered.' };
+  try {
+    const out = JSON.parse(result.text);
+    if (out && Array.isArray(out.delivered_to) && out.delivered_to.length) {
+      const names = out.delivered_to.map((n, i) => html`${i ? ', ' : ''}<${Who} key=${i} name=${n} who=${who} />`);
+      return { text: html`Delivered to ${names}${out.wakes_recipients === false ? '; they read it when they next run' : ''}.` };
+    }
+  } catch (e) { /* not JSON: nothing worth adding */ }
+  return null;
+}
+
+/** A tool call that is the agent speaking: to another agent, or (a lead) to the user. */
+function Sent({ block, result, who }) {
+  const input = block.input && typeof block.input === 'object' ? block.input : {};
+  let head;
+  let body;
+  if (block.name === 'send_message') {
+    head = html`<span class="st-msg-what">Message</span> <span class="st-msg-who">to ${addressee(input.to, who)}</span>`;
+    body = input.body;
+  } else if (block.name === 'ask_user') {
+    head = html`<span class="st-msg-what">Question to you</span>`;
+    body = input.question;
+  } else {
+    head = html`<span class="st-msg-what">Message to you</span>`;
+    body = input.text;
+  }
+  const note = block.name === 'send_message' ? delivery(result, who) : result && result.is_error ? { error: true, text: result.text } : null;
+  const options = block.name === 'ask_user' && Array.isArray(input.options) ? input.options : [];
+  return html`<div class="st-msg st-out">
+    <div class="st-msg-head"><span class="st-arrow" aria-hidden="true">→</span>${head}</div>
+    ${body ? html`<${Clamp} height=${190}><${Markdown} text=${String(body)} class="md-compact" /><//>` : null}
+    ${options.length ? html`<ul class="st-options">
+      ${options.map((o, i) => html`<li key=${i}>${typeof o === 'string' ? o : html`<strong>${o && o.label}</strong>${o && o.description ? ` · ${o.description}` : ''}`}</li>`)}
+    </ul>` : null}
+    ${note ? html`<div class=${cx('st-note', note.error && 'text-err')}>${note.text}</div>` : null}
+  </div>`;
+}
+
+function ToolCall({ block, result, server, pending }) {
+  const isErr = !!(result && result.is_error);
+  const input = block.input;
+  const empty = input == null || (typeof input === 'object' && !Object.keys(input).length) || input === '';
+  const full = empty ? '' : typeof input === 'string' ? input : prettyJson(input);
+  const preview = empty ? '' : typeof input === 'string' ? input.replace(/\s+/g, ' ') : previewInput(input, 160);
+  // The one-line preview is the whole input when it is short; only longer inputs get their own block.
+  const showInput = full.length > 150 || full.split('\n').length > 6;
+  return html`<div class=${cx('st-tool', isErr && 'is-error')}>
+    <div class="st-tool-head">
+      <${Icon} name=${server ? 'globe' : 'wrench'} size=${13} />
+      <span class="st-tool-name">${block.name || 'tool'}</span>
+      ${showInput ? null : html`<span class="st-tool-preview truncate">${preview}</span>`}
+      ${isErr ? html`<span class="st-tool-state text-err">failed</span>`
+        : pending ? html`<span class="st-tool-state"><span class="spinner" style="width:11px;height:11px"></span> running</span>`
+        : !result && !server ? html`<span class="st-tool-state">no result recorded</span>` : null}
+    </div>
+    ${showInput ? html`<${Clamp} height=${108} class="st-tool-io"><pre class="pre">${full}</pre><//>` : null}
+    ${result && result.text ? html`<${Clamp} height=${144} class=${cx('st-tool-io st-tool-result', isErr && 'is-error')}>
+      <pre class="pre">${result.text}</pre><//>` : null}
+  </div>`;
+}
+
+function Block({ block, id, results, who, toggles, onToggle, thoughtsOpen, pending }) {
+  switch (block.type) {
+    case 'text':
+      return html`<${Markdown} text=${spoken(block.text)} class="md-compact st-text" />`;
+    case 'thinking':
+      return html`<${Thought} id=${id} text=${block.text} openDefault=${thoughtsOpen} toggles=${toggles} onToggle=${onToggle} />`;
+    case 'tool_use':
+      return MESSAGE_TOOLS.includes(block.name)
+        ? html`<${Sent} block=${block} result=${results.get(block.id)} who=${who} />`
+        : html`<${ToolCall} block=${block} result=${results.get(block.id)} pending=${pending && !results.get(block.id)} />`;
+    case 'tool_result':      // a result whose call is outside the loaded window
+      return html`<${ToolCall} block=${{ name: 'Result of an earlier call' }} result=${block} />`;
+    case 'server_tool':
+      return html`<${ToolCall} block=${block} server />`;
+    case 'server_tool_result':
+      return html`<${ToolCall} block=${{ name: `${block.name || 'provider tool'} result` }} result=${{ text: block.text }} server />`;
+    case 'inbox':
+      return html`<${Arrival} block=${block} who=${who} />`;
+    case 'system':
+      return html`<div class="st-msg st-in st-operator">
+        <div class="st-msg-head"><span class="st-arrow" aria-hidden="true">←</span><span class="st-msg-what">Note from Wardroom</span></div>
+        <div class="st-operator-text">${block.text}</div>
+      </div>`;
+    case 'compaction':
+      return html`<div class="st-rule" role="separator"><span>${block.text || 'Earlier context was compacted into a summary.'}</span></div>`;
+    default:
+      return html`<${ToolCall} block=${{ name: block.type || 'unknown block' }}
+        result=${{ text: block.text != null ? String(block.text) : prettyJson(block) }} />`;
+  }
+}
+
+/**
+ * The committed entries of a transcript, filtered to a view. Memoised: while a turn streams beside it, nothing
+ * here is touched. `openFromSeq` is where the turn in progress begins (its thinking stays open); 0 when idle.
+ */
+export const StreamItems = memo(function StreamItems({ items, results, consumed, view, lead, who, toggles, onToggle, openFromSeq, pendingSeq }) {
+  return items.map((item) => {
+    const blocks = shownBlocks(item, view, lead, consumed);
+    if (!blocks.length) return null;
+    if (blocks.every(([b]) => b.type === 'compaction')) {
+      return html`<div class="st-row st-bare" key=${item.seq} data-seq=${item.seq}><${Block} block=${blocks[0][0]} /></div>`;
+    }
+    const current = openFromSeq > 0 && item.seq >= openFromSeq;
+    return html`<div class=${cx('st-row', `st-${item.role}`)} key=${item.seq} data-seq=${item.seq}>
+      <time class="st-when" title=${fullTime(item.created_at)}>${clockSec(item.created_at)}</time>
+      <div class="st-blocks">
+        ${blocks.map(([b, i]) => html`<${Block} key=${i} block=${b} id=${`${item.seq}:${i}`} results=${results} who=${who}
+          toggles=${toggles} onToggle=${onToggle} thoughtsOpen=${current} pending=${item.seq === pendingSeq} />`)}
+      </div>
+    </div>`;
+  });
+});
+
+/** The streaming blocks of the turn in progress that belong to a view. */
+export function liveBlocks(live, view, lead) {
+  return ((live && live.blocks) || []).filter((b) => {
+    // text that is (so far) nothing but the "I have nothing to say" marker is not shown arriving
+    if (b.kind === 'text' && (!spoken(b.text) || SILENT.startsWith(b.text.trim()))) return false;
+    if (view === 'thoughts') return b.kind === 'thinking';
+    if (view === 'tools') return b.kind === 'tool_input';
+    if (view === 'messages') return (b.kind === 'tool_input' && MESSAGE_TOOLS.includes(b.name)) || (b.kind === 'text' && lead);
+    return true;
+  });
+}
+
+/** The turn in progress, token by token. Renders nothing when none of it belongs to the view. */
+export function LiveTurn({ live, view, lead }) {
+  const blocks = liveBlocks(live, view, lead);
   if (!blocks.length) return null;
-  return html`<div class="tx-item tx-assistant tx-live">
-    <div class="tx-gutter"><span class="tx-role">${agentName || 'Agent'}</span><span class="tx-live-tag">live</span></div>
-    <div class="tx-blocks">
+  return html`<div class="st-row st-assistant st-live">
+    <span class="st-when st-live-tag">live</span>
+    <div class="st-blocks">
       ${blocks.map((b) => {
-        if (b.kind === 'thinking') return html`<${Thinking} key=${b.index} text=${b.text} live />`;
-        if (b.kind === 'tool_input') {
-          return html`<div class="tx-tool is-live" key=${b.index}>
-            <div class="tx-tool-head is-static"><${Icon} name="wrench" size=${13} /><span class="tx-tool-name">${b.name || 'tool'}</span>
-              <span class="spinner" style="width:12px;height:12px"></span></div>
-            <div class="tx-tool-input"><pre class="pre">${b.text}</pre></div>
+        if (b.kind === 'thinking') {
+          return html`<div class="st-thought is-open is-live" key=${b.index}>
+            <div class="st-thought-head"><${Icon} name="brain" size=${13} /><span class="st-thought-label">Thinking</span></div>
+            <div class="st-thought-body">${b.text}<span class="caret caret-sm"></span></div>
           </div>`;
         }
-        return html`<div key=${b.index} class="tx-text"><${Markdown} text=${b.text} class="md-compact" /><span class="caret caret-sm"></span></div>`;
+        if (b.kind === 'tool_input') {
+          return html`<div class="st-tool" key=${b.index}>
+            <div class="st-tool-head"><${Icon} name="wrench" size=${13} /><span class="st-tool-name">${b.name || 'tool'}</span>
+              <span class="st-tool-state"><span class="spinner" style="width:11px;height:11px"></span> preparing the call</span></div>
+            ${b.text ? html`<div class="st-tool-io"><pre class="pre">${b.text.length > 1600 ? '…' + b.text.slice(-1600) : b.text}</pre></div>` : null}
+          </div>`;
+        }
+        return html`<div key=${b.index} class="st-text"><${Markdown} text=${spoken(b.text)} class="md-compact" /><span class="caret caret-sm"></span></div>`;
       })}
     </div>
   </div>`;
-}
-
-export function useResultIndex(items) {
-  return useMemo(() => indexResults(items), [items]);
 }

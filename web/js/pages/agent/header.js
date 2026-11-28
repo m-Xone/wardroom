@@ -1,0 +1,86 @@
+// Who this agent is and what state it is in. Always visible at the top of the agent page, and (compact) of the
+// quick-look drawer. The state is one sentence built from the data; errors and holds are said in words.
+import { h, html } from '../../lib/preact.js';
+import { Icon } from '../../lib/icons.js';
+import { useNow } from '../../lib/hooks.js';
+import { fmtCost, modelLabel, plural, roleLabel, statusTone } from '../../lib/format.js';
+import { elapsed } from '../../lib/time.js';
+import { useStore } from '../../store.js';
+import { links } from '../../router.js';
+import { AgentAvatar, AgentLink, RoleChip, cx } from '../../components/ui.js';
+import { holdText, holdTone } from '../../components/mission-hold.js';
+import { acceptanceWords, stateSentence } from './words.js';
+
+/** How far through its life the agent is: a thin meter and the number, only when ageing is switched on. */
+function Age({ age }) {
+  if (!age || !age.lifespan || !age.tokens) return null;
+  const pct = Math.round(age.pct);
+  const over = age.pct >= 100;
+  return html`<span class=${cx('agh-age', age.pct >= 85 && 'is-old')}
+    title=${`Its latest prompt was ${age.tokens.toLocaleString()} tokens; it is asked to hand over at ${age.lifespan.toLocaleString()} (Settings).`}>
+    <span class="agh-age-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.min(100, pct)}
+      aria-label="Share of its lifespan used"><i style=${`width:${Math.min(100, Math.max(2, age.pct))}%`}></i></span>
+    ${over ? `past its lifespan (${pct}%)` : `${pct < 1 ? 'under 1' : pct}% of its lifespan`}
+  </span>`;
+}
+
+/** The holds and errors that affect this agent, each as a sentence. */
+function alerts(ctx) {
+  const { agent, mission, missions } = ctx;
+  const out = [];
+  if (agent.status === 'error') out.push({ tone: 'err', text: agent.error ? `It stopped on an error: ${agent.error}` : 'It stopped on an error.' });
+  const open = (m) => m && (m.status === 'queued' || m.status === 'running');
+  const held = agent.role === 'lead' ? missions.filter((m) => open(m) && m.hold) : open(mission) && mission.hold ? [mission] : [];
+  for (const m of held) {
+    out.push({ tone: holdTone(m) || 'info', text: `${agent.role === 'lead' ? `“${m.title}”` : 'Its mission'} is on hold. ${holdText(m)}` });
+  }
+  if (agent.role !== 'lead' && open(mission)) {
+    const acceptance = acceptanceWords(mission);
+    if (acceptance) out.push({ tone: 'info', text: `Its mission is ${acceptance}.` });
+  }
+  return out;
+}
+
+export function AgentHeader({ ctx, lineage, compact, children }) {
+  const { agent, thread, threadId } = ctx;
+  const settings = useStore((s) => s.settings);
+  const turnStart = useStore((s) => s.turnStart[agent.id]);
+  const running = agent.status === 'running';
+  const now = useNow(running ? 1000 : 30000);
+  const retired = agent.status === 'retired';
+  const tone = statusTone(agent.status);
+  const sentence = stateSentence(agent, { ...ctx, now });
+  const parent = ctx.parent || (lineage && lineage.ancestors && lineage.ancestors[0]) || null;
+  const cost = (agent.usage || {}).cost_usd || 0;
+  const notes = alerts(ctx);
+
+  return html`<header class=${cx('agh', compact && 'is-compact', retired && 'is-retired')}>
+    ${compact ? null : html`<a class="agh-back" href=${threadId ? links.threadActivity(threadId) : links.activity()}>
+      <${Icon} name="arrow-left" size=${14} /><span class="truncate">${thread ? (thread.title || 'Untitled thread') : 'Activity'}</span>
+      <span class="agh-back-what">mission control</span></a>`}
+    <div class="agh-id">
+      <${AgentAvatar} agent=${agent} size=${compact ? 32 : 44} />
+      <div class="agh-text">
+        <div class="agh-name-row">
+          ${h(compact ? 'h2' : 'h1', { class: 'agh-name' }, agent.name || 'Agent')}
+          <${RoleChip} role=${agent.role} label=${roleLabel(agent.role)} />
+          ${children}
+        </div>
+        <p class="agh-state">
+          <span class=${cx('status-dot', `tone-${tone}`, running && 'is-pulsing')} aria-hidden="true"></span>
+          <span><span role="status">${sentence}</span>${running && turnStart ? html`<span class="agh-for"> · for ${elapsed(turnStart, null, now)}</span>` : null}</span>
+        </p>
+      </div>
+    </div>
+    <p class="agh-meta">
+      <span>${modelLabel(settings, agent.model) || 'Model not set'}${agent.effort ? `, ${agent.effort} effort` : ''}</span>
+      <span>${plural(agent.turns || 0, 'turn')}</span>
+      <span>${cost ? `${fmtCost(cost)} spent` : 'nothing spent yet'}</span>
+      <span>generation ${agent.generation || 1}${parent ? html`, ${parent.heir_id === agent.id ? 'heir of' : 'descended from'}
+        ${' '}<${AgentLink} agent=${parent} />` : agent.parent_id ? ', of a parent that no longer exists' : ''}</span>
+      <${Age} age=${retired ? null : agent.age} />
+      ${!retired && agent.pending_inbox > 0 && agent.status !== 'queued' ? html`<span class="text-warn">${plural(agent.pending_inbox, 'item')} waiting in its queue</span>` : null}
+    </p>
+    ${notes.map((n, i) => html`<p key=${i} class=${cx('agh-alert', `is-${n.tone}`)} role=${n.tone === 'err' ? 'alert' : 'status'}>${n.text}</p>`)}
+  </header>`;
+}

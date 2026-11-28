@@ -5,7 +5,7 @@ import { useStickyScroll } from '../../lib/hooks.js';
 import { roleHue, roleLabel } from '../../lib/format.js';
 import { clockSec, fullTime } from '../../lib/time.js';
 import { useStore } from '../../store.js';
-import { Empty, Markdown, Select } from '../../components/ui.js';
+import { AgentLink, Empty, Markdown, Select } from '../../components/ui.js';
 import { sortAgents } from '../../lib/format.js';
 
 const RENDER_MAX = 300;
@@ -34,7 +34,7 @@ function involves(m, agent) {
   return to === agent.id || to === 'all' || to === `role:${agent.role}` || to === agent.role;
 }
 
-export function BusView({ messages, agents: agentList, onOpenAgent }) {
+export function BusView({ messages, agents: agentList }) {
   const agents = useStore((s) => s.agents);
   const [filter, setFilter] = useState('');
   const [onlyDirect, setOnlyDirect] = useState(false);
@@ -54,9 +54,9 @@ export function BusView({ messages, agents: agentList, onOpenAgent }) {
   const { ref, onScroll, atBottom, toBottom } = useStickyScroll(`${last}:${shown.length}`, filter);
   const options = [{ value: '', label: 'All agents' }].concat(sortAgents(agentList).map((a) => ({ value: a.id, label: a.name || a.id })));
 
-  return html`<section class="bus" aria-label="Agent bus">
+  return html`<section class="bus" aria-label="Messages between agents">
     <div class="view-bar">
-      <h3 class="section-title">Bus · ${messages.length} messages</h3>
+      <h3 class="section-title">${messages.length === 1 ? '1 message' : `${messages.length} messages`} between agents</h3>
       <div class="row">
         ${filter ? html`<label class="check"><input type="checkbox" checked=${onlyDirect} onChange=${(e) => setOnlyDirect(e.target.checked)} /> Direct only</label>` : null}
         <${Icon} name="filter" size=${14} class="muted" />
@@ -64,8 +64,8 @@ export function BusView({ messages, agents: agentList, onOpenAgent }) {
       </div>
     </div>
     <div class="bus-wrap">
-      <div class="bus-scroll" ref=${ref} onScroll=${onScroll} role="log" aria-label="Bus messages" tabindex="0">
-        ${!shown.length ? html`<${Empty} icon="bus" title=${messages.length ? 'No messages for this agent' : 'The bus is quiet'}>
+      <div class="bus-scroll" ref=${ref} onScroll=${onScroll} role="log" aria-label="Messages" tabindex="0">
+        ${!shown.length ? html`<${Empty} icon="bus" title=${messages.length ? 'No messages for this agent' : 'No messages yet'}>
             ${messages.length ? 'Try another agent or clear the filter.' : 'Agents coordinate here: hand-offs, questions, findings and review feedback.'}<//>`
           : html`<ol class="bus-list">
             ${messages.length > shown.length && !filter ? html`<li class="bus-trim muted">Showing the latest ${shown.length} messages</li>` : null}
@@ -74,10 +74,11 @@ export function BusView({ messages, agents: agentList, onOpenAgent }) {
               const hue = toHue(m, agents);
               return html`<li class="bus-msg" key=${m.id} style=${`--rh:${roleHue(from ? from.role : 'agent')}`}>
                 <div class="bus-head">
-                  <button type="button" class="bus-from role-text" onClick=${() => onOpenAgent(m.from_agent_id)}
-                    title="Open this agent's transcript">${m.from_name || (from && from.name) || m.from_agent_id}</button>
+                  ${m.from_agent_id ? html`<${AgentLink} id=${m.from_agent_id} name=${m.from_name} agent=${from} class="bus-from role-text" />`
+                    : html`<strong class="bus-from">${m.from_name || 'You'}</strong>`}
                   <${Icon} name="arrow-right" size=${12} class="muted" />
-                  <span class=${hue == null ? 'bus-to' : 'bus-to role-text'} style=${hue == null ? null : `--rh:${hue}`}>${toLabel(m, agents)}</span>
+                  ${agents[m.to] ? html`<${AgentLink} agent=${agents[m.to]} class="bus-to role-text" />`
+                    : html`<span class=${hue == null ? 'bus-to' : 'bus-to role-text'} style=${hue == null ? null : `--rh:${hue}`}>${toLabel(m, agents)}</span>`}
                   <time class="time" title=${fullTime(m.created_at)}>${clockSec(m.created_at)}</time>
                 </div>
                 <${Markdown} text=${m.body} class="md-compact bus-body" />

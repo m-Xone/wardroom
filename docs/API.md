@@ -174,6 +174,9 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `POST /agents/{id}/interrupt` | `{ok:true}` |
 | `POST /agents/{id}/retire` | `{ok:true}` — asks the agent to hand its seat to a successor now, whatever its age (§1.8). `409` if it has already retired or has no open work to hand over; asking twice is harmless |
 | `GET /agents/{id}/lineage` | the agent's place in its family (§1.8) |
+| `GET /agents/{id}/traffic?limit=200&before=<ts>` | `{items: TrafficItem[], has_more: bool}`, newest first: what reached this agent's work queue and what it sent (below). `limit` is 1..500; `before` (an ISO timestamp, normally the `ts` of the last item received) pages backwards; a malformed one is a `400` |
+| `PATCH /agents/{id}` `{model?, effort?}` | `Agent` — changes what one agent runs on, from its next model call. `model` is a catalogue id or alias and `effort` one of `Settings.efforts` (else `400`; so is a body with neither). For a thread's lead this is the thread's settings change (same notice, same `thread.settings`); any other agent is told in an operator note at its next turn. `409` for a retired agent |
+| `GET /activity/turns` | `{turns: [{agent_id, thread_id, turn, started_at}]}` — one entry per agent whose status is `running`: when the turn it is in began. Live updates come from `agent.turn_started`, whose envelope `ts` is the same moment |
 | `POST /missions/{id}/cancel` | `Mission` |
 | `POST /missions/{id}/budget` `{budget_usd}` or `{add_usd}` | `Mission` — sets the spending budget (0 = none), or raises it by `add_usd` above the larger of the budget and what is spent; a mission paused at its budget resumes once the budget exceeds what it has spent |
 | `GET /missions/{id}` | `Mission` |
@@ -184,6 +187,26 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `POST /sandboxes/{id}/stop`, `POST /sandboxes/{id}/destroy` | `Sandbox` |
 
 `Usage` = `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, requests}`.
+
+```jsonc
+// TrafficItem (GET /agents/{id}/traffic): one message into or out of an agent
+{ "id": "q412",                 // unique within the list: "q<n>" for a work-queue item, else the bus or thread message id
+  "ts": "…",                    // when it was queued or sent
+  "direction": "in",            // in = an item of the agent's work queue; out = something it sent
+  "via": "queue",               // queue (in) | bus (out, to other agents) | thread (out, a lead's message to the user)
+  "kind": "task_assignment",    // in: the queue item's kind (user_message, message, task_assignment, review_feedback, task_update,
+                                //     mission_kickoff, mission_report, mission_hold, nudge, notice, wakeup, legacy, succession,
+                                //     inheritance, … an open set); bus: "message"; thread: "reply" | "question"
+  "peer": { "agent_id": "ag_…", // the other party. agent_id is set when it is an agent of the thread: a queue item keeps
+            "name": "Director", //   its sender's name, which is matched to an agent only when exactly one bears it
+            "kind": "agent" },  // agent | user (name "You") | group (a broadcast: "everyone", "all Engineers") | system
+  "body": "markdown",           // at most 4000 characters
+  "truncated": false,           // true when the body was longer
+  "delivered_at": null }        // in: when the agent read it; null while it waits in the queue. Always null for out
+```
+
+A page never ends inside a millisecond: items sharing the `ts` of a page's last item all come with it, so a page can
+hold a few more than `limit`.
 
 ### 1.4 Memory & notes
 
