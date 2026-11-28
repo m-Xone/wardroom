@@ -22,7 +22,7 @@ from .db import dumps, now
 from .orchestrator import OrchestrationError
 from .sandbox import SandboxError, confine
 from .stoa_client import StoaError
-from .store import NotFound, transcript_item
+from .store import Conflict, NotFound, transcript_item
 from .timeline import mission_timeline
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
@@ -74,6 +74,7 @@ def create_app(cfg: Config) -> FastAPI:
         return handler
 
     api.add_exception_handler(NotFound, fail(404))
+    api.add_exception_handler(Conflict, fail(409))
     for exc_type in (ValueError, OrchestrationError, SandboxError, KeyError):
         api.add_exception_handler(exc_type, fail(400))
 
@@ -369,22 +370,57 @@ def create_app(cfg: Config) -> FastAPI:
 
     # ---------------------------------------------------------------- memory & notes
     @r.get("/memory")
-    async def memory(kind: str | None = None, scope: str | None = None, thread_id: str | None = None, q: str | None = None):
-        return core.store.memory_list(kind=kind or None, scope=scope or None, thread_id=thread_id or None, q=q or None)
+    async def memory(kind: str | None = None, scope: str | None = None, thread_id: str | None = None, q: str | None = None,
+                     role: str | None = None, mission_id: str | None = None, status: str | None = None):
+        return core.store.memory_list(kind=kind or None, scope=scope or None, thread_id=thread_id or None, q=q or None,
+                                      role=role or None, mission_id=mission_id or None, status=status or "active")
 
     @r.post("/memory")
     async def create_memory(body: dict = Body(...)):
+        """An item written by the user, at any of the four levels. A lesson (`kind: "lesson"`) needs the `role` it is for."""
         return core.store.memory_create(kind=need(body, "kind"), scope=need(body, "scope"), title=str(need(body, "title")),
                                         content=str(body.get("content") or ""), thread_id=body.get("thread_id"),
-                                        tags=[str(t) for t in body.get("tags") or []], pinned=bool(body.get("pinned")))
+                                        tags=[str(t) for t in body.get("tags") or []], pinned=bool(body.get("pinned")),
+                                        role=body.get("role"), mission_id=body.get("mission_id"),
+                                        locked=bool(body.get("locked")), source_ref=body.get("source_ref"))
 
     @r.patch("/memory/{memory_id}")
     async def patch_memory(memory_id: str, body: dict = Body(...)):
-        return core.store.memory_update(memory_id, **{k: body.get(k) for k in ("title", "content", "tags", "pinned", "kind", "scope", "thread_id")})
+        """Edit, lock or unlock an item; `status: "active"` restores a retired lesson and `"retired"` retires one."""
+        return core.store.memory_update(memory_id, **{k: body.get(k) for k in (
+            "title", "content", "tags", "pinned", "kind", "scope", "thread_id", "role", "mission_id", "locked", "status",
+            "source_ref")})
 
     @r.delete("/memory/{memory_id}")
     async def delete_memory(memory_id: str):
         core.store.memory_delete(memory_id)
+        return {"ok": True}
+
+    @r.get("/memory/{memory_id}/history")
+    async def memory_history(memory_id: str):
+        """An item's track record, oldest first: who created, kept, revised, dropped, displaced, edited or restored it."""
+        return core.store.memory_history(memory_id)
+
+    # ---------------------------------------------------------------- lineage
+    @r.get("/lineage")
+    async def lineage():
+        return core.lineage.families()
+
+    @r.get("/lineage/{role}")
+    async def lineage_family(role: str, thread_id: str | None = None):
+        if thread_id:
+            core.store.thread_row(thread_id)
+        return core.lineage.family(role, thread_id or None)
+
+    @r.get("/agents/{agent_id}/lineage")
+    async def agent_lineage(agent_id: str):
+        return core.lineage.agent_lineage(agent_id)
+
+    @r.post("/agents/{agent_id}/retire")
+    async def retire_agent(agent_id: str):
+        """Ask an agent to hand its seat to a successor now, whatever its age. 409 if it has already retired or has
+        no open work to hand over."""
+        core.lineage.retire_by_user(agent_id)
         return {"ok": True}
 
     # ---------------------------------------------------------------- hosted apps (proxied to Stoa)

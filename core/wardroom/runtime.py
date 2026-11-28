@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 POLL_SECONDS = 0.25
 WATCHDOG_SECONDS = 20
 MAX_MODEL_CALLS_PER_TURN = 400
+LEGACY_TURN_CALLS = 6          # model calls in a turn woken only to reflect on a legacy; then it ends quietly
+RETIRED_TURN_CALLS = 2         # model calls an agent gets after handing its seat over, to end its turn
 MAX_RETRIES = 6
 INTERRUPTED_TOOL = ("Interrupted: the system restarted before this tool call finished, so its effects are unknown. "
                     "Check the current state before retrying.")
@@ -180,7 +182,7 @@ class Runtime:
         try:
             await self._turn(agent_id)
         except asyncio.CancelledError:
-            self.app.db.update("agents", agent_id, status="idle", activity="")
+            self.app.db.run("UPDATE agents SET status='idle', activity='' WHERE id=? AND status != 'retired'", agent_id)
             raise
         except Exception as e:
             self.app.log.exception("turn crashed for %s", agent_id)
@@ -226,13 +228,22 @@ class Runtime:
         memories = self.store.memory_list(kind="memory", scope="global", limit=80)
         lines += ["", "## Shared memory about the user"]
         lines += [f"- **{m['title']}**: {m['content'][:700]}" for m in memories] or ["(nothing saved yet)"]
-        local = self.store.memory_list(scope="thread", thread_id=agent["thread_id"], limit=40)
+        # Project knowledge for the thread. Lessons live in the same scope but belong to one role: they are shown
+        # below, to the agents of that role only, with their track record.
+        local = [m for m in self.store.memory_list(scope="thread", thread_id=agent["thread_id"], limit=400)
+                 if m["kind"] != "lesson"][:40]
         if local:
             lines += ["", "## Memory and notes for this thread"]
             lines += [f"- [{m['kind']}] **{m['title']}**: {m['content'][:700]}" for m in local]
         notes = self.store.memory_list(kind="note", scope="global", limit=60)
         if notes:
             lines += ["", "## Shared notes (titles only; read them with memory_search)"] + [f"- {n['title']}" for n in notes]
+        # The estate: what earlier agents of this role chose to pass on, and what this mission's crew has noted so
+        # far. The ids shown are remembered, so the agent can later be asked what it made of exactly these.
+        estate, estate_ids = self.app.lineage.estate_section(agent)
+        if estate:
+            lines += ["", *estate]
+        self.store.patch_agent_state(agent["id"], estate_ids=estate_ids)
         lines.append("</session_context>")
         return "\n".join(lines)
 
@@ -254,7 +265,8 @@ class Runtime:
             self.store.append_transcript(agent["id"], "system", "\n\n".join(notes))
 
     def _request(self, agent: dict, inbox: list[dict], results: list[dict]) -> LLMRequest:
-        hints: dict = {"role": agent["role"], "inbox": inbox, "tool_results": results}
+        hints: dict = {"role": agent["role"], "inbox": inbox, "tool_results": results,
+                       "agent": {"id": agent["id"], "name": agent["name"], "generation": agent["generation"]}}
         if agent["task_id"]:
             task = self.app.db.one("SELECT * FROM tasks WHERE id=?", agent["task_id"])
             if task:
@@ -328,17 +340,31 @@ class Runtime:
         final: LLMResult | None = None
         stop = "end_turn"
         continuations = 0
+        # Two kinds of turn are cut short, quietly: one woken only to reflect on a legacy (a courtesy that must not
+        # become a second task), and what is left of a turn after the agent has handed its seat to an heir.
+        legacy_only = all(it["kind"] == "legacy" for it in items)
+        made = made_retired = 0
         try:
             for _ in range(MAX_MODEL_CALLS_PER_TURN):
                 if agent_id in self.interrupts:
                     raise Interrupted()
                 agent = store.agent_row(agent_id)
+                if agent["status"] == "retired":
+                    if made_retired >= RETIRED_TURN_CALLS:
+                        stop = "capped"
+                        break
+                    made_retired += 1
+                elif legacy_only and made >= LEGACY_TURN_CALLS:
+                    stop = "capped"
+                    break
                 held = self.app.orch.spending_hold(agent)
                 if held:
                     raise Held(held)
                 store.set_agent(agent_id, activity="thinking", last_active_at=now())
                 res = await self._call_model(agent, self._request(agent, inbox_hint, result_hint), turn)
+                made += 1
                 store.add_usage(agent_id, res.model or agent["model"], res.usage)
+                self.app.lineage.note_birth(agent_id)
                 self.app.orch.account(agent)
                 store.patch_agent_state(agent_id, retries=0)
                 inbox_hint, result_hint = [], []
@@ -382,6 +408,7 @@ class Runtime:
                     out_blocks.append({"type": "text", "text": render_item(it)})
                     out_tags.append({"kind": it["kind"], "from": it["sender"], "text": it["body"][:8000]})
                     inbox_hint.append({"kind": it["kind"], "sender": it["sender"], "body": it["body"], "data": it["data"]})
+                    legacy_only = legacy_only and it["kind"] == "legacy"
                 interrupted = agent_id in self.interrupts
                 if interrupted:
                     out_blocks.append({"type": "text", "text": "[This turn was interrupted by the user. Stop here; you will be woken when there is more to do.]"})
@@ -398,7 +425,8 @@ class Runtime:
         except Held as h:
             # Everything so far is in the transcript; queue the resumption so it runs as soon as the ceiling lifts.
             stop = "held"
-            store.push(agent_id, "notice", HELD_NOTE, sender="mission control")
+            if store.agent_row(agent_id)["status"] != "retired":       # a retired agent has nothing left to resume
+                store.push(agent_id, "notice", HELD_NOTE, sender="mission control")
             if h.reason == "daily":
                 self.app.orch.announce_daily_hold(agent["thread_id"])
         except LLMError as e:
@@ -407,7 +435,9 @@ class Runtime:
             return
 
         self._finish(agent_id, final, stop, used)
-        self.app.events.emit("agent.turn_finished", {"agent_id": agent_id, "turn": turn, "stop": stop}, agent["thread_id"], agent_id)
+        self.app.events.emit("agent.turn_finished", {"agent_id": agent_id, "turn": turn,
+                                                     "stop": "end_turn" if stop == "capped" else stop},
+                             agent["thread_id"], agent_id)
 
     # ================================================================== turn outcomes
     def _rest_status(self, agent: dict) -> str:
@@ -423,11 +453,16 @@ class Runtime:
     def _finish(self, agent_id: str, final: LLMResult | None, stop: str, used: set[str]) -> None:
         store = self.store
         agent = store.agent_row(agent_id)
+        # An agent that handed its seat to an heir during this turn stays retired whatever the turn's outcome: it
+        # is not rested, requeued, prompted or aged, and what was in its queue already went with the seat.
+        retired = agent["status"] == "retired"
         text = "\n\n".join(b.get("text", "") for b in (final.content if final else []) if b.get("type") == "text").strip()
         if agent["role"] == "lead" and stop == "end_turn":
             say = text.replace(SILENT, "").strip()
             if say:
                 store.add_message(agent["thread_id"], "agent", say, agent_id)
+        elif retired:
+            pass
         elif agent["role"] not in ("lead", "director") and stop == "end_turn" and agent["task_id"]:
             # A specialist that stops without handing off, and without having asked anyone anything, gets one
             # prompt per attempt rather than being left to rot until the mission-level watchdog notices.
@@ -440,6 +475,9 @@ class Runtime:
                     store.push(agent_id, "nudge", f"You ended your turn but task {task['key']} is still open and you are not "
                                "waiting on anyone. Finish it and call `complete_task` (status 'failed' with an explanation if "
                                "you cannot), or message whoever you need.", delay=1)
+        if retired:
+            store.events.emit("thread.updated", {"thread": store.thread_obj(agent["thread_id"])}, agent["thread_id"])
+            return
         pending = self.app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1 AND available_at <= ?",
                                   agent_id, now())
         if stop == "held":
@@ -447,6 +485,8 @@ class Runtime:
         else:
             store.set_agent(agent_id, status="queued" if pending else self._rest_status(agent), activity="", last_active_at=now())
         store.events.emit("thread.updated", {"thread": store.thread_obj(agent["thread_id"])}, agent["thread_id"])
+        # Old age: an agent past its lifespan is asked to hand over, and one that was asked and has not is succeeded.
+        self.app.lineage.after_turn(agent_id, stop)
 
     def _notice(self, agent: dict, text: str, detail: str) -> None:
         last = self.app.db.one("SELECT meta FROM messages WHERE thread_id=? ORDER BY seq DESC LIMIT 1", agent["thread_id"])
@@ -458,6 +498,8 @@ class Runtime:
         category = (res.stop_details or {}).get("category") or "unspecified"
         why = f"The model declined to continue (safety classifier category: {category})."
         self.store.set_agent(agent["id"], error=why)
+        if self._retired(agent["id"]):
+            return                      # its seat, and the work that goes with it, already belong to its heir
         if agent["role"] == "lead":
             self._notice(agent, why + " Try rephrasing the request.", why)
         elif agent["role"] == "director":
@@ -465,7 +507,15 @@ class Runtime:
         else:
             self.app.orch.abandon_task(agent, why)
 
+    def _retired(self, agent_id: str) -> bool:
+        return self.app.db.val("SELECT status FROM agents WHERE id=?", agent_id) == "retired"
+
     def _model_failed(self, agent: dict, e: LLMError) -> None:
+        if self._retired(agent["id"]):
+            # Only the closing words of a turn in which it handed over were lost. There is nothing to retry, and a
+            # retry notice would land on the heir.
+            self.store.set_agent(agent["id"], error=str(e))
+            return
         state = self.store.agent_state(agent["id"])
         retries = state.get("retries", 0) + 1
         if e.retryable and retries <= MAX_RETRIES:
@@ -487,7 +537,7 @@ class Runtime:
         """A specialist that cannot continue returns its task to the director as failed, so it can be re-planned."""
         try:
             agent = self.store.agent_row(agent_id)
-            if agent["role"] not in ("lead", "director") and agent["task_id"]:
+            if agent["status"] != "retired" and agent["role"] not in ("lead", "director") and agent["task_id"]:
                 self.app.orch.abandon_task(agent, f"{agent['name']} could not finish this task: {why}")
         except Exception:
             self.app.log.exception("could not hand back the task of %s", agent_id)

@@ -11,6 +11,7 @@ from . import models
 from .config import Config
 from .db import DB, dumps, now
 from .events import Events
+from .lineage import Lineage
 from .llm import make_provider
 from .orchestrator import Orchestrator
 from .runtime import Runtime
@@ -36,6 +37,7 @@ class App:
         self.stoa = Stoa(cfg)
         self.sandboxes = Sandboxes(self)
         self.orch = Orchestrator(self)
+        self.lineage = Lineage(self)
         self.runtime = Runtime(self)
         self._runner: asyncio.Task | None = None
 
@@ -231,7 +233,10 @@ class App:
             limits = self.store.limits()
             bounds = {"max_concurrent_agents": (1, 200), "max_agents_per_mission": (1, 200),
                       "max_concurrent_missions": (1, 50), "max_review_rounds": (1, 10),
-                      "question_reminder_minutes": (0, 43_200)}
+                      "question_reminder_minutes": (0, 43_200),
+                      # lineage: prompt size at which an agent hands over (0 = never of old age), lessons kept per
+                      # bucket of the estate, and whether settled agents are asked for a legacy (0 | 1)
+                      "lifespan_tokens": (0, 2_000_000), "estate_size": (3, 40), "legacy_reflection": (0, 1)}
             for key, (lo, hi) in bounds.items():
                 if patch["limits"].get(key) is not None:
                     limits[key] = max(lo, min(int(patch["limits"][key]), hi))
@@ -258,7 +263,11 @@ class App:
                 self.db.run(f"DELETE FROM transcript WHERE agent_id IN ({marks})", *agent_ids)
             for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "usage_log", "events"):
                 self.db.run(f"DELETE FROM {table} WHERE thread_id=?", thread_id)
-            self.db.run("DELETE FROM memory WHERE scope='thread' AND thread_id=?", thread_id)
+            # Thread- and mission-scope memory goes with the thread, and its history with it. Family lessons and
+            # global memory stay: they belong to a role and to the user, not to this thread.
+            doomed = "scope IN ('thread','mission') AND thread_id=?"
+            self.db.run(f"DELETE FROM memory_events WHERE memory_id IN (SELECT id FROM memory WHERE {doomed})", thread_id)
+            self.db.run(f"DELETE FROM memory WHERE {doomed}", thread_id)
             self.db.run("DELETE FROM threads WHERE id=?", thread_id)
         await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
         self.events.emit("thread.deleted", {"thread_id": thread_id})

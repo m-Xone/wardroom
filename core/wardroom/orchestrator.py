@@ -65,11 +65,15 @@ class Orchestrator:
             running += 1
 
     def _start(self, m: dict) -> None:
-        limits = self.store.limits()
         director = self.store.create_agent(m["thread_id"], "director", mission_id=m["id"])
         self.store.set_mission(m["id"], status="running", director_agent_id=director["id"], started_at=now())
         self.store.add_message(m["thread_id"], "notice", f"Mission started: {m['title']}",
                                meta={"kind": "mission_started", "mission_id": m["id"]})
+        self.store.push(director["id"], "mission_kickoff", self.work_order(m), sender="lead", data={"mission_id": m["id"]})
+
+    def work_order(self, m: dict) -> str:
+        """What a director is handed for mission `m`: at kick-off, and again when an heir takes the seat over."""
+        limits = self.store.limits()
         body = (f"# Work order: {m['title']}\n\n{m['brief']}\n\n"
                 f"## Roles you can staff\n{prompts.roster_text()}\n\n"
                 f"## Limits\nUp to {limits['max_agents_per_mission']} agents working at once on this mission; "
@@ -80,7 +84,7 @@ class Orchestrator:
             body += (f"\n\n## Budget\nThe user allows about ${budget:.2f} of model usage for this mission (estimated at list "
                      f"prices, across every agent on it). Size the crew to fit. You will be told at {int(BUDGET_WARNING * 100)}%; "
                      "at 100% the mission pauses until the user raises the budget, so deliver before it runs out.")
-        self.store.push(director["id"], "mission_kickoff", body, sender="lead", data={"mission_id": m["id"]})
+        return body
 
     def complete_mission(self, agent: dict, report: str) -> dict:
         m = self._mission_of(agent)
@@ -91,6 +95,7 @@ class Orchestrator:
         self._close_tasks(m["id"])
         obj = self.store.set_mission(m["id"], status="done", finished_at=now(), report=report)
         self._report_to_lead(m, f"Mission \"{m['title']}\" finished.\n\n{report}", "done")
+        self.app.lineage.ask_legacy(agent["id"], f"the mission \"{m['title']}\" is complete")
         return obj
 
     def fail_mission(self, mission_id: str, reason: str) -> None:
@@ -100,6 +105,8 @@ class Orchestrator:
         self._close_tasks(mission_id)
         self.store.set_mission(mission_id, status="failed", finished_at=now(), report=reason)
         self._report_to_lead(m, f"Mission \"{m['title']}\" failed: {reason}", "failed")
+        if m["director_agent_id"]:
+            self.app.lineage.ask_legacy(m["director_agent_id"], f"the mission \"{m['title']}\" failed")
 
     def cancel_mission(self, mission_id: str, by: str) -> dict:
         m = self.store.mission_row(mission_id)
@@ -228,6 +235,14 @@ class Orchestrator:
     def _assign(self, m: dict, t: dict, by_id: dict[str, dict]) -> None:
         agent = self.store.create_agent(m["thread_id"], t["role"], mission_id=m["id"], task_id=t["id"])
         self.store.set_task(t["id"], status="running", assignee_agent_id=agent["id"])
+        body, data, director = self.assignment(m, t, by_id)
+        self.store.push(agent["id"], "task_assignment", body, sender=director, data=data)
+
+    def assignment(self, m: dict, t: dict, by_id: dict[str, dict] | None = None) -> tuple[str, dict, str]:
+        """What a specialist is handed for task `t`: (text, item data, the director's name). Built when the task is
+        first staffed, and again when an heir takes the seat over, so both read exactly the same brief."""
+        if by_id is None:
+            by_id = {r["id"]: r for r in self.db.all("SELECT * FROM tasks WHERE mission_id=?", m["id"])}
         director = self.store.agent_row(m["director_agent_id"])["name"] if m["director_agent_id"] else "the director"
         parts = [f"# Mission: {m['title']}\n\n{m['brief']}"]
         data: dict = {"task_id": t["id"], "mission_id": m["id"]}
@@ -250,7 +265,7 @@ class Orchestrator:
                 parts.append("Your result will be reviewed by: " + ", ".join(json.loads(t["reviewers"])) + ".")
         parts.append(f"The director is {director}. Suggested output folder in the shared workspace: `missions/{m['id']}/`. "
                      "Finish with `complete_task`." if t["kind"] != "review" else f"The director is {director}.")
-        self.store.push(agent["id"], "task_assignment", "\n\n".join(parts), sender=director, data=data)
+        return "\n\n".join(parts), data, director
 
     # ================================================================== completion & review
     def _own_task(self, agent: dict, kind: str | None = None) -> dict:
@@ -271,6 +286,7 @@ class Orchestrator:
         if status == "failed":
             row = self.store.set_task(t["id"], status="failed", result=result)
             self._notify_director(m, f"Task {t['key']} \"{t['title']}\" ({t['role']}) FAILED.\n\nReported by {agent['name']}:\n{excerpt(result, 3000)}", row)
+            self.app.lineage.ask_legacy(agent["id"], f"task {t['key']} was closed as failed")
         else:
             reviewers = json.loads(t["reviewers"])
             if reviewers:
@@ -283,6 +299,7 @@ class Orchestrator:
             else:
                 row = self.store.set_task(t["id"], status="done", result=result)
                 self._notify_director(m, f"Task {t['key']} \"{t['title']}\" ({t['role']}) is done.\n\nResult from {agent['name']}:\n{excerpt(result, 3000)}", row)
+                self.app.lineage.ask_legacy(agent["id"], f"task {t['key']} is done")
         self.schedule(t["mission_id"])
         return self.store.task_obj(row)
 
@@ -290,6 +307,7 @@ class Orchestrator:
         rt = self._own_task(agent, "review")
         data = {**json.loads(rt["data"]), "verdict": verdict}
         row = self.store.set_task(rt["id"], status="done", result=f"**Verdict: {verdict}**\n\n{findings}", data=dumps(data))
+        self.app.lineage.ask_legacy(agent["id"], f"your review {rt['key']} is recorded")
         self._resolve_reviews(rt["review_of"])
         return self.store.task_obj(row)
 
@@ -327,6 +345,7 @@ class Orchestrator:
             outcome = "is done and passed review" if verdicts else "is done, but NO review could be completed"
             self._notify_director(m, f"Task {target['key']} \"{target['title']}\" ({target['role']}) {outcome} "
                                      f"(attempt {target['attempt']}).{gap}\n\nResult:\n{excerpt(target['result'], 3000)}", done)
+            self._settled(target)
         elif target["attempt"] < self.store.limits()["max_review_rounds"]:
             self.store.set_task(target["id"], status="running", attempt=target["attempt"] + 1)
             feedback = "\n\n".join(f"### {prompts.role_label(r['role'])}\n{r['result']}" for r, _ in objections)
@@ -340,7 +359,13 @@ class Orchestrator:
             self._notify_director(m, f"Task {target['key']} \"{target['title']}\" used all {target['attempt']} review rounds and "
                                      f"reviewers still object. It is marked done with UNRESOLVED review findings; decide whether "
                                      f"to accept, re-plan, or caveat it in the report.{gap}\n\n{summary}\n\nLatest result:\n{excerpt(target['result'], 2500)}", done)
+            self._settled(target)
         self.schedule(target["mission_id"])
+
+    def _settled(self, task: dict) -> None:
+        """A reviewed task has reached `done`: its author's work is finally settled, so ask it for its legacy."""
+        if task["assignee_agent_id"]:
+            self.app.lineage.ask_legacy(task["assignee_agent_id"], f"task {task['key']} is done and through review")
 
     def update_task(self, agent: dict, task_ref: str, **changes) -> dict:
         m = self._mission_of(agent)
@@ -410,15 +435,16 @@ class Orchestrator:
         elif low in ("all", "crew", "everyone"):
             if not mid:
                 raise OrchestrationError("there is no mission crew to broadcast to")
+            # A retired agent's seat is held by its heir, which is in this list in its own right.
             recipients = self.db.all(
-                "SELECT a.* FROM agents a WHERE a.mission_id=? AND (a.role='director' OR a.task_id IN "
+                "SELECT a.* FROM agents a WHERE a.mission_id=? AND a.status != 'retired' AND (a.role='director' OR a.task_id IN "
                 "(SELECT id FROM tasks WHERE status NOT IN ('done','failed','cancelled')))", mid)
             to_addr, to_name, wake = "all", "everyone", False
         else:
             role = low.removeprefix("role:")
             if role in prompts.ROLES and (low.startswith("role:") or not self._agent_by_ref(thread["id"], target)):
                 recipients = self.db.all(
-                    "SELECT a.* FROM agents a WHERE a.mission_id=? AND a.role=? AND (a.role='director' OR a.task_id IN "
+                    "SELECT a.* FROM agents a WHERE a.mission_id=? AND a.role=? AND a.status != 'retired' AND (a.role='director' OR a.task_id IN "
                     "(SELECT id FROM tasks WHERE status NOT IN ('done','failed','cancelled')))", mid, role)
                 to_addr, to_name = f"role:{role}", f"all {prompts.role_label(role)}s"
                 if not recipients:
@@ -426,7 +452,8 @@ class Orchestrator:
             else:
                 agent = self._agent_by_ref(thread["id"], target)
                 if not agent:
-                    names = ", ".join(a["name"] for a in self.db.all("SELECT name FROM agents WHERE thread_id=?", thread["id"]))
+                    names = ", ".join(a["name"] for a in self.db.all(
+                        "SELECT name FROM agents WHERE thread_id=? AND status != 'retired'", thread["id"]))
                     raise OrchestrationError(f"no agent '{to}'. Address 'lead', 'director', 'all', 'role:<role>', or one of: {names}")
                 recipients, to_addr, to_name = [agent], agent["id"], agent["name"]
         recipients = [r for r in recipients if r["id"] != sender["id"]]
@@ -439,10 +466,19 @@ class Orchestrator:
         return {"delivered_to": [r["name"] for r in recipients], "wakes_recipients": wake}
 
     def _agent_by_ref(self, thread_id: str, ref: str) -> dict | None:
-        return self.db.one("SELECT * FROM agents WHERE thread_id=? AND (id=? OR LOWER(name)=LOWER(?))", thread_id, ref, ref)
+        """An agent of this thread by id or name. A retired agent resolves to whoever holds its seat now."""
+        row = self.db.one("SELECT * FROM agents WHERE thread_id=? AND (id=? OR LOWER(name)=LOWER(?))", thread_id, ref, ref)
+        if row and row["status"] == "retired":
+            return self.store.living_heir(row["id"])
+        return row
 
     def user_message_to_agent(self, agent_id: str, body: str) -> None:
         agent = self.store.agent_row(agent_id)
+        if agent["status"] == "retired":
+            heir = self.store.living_heir(agent_id)
+            if not heir:
+                raise OrchestrationError(f"{agent['name']} has retired and nobody holds its seat")
+            agent, agent_id = heir, heir["id"]
         self.store.add_bus(agent["thread_id"], agent["mission_id"], None, "You", agent_id, agent["name"], body)
         self.store.push(agent_id, "user_message" if agent["role"] == "lead" else "message", body, sender="user",
                         data={"direct": True})
@@ -678,7 +714,8 @@ class Orchestrator:
             newest = max(parse_ts(a["last_active_at"]).timestamp() for a in agents)
             if time.time() - newest < STALL_SECONDS:
                 continue
-            owners = [a for a in agents if self._owns_open_work(a)]
+            # A retired agent owns nothing: its heir holds the seat and is in this list in its own right.
+            owners = [a for a in agents if a["status"] != "retired" and self._owns_open_work(a)]
 
             errored = [a for a in owners if a["status"] == "error"]
             if errored:
