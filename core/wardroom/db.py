@@ -70,6 +70,11 @@ CREATE TABLE IF NOT EXISTS sandboxes (
   last_used_at TEXT NOT NULL, previews TEXT NOT NULL DEFAULT '[]');
 CREATE INDEX IF NOT EXISTS sandboxes_thread ON sandboxes (thread_id);
 
+CREATE TABLE IF NOT EXISTS egress_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, thread_id TEXT, sandbox_id TEXT, host TEXT NOT NULL,
+  port INTEGER NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS egress_log_thread ON egress_log (thread_id, id);
+
 CREATE TABLE IF NOT EXISTS memory (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, thread_id TEXT, title TEXT NOT NULL,
   content TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', pinned INTEGER NOT NULL DEFAULT 0,

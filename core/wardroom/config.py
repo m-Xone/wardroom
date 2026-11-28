@@ -23,6 +23,8 @@ class Config:
     sandbox_image: str
     sandbox_network: str
     sandbox_uid: int
+    sandbox_mode: str = "auto"         # auto | gvisor | container | process | off (see sandbox_backends.detect)
+    egress_direct: bool | None = None  # WARDROOM_EGRESS_DIRECT: is the firewalled bridge there? None = find out
 
     @property
     def db_path(self) -> Path:
@@ -63,4 +65,12 @@ def load() -> Config:
         sandbox_image=env("WARDROOM_SANDBOX_IMAGE", "wardroom-sandbox:latest"),
         sandbox_network=env("WARDROOM_SANDBOX_NETWORK", "wardroom-sbx"),
         sandbox_uid=int(env("WARDROOM_SANDBOX_UID", "1000")),
+        sandbox_mode=env("WARDROOM_SANDBOX_MODE", "auto").strip().lower() or "auto",
+        egress_direct=_flag(env("WARDROOM_EGRESS_DIRECT", "")),
     )
+
+
+def _flag(value: str) -> bool | None:
+    """'' = not set. Anything that is not clearly a yes counts as no: the stricter reading of a typo."""
+    value = value.strip().lower()
+    return None if not value else value in ("1", "true", "yes", "on")

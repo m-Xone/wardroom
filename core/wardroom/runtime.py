@@ -111,6 +111,7 @@ class Runtime:
     def step(self) -> None:
         self._fire_schedules()
         self.app.orch.tick()
+        self.app.sandboxes.tick()      # new egress decisions from the proxy's log
         capacity = self.store.limits()["max_concurrent_agents"] - len(self.turns)
         over_daily = self.app.orch.daily_hold()
         for agent_id in self.store.wakeable_agents():
@@ -212,6 +213,7 @@ class Runtime:
         lines = ["<session_context>",
                  f"You are {agent['name']} (role: {agent['role']}) on the thread \"{thread['title']}\". "
                  f"Local time at session start: {local_stamp()}."]
+        lines.append(self.app.sandboxes.context_line(agent["thread_id"]))      # the sandbox tier and network policy here
         if agent["role"] == "lead":
             lines.append(f"You are running on {agent['model']} at {agent['effort']} effort.")
             lines += ["", "## How the user wants to be addressed",
