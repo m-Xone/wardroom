@@ -511,7 +511,7 @@ the post it answers. Nothing is stored as a post; they are built on request from
 ```jsonc
 // Post
 { "id": "bm_…",              // stable and unique across types: the id of the row it is built from, with a suffix where
-                             // one row gives several posts ("tk_…#2", "mi_…#start", "mi_…#end", "ag_…#succession", "ag_…#legacy")
+                             // one row gives several posts ("tk_…#2", "mi_…#start", "mi_…#end", "ag_…#succession", "ag_…#legacy.<n>")
   "type": "message",         // message | conversation | question | handoff | review | mission | succession | legacy
   "ts": "…", "thread_id": "th_…", "thread_title": "…", "mission_id": "mi_…",     // mission_id may be null
   "author": { "kind": "agent",                // agent | user | system
@@ -533,11 +533,12 @@ the post it answers. Nothing is stored as a post; they are built on request from
 | `message` | a bus message | the sender (the user for a direct message) | `""` | the bus message's `reply_to` | `{}` |
 | `conversation` | a thread message from the user or the lead | them | `""` | see below | `{}` |
 | `question` | a question from the lead (`ask_user`) | the lead | "Asked you a question" | nothing | `{question: Message}` |
-| `handoff` | each hand-in of a work task (`tk_…#<attempt>`) | whoever handed it in | "Finished …", "Revised …", "Could not finish …" | the review that sent the previous attempt back (the latest, if several); the previous hand-in if none did; nothing for the first | `{task: {id, key, title, kind, status, attempt}}` (`status` is the task's now, `attempt` this post's) |
-| `review` | a finished review task | the reviewer | "Approved …", "Asked for changes to …", "Rejected …", "Could not review …" | the hand-in it reviewed | `{task: …the reviewed task, review: {verdict}}` |
-| `mission` | a mission: `mi_…#start` when commissioned, `mi_…#end` when it finishes; and the notices of a budget pause and of the budget being raised | the lead; the director (the system if it failed or was cancelled); the director; the user | "Commissioned a crew: …", "Delivered: …", "Could not complete: …", "Cancelled: …", "Paused at its budget", "Raised the budget to $…" | `mi_…#start` (which answers nothing) | `{mission: {id, title, status, hold, counts, spent_usd, budget_usd}}` plus `mode`, `acceptance`, `done_when` when the mission has them |
+| `handoff` | each hand-in of a work task (`tk_…#<attempt>`). One specialist may hold several tasks in a row: each has its own posts | whoever handed it in | "Finished …", "Revised …", "Could not finish …" | the review that sent the previous attempt back (the latest, if several); the previous hand-in if none did; nothing for the first. The one task of a solo order (key `solo`) answers the mission's `#start` | `{task: {id, key, title, kind, status, attempt}}` (`status` is the task's now, `attempt` this post's). A task rejected in review has status `failed`; its hand-in keeps the text its author wrote, and the rejection is the reviewer's post |
+| `review` | a finished review task (the same reviewer may write one per round) | the reviewer | "Approved …", "Asked for changes to …", "Rejected …", "Could not review …" | the hand-in it reviewed | `{task: …the reviewed task, review: {verdict}}` |
+| `review` | a finished `acceptance` task: the independent check of a mission's report | the inspector (the system if the check failed before anyone took it) | "Checked the mission independently: accepted", "… : sent it back", "Could not check the mission independently" | the mission's `#start` | `{task: …the acceptance task, review: {verdict: approve \| revise \| null}, acceptance: {round}}` |
+| `mission` | a mission: `mi_…#start` when it is filed, `mi_…#end` when it finishes; and the notices of a budget pause and of the budget being raised | `#start`: whoever filed it (the lead). `#end`: the director; in a solo order the specialist; the system if it failed or was cancelled. Pause: the director, or the system in a solo order. Raise: the user | `#start`: "Commissioned a crew: …", or for a solo order "Sent an engineer to do this alone: …". `#end`: "Delivered: …"; "Delivered without passing its independent check: …" (`acceptance.state` `skipped`); "Delivered unchecked, because its independent check could not be carried out: …" (`unavailable`); "Reported back to the lead" (solo); "Could not complete: …"; "Cancelled: …". "Paused at its budget", "Raised the budget to $…" | `#start` answers nothing. `#end` answers the last independent check of its report; in a solo order the specialist's last hand-in (whose text it does not repeat: its body is then empty); otherwise `#start`. The notices answer `#start` | `{mission: {id, title, status, hold, counts, spent_usd, budget_usd, mode, role, acceptance, done_when}}` as on `Mission` |
 | `succession` | an agent that retired with an heir | the retired agent | "Handed over to Lead II" | nothing | `{heir: {agent_id, name, role}, forced}`; the body is its testament |
-| `legacy` | the lessons an agent has left (one post per agent, dated when it left the first) | the agent | "Left 2 lessons for future engineers" | its own latest hand-in or verdict; for a director, its mission's `#end` | `{role, lessons: [{id, title, scope}]}` |
+| `legacy` | the lessons an agent left in one go (`ag_…#legacy.<n>`). An agent is asked each time a piece of its work settles, so it may have several; lessons created within two seconds of one another are one post | the agent | "Left 2 lessons for future engineers" | the last thing its author had handed in or judged by then: the hand-in of the task that had just settled, a reviewer's or an inspector's verdict; for a director, its mission's `#end`. Nothing if there is no such post | `{role, lessons: [{id, title, scope}]}` |
 
 **What a conversation message answers.** A message from the user starts a new thread of replies, unless it was sent
 as a reply to a post (`reply_to` on the request), is the answer to a question (it then answers the question), or
@@ -556,7 +557,11 @@ mission the exchange belongs to: the lead belongs to none, so what it says to a 
 member's mission. The 200 most recent messages between the two are considered.
 
 Every hand-in of a task is recorded in the task's data when it happens, because a task row keeps only its latest
-result; a result written before that record existed gets one post, for the attempt it belongs to.
+result; a result written before that record existed gets one post, for the attempt it belongs to. A result that is
+rewritten while the task is not running (a rejection in review appends its findings) is not a hand-in.
+
+Nothing in the feed assumes a director, a closed list of roles, or one task per agent. A message an agent addresses
+to `director` in a solo order is recorded, and shown, as sent to the lead.
 
 ---
 

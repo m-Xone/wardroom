@@ -19,11 +19,11 @@ builders, so the two directions cannot disagree. Keys that start with "_" are pr
 from __future__ import annotations
 
 import json
-import re
 from typing import TYPE_CHECKING, Iterable
 
 from . import prompts
 from .feed import clip
+from .feed_lineage import LineagePosts
 from .feed_tasks import TaskPosts
 
 if TYPE_CHECKING:
@@ -34,7 +34,6 @@ SYSTEM = {"kind": "system", "agent_id": None, "name": "Wardroom", "role": None, 
 YOU = {"name": "you"}
 EVERYONE = {"name": "everyone"}
 FINISHED = ("done", "failed", "cancelled")
-HANDED_IN = ("review", "done", "failed")
 # What a message from the lead may be answering: something you said, its own question, or the end of a mission
 # (whose report it is then relaying). Which of them it is, `Posts._anchor` decides.
 ANCHORS = ("SELECT id, thread_id, seq, role, content, meta, created_at FROM messages WHERE thread_id=? AND seq<? AND "
@@ -49,18 +48,10 @@ MESSAGES = (
     "ORDER BY p.seq DESC LIMIT 1) END AS closed_id FROM messages m WHERE ")
 POSTED = ("(m.role IN ('user','agent') OR (m.role='notice' AND (m.meta LIKE '%\"kind\":\"mission_hold\"%' "
           "OR m.meta LIKE '%\"kind\":\"mission_resumed\"%')))")
-LESSONS = ("SELECT e.agent_id, e.ts, m.id AS memory_id, m.title, m.content, m.scope FROM memory_events e "
-           "JOIN memory m ON m.id = e.memory_id WHERE e.op='created' AND m.kind='lesson' AND e.agent_id IN ({marks}) "
-           "ORDER BY e.id")
 
 
 def marks(values: Iterable) -> str:
     return ",".join("?" for _ in values)
-
-
-def plain(text: str | None) -> str:
-    """One line of plain text made safe to set inside Markdown."""
-    return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", " ".join((text or "").split()))
 
 
 def loads(text: str | None) -> dict:
@@ -71,7 +62,7 @@ def loads(text: str | None) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-class Posts(TaskPosts):
+class Posts(TaskPosts, LineagePosts):
     def __init__(self, app: "App"):
         self.db, self.store = app.db, app.store
         self.posts: dict[str, dict] = {}                # every post built in this request
@@ -269,8 +260,13 @@ class Posts(TaskPosts):
     # ------------------------------------------------------------------ missions -> mission
     def mission_meta(self, row: dict) -> dict:
         obj = self.store.mission_obj(row)
-        return {k: obj[k] for k in ("id", "title", "status", "hold", "counts", "spent_usd", "budget_usd", "mode",
+        return {k: obj[k] for k in ("id", "title", "status", "hold", "counts", "spent_usd", "budget_usd", "mode", "role",
                                     "acceptance", "done_when") if k in obj}
+
+    def solo(self, mission_id: str | None) -> bool:
+        """Whether a mission is a solo order: one specialist, one task, no director."""
+        m = self.mission(mission_id)
+        return bool(m) and loads(m["data"]).get("mode") == "solo"
 
     def mission_posts(self, rows: list[dict], which: tuple[str, ...] = ("start", "end")) -> list[dict]:
         self.agents([r[k] for r in rows for k in ("created_by", "director_agent_id")])
@@ -278,80 +274,54 @@ class Posts(TaskPosts):
         for r in rows:
             self._missions[r["id"]] = r
             meta = {"mission": self.mission_meta(r)}
+            solo = loads(r["data"]).get("mode") == "solo"
             title, brief = " ".join(r["title"].split()), r["brief"] or ""
             if "start" in which:
                 by = self.author(r["created_by"]) if self.agent(r["created_by"]) else \
                     dict(USER) if r["created_by"] == "user" else dict(SYSTEM)
+                opening = "Commissioned a crew"
+                if solo:                                 # no crew and no director: the lead sent one specialist
+                    role = prompts.role_label(loads(r["data"]).get("role") or "specialist").lower()
+                    opening = f"Sent {'an' if role[:1] in 'aeiou' else 'a'} {role} to do this alone"
                 repeats = " ".join(brief.split()).startswith(title.rstrip("…"))      # a title cut from the brief itself
                 out.append(self.make(f"{r['id']}#start", "mission", r["created_at"], r["thread_id"], by, brief,
                                      src=r["id"], mission_id=r["id"], meta=meta,
-                                     lead_in="Commissioned a crew" if repeats else f"Commissioned a crew: {title}"))
+                                     lead_in=opening if repeats else f"{opening}: {title}"))
             if "end" in which and r["status"] in FINISHED and r["finished_at"]:
-                done = r["status"] == "done"
-                by = self.author(r["director_agent_id"]) if done and r["director_agent_id"] else dict(SYSTEM)
-                lead_in = {"done": "Delivered", "failed": "Could not complete", "cancelled": "Cancelled"}[r["status"]]
-                out.append(self.make(f"{r['id']}#end", "mission", r["finished_at"], r["thread_id"], by, r["report"],
-                                     src=r["id"], mission_id=r["id"], meta=meta, lead_in=f"{lead_in}: {title}",
-                                     reply_to=f"{r['id']}#start"))
+                by, lead_in, body = self._ending(r, meta["mission"], solo, title)
+                # It follows what let it out: the last independent check of its report (accepted, sent back for the
+                # last time, or impossible to carry out); in a solo order, the specialist's last hand-in. Failing
+                # either, the opening post.
+                led_to = [c for c in self.task_posts(self.db.all(
+                    "SELECT * FROM tasks WHERE mission_id=? AND " + ("kind='work' AND key='solo'" if solo else "kind='acceptance'"),
+                    r["id"])) if c["ts"] <= r["finished_at"]]
+                after = max(led_to, key=lambda c: (c["ts"], c["id"]))["id"] if led_to else f"{r['id']}#start"
+                out.append(self.make(f"{r['id']}#end", "mission", r["finished_at"], r["thread_id"], by, body,
+                                     src=r["id"], mission_id=r["id"], meta=meta, lead_in=lead_in, reply_to=after))
         return out
 
-    # ------------------------------------------------------------------ agents -> succession
-    def succession_posts(self, rows: list[dict]) -> list[dict]:
-        self.agents([r["heir_id"] for r in rows])
-        out = []
-        for r in rows:
-            self._agents[r["id"]] = r
-            heir = self.agent(r["heir_id"])
-            if r["status"] != "retired" or not r["retired_at"] or not heir:
-                continue
-            body = r["testament"] or "Left no testament: the seat was handed over from the system's records."
-            out.append(self.make(f"{r['id']}#succession", "succession", r["retired_at"], r["thread_id"],
-                                 self.author(r["id"]), body, src=r["id"], mission_id=r["mission_id"],
-                                 lead_in=f"Handed over to {heir['name']}",
-                                 meta={"heir": self.addressee(heir["id"]), "forced": not r["testament"]}))
-        return out
-
-    # ------------------------------------------------------------------ memory_events -> legacy
-    def legacy_posts(self, agent_ids: Iterable[str]) -> list[dict]:
-        """One post per agent that has left lessons: all of them, dated when it left the first."""
-        ids = [i for i in dict.fromkeys(agent_ids) if i]
-        if not ids:
-            return []
-        self.agents(ids)
-        left: dict[str, list[dict]] = {}
-        for row in self.db.all(LESSONS.format(marks=marks(ids)), *ids):
-            left.setdefault(row["agent_id"], []).append(row)
-        out = []
-        for agent_id, lessons in left.items():
-            agent = self.agent(agent_id)
-            if not agent:
-                continue                                 # its thread was deleted: the lessons stay, the post goes
-            ts = lessons[0]["ts"]
-            where = {"thread": " (for this thread)", "mission": " (for this mission)"}
-            # The titles, as a list; what each lesson says is in Lineage. They are plain text set into Markdown.
-            body = "\n".join(f"- {plain(x['title'])}{where.get(x['scope'], '')}" for x in lessons)
-            role = prompts.role_label(agent["role"]).lower()
-            n = len(lessons)
-            out.append(self.make(f"{agent_id}#legacy", "legacy", ts, agent["thread_id"], self.author(agent_id), body,
-                                 src=agent_id, mission_id=agent["mission_id"], reply_to=self._handed_in(agent, ts),
-                                 lead_in=f"Left {n} lesson{'' if n == 1 else 's'} for future {role}s",
-                                 meta={"role": agent["role"], "lessons": [{"id": x["memory_id"], "title": x["title"],
-                                                                           "scope": x["scope"]} for x in lessons]}))
-        return out
-
-    def _handed_in(self, agent: dict, ts: str) -> str | None:
-        """What a legacy answers: the agent's own latest hand-in or verdict before it, or for a director the
-        report that closed its mission."""
-        if agent["task_id"]:
-            task = self.db.one("SELECT id, kind, review_of FROM tasks WHERE id=?", agent["task_id"])
-            if not task:
-                return None
-            work = task["review_of"] if task["kind"] == "review" and task["review_of"] else task["id"]
-            mine = [p for p in self.task_clusters([work]).get(work, [])
-                    if p["_src"] == task["id"] and p["author"]["agent_id"] == agent["id"] and p["ts"] <= ts]
-            return max(mine, key=lambda p: (p["ts"], p["id"]))["id"] if mine else None
-        if agent["role"] == "director" and agent["mission_id"]:
-            m = self.mission(agent["mission_id"])
-            if m and m["status"] in FINISHED and m["finished_at"] and m["finished_at"] <= ts:
-                return f"{m['id']}#end"
-        return None
+    def _ending(self, r: dict, mission: dict, solo: bool, title: str) -> tuple[dict, str, str]:
+        """Who closes a mission in the feed, in what words, and with what text."""
+        status, body = r["status"], r["report"] or ""
+        if status != "done":
+            by, lead_in = dict(SYSTEM), f"{'Could not complete' if status == 'failed' else 'Cancelled'}: {title}"
+        elif solo:
+            by, lead_in = dict(SYSTEM), "Reported back to the lead"
+        else:
+            # A report that went out without being accepted says so here, as a check that failed: `skipped` is one
+            # the last inspection sent back, `unavailable` one whose inspection could not be carried out.
+            check = (mission.get("acceptance") or {}).get("state")
+            lead_in = {"skipped": "Delivered without passing its independent check",
+                       "unavailable": "Delivered unchecked, because its independent check could not be carried out",
+                       }.get(check, "Delivered") + f": {title}"
+            by = self.author(r["director_agent_id"]) if r["director_agent_id"] else dict(SYSTEM)
+        if solo:
+            # The one task of a solo order is the mission: its hand-in already carries the report (or the reason it
+            # failed), under the name of the specialist who wrote it. This post only says that it reached the lead.
+            task = self.db.one("SELECT assignee_agent_id, result FROM tasks WHERE mission_id=? AND kind='work' AND key='solo' "
+                               "ORDER BY created_at, rowid LIMIT 1", r["id"]) or {}
+            if status == "done" and task.get("assignee_agent_id"):
+                by = self.author(task["assignee_agent_id"])
+            if (task.get("result") or "").strip() == body.strip():
+                body = ""
+        return by, lead_in, body

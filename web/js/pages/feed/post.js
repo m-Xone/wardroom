@@ -41,13 +41,19 @@ function Body({ post }) {
   </div>`;
 }
 
-/** An independent check of a mission's result, in words. The states are the backend's to name; read them loosely. */
+/** Where the independent check of a mission's report stands, in words. A report that went out without passing
+ *  one is a check that failed, and is said that way. A state this page has not heard of is shown as it is named. */
+const ACCEPTANCE = {
+  pending: 'being checked independently',
+  sent_back: 'sent back by the inspector',
+  accepted: 'accepted by an independent inspector',
+  skipped: 'delivered without passing its independent check',
+  unavailable: 'delivered unchecked: the independent check could not be carried out',
+};
 function acceptanceWords(acceptance) {
-  const state = acceptance && String(acceptance.state || '').toLowerCase();
+  const state = acceptance && String(acceptance.state || '');
   if (!state) return '';
-  if (/pass|accept|approv|done|ok/.test(state)) return 'accepted by the inspector';
-  if (/reject|fail|revis|back|return/.test(state)) return 'sent back by the inspector';
-  return 'being checked independently';
+  return ACCEPTANCE[state] || `independent check: ${statusLabel(state)}`;
 }
 
 /** Where a mission stands, as one sentence. `m` is the live mission when the page knows it, else what the post carried. */
@@ -55,12 +61,14 @@ function missionSentence(m) {
   const counts = m.counts || {};
   const tasks = counts.tasks ? `${counts.done || 0} of ${plural(counts.tasks, 'task')} done` : '';
   const held = m.status === 'running' || m.status === 'queued' ? holdText(m) : '';
+  const solo = m.mode === 'solo';                   // one specialist and no director: there is no crew to speak of
   const text = held ? held
-    : m.status === 'queued' ? 'Waiting for a director to pick it up'
-    : m.status === 'running' ? ['The crew is working', tasks].filter(Boolean).join(': ')
+    : m.status === 'queued' ? (solo ? 'Waiting to start' : 'Waiting for a director to pick it up')
+    : m.status === 'running' ? (solo ? 'Being worked on' : ['The crew is working', tasks].filter(Boolean).join(': '))
     : m.status === 'done' ? 'Finished' : m.status === 'failed' ? 'Failed' : m.status === 'cancelled' ? 'Cancelled'
     : statusLabel(m.status);
-  const tone = held ? holdTone(m) : m.status === 'failed' ? 'err' : '';
+  const check = m.acceptance && m.acceptance.state;
+  const tone = held ? holdTone(m) : m.status === 'failed' ? 'err' : check === 'skipped' || check === 'unavailable' ? 'warn' : '';
   return { text: [text, acceptanceWords(m.acceptance)].filter(Boolean).join(' · '), tone, live: m.status === 'running' && !held };
 }
 

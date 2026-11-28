@@ -11,18 +11,13 @@ from dataclasses import dataclass
 from typing import Callable, Iterator
 
 from .feed import sort_key
+from .feed_lineage import FIRST_LESSON
 from .feed_posts import MESSAGES, POSTED, Posts, marks
 
 CHUNK = 80                     # rows read from one source at a time
 SCAN_CAP = 1500                # posts one filtered request looks at before answering "there may be more"
 NODE_CAP = 4000                # posts of reply threads one request will load
 MAX_DEPTH = 200                # replies to replies followed upward
-FIRST_LESSON = ("SELECT e.agent_id, e.ts AS _ts, e.agent_id || '#legacy' AS _pid FROM memory_events e "
-                "JOIN memory m ON m.id = e.memory_id JOIN agents a ON a.id = e.agent_id "
-                "WHERE e.op='created' AND m.kind='lesson' AND NOT EXISTS (SELECT 1 FROM memory_events p "
-                "JOIN memory pm ON pm.id = p.memory_id WHERE p.agent_id = e.agent_id AND p.op='created' "
-                "AND pm.kind='lesson' AND p.id < e.id)")
-
 
 @dataclass(frozen=True)
 class Scope:
@@ -121,8 +116,10 @@ class Walk(Posts):
                                     "WHERE retired_at IS NOT NULL AND status='retired'", "retired_at",
                                     "id || '#succession'", "thread_id", self.succession_posts, scope, cursor, newer))
         if wanted("legacy"):
-            out.append(self._source(FIRST_LESSON, "e.ts", "e.agent_id || '#legacy'", "a.thread_id",
-                                    lambda rows: self.legacy_posts(r["agent_id"] for r in rows), scope, cursor, newer))
+            # A row is the first lesson of one go; the builder returns every legacy of its agent, so keep that one.
+            out.append(self._source(FIRST_LESSON, "e.ts", "e.agent_id || '#legacy.' || e.id", "a.thread_id",
+                                    lambda rows: [p for p in self.legacy_posts(r["agent_id"] for r in rows)
+                                                  if p["id"] in {r["_pid"] for r in rows}], scope, cursor, newer))
         return out
 
     def _source(self, select: str, ts: str, pid: str, thread: str, build: Callable[[list[dict]], list[dict]],
@@ -225,15 +222,20 @@ class Walk(Posts):
                         "ORDER BY m.seq LIMIT 40", tid, p["_seq"], f'%"question_id":"{src}"%', asked.get("answered_at") or ""))
             elif p["type"] == "mission" and p["id"] == f"{src}#start":
                 found += self.mission_posts([m for m in [self.mission(src)] if m], ("end",))
+                # the independent checks of its report, and for a solo order the one task that is the mission
+                found += self.task_posts(self.db.all(
+                    "SELECT * FROM tasks WHERE mission_id=? AND (kind='acceptance' OR (kind='work' AND key='solo'))", src))
                 found += self.message_posts(self.message_rows(
                     f"m.thread_id=? AND m.role='notice' AND m.meta LIKE ? AND {POSTED}", tid, f'%"mission_id":"{src}"%'))
             elif p["type"] == "mission" and p["id"] == f"{src}#end":
                 for notice in self.db.all("SELECT id FROM messages WHERE thread_id=? AND role='notice' AND meta LIKE ? "
                                           "AND meta LIKE '%\"kind\":\"mission_finished\"%'", tid, f'%"mission_id":"{src}"%'):
                     found += self._said_after(notice["id"])
-                found += self.legacy_posts(r["id"] for r in self.db.all(
-                    "SELECT id FROM agents WHERE mission_id=? AND role='director'", src))
+                found += self.legacy_posts([(self.mission(src) or {}).get("director_agent_id")])
             elif p["type"] in ("handoff", "review"):
+                # the end of a mission follows the check of its report, or in a solo order the hand-in of its one task
+                if "acceptance" in p["meta"] or (p["meta"].get("task") or {}).get("key") == "solo":
+                    found += self.mission_posts([m for m in [self.mission(p["mission_id"])] if m], ("end",))
                 found += self.task_clusters([p["_work"]])[p["_work"]]
                 found += self.legacy_posts([p["author"]["agent_id"]])
         seen: set[str] = set()

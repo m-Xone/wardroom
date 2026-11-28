@@ -269,11 +269,17 @@ def test_a_fault_in_the_feed_never_stops_the_work(tmp_path, monkeypatch):
     send(app, worker, "director", "On it.")
     assert [(r["body"], r["reply_to"]) for r in bus(app, c["tid"])] == [("Status?", None), ("On it.", None)]
     assert app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND kind='message'", c["director"]) == 1
-    app.db.update("tasks", c["task"], data="not json at all")
-    row = app.store.set_task(c["task"], status="done", result="Finished anyway.")
-    assert (row["status"], row["result"], row["data"]) == ("done", "Finished anyway.", "not json at all")
-    app.db.update("tasks", c["task"], data='["a list, not an object"]')
-    assert app.store.set_task(c["task"], result="Again.")["data"] == '["a list, not an object"]'
+    # The record of hand-ins meets data it cannot use, or fails outright: the task is written as asked.
+    # (The data column itself must be a JSON object: the store reads `assign_to` from it for every task.)
+    for odd in ('{"handoffs": "nonsense"}', '{"handoffs": [1, "x", {"attempt": "one"}, {"ts": 5}], "assign_to": null}'):
+        app.db.update("tasks", c["task"], status="running", data=odd)
+        row = app.store.set_task(c["task"], status="done", result="Finished anyway.")
+        assert (row["status"], row["result"]) == ("done", "Finished anyway.")
+        assert json.loads(row["data"])["handoffs"][-1]["status"] == "done"
+    monkeypatch.setattr(feed, "_note_handoff", broken)
+    before = app.store.task_row(c["task"])["data"]
+    row = app.store.set_task(c["task"], status="failed", result="And when the record itself breaks.", attempt=2)
+    assert (row["status"], row["result"], row["attempt"], row["data"]) == ("failed", "And when the record itself breaks.", 2, before)
 
 
 def test_an_older_database_gains_the_columns(tmp_path):

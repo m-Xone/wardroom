@@ -150,7 +150,17 @@ def _note_handoff(db: DB, task_id: str, fields: dict, stamp: str) -> dict:
     if not isinstance(data, dict):
         return fields
     attempt = fields.get("attempt") or row["attempt"] or 1
-    log = [e for e in data.get("handoffs") or [] if isinstance(e, dict) and e.get("attempt") != attempt]
+    log = [e for e in data.get("handoffs") or [] if isinstance(e, dict)]
+    handed_in = next((e for e in log if e.get("attempt") == attempt), None)
+    if handed_in and row["status"] != "running":
+        # Not a hand-in. A task is handed in from `running`; here something else is rewriting the result of an
+        # attempt that is already in (a rejection in review appends its findings to it). The hand-in stays as it
+        # was, with the text its author wrote.
+        if "body" not in handed_in:
+            handed_in["body"], handed_in["truncated"] = clip(row["result"])
+        data["handoffs"] = log
+        return {**fields, "data": dumps(data)}
+    log = [e for e in log if e.get("attempt") != attempt]
     for entry in log:
         if "body" not in entry:
             entry["body"], entry["truncated"] = clip(row["result"])
