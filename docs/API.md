@@ -34,14 +34,16 @@ Errors: non-2xx with `{"error": "human readable message"}`.
                  //   "options":[{"label","description"}] (may be empty), "mission_ids":["mi_…"],
                  //   "answer":{"text","via":"option"|"other"|"message","option":"<label>"|null}, "answered_at", "reminded_at"};
                  // the user message that answers one: {"kind":"answer","question_id":"msg_…"}
-                 // notice examples: {"kind":"mission_started","mission_id":"mi_…"}, {"kind":"mission_finished","mission_id":"mi_…","status":"done"},
+                 // notice examples: {"kind":"mission_started","mission_id":"mi_…"} (plus "mode":"solo" for a solo order),
+                 //                  {"kind":"mission_finished","mission_id":"mi_…","status":"done"},
                  //                  {"kind":"settings_changed","changes":{"model":"…"}}, {"kind":"error","detail":"…"},
                  //                  {"kind":"succession","from_agent_id":"ag_…","to_agent_id":"ag_…"}   ("Lead handed over to Lead II")
 
 // Agent (every agent is a permanent session; wakeable until it retires)
 { "id": "ag_…", "thread_id": "th_…", "mission_id": null, "task_id": null,
-  "role": "lead",             // lead | director | planner | architect | researcher | engineer | analyst | writer | creator
-                              //      | reviewer | challenger | fact_checker   (open set — render unknown roles generically)
+  "role": "lead",             // lead | director | researcher | analyst | architect | engineer | designer | writer | tester
+                              //      | reviewer | challenger | fact_checker | inspector, and on older agents planner | creator
+                              //      (open set — render unknown roles generically; `Settings.roles` describes each)
   "name": "Researcher 2",     // an heir takes its predecessor's name plus a roman numeral: "Lead II", "Engineer 4 III"
   "model": "claude-opus-5-5", "effort": "high",
   "status": "idle",           // idle | queued | running | waiting | error | retired
@@ -61,26 +63,53 @@ Errors: non-2xx with `{"error": "human readable message"}`.
            "lifespan": 120000,  // the `lifespan_tokens` limit; 0 when ageing is switched off
            "pct": 34.3 } }    // 100 * tokens / lifespan, one decimal, NOT capped at 100; 0.0 when lifespan is 0
 
-// Mission (a work order picked up from the work queue; run by a director agent)
+// Mission (a work order picked up from the work queue; run by a director agent, or by one specialist alone)
 { "id": "mi_…", "thread_id": "th_…", "title": "string", "brief": "markdown",
   "status": "queued",         // queued | running | done | failed | cancelled
-  "director_agent_id": "ag_…", "created_at": "…", "started_at": null, "finished_at": null,
-  "report": null,             // markdown when finished
-  "counts": { "tasks": 8, "done": 3, "running": 2, "failed": 0 },
+  "mode": "crew",             // crew (a director plans and staffs it) | solo (one specialist does all of it; no director)
+  "role": null,               // solo only: the role of the specialist ("engineer", …); null for a crew mission
+  "director_agent_id": "ag_…",   // NULL for a solo mission, always, and for a crew mission that has not been dispatched yet
+  "done_when": null,          // what done looks like, as the lead stated it when filing the order (markdown), or null
+  "created_at": "…", "started_at": null, "finished_at": null,
+  "report": null,             // markdown when finished. A crew mission's report ends with a section about its independent
+                              // check: "## Independent check", "## Not independently accepted" or
+                              // "## Independent check not carried out" (see `acceptance`). It stays null while a check is pending
+  "acceptance": null,         // the independent check of a crew mission's report (ARCHITECTURE §3), or null when there is
+                              // none: a solo mission, the `acceptance` limit off, or no report handed in yet.
+                              // { "state": "pending",   // pending: an inspector is checking the report; the mission is still `running`
+                              //                         // sent_back: the inspector did not accept it; the director is working on it (`running`)
+                              //                         // accepted: an inspector accepted it; the mission is `done`
+                              //                         // skipped: delivered WITHOUT being accepted: the limit of 2 checks was reached (or
+                              //                         //   the check was switched off) after the last check had sent it back. Show this as a
+                              //                         //   failed check, not as a check that was not needed; the report says so too
+                              //                         // unavailable: the check could not be carried out (the inspector failed); delivered unchecked
+                              //   "round": 1,           // how many checks have been started (1 or 2)
+                              //   "findings": "markdown" }   // the latest inspector's findings, or null before the first verdict
+                              // A check still pending when a mission is cancelled or fails is reported as null.
+  "counts": { "tasks": 8, "done": 3, "running": 2, "failed": 0 },   // every task of the mission, reviews and checks included
   "spent_usd": 1.42, "budget_usd": 20.0,   // model usage of every agent on the mission, at list prices; budget 0 = none
   "hold": null }              // or { "reason": "budget" | "waiting" | "paused" | "error" | "stalled", "detail": "…", "since": "…" }
                               // while the mission is open but deliberately not being driven forward (ARCHITECTURE §3)
 
 // Task (thread task queue; mission_id null + kind "todo" = the thread's own to-do list)
-{ "id": "tk_…", "thread_id": "th_…", "mission_id": "mi_…", "key": "T3", "kind": "work",   // work | review | todo
+{ "id": "tk_…", "thread_id": "th_…", "mission_id": "mi_…", "key": "T3",
+  "kind": "work",             // work | review | acceptance | todo (open set). review: key "<task>.r<attempt>.<role>", `review_of`
+                              // names the task. acceptance: the independent check of a mission, key "accept.<n>", role
+                              // "inspector", created by "system". A solo mission's one work task has the key "solo"
   "title": "string", "description": "markdown", "role": "researcher",
   "status": "blocked",        // blocked | ready | running | review | done | failed | cancelled
-  "assignee_agent_id": null, "depends_on": ["tk_…"], "review_of": null, "reviewers": ["reviewer"],
-  "attempt": 1, "result": null, "created_by": "ag_… or 'user'", "created_at": "…", "updated_at": "…" }
+                              // a work task that a reviewer rejected is `failed`, and its result ends with "## Rejected in review"
+  "assignee_agent_id": null,  // one agent can be the assignee of several tasks over a mission: follow-up work goes to the
+                              // agent that did the original, and a second review round to the reviewer who objected
+  "assign_to": null,          // "ag_…" while the task is meant for an agent that already exists and has not been given to it
+                              // yet: it stays `ready` and unassigned until that agent's current task is settled
+  "depends_on": ["tk_…"], "review_of": null, "reviewers": ["reviewer"],
+  "attempt": 1, "result": null, "created_by": "ag_… or 'user' or 'system'", "created_at": "…", "updated_at": "…" }
 
 // BusMessage (agent-to-agent traffic inside a thread)
 { "id": "bm_…", "thread_id": "th_…", "mission_id": "mi_…", "from_agent_id": "ag_…", "from_name": "Researcher 2",
-  "to": "all",                // all | lead | director | role:<role> | ag_…
+  "to": "all",                // all | lead | director | role:<role> | ag_…  (in a solo mission a message an agent addresses
+                              // to `director` is delivered to the lead and recorded as `lead`)
   "to_name": "everyone", "body": "markdown", "created_at": "…" }
 
 // Sandbox
@@ -92,6 +121,8 @@ Errors: non-2xx with `{"error": "human readable message"}`.
   "egress": "proxy",          // how it is actually wired: direct (firewalled bridge, public internet) |
                               //   proxy (only the allowlist proxy is reachable) | none (no network)
   "status": "running",        // creating | running | stopped | destroyed | error
+  "read_only": false,         // true: the thread workspace is mounted read-only in it and it writes to /scratch only. The
+                              // sandbox named "review", which the review roles and the inspector run in, always is
   "created_by": "ag_…", "created_at": "…", "last_used_at": "…",
   "previews": [ { "port": 3000, "url": "http://p-ab12cd.localhost:7800/" } ] }
 
@@ -135,7 +166,10 @@ Errors: non-2xx with `{"error": "human readable message"}`.
     { "type": "server_tool_result", "name": "web_search", "text": "summary" },
     { "type": "inbox", "kind": "user_message", "from": "user", "text": "…" },  // an item delivered from the agent's work queue
                                      // kinds include: context (the session context, where a newborn's inherited lessons are),
-                                     // legacy (asked what to pass on), succession (asked to hand over), inheritance (what an heir is handed)
+                                     // legacy (asked what to pass on), succession (asked to hand over), inheritance (what an heir is handed),
+                                     // task_assignment (a first task, or a further one for an agent that carries on),
+                                     // review_request (a reviewer is shown the revision of work it objected to),
+                                     // acceptance_feedback (a director's report was sent back by the inspector, with the findings)
     { "type": "system", "text": "operator instruction injected mid-conversation" },
     { "type": "compaction", "text": "context was compacted" } ] }
 ```
@@ -180,7 +214,7 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `POST /missions/{id}/cancel` | `Mission` |
 | `POST /missions/{id}/budget` `{budget_usd}` or `{add_usd}` | `Mission` — sets the spending budget (0 = none), or raises it by `add_usd` above the larger of the budget and what is spent; a mission paused at its budget resumes once the budget exceeds what it has spent |
 | `GET /missions/{id}` | `Mission` |
-| `GET /missions/{id}/timeline` | `{mission_id, start, end (null while open), lanes: [{agent_id, name, role, status, task, spans: [{start, end (null = in progress), kind: "model"\|"tool", label}]}]}` — when each crew agent was waiting on the model or running tools, rebuilt from transcript timestamps |
+| `GET /missions/{id}/timeline` | `{mission_id, start, end (null while open), lanes: [{agent_id, name, role, status, task, tasks: [{id, key, title}], spans: [{start, end (null = in progress), kind: "model"\|"tool", label}]}]}` — when each crew agent was waiting on the model or running tools, rebuilt from transcript timestamps. `task` is the title of the task the agent holds now (or held last); `tasks` lists every task it is the assignee of, oldest first, since an agent can carry on with follow-up work. A solo mission has one lane and no director |
 | `GET /threads/{id}/files?path=` | `{path, entries: [{name, path, type:"file"|"dir", size, modified_at}]}` (the thread workspace) |
 | `GET /threads/{id}/files/content?path=` | `{path, size, truncated: bool, binary: bool, text: "…"}` (max 400 KB of text) |
 | `GET /threads/{id}/files/raw?path=` | the raw file bytes (download / images) |
@@ -297,7 +331,9 @@ hold a few more than `limit`.
            "stored": { "api_key": false, "auth_token": false } },   // which secrets are saved in Wardroom itself
   "models": [ { "id": "claude-opus-5-5", "label": "Claude Opus 5.5", "input_per_mtok": 4.0, "output_per_mtok": 20.0 } ],
   "efforts": ["low","medium","high","xhigh","max"],
-  "roles":   [ { "id": "researcher", "label": "Researcher", "description": "…" } ],
+  "roles":   [ { "id": "researcher", "label": "Researcher", "description": "…",
+                 "kind": "working",     // working | review | system (see below)
+                 "legacy": false } ],   // true: retired from the roster; only agents created before still hold it
   "profile":  { "verbosity": "normal", "tone": "", "instructions": "" },      // global defaults for how agents talk to the user
   "defaults": { "lead_model": "claude-opus-5-5", "lead_effort": "medium",
                 "crew_model": "claude-opus-5-5", "crew_effort": "high",
@@ -308,7 +344,9 @@ hold a few more than `limit`.
                 "question_reminder_minutes": 0,                               // remind the user once of an unanswered question; 0 = never
                 "lifespan_tokens": 120000,     // 0..2000000; prompt size at which an agent is asked to hand over; 0 = never of old age
                 "estate_size": 12,             // 3..40; active lessons per bucket of the estate, and shown to a newborn per bucket
-                "legacy_reflection": 1 },      // 0 | 1; 1 = an agent whose work has settled is asked once what to pass on
+                "legacy_reflection": 1,        // 0 | 1; 1 = an agent whose work has settled is asked what to pass on
+                "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
+                                               //   before it is delivered (`Mission.acceptance`); read when the report is handed in
   "sandbox":  { "available": true,              // false = no code can be run on this machine (mode "off")
                 "mode": "gvisor",               // the isolation tier in force: gvisor | container | process | off
                 "configured": "auto",           // WARDROOM_SANDBOX_MODE: auto, or a forced tier. A forced tier that is
@@ -338,6 +376,20 @@ hold a few more than `limit`.
 ```
 
 Numeric limits outside their range are clamped to it, not refused (`estate_size: 99` is stored as `40`).
+
+`roles` lists every role in a fixed order: `lead`, `director`, the working roles (`researcher`, `analyst`, `architect`,
+`engineer`, `designer`, `writer`, `tester`), the review roles (`reviewer`, `challenger`, `fact_checker`), `inspector`,
+then the retired `planner` and `creator`.
+
+| `kind` | roles | meaning |
+|---|---|---|
+| `working` | researcher, analyst, architect, engineer, designer, writer, tester (and the retired planner, creator) | does the work; a director can give it tasks, and a solo order can name it (not the retired ones) |
+| `review` | reviewer, challenger, fact_checker, inspector | judges work and cannot change it: no file writes, no sandbox management, no deploys, and its commands run in the read-only `review` sandbox. A director can ask for the first three as a task's `reviewers`; `inspector` is staffed by the system only, for a mission's independent check |
+| `system` | lead, director | staffed by the system: one lead per thread, one director per crew mission |
+
+`legacy: true` (`planner`, `creator`): no new agent gets the role, a plan or a solo order that names it is refused with the
+replacement (`architect`; `designer` or `writer`), and agents that already hold it keep working, with their replacement's
+rights. Per-role models (`defaults.role_models`) can be set for every role listed.
 
 `python -m wardroom.sandbox_probe` (run from `core/`, or with `core/` on `PYTHONPATH`) prints the `sandbox` object
 above as JSON and exits 0 whatever it finds. It starts nothing and writes nothing, so a launcher can call it
@@ -376,7 +428,8 @@ resolves to, an address sandboxes may never reach); `unknown client`, `invalid h
 
 Agents of one role form a family across all threads. A newborn's parent is the most recent agent of its role that left a
 bequest (same thread preferred); it is shown the role's lessons in its first message, and when its work has settled it is
-asked once for its own (the `bequeath` tool). An agent past `limits.lifespan_tokens` that still has work ahead (a lead, the
+asked for its own (the `bequeath` tool): once for each task it settles, and not while more work is already queued for it.
+Each request allows it three additions to the estate. An agent past `limits.lifespan_tokens` that still has work ahead (a lead, the
 director of a running mission, a specialist whose task is running or in review) becomes an **elder** and hands its seat
 to an **heir** with a testament; `POST /agents/{id}/retire` asks for the same at once. See ARCHITECTURE §4.
 
@@ -447,7 +500,7 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `agent.delta` | `{agent_id, turn, index, kind: "text"\|"thinking"\|"tool_input", name?: "tool name", text}` | **ephemeral**; append `text` to the live block `index` of that agent |
 | `agent.step` | `{agent_id, item: TranscriptItem}` | a transcript entry was committed; replaces the live buffer for assistant items |
 | `agent.turn_finished` | `{agent_id, turn, stop: "end_turn"\|"interrupted"\|"error"\|"refusal"}` | |
-| `mission.created` / `mission.updated` | `{mission: Mission}` | |
+| `mission.created` / `mission.updated` | `{mission: Mission}` | also sent on every change of `acceptance` (pending, sent back, accepted, …) and of `hold` |
 | `task.created` / `task.updated` | `{task: Task}` | |
 | `task.deleted` | `{task_id}` | |
 | `bus.message` | `{message: BusMessage}` | |

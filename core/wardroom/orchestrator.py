@@ -4,37 +4,45 @@ Nothing in here calls a model. It is the deterministic machinery around the agen
 
   work order -> mission (queued) -> director agent picks it up -> tasks on the thread task queue
   -> a specialist agent per ready task -> optional review tasks -> revise loop -> director notified
-  -> director completes the mission -> report lands in the lead agent's work queue.
+  -> director hands in the report -> an independent inspector accepts it -> report lands in the lead's work queue.
+
+  solo order -> mission (queued) -> one task, one specialist, no director -> its result is the report.
+
+`Orchestrator` is assembled from mixins, one per concern, so that each file stays readable:
+
+  orchestrator.py   missions, planning, staffing (fresh agents and agents that carry on), hand-offs, the bus
+  reviews.py        review rounds: who reviews what, revise, reject, the bound on rounds
+  acceptance.py     complete_mission and the independent check of a mission's report
+  solo.py           orders carried out by a single specialist
+  watchdog.py       holds, spending ceilings, missions that have gone quiet
+
+One rule runs through all of it: an agent holds at most one open task (running, or out for review) at a time, and
+`agents.task_id` names it. Work that follows is queued until that task is settled, so nothing that reads `task_id`
+can mistake one task's state for another's.
 """
 from __future__ import annotations
 
 import json
-import time
+import re
 from typing import TYPE_CHECKING
 
 from . import prompts
-from .db import dumps, now, parse_ts
-from .store import OPEN_MISSION, TERMINAL_TASK, day_start
+from .acceptance import AcceptanceMixin
+from .db import dumps, new_id, now
+from .orch_common import (BUDGET_WARNING, JUDGING_KINDS, MAX_INSPECTIONS, MAX_NUDGES, OPEN_TASK,  # noqa: F401
+                          STALL_SECONDS, WAIT_REMINDER_SECONDS, OrchestrationError, excerpt, task_data)
+from .reviews import ReviewsMixin
+from .solo import SoloMixin
+from .store import OPEN_MISSION, TERMINAL_TASK
+from .watchdog import WatchdogMixin
 
 if TYPE_CHECKING:
     from .app import App
 
-STALL_SECONDS = 120            # how long a mission may be completely quiet before the watchdog looks at it
-MAX_NUDGES = 3                 # prompts to a stuck assignee or director before giving up on prompting
-WAIT_REMINDER_SECONDS = 1800   # an unanswered question to the lead earns it one reminder after this long
-BUDGET_WARNING = 0.8           # the director is told when this share of the mission budget is spent
+RESERVED_KEY = re.compile(r"^(accept\.\d+|solo)$")      # task keys the system uses itself
 
 
-class OrchestrationError(Exception):
-    """Raised for invalid requests by agents; surfaced to them as a tool error they can correct."""
-
-
-def excerpt(text: str | None, limit: int) -> str:
-    text = text or ""
-    return text if len(text) <= limit else text[:limit] + f"\n… [truncated, {len(text) - limit} more characters; use get_task for the full text]"
-
-
-class Orchestrator:
+class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
     def __init__(self, app: "App"):
         self.app = app
         self.db = app.db
@@ -43,11 +51,23 @@ class Orchestrator:
         self._daily_announced: set[tuple] = set()
 
     # ================================================================== missions
-    def submit(self, thread_id: str, title: str, brief: str, created_by: str) -> dict:
-        from .db import new_id
+    def submit(self, thread_id: str, title: str, brief: str, created_by: str, mode: str = "crew",
+               role: str | None = None, reviewers: list | None = None, done_when: str | None = None) -> dict:
+        """File a work order. mode 'crew': a director plans and staffs it. mode 'solo': one specialist of `role`
+        does all of it, with no director, optionally reviewed by `reviewers`."""
+        mode = (mode or "crew").strip().lower()
+        if mode not in ("crew", "solo"):
+            raise OrchestrationError("mode must be 'crew' or 'solo'")
+        data: dict = {"budget_usd": float(self.store.limits()["mission_budget_usd"] or 0), "mode": mode}
+        if (done_when or "").strip():
+            data["done_when"] = done_when.strip()
+        if mode == "solo":
+            data.update(self._solo_spec(role, reviewers))
+        elif role or reviewers:
+            raise OrchestrationError("`role` and `reviewers` belong to a solo order (mode 'solo'). In a crew mission the "
+                                     "director decides who does the work and what is reviewed: leave them out")
         row = {"id": new_id("mi"), "thread_id": thread_id, "title": title.strip()[:200] or "Untitled mission",
-               "brief": brief, "status": "queued", "created_by": created_by, "created_at": now(),
-               "data": dumps({"budget_usd": float(self.store.limits()["mission_budget_usd"] or 0)})}
+               "brief": brief, "status": "queued", "created_by": created_by, "created_at": now(), "data": dumps(data)}
         self.db.insert("missions", row)
         obj = self.store.mission_obj(row["id"])
         self.app.events.emit("mission.created", {"mission": obj}, thread_id)
@@ -55,7 +75,7 @@ class Orchestrator:
         return obj
 
     def tick(self) -> None:
-        """Dispatcher: move queued work orders to a director as capacity allows."""
+        """Dispatcher: move queued work orders to a director (or, for a solo order, to its specialist) as capacity allows."""
         limit = self.store.limits()["max_concurrent_missions"]
         running = self.db.val("SELECT COUNT(*) FROM missions WHERE status='running'")
         for m in self.db.all("SELECT * FROM missions WHERE status='queued' ORDER BY created_at"):
@@ -65,6 +85,9 @@ class Orchestrator:
             running += 1
 
     def _start(self, m: dict) -> None:
+        if self.is_solo(m):
+            self._start_solo(m)
+            return
         director = self.store.create_agent(m["thread_id"], "director", mission_id=m["id"])
         self.store.set_mission(m["id"], status="running", director_agent_id=director["id"], started_at=now())
         self.store.add_message(m["thread_id"], "notice", f"Mission started: {m['title']}",
@@ -74,29 +97,25 @@ class Orchestrator:
     def work_order(self, m: dict) -> str:
         """What a director is handed for mission `m`: at kick-off, and again when an heir takes the seat over."""
         limits = self.store.limits()
-        body = (f"# Work order: {m['title']}\n\n{m['brief']}\n\n"
-                f"## Roles you can staff\n{prompts.roster_text()}\n\n"
-                f"## Limits\nUp to {limits['max_agents_per_mission']} agents working at once on this mission; "
-                f"up to {limits['max_review_rounds']} review rounds per task. "
-                f"Suggested output folder in the shared workspace: `missions/{m['id']}/`.")
-        budget = float(json.loads(m["data"] or "{}").get("budget_usd") or 0)
+        data = json.loads(m["data"] or "{}")
+        body = f"# Work order: {m['title']}\n\n{m['brief']}\n\n"
+        if data.get("done_when"):
+            body += f"## Done when\n{data['done_when']}\n\n"
+        body += (f"## Roles you can staff\n{prompts.roster_text()}\n\n"
+                 f"## Limits\nUp to {limits['max_agents_per_mission']} agents working at once on this mission; "
+                 f"up to {limits['max_review_rounds']} review rounds per task. "
+                 f"Suggested output folder in the shared workspace: `missions/{m['id']}/`.")
+        budget = float(data.get("budget_usd") or 0)
         if budget:
             body += (f"\n\n## Budget\nThe user allows about ${budget:.2f} of model usage for this mission (estimated at list "
                      f"prices, across every agent on it). Size the crew to fit. You will be told at {int(BUDGET_WARNING * 100)}%; "
                      "at 100% the mission pauses until the user raises the budget, so deliver before it runs out.")
+        if self._acceptance_on():
+            body += ("\n\n## Acceptance\nWhen you call `complete_mission`, an independent inspector checks the result against "
+                     "this work order" + (" and its \"Done when\"" if data.get("done_when") else "") + " before the report is "
+                     f"delivered: at most {MAX_INSPECTIONS} checks, after which the report goes out with whatever was left "
+                     "unresolved attached to it.")
         return body
-
-    def complete_mission(self, agent: dict, report: str) -> dict:
-        m = self._mission_of(agent)
-        if agent["id"] != m["director_agent_id"]:
-            raise OrchestrationError("only the mission's director can complete it")
-        if m["status"] != "running":
-            raise OrchestrationError(f"mission is already {m['status']}")
-        self._close_tasks(m["id"])
-        obj = self.store.set_mission(m["id"], status="done", finished_at=now(), report=report)
-        self._report_to_lead(m, f"Mission \"{m['title']}\" finished.\n\n{report}", "done")
-        self.app.lineage.ask_legacy(agent["id"], f"the mission \"{m['title']}\" is complete")
-        return obj
 
     def fail_mission(self, mission_id: str, reason: str) -> None:
         m = self.store.mission_row(mission_id)
@@ -106,7 +125,7 @@ class Orchestrator:
         self.store.set_mission(mission_id, status="failed", finished_at=now(), report=reason)
         self._report_to_lead(m, f"Mission \"{m['title']}\" failed: {reason}", "failed")
         if m["director_agent_id"]:
-            self.app.lineage.ask_legacy(m["director_agent_id"], f"the mission \"{m['title']}\" failed")
+            self.app.lineage.ask_legacy(m["director_agent_id"], f"the mission \"{m['title']}\" failed", subject=f"mission:{m['id']}")
 
     def cancel_mission(self, mission_id: str, by: str) -> dict:
         m = self.store.mission_row(mission_id)
@@ -126,53 +145,75 @@ class Orchestrator:
         return obj
 
     def _close_tasks(self, mission_id: str) -> None:
-        for t in self.db.all("SELECT id FROM tasks WHERE mission_id=? AND status NOT IN ('done','failed','cancelled')", mission_id):
+        for t in self.db.all(f"SELECT id FROM tasks WHERE mission_id=? AND {OPEN_TASK}", mission_id):
             self.store.set_task(t["id"], status="cancelled")
 
-    def _report_to_lead(self, m: dict, body: str, status: str) -> None:
+    def _report_to_lead(self, m: dict, body: str, status: str, sender: str = "director") -> None:
         self.store.add_message(m["thread_id"], "notice", f"Mission {status}: {m['title']}",
                                meta={"kind": "mission_finished", "mission_id": m["id"], "status": status})
         lead = self.store.thread_row(m["thread_id"])["lead_agent_id"]
-        self.store.push(lead, "mission_report", body, sender="director", data={"mission_id": m["id"], "status": status})
+        self.store.push(lead, "mission_report", body, sender=sender, data={"mission_id": m["id"], "status": status})
 
     def _mission_of(self, agent: dict) -> dict:
         if not agent["mission_id"]:
             raise OrchestrationError("this agent is not part of a mission")
         return self.store.mission_row(agent["mission_id"])
 
+    def _steward(self, m: dict) -> str | None:
+        """Who drives a mission and is told about its budget: its director, or for a solo order the specialist
+        doing it (whoever holds that seat now)."""
+        if m["director_agent_id"]:
+            return m["director_agent_id"]
+        return self.db.val("SELECT assignee_agent_id FROM tasks WHERE mission_id=? AND kind='work' AND assignee_agent_id "
+                           "IS NOT NULL ORDER BY created_at, rowid LIMIT 1", m["id"])
+
+    def _work_settled(self, m: dict, task: dict, body: str) -> None:
+        """A work task has reached done or failed. In a crew its director is told and decides what follows; in a
+        solo order the task is the whole mission, so the mission ends with it."""
+        if self.is_solo(m):
+            self._solo_settled(m, task)
+        else:
+            self._notify_director(m, body, task)
+
     # ================================================================== planning
     def plan_tasks(self, agent: dict, specs: list[dict]) -> list[dict]:
         m = self._mission_of(agent)
         if m["status"] != "running":
             raise OrchestrationError(f"mission is {m['status']}; no new tasks can be added")
+        self._refuse_while_inspected(m)
         existing = {t["key"]: t["id"] for t in self.db.all("SELECT key, id FROM tasks WHERE mission_id=?", m["id"])}
         existing_ids = set(existing.values())
         seen: set[str] = set()
+        targets: list[str | None] = []
         for s in specs:
             key = (s.get("key") or "").strip()
             if key:
                 if key in existing or key in seen:
                     raise OrchestrationError(f"task key '{key}' is already used in this mission")
+                if RESERVED_KEY.match(key):
+                    raise OrchestrationError(f"task key '{key}' is reserved for the system; choose another")
                 seen.add(key)
             role = s.get("role", "")
-            if role not in prompts.ROLES or role == "director":
-                raise OrchestrationError(f"unknown role '{role}'. Valid roles: {', '.join(prompts.CREW_ROLE_IDS)}")
+            problem = prompts.why_not_staffable(role)
+            if problem:
+                raise OrchestrationError(f"task '{key or s.get('title')}': {problem}")
             for r in s.get("reviewers") or []:
-                if r not in prompts.REVIEW_ROLE_IDS:
-                    raise OrchestrationError(f"'{r}' is not a review role. Review roles: {', '.join(prompts.REVIEW_ROLE_IDS)}")
+                self._check_reviewer(r)
             for d in s.get("depends_on") or []:
                 if d not in existing and d not in existing_ids and d not in {x.get("key") for x in specs}:
                     raise OrchestrationError(f"task '{key or s.get('title')}' depends on unknown task '{d}'")
+            targets.append(self._continuing_target(m, s, key or s.get("title") or ""))
         self._check_acyclic(specs)
         created: list[dict] = []
         key_to_id = dict(existing)
         with self.db.tx():
             # Two passes so tasks may depend on tasks defined later in the same call.
-            for s in specs:
+            for s, target in zip(specs, targets):
                 row = self.store.create_task(m["thread_id"], s["title"], mission_id=m["id"], kind="work",
                                              description=s.get("description", ""), role=s["role"], status="blocked",
                                              reviewers=list(dict.fromkeys(s.get("reviewers") or [])),
-                                             created_by=agent["id"], key=(s.get("key") or "").strip() or None)
+                                             created_by=agent["id"], key=(s.get("key") or "").strip() or None,
+                                             data={"assign_to": target} if target else None)
                 key_to_id[row["key"]] = row["id"]
                 created.append(row)
             for s, row in zip(specs, created):
@@ -182,6 +223,43 @@ class Orchestrator:
                     self.store.set_task(row["id"], depends_on=dumps(deps))
         self.schedule(m["id"])
         return [self.store.task_obj(self.store.task_row(r["id"])) for r in created]
+
+    @staticmethod
+    def _check_reviewer(role: str) -> None:
+        if role in prompts.REVIEW_ROLE_IDS:
+            return
+        known = prompts.ROLES.get(role)
+        why = prompts.why_not_staffable(role) if known and not known.staffable else f"'{role}' is not a review role"
+        raise OrchestrationError(f"{why}. Review roles: {', '.join(prompts.REVIEW_ROLE_IDS)}")
+
+    def _continuing_target(self, m: dict, spec: dict, label: str) -> str | None:
+        """`assign_to` of one planned task, checked: the id of the living agent the task is meant for, or None."""
+        name = (spec.get("assign_to") or "").strip() if isinstance(spec.get("assign_to") or "", str) else None
+        if name is None:
+            raise OrchestrationError(f"task '{label}': assign_to must be the name of an agent")
+        if not name:
+            return None
+        role = spec["role"]
+        if prompts.is_review_role(role):
+            raise OrchestrationError(f"task '{label}': a {prompts.role_label(role)} is always a fresh agent, so that its "
+                                     "judgement is independent. Leave assign_to out")
+        row = self.db.one("SELECT * FROM agents WHERE thread_id=? AND (id=? OR LOWER(name)=LOWER(?))", m["thread_id"], name, name)
+        same = ", ".join(a["name"] for a in self.db.all(
+            "SELECT name FROM agents WHERE mission_id=? AND role=? AND status != 'retired' ORDER BY created_at, rowid", m["id"], role))
+        hint = f" Agents of role '{role}' on this mission: {same}." if same else f" No agent of role '{role}' has worked on this mission yet."
+        if not row:
+            raise OrchestrationError(f"task '{label}': assign_to names '{name}', and there is no agent of that name in this "
+                                     f"thread.{hint} Leave assign_to out for a fresh agent")
+        if row["mission_id"] != m["id"]:
+            raise OrchestrationError(f"task '{label}': {row['name']} is not on this mission, and work is only carried on by an "
+                                     f"agent of the same mission.{hint}")
+        if row["role"] != role:
+            raise OrchestrationError(f"task '{label}': {row['name']} has the role '{row['role']}' and this task is for role "
+                                     f"'{role}'. assign_to must name an agent of the task's own role.{hint}")
+        living = self.store.living_heir(row["id"])
+        if not living:
+            raise OrchestrationError(f"task '{label}': {row['name']} has retired and nobody holds its seat.{hint}")
+        return living["id"]
 
     @staticmethod
     def _check_acyclic(specs: list[dict]) -> None:
@@ -229,55 +307,169 @@ class Orchestrator:
             if t["status"] == "ready" and not t["assignee_agent_id"]:
                 if active >= cap:
                     break
-                self._assign(m, t, by_id)
-                active += 1
+                if self._staff(m, t, by_id):
+                    active += 1
+
+    def _staff(self, m: dict, t: dict, by_id: dict[str, dict]) -> bool:
+        """Put an agent on a ready task: a fresh one, or the agent the task is meant for. Returns False when that
+        agent still holds another open task: the task then stays ready and unassigned, takes no place under the
+        agent cap, and is staffed by a later call (every settlement of a task ends in one, and so does the watchdog)."""
+        data = task_data(t)
+        target = data.get("assign_to")
+        if target:
+            agent = self._carrying_on(m, target)
+            if agent is None:
+                # The agent it was meant for cannot take it (it is gone, or stopped on an error). A fresh one does,
+                # and is told that it is standing in.
+                data.pop("assign_to")
+                data["instead_of"] = self.db.val("SELECT name FROM agents WHERE id=?", target) or "an agent that no longer exists"
+                t.update(self.store.set_task(t["id"], data=dumps(data)))
+            elif self.store.open_task_of(agent["id"]):
+                return False
+            else:
+                self._assign_existing(m, t, agent, by_id)
+                return True
+        self._assign(m, t, by_id)
+        return True
+
+    def _carrying_on(self, m: dict, agent_id: str) -> dict | None:
+        """The agent that now holds the seat `agent_id` named, if it can be given more work on this mission."""
+        agent = self.store.living_heir(agent_id)
+        if not agent or agent["status"] == "error" or agent["mission_id"] != m["id"]:
+            return None
+        return agent
 
     def _assign(self, m: dict, t: dict, by_id: dict[str, dict]) -> None:
-        agent = self.store.create_agent(m["thread_id"], t["role"], mission_id=m["id"], task_id=t["id"])
-        self.store.set_task(t["id"], status="running", assignee_agent_id=agent["id"])
-        body, data, director = self.assignment(m, t, by_id)
-        self.store.push(agent["id"], "task_assignment", body, sender=director, data=data)
+        """A fresh agent for task `t`. Everything it needs is built first and written together, so there is never
+        a running task whose agent was not told about it."""
+        body, data, sender = self.assignment(m, t, by_id)
+        with self.db.tx():
+            agent = self.store.create_agent(m["thread_id"], t["role"], mission_id=m["id"], task_id=t["id"])
+            t.update(self.store.set_task(t["id"], status="running", assignee_agent_id=agent["id"]))
+            self.store.push(agent["id"], "task_assignment", body, sender=sender, data=data)
+
+    def _assign_existing(self, m: dict, t: dict, agent: dict, by_id: dict[str, dict]) -> None:
+        """Give task `t` to an agent that already exists and holds no other open task: follow-up work to the agent
+        that did the original, a second review round to the reviewer who objected in the first."""
+        if t["kind"] == "review":
+            kind, body = "review_request", self._review_request(m, t, agent)
+        else:
+            kind, body = "task_assignment", self._follow_up(m, t, agent, by_id)
+        data = {"task_id": t["id"], "mission_id": m["id"], "continues": True}
+        with self.db.tx():
+            t.update(self.store.set_task(t["id"], status="running", assignee_agent_id=agent["id"]))
+            self.store.set_agent(agent["id"], task_id=t["id"])
+            self.store.push(agent["id"], kind, body, sender=self._director_name(m), data=data)
+
+    def _director_name(self, m: dict) -> str:
+        if self.is_solo(m):
+            return "lead"
+        return self.store.agent_row(m["director_agent_id"])["name"] if m["director_agent_id"] else "the director"
+
+    def _whom_to_ask(self, m: dict) -> str:
+        if self.is_solo(m):
+            return "This is a solo order: there is no director. Questions go to `lead`."
+        return f"The director is {self._director_name(m)}."
+
+    def _deps_section(self, t: dict, by_id: dict[str, dict]) -> str | None:
+        deps = [by_id[d] for d in json.loads(t["depends_on"]) if d in by_id]
+        if not deps:
+            return None
+        return "# Results of the tasks yours depends on\n\n" + "\n\n".join(
+            f"## {d['key']}: {d['title']} ({d['role']})\n{excerpt(d['result'], 8000)}" for d in deps)
 
     def assignment(self, m: dict, t: dict, by_id: dict[str, dict] | None = None) -> tuple[str, dict, str]:
-        """What a specialist is handed for task `t`: (text, item data, the director's name). Built when the task is
+        """What a specialist is handed for task `t`: (text, item data, the sender's name). Built when the task is
         first staffed, and again when an heir takes the seat over, so both read exactly the same brief."""
         if by_id is None:
             by_id = {r["id"]: r for r in self.db.all("SELECT * FROM tasks WHERE mission_id=?", m["id"])}
-        director = self.store.agent_row(m["director_agent_id"])["name"] if m["director_agent_id"] else "the director"
-        parts = [f"# Mission: {m['title']}\n\n{m['brief']}"]
         data: dict = {"task_id": t["id"], "mission_id": m["id"]}
+        sender = self._director_name(m)
+        if t["kind"] == "acceptance":
+            return self._inspection_assignment(m, t), data, sender
         if t["kind"] == "review":
-            target = self.store.task_row(t["review_of"])
-            author = self.store.agent_row(target["assignee_agent_id"])["name"] if target["assignee_agent_id"] else "unknown"
-            data["reviewed_attempt"] = target["attempt"]
-            parts.append(f"# Your task ({t['key']}): {t['title']}\n\nYou are reviewing the result of task {target['key']} "
-                         f"\"{target['title']}\", produced by {author} (attempt {target['attempt']}).\n\n"
-                         f"## The task that was assigned\n{target['description'] or '(no further description)'}\n\n"
-                         f"## The result under review\n{target['result'] or '(empty result)'}\n\n"
-                         "Inspect the referenced artifacts in the shared workspace yourself. Finish with `submit_review`.")
-        else:
-            parts.append(f"# Your task ({t['key']}): {t['title']}\n\n{t['description'] or '(no further description)'}")
-            deps = [by_id[d] for d in json.loads(t["depends_on"]) if d in by_id]
-            if deps:
-                parts.append("# Results of the tasks yours depends on\n\n" + "\n\n".join(
-                    f"## {d['key']}: {d['title']} ({d['role']})\n{excerpt(d['result'], 8000)}" for d in deps))
-            if json.loads(t["reviewers"]):
-                parts.append("Your result will be reviewed by: " + ", ".join(json.loads(t["reviewers"])) + ".")
-        parts.append(f"The director is {director}. Suggested output folder in the shared workspace: `missions/{m['id']}/`. "
-                     "Finish with `complete_task`." if t["kind"] != "review" else f"The director is {director}.")
-        return "\n\n".join(parts), data, director
+            return self._review_assignment(m, t, data), data, sender
+        if self.is_solo(m):
+            return self._solo_assignment(m, t), data, sender
+        parts = [f"# Mission: {m['title']}\n\n{m['brief']}",
+                 f"# Your task ({t['key']}): {t['title']}\n\n{t['description'] or '(no further description)'}"]
+        deps = self._deps_section(t, by_id)
+        if deps:
+            parts.append(deps)
+        stand_in = task_data(t).get("instead_of")
+        if stand_in:
+            parts.append(f"This task follows on from earlier work by {stand_in}, who was meant to carry it on but is not "
+                         "available, so you are starting fresh. Read the results above and what is in the workspace "
+                         "before you change anything.")
+        if json.loads(t["reviewers"]):
+            parts.append("Your result will be reviewed by: " + ", ".join(json.loads(t["reviewers"])) + ".")
+        parts.append(f"{self._whom_to_ask(m)} Suggested output folder in the shared workspace: `missions/{m['id']}/`. "
+                     "Finish with `complete_task`.")
+        return "\n\n".join(parts), data, sender
 
-    # ================================================================== completion & review
+    def _follow_up(self, m: dict, t: dict, agent: dict, by_id: dict[str, dict]) -> str:
+        """The assignment of a further task to an agent that already worked on this mission. It has the mission
+        brief in its context already, so the brief is not repeated."""
+        earlier = [r["key"] for r in self.db.all("SELECT key FROM tasks WHERE assignee_agent_id=? AND id != ? AND kind='work' "
+                                                 "ORDER BY created_at, rowid", agent["id"], t["id"])]
+        parts = [f"# A further task for you ({t['key']}): {t['title']}\n\n{t['description'] or '(no further description)'}"]
+        deps = self._deps_section(t, by_id)
+        if deps:
+            parts.append(deps)
+        parts.append(f"You keep the context of your earlier work on this mission ({', '.join(earlier) or 'your earlier task'}): "
+                     "the mission brief has not changed and is not repeated here.")
+        if json.loads(t["reviewers"]):
+            parts.append("Your result will be reviewed by: " + ", ".join(json.loads(t["reviewers"])) + ".")
+        parts.append(f"{self._whom_to_ask(m)} Finish with `complete_task`.")
+        return "\n\n".join(parts)
+
+    def queued_for(self, agent_id: str) -> list[dict]:
+        """Tasks that are planned for this agent and not yet given to it (blocked or ready, with `assign_to` naming
+        its seat). While there are any, its work on the mission is not settled."""
+        mission_id = self.db.val("SELECT mission_id FROM agents WHERE id=?", agent_id)
+        if not mission_id:
+            return []
+        out = []
+        for t in self.db.all("SELECT * FROM tasks WHERE mission_id=? AND status IN ('blocked','ready') AND assignee_agent_id IS NULL "
+                             "AND data LIKE '%\"assign_to\"%' ORDER BY created_at, rowid", mission_id):
+            holder = self.store.living_heir(task_data(t).get("assign_to") or "")
+            if holder and holder["id"] == agent_id:
+                out.append(t)
+        return out
+
+    def has_more_work(self, agent_id: str, settled_task_id: str) -> bool:
+        """Whether an agent whose task has just settled already has more to do on its mission: another task open,
+        or one queued for it. Such an agent is asked for its legacy later, when that work settles."""
+        return bool(self.store.open_task_of(agent_id, other_than=settled_task_id)) or bool(self.queued_for(agent_id))
+
+    def _flush_deferred_legacy(self, mission_id: str) -> None:
+        """Ask the agents whose legacy request was put off for follow-up work that will now never reach them (it
+        was cancelled, or the mission is over)."""
+        for a in self.db.all("SELECT id, state FROM agents WHERE mission_id=? AND state LIKE '%\"legacy_deferred\"%' "
+                             "AND status NOT IN ('retired','error')", mission_id):
+            task_id = json.loads(a["state"]).get("legacy_deferred")
+            task = self.db.one("SELECT id, key, status FROM tasks WHERE id=?", task_id) if task_id else None
+            if not task or task["status"] not in ("done", "failed") or self.has_more_work(a["id"], task["id"]):
+                continue
+            self.app.lineage.ask_legacy(a["id"], f"task {task['key']} is {'done' if task['status'] == 'done' else 'closed as failed'}, "
+                                                 "and the follow-up work planned for you was called off", subject=task["id"])
+
+    # ================================================================== hand-offs
     def _own_task(self, agent: dict, kind: str | None = None) -> dict:
+        """The task this agent is handing in: the one `agents.task_id` names, which must be running. An agent that
+        has held several tasks can only ever hand in the one it holds now."""
         if not agent["task_id"]:
             raise OrchestrationError("you have no assigned task")
         t = self.store.task_row(agent["task_id"])
-        if kind == "review" and t["kind"] != "review":
+        judging = t["kind"] in JUDGING_KINDS
+        if kind == "review" and not judging:
             raise OrchestrationError("your task is not a review; finish it with complete_task")
-        if kind == "work" and t["kind"] == "review":
+        if kind == "work" and judging:
             raise OrchestrationError("your task is a review; finish it with submit_review")
         if t["status"] != "running":
             raise OrchestrationError(f"your task {t['key']} is {t['status']}, so it cannot be completed again right now")
+        if t["assignee_agent_id"] != agent["id"]:
+            raise OrchestrationError(f"task {t['key']} is not assigned to you any more")
         return t
 
     def complete_task(self, agent: dict, result: str, status: str = "done") -> dict:
@@ -285,30 +477,15 @@ class Orchestrator:
         m = self.store.mission_row(t["mission_id"])
         if status == "failed":
             row = self.store.set_task(t["id"], status="failed", result=result)
-            self._notify_director(m, f"Task {t['key']} \"{t['title']}\" ({t['role']}) FAILED.\n\nReported by {agent['name']}:\n{excerpt(result, 3000)}", row)
-            self.app.lineage.ask_legacy(agent["id"], f"task {t['key']} was closed as failed")
+            self._work_settled(m, row, f"Task {t['key']} \"{t['title']}\" ({t['role']}) FAILED.\n\nReported by {agent['name']}:\n{excerpt(result, 3000)}")
+            self.app.lineage.ask_legacy(agent["id"], f"task {t['key']} was closed as failed", subject=t["id"])
+        elif json.loads(t["reviewers"]):
+            row = self._start_reviews(t, result)
         else:
-            reviewers = json.loads(t["reviewers"])
-            if reviewers:
-                row = self.store.set_task(t["id"], status="review", result=result)
-                for r in reviewers:
-                    self.store.create_task(t["thread_id"], f"{prompts.role_label(r)} review of {t['key']}: {t['title']}",
-                                           mission_id=t["mission_id"], kind="review", role=r, status="ready",
-                                           review_of=t["id"], created_by="system",
-                                           key=f"{t['key']}.r{t['attempt']}.{r}", data={"attempt": t["attempt"]})
-            else:
-                row = self.store.set_task(t["id"], status="done", result=result)
-                self._notify_director(m, f"Task {t['key']} \"{t['title']}\" ({t['role']}) is done.\n\nResult from {agent['name']}:\n{excerpt(result, 3000)}", row)
-                self.app.lineage.ask_legacy(agent["id"], f"task {t['key']} is done")
+            row = self.store.set_task(t["id"], status="done", result=result)
+            self._work_settled(m, row, f"Task {t['key']} \"{t['title']}\" ({t['role']}) is done.\n\nResult from {agent['name']}:\n{excerpt(result, 3000)}")
+            self.app.lineage.ask_legacy(agent["id"], f"task {t['key']} is done", subject=t["id"])
         self.schedule(t["mission_id"])
-        return self.store.task_obj(row)
-
-    def submit_review(self, agent: dict, verdict: str, findings: str) -> dict:
-        rt = self._own_task(agent, "review")
-        data = {**json.loads(rt["data"]), "verdict": verdict}
-        row = self.store.set_task(rt["id"], status="done", result=f"**Verdict: {verdict}**\n\n{findings}", data=dumps(data))
-        self.app.lineage.ask_legacy(agent["id"], f"your review {rt['key']} is recorded")
-        self._resolve_reviews(rt["review_of"])
         return self.store.task_obj(row)
 
     def abandon_task(self, agent: dict, reason: str) -> None:
@@ -316,62 +493,25 @@ class Orchestrator:
         if not agent["task_id"]:
             return
         t = self.store.task_row(agent["task_id"])
-        if t["status"] != "running":
+        if t["status"] != "running" or t["assignee_agent_id"] != agent["id"]:
             return
         if t["kind"] == "review":
             self.store.set_task(t["id"], status="failed", result=reason)
             self._resolve_reviews(t["review_of"])
+        elif t["kind"] == "acceptance":
+            self.store.set_task(t["id"], status="failed", result=reason)
+            self._inspection_unavailable(self.store.mission_row(t["mission_id"]), reason)
         else:
             self.complete_task(agent, reason, "failed")
-
-    def _resolve_reviews(self, target_id: str) -> None:
-        """Once every reviewer of the current attempt has finished, settle the reviewed task."""
-        target = self.store.task_row(target_id)
-        m = self.store.mission_row(target["mission_id"])
-        if target["status"] != "review":
-            return
-        reviews = [r for r in self.db.all("SELECT * FROM tasks WHERE review_of=?", target["id"])
-                   if json.loads(r["data"]).get("attempt") == target["attempt"]]
-        if any(r["status"] not in TERMINAL_TASK for r in reviews):
-            return                                    # other reviewers are still working
-        verdicts = [(r, json.loads(r["data"]).get("verdict", "approve")) for r in reviews if r["status"] == "done"]
-        objections = [(r, v) for r, v in verdicts if v != "approve"]
-        summary = "\n\n".join(f"### {prompts.role_label(r['role'])}\n{r['result']}" for r, _ in verdicts)
-        missing = [r for r in reviews if r["status"] != "done"]
-        gap = (f" Note: {len(missing)} of {len(reviews)} requested reviews could not be completed "
-               f"({', '.join(r['role'] for r in missing)}).") if missing else ""
-        if not objections:
-            done = self.store.set_task(target["id"], status="done")
-            outcome = "is done and passed review" if verdicts else "is done, but NO review could be completed"
-            self._notify_director(m, f"Task {target['key']} \"{target['title']}\" ({target['role']}) {outcome} "
-                                     f"(attempt {target['attempt']}).{gap}\n\nResult:\n{excerpt(target['result'], 3000)}", done)
-            self._settled(target)
-        elif target["attempt"] < self.store.limits()["max_review_rounds"]:
-            self.store.set_task(target["id"], status="running", attempt=target["attempt"] + 1)
-            feedback = "\n\n".join(f"### {prompts.role_label(r['role'])}\n{r['result']}" for r, _ in objections)
-            self.store.push(target["assignee_agent_id"], "review_feedback",
-                            f"Your result for task {target['key']} was reviewed and needs changes.\n\n{feedback}\n\n"
-                            "Address each point, then call `complete_task` again with the updated result.",
-                            sender="reviewers", data={"task_id": target["id"]})
-        else:
-            tdata = {**json.loads(target["data"]), "review_unresolved": True}
-            done = self.store.set_task(target["id"], status="done", data=dumps(tdata))
-            self._notify_director(m, f"Task {target['key']} \"{target['title']}\" used all {target['attempt']} review rounds and "
-                                     f"reviewers still object. It is marked done with UNRESOLVED review findings; decide whether "
-                                     f"to accept, re-plan, or caveat it in the report.{gap}\n\n{summary}\n\nLatest result:\n{excerpt(target['result'], 2500)}", done)
-            self._settled(target)
-        self.schedule(target["mission_id"])
-
-    def _settled(self, task: dict) -> None:
-        """A reviewed task has reached `done`: its author's work is finally settled, so ask it for its legacy."""
-        if task["assignee_agent_id"]:
-            self.app.lineage.ask_legacy(task["assignee_agent_id"], f"task {task['key']} is done and through review")
 
     def update_task(self, agent: dict, task_ref: str, **changes) -> dict:
         m = self._mission_of(agent)
         if agent["id"] != m["director_agent_id"]:
             raise OrchestrationError("only the director can modify tasks; ask the director with send_message")
+        self._refuse_while_inspected(m)
         t = self.find_task(m["thread_id"], task_ref, m["id"])
+        if t["kind"] == "acceptance":
+            raise OrchestrationError("the independent check of the mission belongs to the system: it cannot be edited, cancelled or reopened")
         fields = {k: v for k, v in changes.items() if k in ("title", "description") and v}
         status = changes.get("status")
         if status == "cancelled":
@@ -381,17 +521,50 @@ class Orchestrator:
             if t["assignee_agent_id"]:
                 self.app.runtime.interrupt(t["assignee_agent_id"])
         elif status == "reopen":
-            if t["status"] not in ("done", "failed", "cancelled") or not t["assignee_agent_id"]:
-                raise OrchestrationError("only a finished task that had an assignee can be reopened")
-            fields.update(status="running", attempt=t["attempt"] + 1)
-            self.store.push(t["assignee_agent_id"], "review_feedback",
-                            f"The director reopened your task {t['key']}.\n\n{changes.get('note') or ''}\n\n"
-                            "Continue the work, then call `complete_task` again.", sender=agent["name"], data={"task_id": t["id"]})
+            fields.update(self._reopen(agent, t, changes.get("note") or ""))
         elif status:
             raise OrchestrationError("status can only be set to 'cancelled' or 'reopen'")
         row = self.store.set_task(t["id"], **fields) if fields else t
+        if status == "cancelled":
+            self._cancelled(m, row)
         self.schedule(m["id"])
         return self.store.task_obj(row)
+
+    def _reopen(self, director: dict, t: dict, note: str) -> dict:
+        """Send a finished work task back to whoever did it. Refused while that agent holds another task: it works
+        on one thing at a time, and a reopened task alongside a running one could be handed in as the other."""
+        if t["kind"] != "work":
+            raise OrchestrationError("only a work task can be reopened; a review is settled together with the task it reviewed")
+        if t["status"] not in TERMINAL_TASK or not t["assignee_agent_id"]:
+            raise OrchestrationError("only a finished task that had an assignee can be reopened")
+        holder = self.store.living_heir(t["assignee_agent_id"])
+        if not holder:
+            raise OrchestrationError(f"the agent that did {t['key']} is gone and nobody holds its seat; plan a new task instead")
+        busy = self.store.open_task_of(holder["id"], other_than=t["id"])
+        if busy:
+            raise OrchestrationError(f"{holder['name']} is working on task {busy['key']} now, and an agent holds one task at a time. "
+                                     f"Wait until {busy['key']} is settled, or plan the extra work as a new task with "
+                                     f"assign_to \"{holder['name']}\": it takes that up as soon as it is free")
+        data = task_data(t)
+        for stale in ("rereview", "review_unresolved", "rejected_by"):      # the next round of reviews starts afresh
+            data.pop(stale, None)
+        self.store.set_agent(holder["id"], task_id=t["id"])
+        self.store.push(holder["id"], "review_feedback",
+                        f"The director reopened your task {t['key']}.\n\n{note}\n\n"
+                        "Continue the work, then call `complete_task` again.", sender=director["name"], data={"task_id": t["id"]})
+        return {"status": "running", "attempt": t["attempt"] + 1, "data": dumps(data), "assignee_agent_id": holder["id"]}
+
+    def _cancelled(self, m: dict, t: dict) -> None:
+        """What a cancelled task leaves behind must not hang: the reviews of a task that was under review go with
+        it, a cancelled review lets its target settle on the reviews that remain, and an agent that was waiting for
+        this task as its follow-up is asked for its legacy now."""
+        for r in self.db.all(f"SELECT * FROM tasks WHERE review_of=? AND {OPEN_TASK}", t["id"]):
+            self.store.set_task(r["id"], status="cancelled")
+            if r["assignee_agent_id"]:
+                self.app.runtime.interrupt(r["assignee_agent_id"])
+        if t["kind"] == "review" and t["review_of"]:
+            self._resolve_reviews(t["review_of"])
+        self._flush_deferred_legacy(m["id"])
 
     def find_task(self, thread_id: str, ref: str, mission_id: str | None = None) -> dict:
         row = self.db.one("SELECT * FROM tasks WHERE thread_id=? AND id=?", thread_id, ref)
@@ -404,7 +577,7 @@ class Orchestrator:
         return row
 
     def open_task_count(self, mission_id: str) -> int:
-        return self.db.val("SELECT COUNT(*) FROM tasks WHERE mission_id=? AND status NOT IN ('done','failed','cancelled')", mission_id)
+        return self.db.val(f"SELECT COUNT(*) FROM tasks WHERE mission_id=? AND {OPEN_TASK}", mission_id)
 
     def _notify_director(self, m: dict, body: str, task: dict | None = None) -> None:
         if not m["director_agent_id"] or m["status"] != "running":
@@ -425,13 +598,17 @@ class Orchestrator:
         target = (to or "").strip()
         low = target.lower()
         wake = True
+        note = None
         if low == "lead":
             recipients, to_addr, to_name = [self.store.agent_row(thread["lead_agent_id"])], "lead", "Lead"
         elif low == "director":
             m = self.store.mission_row(mid) if mid else None
-            if not m or not m["director_agent_id"]:
+            if m and not m["director_agent_id"] and self.is_solo(m):
+                recipients, to_addr, to_name, note = self._solo_director(thread, m, sender)
+            elif not m or not m["director_agent_id"]:
                 raise OrchestrationError("there is no mission with a director to message yet")
-            recipients, to_addr, to_name = [self.store.agent_row(m["director_agent_id"])], "director", "Director"
+            else:
+                recipients, to_addr, to_name = [self.store.agent_row(m["director_agent_id"])], "director", "Director"
         elif low in ("all", "crew", "everyone"):
             if not mid:
                 raise OrchestrationError("there is no mission crew to broadcast to")
@@ -463,7 +640,10 @@ class Orchestrator:
         for r in recipients:
             self.store.push(r["id"], "message", body, sender=f"{sender['name']} ({sender['role']})",
                             data={"from_agent_id": sender["id"], "to": to_addr}, wake=wake)
-        return {"delivered_to": [r["name"] for r in recipients], "wakes_recipients": wake}
+        out = {"delivered_to": [r["name"] for r in recipients], "wakes_recipients": wake}
+        if note:
+            out["note"] = note
+        return out
 
     def _agent_by_ref(self, thread_id: str, ref: str) -> dict | None:
         """An agent of this thread by id or name. A retired agent resolves to whoever holds its seat now."""
@@ -482,304 +662,3 @@ class Orchestrator:
         self.store.add_bus(agent["thread_id"], agent["mission_id"], None, "You", agent_id, agent["name"], body)
         self.store.push(agent_id, "user_message" if agent["role"] == "lead" else "message", body, sender="user",
                         data={"direct": True})
-
-    # ================================================================== holds
-    # A hold records why an open mission is deliberately not being driven forward. It lives in the mission's
-    # data, is shown in the UI, and never cancels anything.
-    #   budget   paused at its spending budget; only the user lifts it (set_budget)
-    #   waiting  the lead has a question open to the user on this mission's behalf (ask_user), or a crew member
-    #            asked the lead something and has had no reply yet
-    #   paused   the user stopped an agent that still owns open work
-    #   error    an agent that owns open work stopped on an error it could not get past
-    #   stalled  nobody is active and prompting changed nothing
-    # Every hold except `budget` lifts by itself as soon as any agent on the mission is working again.
-    @staticmethod
-    def _hold_reason(m: dict) -> str | None:
-        return (json.loads(m.get("data") or "{}").get("hold") or {}).get("reason")
-
-    def _hold(self, m: dict, reason: str, detail: str = "") -> bool:
-        """Put a mission on hold. Returns True when the reason is new (so whoever needs telling is told once)."""
-        current = self.store.mission_data(m["id"]).get("hold") or {}
-        if current.get("reason") == reason and current.get("detail") == detail:
-            return False
-        since = current.get("since") if current.get("reason") == reason else now()
-        self.store.patch_mission_data(m["id"], hold={"reason": reason, "detail": detail, "since": since})
-        return current.get("reason") != reason
-
-    def _tell_lead(self, m: dict, body: str, wake: bool = True) -> None:
-        lead = self.store.thread_row(m["thread_id"])["lead_agent_id"]
-        self.store.push(lead, "mission_hold", body, sender="mission control", data={"mission_id": m["id"]}, wake=wake)
-
-    def _board(self, mission_id: str) -> str:
-        rows = self.db.all("SELECT key, title, status FROM tasks WHERE mission_id=? AND kind='work' ORDER BY created_at, rowid", mission_id)
-        return "\n".join(f"- {r['key']} {r['title']}: {r['status']}" for r in rows) or "(no tasks planned yet)"
-
-    # ================================================================== spending ceilings
-    def daily_hold(self) -> bool:
-        """True while today's spending is at or over the daily ceiling. Checked before every model call, so the
-        answer is cached for a few seconds and dropped whenever usage is recorded."""
-        if self._daily and time.monotonic() - self._daily[0] < 5:
-            return self._daily[1]
-        cap = float(self.store.limits().get("daily_budget_usd") or 0)
-        over = bool(cap) and self.store.spent_today() >= cap
-        self._daily = (time.monotonic(), over)
-        return over
-
-    def spending_hold(self, agent: dict) -> str | None:
-        """Why this agent may not call the model right now: 'daily', 'budget', or None."""
-        if self.daily_hold():
-            return "daily"
-        if agent["mission_id"] and self._hold_reason(self.store.mission_row(agent["mission_id"])) == "budget":
-            return "budget"
-        return None
-
-    def announce_daily_hold(self, thread_id: str) -> None:
-        """Say once per thread, per day, per ceiling that agents are paused, where the user will look for a reply."""
-        cap = float(self.store.limits().get("daily_budget_usd") or 0)
-        day = day_start()
-        key = (thread_id, day, cap)
-        if key in self._daily_announced:
-            return
-        self._daily_announced.add(key)
-        meta = {"kind": "daily_limit", "cap": cap}
-        if self.db.val("SELECT COUNT(*) FROM messages WHERE thread_id=? AND role='notice' AND created_at >= ? AND meta=?",
-                       thread_id, day, dumps(meta)):
-            return
-        self.store.add_message(thread_id, "notice",
-                               f"Daily spending limit reached: ${self.store.spent_today():.2f} of ${cap:.2f} today (estimated at "
-                               "list prices). Agents are paused until midnight, or until you raise the limit in Settings.", meta=meta)
-
-    def account(self, agent: dict) -> None:
-        """Called after every model call: warn the director as the mission's budget runs down, pause it when spent."""
-        self._daily = None
-        if not agent["mission_id"]:
-            return
-        m = self.store.mission_row(agent["mission_id"])
-        data = json.loads(m["data"] or "{}")
-        budget = float(data.get("budget_usd") or 0)
-        if m["status"] != "running" or not budget or self._hold_reason(m) == "budget":
-            return
-        spent = self.store.mission_spent(m["id"])
-        if spent >= budget:
-            self._hold(m, "budget", f"${spent:.2f} spent of a ${budget:.2f} budget")
-            for a in self.db.all("SELECT id FROM agents WHERE mission_id=? AND status='queued'", m["id"]):
-                self.store.set_agent(a["id"], status="waiting", activity="paused at the mission budget")
-            self.store.add_message(m["thread_id"], "notice", f"Mission paused at its budget: {m['title']}",
-                                   meta={"kind": "mission_hold", "mission_id": m["id"], "reason": "budget",
-                                         "spent_usd": spent, "budget_usd": budget})
-            self._tell_lead(m, f"Mission \"{m['title']}\" is paused: it has spent ${spent:.2f} of its ${budget:.2f} budget "
-                               "(estimated at list prices). Nothing was cancelled and the work so far is in the workspace.\n\n"
-                               f"{self._board(m['id'])}\n\n"
-                               "Only the user can raise the budget, with the button on the pause notice in this thread or in "
-                               "mission control; you cannot. Tell them it is paused, what is done and what is left, and "
-                               "that they can raise the budget (a small amount is enough to let the crew wrap up and report) "
-                               "or have you cancel it.")
-        elif spent >= BUDGET_WARNING * budget and data.get("budget_warned") != budget:
-            self.store.patch_mission_data(m["id"], emit=False, budget_warned=budget)
-            self.store.push(m["director_agent_id"], "notice",
-                            f"This mission has used ${spent:.2f} of its ${budget:.2f} budget. At ${budget:.2f} it is paused until "
-                            "the user raises it. Finish what the brief most needs, cancel what it can do without, and deliver "
-                            "the report while there is budget left to write it.", sender="mission control", wake=False)
-
-    def set_budget(self, mission_id: str, budget_usd: float) -> dict:
-        """The user's control (UI or API only; no agent tool reaches this). 0 removes the budget."""
-        m = self.store.mission_row(mission_id)
-        if m["status"] not in OPEN_MISSION:
-            raise ValueError(f"mission is already {m['status']}")
-        budget = round(max(0.0, float(budget_usd)), 2)
-        spent = self.store.mission_spent(mission_id)
-        resumed = self._hold_reason(m) == "budget" and (not budget or spent < budget)
-        changes: dict = {"budget_usd": budget}
-        if resumed:
-            changes["hold"] = None
-        self.store.patch_mission_data(mission_id, **changes)
-        if resumed:
-            limit = f"a budget of ${budget:.2f}" if budget else "no budget limit"
-            self.store.add_message(m["thread_id"], "notice", f"Mission resumed with {limit}: {m['title']}",
-                                   meta={"kind": "mission_resumed", "mission_id": mission_id, "budget_usd": budget})
-            if m["director_agent_id"]:
-                self.store.push(m["director_agent_id"], "notice",
-                                f"The user raised this mission's budget: it now has {limit} (${spent:.2f} spent so far). "
-                                "It was paused; pick up where the crew left off.", sender="mission control")
-            self._tell_lead(m, f"The user raised the budget of mission \"{m['title']}\" ({limit}); it is running again.", wake=False)
-            self.schedule(mission_id)
-            self.app.runtime.poke()
-        return self.store.mission_obj(mission_id)
-
-    # ================================================================== watchdog
-    def _owns_open_work(self, a: dict) -> bool:
-        if a["role"] == "director":
-            return True
-        return bool(a["task_id"]) and self.db.val("SELECT status FROM tasks WHERE id=?", a["task_id"]) == "running"
-
-    def _crew_question(self, m: dict, agents: list[dict]) -> dict | None:
-        """The crew's latest message to the lead, answered or not."""
-        ids = [a["id"] for a in agents]
-        marks = ",".join("?" * len(ids))
-        return self.db.one(f"SELECT *, rowid AS rid FROM bus WHERE thread_id=? AND to_addr='lead' AND from_agent_id IN ({marks}) "
-                           "ORDER BY rowid DESC LIMIT 1", m["thread_id"], *ids)
-
-    def _open_question(self, m: dict, agents: list[dict]) -> dict | None:
-        """The crew's latest message to the lead, if neither the lead nor the user has said anything to the crew since."""
-        ids = [a["id"] for a in agents]
-        marks = ",".join("?" * len(ids))
-        q = self._crew_question(m, agents)
-        if not q:
-            return None
-        lead = self.store.thread_row(m["thread_id"])["lead_agent_id"]
-        answered = self.db.val(f"SELECT COUNT(*) FROM bus WHERE thread_id=? AND rowid > ? AND (from_agent_id=? OR from_agent_id IS NULL) "
-                               f"AND (mission_id=? OR to_addr IN ({marks}))", m["thread_id"], q["rid"], lead, m["id"], *ids)
-        return None if answered else q
-
-    def missions_waiting_on_lead(self, thread_id: str) -> list[str]:
-        """Running missions in this thread whose crew has put a question to the lead and had no reply. A question the
-        lead then asks the user is tied to these, so they keep waiting whatever the lead tells the crew meanwhile."""
-        out = []
-        # The lead often acknowledges the crew ("I'll ask") in the same breath as asking the user, and that reply
-        # must not untie the question. So a crew message also counts while nothing has been said in the conversation
-        # since it arrived: the question now being asked is then the lead's first word to the user about it.
-        spoken = self.db.val("SELECT MAX(created_at) FROM messages WHERE thread_id=? AND role IN ('agent','user')", thread_id) or ""
-        for m in self.db.all("SELECT * FROM missions WHERE thread_id=? AND status='running' ORDER BY created_at", thread_id):
-            agents = self.db.all("SELECT * FROM agents WHERE mission_id=?", m["id"])
-            q = self._crew_question(m, agents) if agents else None
-            if q and (q["created_at"] > spoken or self._open_question(m, agents)):
-                out.append(m["id"])
-        return out
-
-    def _user_question(self, m: dict) -> dict | None:
-        """A question the lead has open to the user on this mission's behalf."""
-        for q in self.store.open_questions(m["thread_id"]):
-            if m["id"] in (q["meta"].get("mission_ids") or []):
-                return q
-        return None
-
-    def _question_reminders(self) -> None:
-        """If the user asked for it in Settings: once a question has sat unanswered for that long, have the lead
-        remind them, once. The question itself stays open in the thread with its options."""
-        minutes = int(self.store.limits().get("question_reminder_minutes") or 0)
-        if not minutes:
-            return
-        for q in self.store.open_questions():
-            age = time.time() - parse_ts(q["created_at"]).timestamp()
-            if q["meta"].get("reminded_at") or age < minutes * 60:
-                continue
-            thread = self.db.one("SELECT lead_agent_id, archived FROM threads WHERE id=?", q["thread_id"])
-            if not thread or thread["archived"]:
-                continue
-            if self.store.agent_row(thread["lead_agent_id"])["status"] in ("running", "queued"):
-                continue          # it is mid-turn, possibly on this very thing; look again on the next round
-            self.store.set_message_meta(q["id"], {**q["meta"], "reminded_at": now()})
-            self.store.push(thread["lead_agent_id"], "question_reminder",
-                            f"The user has not answered the question you put to them {int(age // 60)} minutes ago, and has "
-                            "asked in Settings to be reminded once when that happens:\n\n"
-                            f"{excerpt(q['content'], 1500)}\n\n"
-                            "Remind them now in a sentence or two: what you need from them and what is waiting on it. The "
-                            "question and its options are still open in the thread, so do not call `ask_user` again.",
-                            sender="mission control", data={"question_id": q["id"]})
-
-    def _progress_marker(self, mission_id: str) -> str:
-        """Changes whenever the mission's tasks or conversation change. A prompt that produces no change leaves it alone,
-        which is what lets the prompt counter reset on real progress without resetting on the prompts themselves."""
-        row = self.db.one("SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), '') AS u FROM tasks WHERE mission_id=?", mission_id)
-        return f"{row['n']}:{row['u']}:{self.db.val('SELECT COUNT(*) FROM bus WHERE mission_id=?', mission_id)}"
-
-    def watchdog(self) -> None:
-        """Missions must not silently stall, and must not be pushed or closed while they are legitimately waiting.
-
-        A mission that has gone quiet is sorted into one of: paused on a spending limit or by the user (left alone),
-        stopped on an error (the lead is told once), waiting on an answer from the lead or the user (left alone, with
-        one reminder to the lead), or stuck (its assignees, then its director, are prompted; if that changes nothing
-        it is parked and the lead is told). Nothing here cancels work: a held mission carries on the moment any of
-        its agents is woken."""
-        if self.daily_hold():
-            return
-        self._question_reminders()
-        for m in self.db.all("SELECT * FROM missions WHERE status='running'"):
-            data = json.loads(m["data"] or "{}")
-            hold = data.get("hold") or {}
-            if hold.get("reason") == "budget":
-                continue
-            agents = self.db.all("SELECT * FROM agents WHERE mission_id=?", m["id"])
-            if not agents:
-                continue
-            if any(a["status"] in ("running", "queued") for a in agents):
-                if hold:
-                    self.store.patch_mission_data(m["id"], hold=None)
-                continue
-            # Only items that will wake someone count as pending work. A broadcast (wake=0) is read whenever its
-            # recipient next runs, so it must not make a quiet mission look busy.
-            if self.db.val("SELECT COUNT(*) FROM inbox WHERE delivered_at IS NULL AND wake=1 AND agent_id IN "
-                           "(SELECT id FROM agents WHERE mission_id=?)", m["id"]):
-                continue
-            newest = max(parse_ts(a["last_active_at"]).timestamp() for a in agents)
-            if time.time() - newest < STALL_SECONDS:
-                continue
-            # A retired agent owns nothing: its heir holds the seat and is in this list in its own right.
-            owners = [a for a in agents if a["status"] != "retired" and self._owns_open_work(a)]
-
-            errored = [a for a in owners if a["status"] == "error"]
-            if errored:
-                a = errored[0]
-                new = self._hold(m, "error", f"{a['name']}: {excerpt(a['error'] or 'stopped on an error', 300)}")
-                # A credential problem stops the lead too, and the thread already carries a notice about it.
-                if new and any(self.store.agent_state(x["id"]).get("error_kind") != "auth" for x in errored):
-                    self._tell_lead(m, f"Mission \"{m['title']}\" is stopped: {a['name']} hit an error it could not get past "
-                                       f"({excerpt(a['error'] or 'unknown error', 400)}). Nothing was cancelled. If the cause is "
-                                       f"fixed, message {a['name']} to try again; otherwise cancel the mission. Tell the user.")
-                continue
-
-            stopped = [a for a in owners if self.store.agent_state(a["id"]).get("stopped_by_user")]
-            if stopped:
-                self._hold(m, "paused", "you stopped " + ", ".join(a["name"] for a in stopped))
-                continue          # the user's stop stands until they, or a colleague with a reason, message the agent
-
-            asked = self._user_question(m)
-            if asked:
-                # Explicit: the mission waits for exactly as long as the question is open, whatever is said meanwhile.
-                self._hold(m, "waiting", f"The lead asked you: {' '.join(asked['content'].split())[:200]}")
-                continue
-            question = self._open_question(m, agents)
-            if question:
-                self._hold(m, "waiting", f"{question['from_name']} asked: {' '.join(question['body'].split())[:200]}")
-                age = time.time() - parse_ts(question["created_at"]).timestamp()
-                if age > WAIT_REMINDER_SECONDS and data.get("wait_reminded") != question["id"]:
-                    self.store.patch_mission_data(m["id"], emit=False, wait_reminded=question["id"])
-                    self._tell_lead(m, f"The crew on mission \"{m['title']}\" is still waiting for an answer to a question "
-                                       f"{question['from_name']} sent you {int(age // 60)} minutes ago:\n\n{excerpt(question['body'], 2000)}\n\n"
-                                       f"Answer {question['from_name']} with `send_message` if you can. If only the user can "
-                                       "answer, put it to them with `ask_user`, which also keeps the mission waiting until they do.")
-                continue
-
-            if hold and hold.get("reason") != "stalled":
-                self.store.patch_mission_data(m["id"], hold=None)      # whatever it was held for no longer applies
-
-            marker = self._progress_marker(m["id"])
-            stall = data.get("stall") or {}
-            if stall.get("marker") != marker:
-                stall = {"marker": marker, "nudges": 0}
-            nudged = False
-            for t in self.db.all("SELECT * FROM tasks WHERE mission_id=? AND status='running' AND assignee_agent_id IS NOT NULL", m["id"]):
-                tdata = json.loads(t["data"])
-                if tdata.get("nudges", 0) < MAX_NUDGES:
-                    tdata["nudges"] = tdata.get("nudges", 0) + 1
-                    self.db.update("tasks", t["id"], data=dumps(tdata))
-                    self.store.push(t["assignee_agent_id"], "nudge",
-                                    f"Your task {t['key']} \"{t['title']}\" is still open and nothing is in progress. If you are "
-                                    "waiting on someone, message them now. Otherwise finish the work and call `complete_task` "
-                                    "(use status 'failed' with an explanation if you cannot).")
-                    nudged = True
-            if nudged:
-                continue
-            if stall["nudges"] < MAX_NUDGES:
-                stall["nudges"] += 1
-                self.store.patch_mission_data(m["id"], emit=False, stall=stall)
-                self.store.push(m["director_agent_id"], "nudge",
-                                f"No agent on this mission is active and nothing is queued.\n\n{self._board(m['id'])}\n\n"
-                                "Decide the next step: plan or re-plan tasks, or call `complete_mission` if the goal is met. If "
-                                "you cannot go on without a decision from the user, send the question to `lead` and end your "
-                                "turn; the mission then waits until the lead comes back to you.")
-            elif self._hold(m, "stalled", "no agent is active and prompts changed nothing"):
-                self._tell_lead(m, f"Mission \"{m['title']}\" has gone quiet: no agent is active and its director did not act "
-                                   f"on {MAX_NUDGES} prompts. Nothing was cancelled.\n\n{self._board(m['id'])}\n\n"
-                                   "Message the director to get it moving again, or cancel the mission. Tell the user if "
-                                   "they are waiting on this work.")

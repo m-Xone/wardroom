@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 
 VALUE_FLAGS = {"--name", "--hostname", "--runtime", "--cap-drop", "--security-opt", "--pids-limit", "--memory",
-               "--cpus", "--user", "-v", "-w", "--label", "--network", "--ip", "--dns", "-e", "--restart"}
+               "--cpus", "--user", "-v", "-w", "--label", "--network", "--ip", "--dns", "-e", "--restart", "--tmpfs"}
 
 
 def load(path: Path, default):

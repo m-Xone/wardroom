@@ -145,16 +145,34 @@ class Lineage(SuccessionMixin, ViewsMixin):
         return ("\n".join(lines) if lines else "You inherited nothing that is still in the estate."), ids
 
     # ================================================================== asking for a legacy
-    def ask_legacy(self, agent_id: str, why: str) -> bool:
-        """An agent's work has finally settled: ask it, once, what its successors should inherit."""
+    def ask_legacy(self, agent_id: str, why: str, subject: str | None = None) -> bool:
+        """An agent's work has settled: ask it what its successors should inherit.
+
+        `subject` says which piece of work the request is for: a task id, or `mission:<id>` for a director. An agent
+        is asked once per subject, so a task that is reopened and settles again does not earn a second request, but
+        an agent that goes on to settle another task is asked again. A request for a task is put off while the agent
+        already has more to do on the mission (another task open, or one queued for it): it is asked when that
+        settles instead, or when it turns out the further work will never reach it. Without a subject the rule is
+        simply once per agent."""
         if not int(self.store.limits().get("legacy_reflection") or 0):
             return False
         agent = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
         if not agent or agent["status"] in ("error", "retired"):
             return False
-        if self.store.agent_state(agent_id).get("legacy_asked"):
+        state = self.store.agent_state(agent_id)
+        asked = state.get("legacy_asked")
+        subjects = list(state.get("legacy_subjects") or [])
+        if (asked and subject is None) or (subject and (subject == asked or subject in subjects)):
             return False
-        self.store.patch_agent_state(agent_id, legacy_asked=True)
+        if subject and not subject.startswith("mission:") and self.app.orch.has_more_work(agent_id, subject):
+            self.store.patch_agent_state(agent_id, legacy_deferred=subject)
+            return False
+        # `legacy_asked` names the work the latest request was for (True for a request with no subject),
+        # `legacy_subjects` every piece of work it has been asked about, and `legacy_requests` counts the requests:
+        # each one allows the agent MAX_ADDS additions to the estate.
+        self.store.patch_agent_state(agent_id, legacy_asked=subject or True, legacy_deferred=None,
+                                     legacy_subjects=subjects + ([subject] if subject else []),
+                                     legacy_requests=int(state.get("legacy_requests") or 0) + 1)
         listing, ids = self.estate_listing(agent_id)
         body = (f"Your work here is settled: {why}. Before this session goes quiet, decide what the agents who hold "
                 "your role after you should inherit from it. Call `bequeath` once, then end your turn.\n\n"
@@ -225,9 +243,23 @@ class Lineage(SuccessionMixin, ViewsMixin):
         after: list[Callable[[], None]] = []
         fresh: set[str] = set()                 # lessons added by this call; they do not displace one another
         heir = None
+        # What it may still add. Without this an agent could call `bequeath` again and again, three lessons at a
+        # time, and push every older unproven lesson out of a bucket.
+        requests = int(state.get("legacy_requests") or 0)
+        allowance = MAX_ADDS * max(1, requests)
+        left = allowance - int((state.get("bequest") or {}).get("added") or 0)
         with self.db.tx():
             for e in entries:
                 try:
+                    if e["action"] == "add":
+                        if left <= 0:
+                            raise Refused(f"you have already added {allowance - left} lessons, and your allowance is {allowance}: "
+                                          f"{MAX_ADDS} for each time you were asked for a legacy or a hand-over "
+                                          f"({requests} so far), or {MAX_ADDS} if you were never asked. Every addition can push "
+                                          "an older lesson out of the estate. Revise one of yours instead, or leave it out")
+                        recorded.append(self._apply(agent, e, displaced, fresh))
+                        left -= 1
+                        continue
                     recorded.append(self._apply(agent, e, displaced, fresh))
                 except Refused as r:
                     refused.append({"action": e["action"], **({"id": e["id"]} if e["id"] else {"title": e["title"]}),

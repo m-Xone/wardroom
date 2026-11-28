@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 from .db import dumps, new_id, now, parse_ts
 from .egress import INT_NETWORK, PROXY_IP, Egress, proxy_env
 from .sandbox_backends import (CONTAINER_MODES, ContainerBackend, Engine, NullBackend, ProcessBackend, RunSpec,
-                               SandboxError, container_user, host_path, kill, run_args)
+                               SandboxError, container_user, host_path, kill, read_only as row_read_only, run_args)
 from .sandbox_detect import Detection, detect, no_sandbox, report
 
 if TYPE_CHECKING:
@@ -35,6 +35,9 @@ if TYPE_CHECKING:
 OUTPUT_KEEP = 400_000        # characters of command output kept in memory (head + tail)
 RESULT_LIMIT = 24_000        # characters returned to the model
 IDLE_STOP_SECONDS = 2 * 3600
+# The sandbox that review roles run in. Whatever asks for a sandbox of this name gets a read-only one: the thread
+# workspace mounted read-only, and /scratch to write in.
+REVIEW_SANDBOX = "review"
 
 
 def clip(text: str, limit: int = RESULT_LIMIT) -> str:
@@ -58,6 +61,8 @@ class Sandboxes:
         for column in ("mode", "egress", "ip"):
             if column not in have:
                 app.db.run(f"ALTER TABLE sandboxes ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        if "ro" not in have:        # 1 = a read-only sandbox: nothing run in it can change the workspace
+            app.db.run("ALTER TABLE sandboxes ADD COLUMN ro INTEGER NOT NULL DEFAULT 0")
         self.egress = Egress(app, self)
 
     # ------------------------------------------------------------------ what this machine offers
@@ -182,7 +187,8 @@ class Sandboxes:
         return {"id": row["id"], "thread_id": row["thread_id"], "name": row["name"], "image": row["image"],
                 "runtime": row["runtime"], "network": row["network"], "status": row["status"],
                 "created_by": row["created_by"], "created_at": row["created_at"], "last_used_at": row["last_used_at"],
-                "previews": json.loads(row["previews"]), "mode": cls.row_mode(row), "egress": cls.row_route(row)}
+                "previews": json.loads(row["previews"]), "mode": cls.row_mode(row), "egress": cls.row_route(row),
+                "read_only": row_read_only(row)}
 
     def row(self, sandbox_id: str) -> dict:
         row = self.app.db.one("SELECT * FROM sandboxes WHERE id=?", sandbox_id)
@@ -206,8 +212,11 @@ class Sandboxes:
 
     # ------------------------------------------------------------------ lifecycle
     async def ensure(self, thread_id: str, name: str = "main", created_by: str | None = None,
-                     image: str | None = None, network: str = "egress") -> dict:
-        """Return a running sandbox with this name for the thread, creating, restarting or replacing it as needed."""
+                     image: str | None = None, network: str = "egress", read_only: bool = False) -> dict:
+        """Return a running sandbox with this name for the thread, creating, restarting or replacing it as needed.
+        `read_only` asks for one that cannot change the workspace. The name reserved for reviewers always gets one,
+        and a sandbox of the other kind found under a name is replaced, never reused."""
+        read_only = read_only or name == REVIEW_SANDBOX
         if not name.replace("-", "").replace("_", "").isalnum() or len(name) > 40:
             raise SandboxError("sandbox name must be 1-40 characters of letters, digits, '-' or '_'")
         d = await self.require()
@@ -216,7 +225,8 @@ class Sandboxes:
             row = self.app.db.one("SELECT * FROM sandboxes WHERE thread_id=? AND name=? AND status != 'destroyed'",
                                   thread_id, name)
             if row:
-                if self.row_mode(row) == d.mode and self.row_route(row) == self.egress.route(d, row["network"]):
+                if self.row_mode(row) == d.mode and self.row_route(row) == self.egress.route(d, row["network"]) \
+                        and row_read_only(row) == read_only:
                     backend = self._backend(d)
                     state = await backend.state(row)
                     if state != "missing" and self.row_route(row) == "proxy":
@@ -226,10 +236,11 @@ class Sandboxes:
                     if state == "stopped" and await backend.start(row):
                         return self._set(row["id"], status="running", last_used_at=now())
                 # The sandbox is gone (engine restart, manual cleanup), or it was built for an isolation tier or a
-                # network route that is no longer the one in force: replace it over the same workspace.
+                # network route that is no longer the one in force, or it mounts the workspace the other way from
+                # what is asked for: replace it over the same workspace.
                 await self._retire(row, d, "destroyed")
                 image, network = image or row["image"], row["network"]
-            return await self._create(d, thread_id, name, created_by, image or self.cfg.sandbox_image, network)
+            return await self._create(d, thread_id, name, created_by, image or self.cfg.sandbox_image, network, read_only)
 
     async def _retire(self, row: dict, d: Detection | None, status: str) -> dict:
         await self._backend_for(row, d).remove(row)
@@ -237,7 +248,8 @@ class Sandboxes:
             await self.app.stoa.delete_preview(p.get("id", ""))
         return self._set(row["id"], status=status, previews="[]")
 
-    async def _create(self, d: Detection, thread_id: str, name: str, created_by: str | None, image: str, network: str) -> dict:
+    async def _create(self, d: Detection, thread_id: str, name: str, created_by: str | None, image: str, network: str,
+                      read_only: bool = False) -> dict:
         if network not in ("egress", "none"):
             raise SandboxError("network must be 'egress' or 'none'")
         if d.mode not in (*CONTAINER_MODES, "process"):
@@ -255,12 +267,13 @@ class Sandboxes:
         self.app.db.insert("sandboxes", {"id": sid, "thread_id": thread_id, "name": name, "image": image,
                                          "runtime": d.runtime, "network": network, "status": "creating",
                                          "container": container, "created_by": created_by, "created_at": ts,
-                                         "last_used_at": ts, "mode": d.mode, "egress": route, "ip": address})
+                                         "last_used_at": ts, "mode": d.mode, "egress": route, "ip": address,
+                                         "ro": 1 if read_only else 0})
         self.app.events.emit("sandbox.updated", {"sandbox": self.obj(self.row(sid))}, thread_id)
         try:
             if d.mode in CONTAINER_MODES:
-                await self._run_container(d, sid, name, container, image, workspace, thread_id, route, address)
-            else:
+                await self._run_container(d, sid, name, container, image, workspace, thread_id, route, address, read_only)
+            elif not read_only:
                 (workspace / ".home").mkdir(exist_ok=True)
         except BaseException:
             try:
@@ -271,7 +284,7 @@ class Sandboxes:
         return self._set(sid, status="running")
 
     async def _run_container(self, d: Detection, sid: str, name: str, container: str, image: str, workspace: Path,
-                             thread_id: str, route: str, address: str) -> None:
+                             thread_id: str, route: str, address: str, read_only: bool = False) -> None:
         wiring: dict = {}
         if route == "proxy":
             # The proxy must know this sandbox's address, and be running, before the sandbox exists. If either
@@ -294,7 +307,8 @@ class Sandboxes:
         spec = RunSpec(engine=d.engine.kind, mode=d.mode, runtime=d.runtime, container=container,
                        hostname=f"sbx-{name}"[:60], image=image, default_image=self.cfg.sandbox_image,
                        workspace=host_path(workspace), user=container_user(d.host, self.cfg.sandbox_uid), cpus=d.cpus,
-                       labels=(f"wardroom.thread={thread_id}", f"wardroom.sandbox={sid}"), route=route, **wiring)
+                       labels=(f"wardroom.thread={thread_id}", f"wardroom.sandbox={sid}"), route=route,
+                       read_only=read_only, **wiring)
         rc, _, err = await d.engine.run(*run_args(spec), timeout=300)
         if rc != 0:
             await d.engine.run("rm", "-f", container, timeout=60)

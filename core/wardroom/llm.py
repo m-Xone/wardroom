@@ -418,6 +418,9 @@ class MockProvider:
                 return f"Scheduled follow-up: {body}", []
             if kind != "user_message":
                 continue
+            if low.startswith("quick:"):          # a single well-defined job: one specialist, no director
+                work = body.split(":", 1)[1].strip() or body
+                return "", [("submit_work_order", {"title": work[:70], "brief": work, "mode": "solo", "role": "engineer"})]
             if low.startswith("remember "):
                 return "", [("memory_save", {"kind": "memory", "scope": "global", "title": body[9:70], "content": body[9:]})]
             if "switch to" in low or low.startswith("use "):
@@ -465,26 +468,60 @@ class MockProvider:
             ]})]
         if h.get("open_tasks", 1) == 0 and not done:
             mission = h.get("mission") or {}
+            board = h.get("board") or []
+            # "iterate" in the brief: one follow-up, given to the engineer who built the prototype (continuity).
+            if "iterate" in (mission.get("brief") or "").lower() and not any(t["key"] == "polish" for t in board):
+                builder = next((t["assignee"] for t in board if t["key"] == "build" and t["assignee"]), None)
+                if builder:
+                    return "", [("plan_tasks", {"tasks": [
+                        {"key": "polish", "title": "Polish the prototype", "role": "engineer", "depends_on": ["build"],
+                         "description": "Tidy up the prototype you built and run it once more.", "assign_to": builder}]})]
             return "", [("complete_mission", {"report": (
                 f"## {mission.get('title', 'Mission')}: complete\n\nAll planned tasks finished and passed review. "
                 "Research notes, the prototype output and the final report are in the thread workspace.")})]
         return SILENT, []
 
     def _worker(self, h: dict):
-        done = self._done(h)
+        """A specialist, a reviewer or an inspector. A legacy request is answered alongside whatever work arrived
+        with it, so that work delivered in the same breath (a further task, a second review round) is not lost."""
+        results = self._done(h)
+        done = results - {"bequeath"}         # what the last round did of the work itself
         task = h.get("task") or {}
+        kinds = {i["kind"] for i in h.get("inbox", [])}
+        lineage = None if "bequeath" in results else self._lineage(h)
+        if lineage and "succession" in kinds:         # asked to hand the seat over: that comes before anything else
+            return lineage
+        work = self._work(h, done, task, kinds)
+        if lineage:                                   # asked for a legacy, often alongside the result of the hand-off
+            return "", lineage[1] + (work[1] if work else [])
+        if work:
+            return work
+        return ("Legacy recorded." if "bequeath" in results else "Handed off."), []
+
+    def _work(self, h: dict, done: set[str], task: dict, kinds: set[str]):
+        """What the role's script does next for its task; None when there is nothing to do for it right now."""
         role = h.get("role")
         folder = f"missions/{task.get('mission_id', 'mission')}"
-        if "bequeath" in done:
-            return "Legacy recorded.", []
-        if self._lineage(h):                  # asked for a legacy (often alongside the result of the hand-off) or to hand over
-            return self._lineage(h)
         if "complete_task" in done or "submit_review" in done:
-            return "Handed off.", []
-        kinds = {i["kind"] for i in h.get("inbox", [])}
+            return None
         if "inheritance" in kinds and task.get("status") != "running":
             return "Standing by: the task I inherited is not mine to finish right now.", []
+        if not done and not (kinds - {"legacy", "succession"}):
+            return None                               # woken for a legacy alone, or between rounds of it
+        if task.get("kind") == "acceptance":
+            if task.get("status") != "running":
+                return None
+            # The inspector accepts, unless the brief says "strict": then the first check sends the mission back once.
+            mission = h.get("mission") or {}
+            first = int((mission.get("acceptance") or {}).get("round") or 1) == 1
+            if "strict" in (mission.get("brief") or "").lower() and first:
+                return "", [("submit_review", {"verdict": "revise", "findings": (
+                    "The report says the prototype was verified but cites no run. Cite the command and its output, or run it.")})]
+            return "", [("submit_review", {"verdict": "approve", "findings": (
+                "Opened the artifacts the report names and checked its claims against the brief; the mission did what was asked.")})]
         if task.get("kind") == "review":
+            if task.get("status") != "running":
+                return None
             verdict = "revise" if role == "reviewer" and h.get("reviewed_attempt", 1) == 1 else "approve"
             findings = "Tighten the conclusion and cite the prototype output explicitly." if verdict == "revise" \
                 else "Checked against the brief and the evidence; no blocking issues."

@@ -20,7 +20,7 @@ from . import models, prompts
 from .db import NotFound, new_id, now, parse_ts
 from .lineage import LineageError
 from .orchestrator import OrchestrationError, excerpt
-from .sandbox import SandboxError, clip, confine
+from .sandbox import REVIEW_SANDBOX, SandboxError, clip, confine
 from .stoa_client import SKIP_DIRS, StoaError
 
 if TYPE_CHECKING:
@@ -133,6 +133,9 @@ async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, b
         # It handed its seat over earlier in this turn. The seat's work belongs to the heir now, so nothing the
         # retired agent still tries to do may touch it.
         return "You have retired and your successor holds this seat now. Call no more tools; end your turn with [[silent]].", True
+    denied = refusal(current["role"], name)
+    if denied:
+        return denied, True
     try:
         result = await t.handler(Ctx(app, current), args)
     except (ToolError, OrchestrationError, SandboxError, StoaError, ValueError, NotFound) as e:
@@ -142,6 +145,54 @@ async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, b
         return f"Internal error in {name}: {e.__class__.__name__}: {e}", True
     text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=1)
     return clip(text, 60_000), False
+
+
+# ====================================================================== who may do what
+# Every crew agent is handed the same tool list (that is what lets the crew share one cached prefix), so what a role
+# may do with it is decided here, where the tool runs, and nowhere else. The lead is not a crew agent: it keeps
+# everything on its own list. `roles: None` means everyone on a crew.
+CAPABILITIES: dict[str, dict] = {
+    "write": {"tools": ("fs_write", "fs_edit"), "what": "change files in the workspace",
+              "roles": frozenset({"director", *prompts.WORKING_ROLE_IDS})},
+    "exec": {"tools": ("sandbox_exec", "sandbox_list"), "what": "run commands in a sandbox", "roles": None},
+    "manage_sandboxes": {"tools": ("sandbox_create", "sandbox_destroy", "sandbox_expose"),
+                         "what": "create, destroy or expose sandboxes",
+                         "roles": frozenset({"director", "engineer", "designer", "tester", "analyst"})},
+    "deploy": {"tools": ("deploy_app",), "what": "deploy apps", "roles": frozenset({"director", "engineer", "designer"})},
+}
+TOOL_CAPABILITY = {name: capability for capability, spec in CAPABILITIES.items() for name in spec["tools"]}
+
+
+def rights_role(role: str) -> str:
+    """The role whose rights `role` has: itself, or for a retired role the one that replaced it."""
+    r = prompts.ROLES.get(role)
+    return r.rights_of if r and r.rights_of else role
+
+
+def may(role: str, capability: str) -> bool:
+    """Whether an agent of `role` has `capability`. A role this version does not know has only what everyone has."""
+    if role == "lead":
+        return True
+    allowed = CAPABILITIES[capability]["roles"]
+    return allowed is None or rights_role(role) in allowed
+
+
+def refusal(role: str, tool_name: str) -> str | None:
+    """Why an agent of `role` may not call `tool_name`: who may, and what to do instead. None when it may."""
+    capability = TOOL_CAPABILITY.get(tool_name)
+    if capability is None or may(role, capability):
+        return None
+    spec = CAPABILITIES[capability]
+    who = ", ".join(f"`{r}`" for r in ["director", *prompts.WORKING_ROLE_IDS] if r in spec["roles"])
+    label = prompts.role_label(role)
+    if prompts.is_review_role(rights_role(role)):
+        return (f"Refused: `{tool_name}` is not for your role. The {label} role reads and runs, and does not {spec['what']}: "
+                "you judge the work, you do not change it. Verify by reading (`fs_read`, `fs_search`) and by running "
+                "(`sandbox_exec`, where /workspace is read-only and /scratch is yours to write in), and put what should "
+                f"change in your findings. Roles that may {spec['what']}: {who}.")
+    return (f"Refused: `{tool_name}` is not for your role. The {label} role may not {spec['what']}; these roles may: {who}. "
+            "If the work needs it, ask the director with `send_message` (the lead, if you are working alone) to have it "
+            "done or to plan a task for one of those roles, and say in your result what is outstanding.")
 
 
 def describe_call(name: str, args: dict) -> str:
@@ -207,7 +258,9 @@ async def get_task(ctx: Ctx, a: dict):
 @tool("plan_tasks", "crew", """Director only. File tasks on the mission's task queue. Each task is given to a fresh
       specialist agent of the stated role as soon as its dependencies are done; tasks without unmet dependencies start
       immediately and run in parallel. Call it once with the initial plan and again whenever you add a wave of work.
-      Write every description so that it stands alone.""",
+      Write every description so that it stands alone. For follow-up work on something an agent of this mission
+      already built (a fix, an extension, the next step of the same piece), name that agent in assign_to: it takes
+      the task with its context intact, once its current task is settled.""",
       {"tasks": {"type": "array", "description": "Tasks to add.", "items": {"type": "object", "properties": {
           "key": s("Short unique handle for this task, e.g. 'market-research'. Used in depends_on."),
           "title": s("One line."),
@@ -215,7 +268,10 @@ async def get_task(ctx: Ctx, a: dict):
           "role": s("Which specialist does it.", enum=prompts.CREW_ROLE_IDS),
           "depends_on": {"type": "array", "items": S, "description": "Keys of tasks whose results this task needs; they are passed to the assignee."},
           "reviewers": {"type": "array", "items": {"type": "string", "enum": prompts.REVIEW_ROLE_IDS},
-                        "description": "Review roles that must approve the result before it counts as done."}},
+                        "description": "Review roles that must approve the result before it counts as done."},
+          "assign_to": s("Optional: the exact name of an agent already on this mission, of the same role, who did the "
+                         "earlier work this task follows from (e.g. 'Engineer 2'). Leave out for a fresh agent. Review "
+                         "roles are always staffed fresh.")},
           "required": ["key", "title", "description", "role"]}}},
       ["tasks"])
 async def plan_tasks(ctx: Ctx, a: dict):
@@ -227,8 +283,11 @@ async def plan_tasks(ctx: Ctx, a: dict):
         if not isinstance(spec, dict) or not spec.get("title") or not spec.get("role"):
             raise ToolError("every task needs at least a title and a role")
     created = ctx.app.orch.plan_tasks(ctx.agent, a["tasks"])
-    return {"created": [{"key": t["key"], "status": t["status"], "role": t["role"]} for t in created],
-            "note": "Ready tasks have been assigned. You will be woken as tasks finish; end your turn if there is nothing else to do now."}
+    names = {r["id"]: r["name"] for r in ctx.app.db.all("SELECT id, name FROM agents WHERE mission_id=?", ctx.agent["mission_id"])}
+    return {"created": [{"key": t["key"], "status": t["status"], "role": t["role"],
+                         **({"for": names.get(t["assign_to"], t["assign_to"])} if t.get("assign_to") else {})} for t in created],
+            "note": "Ready tasks have been assigned. A task planned for a named agent starts when that agent's current "
+                    "task is settled. You will be woken as tasks finish; end your turn if there is nothing else to do now."}
 
 
 @tool("update_task", "crew", """Director only. Change a task: edit its title or description, cancel it
@@ -249,13 +308,18 @@ async def update_task(ctx: Ctx, a: dict):
       ["result"])
 async def complete_task(ctx: Ctx, a: dict):
     t = ctx.app.orch.complete_task(ctx.agent, a["result"], a.get("status") or "done")
+    whom = "lead" if ctx.app.orch.is_solo(t["mission_id"]) else "director"
     note = {"review": "Your result is now with the reviewers; you will be woken if they request changes.",
-            "done": "Recorded. The director has been notified.", "failed": "Recorded as failed. The director has been notified."}
+            "done": f"Recorded. The {whom} has been notified.", "failed": f"Recorded as failed. The {whom} has been notified."}
     return {"task": t["key"], "status": t["status"], "note": note.get(t["status"], "")}
 
 
-@tool("submit_review", "crew", """Reviewers only. Deliver your verdict on the result you were asked to review.""",
-      {"verdict": s("approve = meets the bar; revise = specific changes needed; reject = the approach is wrong.",
+@tool("submit_review", "crew", """Reviewers and inspectors only. Deliver your verdict on the result, or the mission, you
+      were asked to judge.""",
+      {"verdict": s("approve = meets the bar. revise = specific changes are needed: the work goes back to its author (a "
+                    "mission: to its director) and you are asked again whether your findings were addressed. reject = "
+                    "the approach itself is wrong and no revision of it would do: the task is closed as failed and the "
+                    "director re-plans (when checking a whole mission, reject counts as revise).",
                     enum=["approve", "revise", "reject"]),
        "findings": s("Specific, actionable findings ordered by importance, with evidence. Markdown.")},
       ["verdict", "findings"])
@@ -264,13 +328,23 @@ async def submit_review(ctx: Ctx, a: dict):
     return {"task": t["key"], "status": t["status"], "note": "Review recorded."}
 
 
-@tool("complete_mission", "crew", """Director only. Close the mission and deliver the final report to the lead agent,
-      who relays it to the user. Call this once the mission's goal is met, or when you have concluded it cannot be.""",
-      {"report": s("Final report in Markdown: outcome first, key findings and decisions, artifacts with paths/URLs, what was verified, caveats and next steps.")},
+@tool("complete_mission", "crew", """Director only. Declare the mission finished and hand in the final report for the
+      lead agent, who relays it to the user. Call this once the mission's goal is met, or when you have concluded it
+      cannot be. Every task must be settled first: the call is refused while tasks are open unless you abandon them.
+      The report is checked by an independent inspector before it is delivered; if the inspector sends it back you
+      are woken with its findings and the mission stays open.""",
+      {"report": s("Final report in Markdown: outcome first, key findings and decisions, artifacts with paths/URLs, what was verified, caveats and next steps."),
+       "abandon_open_tasks": {"type": "boolean", "description": "Cancel every task that is still open instead of waiting for it. "
+                              "Say in the report which tasks were abandoned and why."}},
       ["report"])
 async def complete_mission(ctx: Ctx, a: dict):
-    m = ctx.app.orch.complete_mission(ctx.agent, a["report"])
-    return {"mission": m["id"], "status": m["status"], "note": "Report delivered to the lead agent."}
+    m = ctx.app.orch.complete_mission(ctx.agent, a["report"], abandon_open_tasks=bool(a.get("abandon_open_tasks")))
+    if m["status"] == "done":
+        return {"mission": m["id"], "status": m["status"], "note": "Report delivered to the lead agent."}
+    return {"mission": m["id"], "status": m["status"], "acceptance": m["acceptance"],
+            "note": "Your report is with an independent inspector and has not been delivered yet. There is nothing to do "
+                    "until the check is done: if it is accepted the mission closes and the report goes to the lead; if "
+                    "not, you are woken with the findings. End your turn."}
 
 
 # ====================================================================== sandboxes
@@ -281,7 +355,9 @@ async def complete_mission(ctx: Ctx, a: dict):
       context states what applies here. The sandbox named 'main' is created on first use. Use it to run code, tests,
       experiments and installs. Commands run with bash from /workspace unless workdir is given. Set background=true
       for servers and other long-running processes; you get a log file path to read with fs_read. If the result
-      says this machine cannot run code, report that instead of guessing at what the code would have done.""",
+      says this machine cannot run code, report that instead of guessing at what the code would have done. Review
+      roles (reviewer, challenger, fact-checker, inspector) always run in a sandbox of their own, where /workspace
+      is read-only and /scratch is writable, whatever sandbox they name.""",
       {"command": s("The shell command."),
        "sandbox": s("Sandbox name (default 'main')."),
        "timeout_seconds": {"type": "integer", "description": "Kill the command after this long (default 180, max 3600)."},
@@ -289,13 +365,43 @@ async def complete_mission(ctx: Ctx, a: dict):
        "background": {"type": "boolean", "description": "Start and return immediately; output goes to a log file."}},
       ["command"])
 async def sandbox_exec(ctx: Ctx, a: dict):
-    sb = await ctx.app.sandboxes.ensure(ctx.thread_id, a.get("sandbox") or "main", ctx.agent["id"])
+    sb, told = await _sandbox_for(ctx, a.get("sandbox"))
     if a.get("background"):
         job = await ctx.app.sandboxes.exec_background(sb, a["command"], a.get("workdir"))
         return {"note": "Started. Read the log with fs_read; stop it with `kill <pid>` via sandbox_exec.", **job}
     r = await ctx.app.sandboxes.exec(sb, a["command"], a.get("timeout_seconds") or 180, a.get("workdir"), ctx.agent["id"])
     head = f"exit_code: {r['exit_code']}" + (" (timed out)" if r["timed_out"] else "") + f"  duration: {r['duration_s']}s\n"
-    return head + (clip(r["output"]) if r["output"] else "(no output)")
+    return told + head + (clip(r["output"]) if r["output"] else "(no output)")
+
+
+RESERVED_SANDBOX = (f"'{REVIEW_SANDBOX}' is the read-only sandbox the review roles run in; it is kept apart from the "
+                    "sandboxes the work is done in. Use 'main' or another name.")
+
+
+def _not_reserved(name: str) -> str:
+    if name == REVIEW_SANDBOX:
+        raise ToolError(RESERVED_SANDBOX)
+    return name
+
+
+async def _sandbox_for(ctx: Ctx, asked: str | None) -> tuple[dict, str]:
+    """The sandbox an agent's command runs in, and a line to put in front of the output when that is not the one
+    it asked for. Review roles always get the thread's read-only review sandbox and cannot choose another; a role
+    that may not create sandboxes runs in 'main' or in one that already exists."""
+    role, sandboxes = ctx.agent["role"], ctx.app.sandboxes
+    if prompts.is_review_role(rights_role(role)):
+        sb = await sandboxes.ensure(ctx.thread_id, REVIEW_SANDBOX, ctx.agent["id"], read_only=True)
+        told = "" if (asked or REVIEW_SANDBOX) == REVIEW_SANDBOX else (
+            f"[Ran in the '{REVIEW_SANDBOX}' sandbox, not '{asked}': your role always runs there. /workspace is "
+            "read-only; write to /scratch.]\n")
+        return sb, told
+    name = _not_reserved(asked or "main")
+    if name != "main" and not may(role, "manage_sandboxes"):
+        await sandboxes.require()
+        if not ctx.app.db.one("SELECT id FROM sandboxes WHERE thread_id=? AND name=? AND status != 'destroyed'", ctx.thread_id, name):
+            raise ToolError(f"There is no sandbox named '{name}', and a {prompts.role_label(role)} may not create one. Run in "
+                            "'main' (leave `sandbox` out), or ask the director to have the sandbox you need created.")
+    return await sandboxes.ensure(ctx.thread_id, name, ctx.agent["id"]), ""
 
 
 @tool("sandbox_create", "both", """Create an additional named sandbox for this thread: a clean environment, a different
@@ -308,8 +414,8 @@ async def sandbox_exec(ctx: Ctx, a: dict):
                     enum=["egress", "none"])},
       ["name"])
 async def sandbox_create(ctx: Ctx, a: dict):
-    sb = ctx.app.sandboxes.obj(await ctx.app.sandboxes.ensure(ctx.thread_id, a["name"], ctx.agent["id"], a.get("image"),
-                                                               a.get("network") or "egress"))
+    sb = ctx.app.sandboxes.obj(await ctx.app.sandboxes.ensure(ctx.thread_id, _not_reserved(a["name"]), ctx.agent["id"],
+                                                               a.get("image"), a.get("network") or "egress"))
     return {k: sb[k] for k in ("name", "status", "image", "network", "runtime", "mode", "egress")}
 
 
@@ -317,7 +423,8 @@ async def sandbox_create(ctx: Ctx, a: dict):
 async def sandbox_list(ctx: Ctx, a: dict):
     await ctx.app.sandboxes.require()
     rows = [ctx.app.sandboxes.obj(r) for r in ctx.app.sandboxes.list(ctx.thread_id)]
-    return [{k: sb[k] for k in ("name", "status", "image", "network", "mode", "egress", "previews")} for sb in rows] or "No sandboxes yet."
+    return [{k: sb[k] for k in ("name", "status", "image", "network", "mode", "egress", "read_only", "previews")} for sb in rows] \
+        or "No sandboxes yet."
 
 
 @tool("sandbox_destroy", "both", """Destroy a sandbox and everything in its container filesystem. The shared workspace
@@ -325,6 +432,7 @@ async def sandbox_list(ctx: Ctx, a: dict):
       {"name": s("Sandbox name.")}, ["name"])
 async def sandbox_destroy(ctx: Ctx, a: dict):
     await ctx.app.sandboxes.require()
+    _not_reserved(a["name"])
     row = ctx.app.db.one("SELECT * FROM sandboxes WHERE thread_id=? AND name=? AND status != 'destroyed'", ctx.thread_id, a["name"])
     if not row:
         raise ToolError(f"no sandbox named '{a['name']}'")
@@ -339,7 +447,7 @@ async def sandbox_destroy(ctx: Ctx, a: dict):
       {"port": {"type": "integer", "description": "Port the server listens on inside the sandbox."},
        "sandbox": s("Sandbox name (default 'main').")}, ["port"])
 async def sandbox_expose(ctx: Ctx, a: dict):
-    sb = await ctx.app.sandboxes.ensure(ctx.thread_id, a.get("sandbox") or "main", ctx.agent["id"])
+    sb = await ctx.app.sandboxes.ensure(ctx.thread_id, _not_reserved(a.get("sandbox") or "main"), ctx.agent["id"])
     return {"url": await ctx.app.sandboxes.expose(sb, int(a["port"]))}
 
 
@@ -732,24 +840,38 @@ async def ask_user(ctx: Ctx, a: dict):
             "note": "Shown to the user. You will be woken with their answer; there is nothing to do until then."}
 
 
-@tool("submit_work_order", "lead", """Commission a crew for substantial work. The order is written to the work queue; an
-      always-on director picks it up, plans it, and staffs specialists (researchers, engineers, architects, planners,
-      writers, creators, reviewers, challengers, fact-checkers) sized to the job. Call this when the user asks for
-      something that needs multiple steps, parallel effort, real building or research, or independent verification.
-      You will be woken with the report when the mission finishes.""",
+@tool("submit_work_order", "lead", """Hand work to other agents. The order is written to the work queue and you are woken
+      with the report when it finishes. mode 'crew' (the default): an always-on director picks the order up, plans it,
+      and staffs specialists sized to the job (researchers, analysts, architects, engineers, designers, writers,
+      testers, with reviewers, challengers and fact-checkers where it matters); an independent inspector checks the
+      result against the brief before the report reaches you. Use it when the work needs several specialists, parallel
+      effort or independent review. mode 'solo': one specialist of the role you name does the whole order and reports
+      straight to you, with no director and no plan. Use it for a single well-defined piece of work, including
+      anything tool-heavy that would otherwise fill your own context.""",
       {"title": s("Short name for the mission."),
-       "brief": s("Everything the crew needs, since it is all they get: the goal and why, what done looks like, constraints and preferences, what is already known or decided, relevant workspace paths.")},
+       "brief": s("Everything the crew or the specialist needs, since it is all they get: the goal and why, constraints and preferences, what is already known or decided, relevant workspace paths."),
+       "mode": s("crew (default) | solo", enum=["crew", "solo"]),
+       # checked in the handler, not by an enum, so that a retired or reserved role is answered with what to use instead
+       "role": s("solo only (required): the specialist who does the work. One of: " + ", ".join(prompts.WORKING_ROLE_IDS) + "."),
+       "reviewers": {"type": "array", "items": {"type": "string", "enum": prompts.REVIEW_ROLE_IDS},
+                     "description": "solo only (optional): review roles that must approve the specialist's result."},
+       "done_when": s("What done looks like, as statements someone else can check. Expected for a crew mission: the "
+                      "director plans toward it and the inspector accepts the result against it.")},
       ["title", "brief"])
 async def submit_work_order(ctx: Ctx, a: dict):
-    m = ctx.app.orch.submit(ctx.thread_id, a["title"], a["brief"], ctx.agent["id"])
-    return {"mission_id": m["id"], "status": m["status"],
-            "note": "Queued. A director will pick it up; you will be woken with the report."}
+    m = ctx.app.orch.submit(ctx.thread_id, a["title"], a["brief"], ctx.agent["id"], mode=a.get("mode") or "crew",
+                            role=a.get("role"), reviewers=a.get("reviewers"), done_when=a.get("done_when"))
+    who = (f"One specialist ({prompts.role_label(m['role'])}) takes it, with no director, and reports to you"
+           if m["mode"] == "solo" else "A director will pick it up")
+    return {"mission_id": m["id"], "status": m["status"], "mode": m["mode"],
+            "note": f"Queued. {who}; you will be woken with the report."}
 
 
 @tool("list_missions", "lead", "List this thread's missions (work orders) with status and task progress.")
 async def list_missions(ctx: Ctx, a: dict):
     rows = ctx.app.db.all("SELECT * FROM missions WHERE thread_id=? ORDER BY created_at", ctx.thread_id)
-    return [{k: v for k, v in ctx.app.store.mission_obj(r).items() if k in ("id", "title", "status", "counts", "created_at", "finished_at")}
+    return [{k: v for k, v in ctx.app.store.mission_obj(r).items()
+             if k in ("id", "title", "status", "mode", "acceptance", "counts", "created_at", "finished_at")}
             for r in rows] or "No missions yet."
 
 

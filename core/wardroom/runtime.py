@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING
 from . import prompts, tools
 from .db import now
 from .llm import SILENT, LLMError, LLMRequest, LLMResult
+from .orch_common import finish_tool
+from .sandbox import REVIEW_SANDBOX
 
 if TYPE_CHECKING:
     from .app import App
@@ -216,6 +218,9 @@ class Runtime:
                  f"You are {agent['name']} (role: {agent['role']}) on the thread \"{thread['title']}\". "
                  f"Local time at session start: {local_stamp()}."]
         lines.append(self.app.sandboxes.context_line(agent["thread_id"]))      # the sandbox tier and network policy here
+        if prompts.is_review_role(tools.rights_role(agent["role"])):
+            lines.append(f"Your role reads and runs but does not change the work: your commands run in this thread's "
+                         f"`{REVIEW_SANDBOX}` sandbox, where /workspace is mounted read-only and /scratch is yours to write in.")
         if agent["role"] == "lead":
             lines.append(f"You are running on {agent['model']} at {agent['effort']} effort.")
             lines += ["", "## How the user wants to be addressed",
@@ -278,6 +283,10 @@ class Runtime:
         if agent["mission_id"]:
             hints["mission"] = self.store.mission_obj(agent["mission_id"])
             hints["open_tasks"] = self.app.orch.open_task_count(agent["mission_id"])
+            if agent["role"] == "director":       # the scripted director reads the board instead of calling list_tasks
+                hints["board"] = self.app.db.all(
+                    "SELECT t.key, t.role, t.kind, t.status, a.name AS assignee FROM tasks t LEFT JOIN agents a "
+                    "ON a.id = t.assignee_agent_id WHERE t.mission_id=? ORDER BY t.created_at, t.rowid", agent["mission_id"])
         return LLMRequest(
             model=agent["model"], effort=agent["effort"],
             system=prompts.system_blocks(agent["role"]),
@@ -468,15 +477,19 @@ class Runtime:
         elif agent["role"] not in ("lead", "director") and stop == "end_turn" and agent["task_id"]:
             # A specialist that stops without handing off, and without having asked anyone anything, gets one
             # prompt per attempt rather than being left to rot until the mission-level watchdog notices.
+            # Not when something is still waiting in its queue, though: a task it was given as this turn ended (a
+            # follow-up, a second review round) is work it has not seen yet, not work it walked away from.
             task = self.app.db.one("SELECT * FROM tasks WHERE id=?", agent["task_id"])
-            if task and task["status"] == "running" and "send_message" not in used:
+            unread = self.app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1", agent_id)
+            if task and task["status"] == "running" and "send_message" not in used and not unread:
                 data = json.loads(task["data"])
                 if data.get("nudges", 0) < 2:
                     data["nudges"] = data.get("nudges", 0) + 1
                     self.app.db.update("tasks", task["id"], data=json.dumps(data))
+                    how = "call `submit_review` with your verdict" if finish_tool(task) == "submit_review" else \
+                        "call `complete_task` (status 'failed' with an explanation if you cannot)"
                     store.push(agent_id, "nudge", f"You ended your turn but task {task['key']} is still open and you are not "
-                               "waiting on anyone. Finish it and call `complete_task` (status 'failed' with an explanation if "
-                               "you cannot), or message whoever you need.", delay=1)
+                               f"waiting on anyone. Finish it and {how}, or message whoever you need.", delay=1)
         if retired:
             store.events.emit("thread.updated", {"thread": store.thread_obj(agent["thread_id"])}, agent["thread_id"])
             return

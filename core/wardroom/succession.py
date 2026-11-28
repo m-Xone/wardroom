@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Callable
 
 from . import prompts
 from .db import Conflict, dumps, now
-from .orchestrator import excerpt
+from .orch_common import excerpt
 
 if TYPE_CHECKING:
     from .app import App
@@ -88,7 +88,7 @@ class SuccessionMixin:
                     self.store.patch_agent_state(agent_id, elder_turns=further)
             return
         lifespan = self.lifespan()
-        if not lifespan or agent["role"] in prompts.REVIEW_ROLE_IDS or not self.has_future(agent):
+        if not lifespan or prompts.is_review_role(agent["role"]) or not self.has_future(agent):
             return
         age = self.store.age_tokens(agent_id)
         # Succession only helps if the heir starts much lighter than the elder. An agent whose prompt has not grown
@@ -100,8 +100,9 @@ class SuccessionMixin:
     # ================================================================== asking for the hand-over
     def request_succession(self, agent: dict, reason: str) -> None:
         """Mark an agent as an elder and ask it to bequeath with a testament. reason: 'age' | 'user'."""
+        requests = int(self.store.agent_state(agent["id"]).get("legacy_requests") or 0) + 1      # see Lineage.bequeath
         self.store.patch_agent_state(agent["id"], elder=True, elder_reason=reason, elder_since_turn=agent["turns"],
-                                     elder_turns=0)
+                                     elder_turns=0, legacy_requests=requests)
         listing, ids = self.estate_listing(agent["id"])
         if reason == "user":
             why = "The user has asked you to hand this seat over to a successor."
@@ -254,9 +255,11 @@ class SuccessionMixin:
         budget = f"${obj['spent_usd']:.2f} spent of a ${obj['budget_usd']:.2f} budget" if obj["budget_usd"] else \
             f"${obj['spent_usd']:.2f} spent; no budget is set"
         hold = f" The mission is on hold ({obj['hold']['reason']}: {obj['hold']['detail']})." if obj["hold"] else ""
+        check = self.app.orch.acceptance_note(m)      # an independent check in progress, or one that sent the mission back
         return [self.app.orch.work_order(m),
                 f"## The task board now\n{board}",
                 f"## Budget\n{budget}.{hold}",
+                *([check] if check else []),
                 f"The mission is {m['status']}. You are its director now: `get_task` returns any result in full. Carry it "
                 "on from where it stands; if every task is done and the goal is met, close it with `complete_mission`."]
 
