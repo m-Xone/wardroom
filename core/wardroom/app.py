@@ -85,7 +85,8 @@ class App:
         return msg
 
     # ------------------------------------------------------------------ questions to the user
-    def ask_user(self, agent: dict, question: str, options: list | None = None, mission_id: str | None = None) -> dict:
+    def ask_user(self, agent: dict, question: str, options: list | None = None, mission_id: str | None = None,
+                 default: str | None = None, default_after_minutes: float | None = None) -> dict:
         """Post a question from the lead with one-click options; it stays open until the user answers it."""
         question = (question or "").strip()
         if not question:
@@ -104,6 +105,14 @@ class App:
             raise ValueError("offer at least two options, or none for an open question")
         if len(clean) > MAX_OPTIONS:
             raise ValueError(f"offer at most {MAX_OPTIONS} options; the user can always type another answer")
+        fallback = None
+        if default or default_after_minutes:
+            chosen = next((o["label"] for o in clean if o["label"].lower() == (default or "").strip().lower()), None)
+            if not chosen:
+                raise ValueError("`default` must be one of the options")
+            if not default_after_minutes or float(default_after_minutes) < 30:
+                raise ValueError("`default_after_minutes` must be at least 30, so that the user has a fair chance to answer")
+            fallback = {"option": chosen, "at": now(float(default_after_minutes) * 60)}
         if mission_id:
             m = self.store.mission_row(mission_id)
             if m["thread_id"] != agent["thread_id"]:
@@ -112,7 +121,8 @@ class App:
         else:
             missions = self.orch.missions_waiting_on_lead(agent["thread_id"])
         return self.store.add_message(agent["thread_id"], "agent", question, agent["id"],
-                                      meta={"kind": "question", "status": "open", "options": clean, "mission_ids": missions})
+                                      meta={"kind": "question", "status": "open", "options": clean, "mission_ids": missions,
+                                            **({"default": fallback} if fallback else {})})
 
     def _close_question(self, q: dict, answer: str, via: str, option: str | None = None) -> dict:
         meta = {**q["meta"], "status": "answered", "answered_at": now(),
@@ -256,11 +266,11 @@ class App:
                       # bucket of the estate, and whether settled agents are asked for a legacy (0 | 1)
                       "lifespan_tokens": (0, 2_000_000), "estate_size": (3, 40), "legacy_reflection": (0, 1),
                       # 1 = a crew mission's report is checked by an independent inspector before delivery (0 | 1)
-                      "acceptance": (0, 1)}
+                      "acceptance": (0, 1), "max_inspections": (1, 10), "question_defaults": (0, 1)}
             for key, (lo, hi) in bounds.items():
                 if patch["limits"].get(key) is not None:
                     limits[key] = max(lo, min(int(patch["limits"][key]), hi))
-            for key in ("mission_budget_usd", "daily_budget_usd"):      # dollars at list prices; 0 = no ceiling
+            for key in ("mission_budget_usd", "long_mission_budget_usd", "daily_budget_usd"):      # dollars at list prices; 0 = no ceiling
                 if patch["limits"].get(key) is not None:
                     limits[key] = round(max(0.0, min(float(patch["limits"][key]), 100_000.0)), 2)
             self.db.set_setting("limits", limits)

@@ -26,7 +26,12 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   "lifespan_tokens": 120_000, "estate_size": 12, "legacy_reflection": 1,
                   # 1 = a crew mission's report is checked by an independent inspector before it is delivered
                   # (acceptance.py); 0 = it is delivered as soon as the director hands it in.
-                  "acceptance": 1}
+                  "acceptance": 1,
+                  # how many independent checks one report may get; and whether a question's stated default is applied
+                  # when the user has not answered by the time it names
+                  "max_inspections": 2, "question_defaults": 1,
+                  # the budget of a mission commissioned as long; 0 = the same as any other
+                  "long_mission_budget_usd": 0.0}
 
 TERMINAL_TASK = ("done", "failed", "cancelled")
 # `disputed`: the review rounds ran out with reviewers still objecting. The author's part is over, but the task is not
@@ -364,6 +369,9 @@ class Store(MemoryMixin):
             # mode: crew (a director plans and staffs) | solo (one specialist of `role`, no director)
             "mode": data.get("mode") or "crew", "role": data.get("role") or None,
             "done_when": data.get("done_when") or None,
+            # the mission this one is a workstream of, if it is one; the commands its result has to pass
+            "parent_mission_id": (data.get("parent") or {}).get("mission"), "checks": data.get("checks") or [],
+            "profile": data.get("profile") or "standard",
             "acceptance": {"state": check.get("state"), "round": int(check.get("round") or 0),
                            "findings": check.get("findings") or None} if check else None,
             "id": row["id"], "thread_id": row["thread_id"], "title": row["title"], "brief": row["brief"],
@@ -387,8 +395,20 @@ class Store(MemoryMixin):
         return data
 
     def mission_spent(self, mission_id: str) -> float:
-        rows = self.db.all("SELECT usage FROM agents WHERE mission_id=?", mission_id)
+        """What a mission has cost, with its workstreams."""
+        ids = self.mission_family(mission_id)
+        rows = self.db.all(f"SELECT usage FROM agents WHERE mission_id IN ({','.join('?' * len(ids))})", *ids)
         return round(sum(json.loads(r["usage"]).get("cost_usd", 0) for r in rows), 4)
+
+    def mission_family(self, mission_id: str) -> list[str]:
+        """The mission and every workstream under it."""
+        out, i = [mission_id], 0
+        while i < len(out):
+            for r in self.db.all("SELECT id, data FROM missions WHERE data LIKE ?", f'%"mission":"{out[i]}"%'):
+                if (data_object(r["data"], f"mission {r['id']}").get("parent") or {}).get("mission") == out[i] and r["id"] not in out:
+                    out.append(r["id"])
+            i += 1
+        return out
 
     def spent_today(self) -> float:
         return self.usage_sum(since=day_start())["cost_usd"]

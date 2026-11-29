@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from . import models, prompts
+from .checks import run_checks
 from .db import NotFound, new_id, now, parse_ts
 from .decisions import DecisionError, working
 from .lineage import LineageError
@@ -278,17 +279,26 @@ async def read_messages(ctx: Ctx, a: dict):
 
 @tool("list_tasks", "both", """List the tasks on this thread's task queue with their status, role, assignee and
       dependencies. Use it to see the plan and where the work stands.""",
-      {"mission_id": s("Limit to one mission. Defaults to your own mission, or all missions for the lead.")})
+      {"mission_id": s("Limit to one mission. Defaults to your own mission, or all missions for the lead."),
+       "status": s("Only tasks in this state, e.g. running, blocked, disputed, done; or 'open' for all that are not settled."),
+       "offset": {"type": "integer", "description": "Skip this many; a long board comes 100 tasks at a time."}})
 async def list_tasks(ctx: Ctx, a: dict):
     mid = a.get("mission_id") or ctx.agent["mission_id"]
     rows = ctx.app.db.all("SELECT * FROM tasks WHERE thread_id=? AND kind != 'todo' " + ("AND mission_id=? " if mid else "") +
                           "ORDER BY created_at, rowid", *([ctx.thread_id, mid] if mid else [ctx.thread_id]))
     keys = {r["id"]: r["key"] for r in rows}
     names = {r["id"]: r["name"] for r in ctx.app.db.all("SELECT id, name FROM agents WHERE thread_id=?", ctx.thread_id)}
-    return [{"key": r["key"], "id": r["id"], "kind": r["kind"], "title": r["title"], "role": r["role"], "status": r["status"],
-             "attempt": r["attempt"], "assignee": names.get(r["assignee_agent_id"]),
-             "depends_on": [keys.get(d, d) for d in json.loads(r["depends_on"])],
-             "has_result": bool(r["result"])} for r in rows] or "No tasks yet."
+    if a.get("status"):
+        rows = [r for r in rows if r["status"] == a["status"] or (a["status"] == "open" and r["status"] not in ("done", "failed", "cancelled"))]
+    start = max(0, int(a.get("offset") or 0))
+    page = rows[start:start + 100]
+    out = [{"key": r["key"], "id": r["id"], "kind": r["kind"], "title": r["title"], "role": r["role"], "status": r["status"],
+            "attempt": r["attempt"], "assignee": names.get(r["assignee_agent_id"]),
+            "depends_on": [keys.get(d, d) for d in json.loads(r["depends_on"])],
+            "has_result": bool(r["result"])} for r in page]
+    if len(rows) > start + 100:
+        out.append({"more": f"{len(rows) - start - 100} more tasks: call again with offset {start + 100}, or with a status"})
+    return out or "No tasks yet."
 
 
 @tool("get_task", "both", """Get one task in full: description, status, and the complete result its assignee handed
@@ -317,6 +327,10 @@ async def get_task(ctx: Ctx, a: dict):
           "depends_on": {"type": "array", "items": S, "description": "Keys of tasks whose results this task needs; they are passed to the assignee."},
           "reviewers": {"type": "array", "items": {"type": "string", "enum": prompts.REVIEW_ROLE_IDS},
                         "description": "Review roles that must approve the result before it counts as done."},
+          "checks": {"type": "array", "items": S, "description": "Optional: shell commands the result must pass, run by the system in a fresh copy when the task "
+                     "is handed in (e.g. 'pip install -q -r requirements.txt && pytest -q'). The assignee can neither change nor skip them."},
+          "model": s("Optional: the model for a fresh agent, when this task needs a stronger or cheaper one than usual (opus, sonnet, haiku, fable)."),
+          "effort": s("Optional: reasoning effort for a fresh agent on this task.", enum=models.EFFORTS),
           "shared": {"type": "boolean", "description": "Work directly in the shared workspace instead of a copy merged when the task is done. "
                      "Only for work that must be visible to others while it goes on, such as running a shared service."},
           "replaces": s("Optional: the key of a failed, disputed or no longer wanted task that this one takes the place "
@@ -348,12 +362,13 @@ async def plan_tasks(ctx: Ctx, a: dict):
       assignee already at work is told about a changed title or description. depends_on replaces what a task that has
       not started waits for.""",
       {"task": s("Task key or id."), "title": S, "description": S,
+       "checks": {"type": "array", "items": S, "description": "Replaces the commands the result must pass (an empty list removes them)."},
        "depends_on": {"type": "array", "items": S, "description": "The full new list of task keys; only before work starts."},
        "status": s("Optional transition.", enum=["cancelled", "reopen", "accept"]),
        "note": s("With 'reopen': what the assignee should do. With 'accept': why the objections do not stand in the way.")}, ["task"])
 async def update_task(ctx: Ctx, a: dict):
     return ctx.app.orch.update_task(ctx.agent, a["task"], title=a.get("title"), description=a.get("description"),
-                                    status=a.get("status"), note=a.get("note"), depends_on=a.get("depends_on"))
+                                    status=a.get("status"), note=a.get("note"), depends_on=a.get("depends_on"), checks=a.get("checks"))
 
 
 @tool("complete_task", "crew", """Hand off your assigned task. Call this when the work is finished (or when you have
@@ -374,6 +389,14 @@ async def complete_task(ctx: Ctx, a: dict):
                             f"`{OURS}` and `{THEIRS}`; for a file that is not text, or was deleted, the other version (if any) is beside "
                             "it with `.theirs` added to its name. Keep what both intended, remove the marks and the `.theirs` files, "
                             "check that it still works, then call complete_task again") from e
+        task = ctx.app.store.task_row(ctx.agent["task_id"])
+        required = json.loads(task["data"]).get("checks") or []
+        if required:
+            ok, results = await run_checks(ctx.app, ctx.thread_id, required, ctx.app.workspaces.prefix(ctx.agent))
+            if not ok:
+                raise ToolError("Not handed in: a required check failed." + results + "\n\nFix it and call complete_task again. If the check "
+                                "itself is wrong, tell the director.")
+            a = {**a, "result": a["result"] + results}
     t = ctx.app.orch.complete_task(ctx.agent, a["result"], a.get("status") or "done", a.get("revision"))
     whom = "lead" if ctx.app.orch.is_solo(t["mission_id"]) else "director"
     note = {"review": "Your result is now with the reviewers; you will be woken if they request changes.",
@@ -402,9 +425,18 @@ async def submit_review(ctx: Ctx, a: dict):
       are woken with its findings and the mission stays open.""",
       {"report": s("Final report in Markdown: outcome first, key findings and decisions, artifacts with paths/URLs, what was verified, caveats and next steps."),
        "abandon_open_tasks": {"type": "boolean", "description": "Cancel every task that is still open instead of waiting for it. "
-                              "Say in the report which tasks were abandoned and why."}},
+                              "Say in the report which tasks were abandoned and why."},
+       "despite_failed_checks": s("Only when a required check of the mission fails and cannot be made to pass: why. The failure and this reason go into the report.")},
       ["report"])
 async def complete_mission(ctx: Ctx, a: dict):
+    required = ctx.app.store.mission_data(ctx.agent["mission_id"]).get("checks") if ctx.agent["role"] == "director" and ctx.agent["mission_id"] else None
+    if required:
+        ok, results = await run_checks(ctx.app, ctx.thread_id, required)
+        why = (a.get("despite_failed_checks") or "").strip()
+        if not ok and not why:
+            raise ToolError("Not handed in: a required check of the mission failed." + results + "\n\nGet it fixed, or pass `despite_failed_checks` "
+                            "with the reason it cannot be.")
+        a = {**a, "report": a["report"] + results + (f"\n\n**Delivered despite failed checks:** {why}" if not ok else "")}
     m = ctx.app.orch.complete_mission(ctx.agent, a["report"], abandon_open_tasks=bool(a.get("abandon_open_tasks")))
     if m["status"] == "done":
         return {"mission": m["id"], "status": m["status"], "note": "Report delivered to the lead agent."}
@@ -412,6 +444,22 @@ async def complete_mission(ctx: Ctx, a: dict):
             "note": "Your report is with an independent inspector and has not been delivered yet. There is nothing to do "
                     "until the check is done: if it is accepted the mission closes and the report goes to the lead; if "
                     "not, you are woken with the findings. End your turn."}
+
+
+@tool("open_workstream", "crew", """Director only. Give a part of the mission that is a project in itself to a director of its
+      own, who plans and staffs it. Use it when the work is too large for one board (more than about 40 tasks, or several
+      areas that can move independently), and for milestones: an independent inspector checks a workstream against its
+      done_when before it counts. On your board it is one task: others can depend on it, and you are woken when it ends.""",
+      {"key": s("Short unique handle, used in depends_on."), "title": s("One line."),
+       "brief": s("Everything its director needs: the goal and why, constraints, interfaces to the other parts, relevant paths. The mission brief is added by itself."),
+       "done_when": s("What done looks like, as statements someone else can check."),
+       "checks": {"type": "array", "items": S, "description": "Optional: shell commands the result must pass, run by the system."},
+       "cap_usd": {"type": "number", "description": "Optional: what it may spend, within the mission's own budget. It pauses there, and only the user can raise it."},
+       "depends_on": {"type": "array", "items": S, "description": "Keys of tasks or workstreams whose results it needs."}},
+      ["key", "title", "brief", "done_when"])
+async def open_workstream(ctx: Ctx, a: dict):
+    t = ctx.app.orch.open_workstream(ctx.agent, a["key"], a["title"], a["brief"], a["done_when"], a.get("cap_usd"), a.get("depends_on"), a.get("checks"))
+    return {"workstream": t["key"], "status": t["status"], "note": "Its director starts as soon as what it depends on is done. You are woken with its report."}
 
 
 # ====================================================================== sandboxes
@@ -1011,11 +1059,14 @@ async def send_user_message(ctx: Ctx, a: dict):
                    "items": {"type": "object", "required": ["label"],
                              "properties": {"label": s("The answer in a few words; this is what the user clicks."),
                                             "description": s("Optional: what choosing it means or leads to.")}}},
+       "default": s("Optional, only for a choice that is easy to undo: the option you will go on with if there is no answer in time. Never for anything that spends money, deletes, publishes, or cannot be taken back."),
+       "default_after_minutes": {"type": "integer", "description": "With default: how long to wait for the user, at least 30. Say it in the question too."},
        "mission_id": s("Optional: the mission whose crew is waiting on this answer. Left out, the question is tied to "
                        "any mission whose crew has put a question to you that you have not answered.")},
       ["question"])
 async def ask_user(ctx: Ctx, a: dict):
-    msg = ctx.app.ask_user(ctx.agent, a["question"], a.get("options"), a.get("mission_id"))
+    msg = ctx.app.ask_user(ctx.agent, a["question"], a.get("options"), a.get("mission_id"),
+                           a.get("default"), a.get("default_after_minutes"))
     return {"question_id": msg["id"], "status": "open", "waiting_missions": msg["meta"]["mission_ids"],
             "note": "Shown to the user. You will be woken with their answer; there is nothing to do until then."}
 
@@ -1036,11 +1087,14 @@ async def ask_user(ctx: Ctx, a: dict):
        "reviewers": {"type": "array", "items": {"type": "string", "enum": prompts.REVIEW_ROLE_IDS},
                      "description": "solo only (optional): review roles that must approve the specialist's result."},
        "done_when": s("What done looks like, as statements someone else can check. Expected for a crew mission: the "
-                      "director plans toward it and the inspector accepts the result against it.")},
+                      "director plans toward it and the inspector accepts the result against it."),
+       "checks": {"type": "array", "items": S, "description": "Optional, crew: shell commands the finished work must pass, run by the system on the workspace before the report is taken."},
+       "profile": s("crew: 'long' for work expected to take days, which is divided into milestones and checked more often.", enum=["standard", "long"])},
       ["title", "brief"])
 async def submit_work_order(ctx: Ctx, a: dict):
     m = ctx.app.orch.submit(ctx.thread_id, a["title"], a["brief"], ctx.agent["id"], mode=a.get("mode") or "crew",
-                            role=a.get("role"), reviewers=a.get("reviewers"), done_when=a.get("done_when"))
+                            role=a.get("role"), reviewers=a.get("reviewers"), done_when=a.get("done_when"),
+                            checks=a.get("checks"), profile=a.get("profile") or "standard")
     who = (f"One specialist ({prompts.role_label(m['role'])}) takes it, with no director, and reports to you"
            if m["mode"] == "solo" else "A director will pick it up")
     return {"mission_id": m["id"], "status": m["status"], "mode": m["mode"],

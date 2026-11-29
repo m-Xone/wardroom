@@ -667,3 +667,231 @@ def test_merge3_never_loses_a_line():
         if not conflicts:
             for x in base:
                 assert (x in lines) == (x in a and x in b)
+
+
+# ------------------------------------------------------------------ workstreams, checks, models, questions
+def stream(app, c, key="ws", **kw):
+    out, err = call(app, c["director"], "open_workstream", key=key, title=f"Stream {key}", brief="do it", done_when="it is done", **kw)
+    assert not err, out
+    child = json.loads(task(app, key)["data"]).get("child")
+    return child and app.store.mission_row(child)
+
+
+def finish(app, child, verdicts=("approve",)):
+    for v in verdicts:
+        app.orch.complete_mission(agent(app, child["director_agent_id"]), "REPORT")
+        judge = app.db.val("SELECT assignee_agent_id FROM tasks WHERE mission_id=? AND kind='acceptance' ORDER BY rowid DESC", child["id"])
+        app.orch.submit_review(agent(app, judge), v, "findings")
+
+
+def test_a_workstream_is_one_task_above_and_a_mission_below(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    child = stream(app, c, cap_usd=3)
+    plan(app, c, {"key": "after", "depends_on": ["ws"]})
+    boss = child["director_agent_id"]
+    assert (task(app, "ws")["status"], task(app, "after")["status"]) == ("running", "blocked")
+    assert "it is done" in got(app, boss, "mission_kickoff")[0]["body"]
+    app.orch.send(agent(app, boss), "director", "a question for the one above")
+    assert got(app, c["director"], "message")
+    finish(app, child)
+    assert (task(app, "ws")["status"], task(app, "after")["status"]) == ("done", "running")
+    assert "REPORT" in got(app, c["director"], "task_update")[-1]["body"] and not got(app, c["lead"], "mission_report")
+
+
+def test_a_workstream_its_inspector_does_not_accept_holds_up_what_follows(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    child = stream(app, c)
+    plan(app, c, {"key": "after", "depends_on": ["ws"]})
+    finish(app, child, ("revise", "revise"))
+    app.orch.complete_mission(agent(app, child["director_agent_id"]), "REPORT")
+    assert (task(app, "ws")["status"], task(app, "after")["status"]) == ("disputed", "blocked")
+    app.orch.update_task(agent(app, c["director"]), "ws", status="accept", note="enough for now")
+    assert task(app, "after")["status"] == "running"
+
+
+def test_calling_off_either_side_of_a_workstream_settles_the_other(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    child = stream(app, c)
+    nested = None
+    out, err = call(app, child["director_agent_id"], "open_workstream", key="n", title="n", brief="b", done_when="d")
+    assert not err
+    nested = json.loads(task(app, "n")["data"])["child"]
+    deep, err = call(app, app.store.mission_row(nested)["director_agent_id"], "open_workstream", key="m", title="m", brief="b", done_when="d")
+    assert err and "nested" in deep
+    app.orch.update_task(agent(app, c["director"]), "ws", status="cancelled")
+    assert app.store.mission_row(child["id"])["status"] == app.store.mission_row(nested)["status"] == "cancelled"
+    other = stream(app, c, "ws2")
+    app.orch.cancel_mission(other["id"], by="user")
+    assert task(app, "ws2")["status"] == "cancelled"
+    third = stream(app, c, "ws3")
+    app.orch.fail_mission(third["id"], "broke")
+    assert task(app, "ws3")["status"] == "failed"
+    fourth = stream(app, c, "ws4")
+    app.orch.cancel_mission(c["mid"], by="user")
+    assert app.store.mission_row(fourth["id"])["status"] == "cancelled"
+
+
+def test_what_a_workstream_spends_counts_against_the_mission_above(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    child = stream(app, c, cap_usd=1000)
+    app.store.patch_mission_data(c["mid"], budget_usd=1.0)
+    app.store.add_usage(child["director_agent_id"], "claude-opus-5-5", {"output_tokens": 100_000})        # $2
+    app.orch.account(agent(app, child["director_agent_id"]))
+    assert app.store.mission_spent(c["mid"]) == 2.0
+    assert app.orch.spending_hold(agent(app, child["director_agent_id"])) == "budget" == app.orch.spending_hold(agent(app, c["worker"]))
+    app.orch.set_budget(c["mid"], 50)
+    assert app.orch.spending_hold(agent(app, child["director_agent_id"])) is None
+
+
+def test_a_director_waiting_for_its_workstreams_is_not_stuck(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    app.orch.complete_task(agent(app, c["worker"]), "done")
+    child = stream(app, c)
+    app.db.run("UPDATE inbox SET delivered_at=?", now())
+    app.db.run("UPDATE agents SET status='waiting', last_active_at=?", LONG_AGO)
+    for _ in range(8):
+        app.orch.watchdog()
+        app.db.run("UPDATE inbox SET delivered_at=?", now())
+        app.db.run("UPDATE agents SET status='waiting'")
+    assert not got(app, c["director"], "nudge") and got(app, child["director_agent_id"], "nudge")
+    assert got(app, c["director"], "mission_hold")                      # told once the workstream itself has stalled
+
+
+def test_a_board_of_300_tasks_stays_readable(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    for i in range(300):
+        app.store.create_task(c["tid"], f"Component {i}", mission_id=c["mid"], role="engineer", status="done", key=f"component-{i}")
+    app.orch._notify_director(app.store.mission_row(c["mid"]), "x")
+    assert len(got(app, c["director"], "task_update")[-1]["body"]) < 600
+    first = call(app, c["director"], "list_tasks")[0]
+    assert len(first) == 101 and "offset 100" in first[-1]["more"]
+    assert [t["key"] for t in call(app, c["director"], "list_tasks", status="open")[0]] == ["w0"]
+
+
+class FakeSandboxes:
+    def __init__(self, app, code):
+        self.ran, self.code = [], code
+        app.sandboxes.ensure, app.sandboxes.exec = self.ensure, self.exec
+
+    async def ensure(self, tid, name="main", *a, **kw):
+        assert kw.get("read_only")
+        return {"id": "x"}
+
+    async def exec(self, row, command, timeout, workdir):
+        self.ran.append(command)
+        return {"exit_code": self.code, "output": "2 failed", "timed_out": False}
+
+
+def test_required_checks_are_run_by_the_system_and_cannot_be_skipped(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    plan(app, c, {"key": "A", "checks": ["pytest -q"]})
+    w = task(app, "A")["assignee_agent_id"]
+    assert "pytest -q" in got(app, w, "task_assignment")[0]["body"]
+    call(app, w, "fs_write", path="a.py", content="x")
+    fake = FakeSandboxes(app, 1)
+    text, err = done(app, w)
+    assert err and "2 failed" in text and task(app, "A")["status"] == "running"
+    assert app.workspaces.work_path(task(app, "A")) in fake.ran[0] and not (ws(app, c, "a.py")).exists()
+    fake.code = 0
+    assert not done(app, w)[1] and "passed: `pytest -q`" in task(app, "A")["result"] and (ws(app, c, "a.py")).exists()
+
+
+def test_checks_that_cannot_be_run_are_reported_not_passed(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    plan(app, c, {"key": "A", "checks": ["pytest -q"]})
+    assert not done(app, task(app, "A")["assignee_agent_id"])[1]
+    assert "could NOT be run" in task(app, "A")["result"] and "passed" not in task(app, "A")["result"]
+
+
+def test_a_mission_s_own_checks_need_a_reason_to_be_overridden(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    app.orch.complete_task(agent(app, c["worker"]), "done")
+    app.store.patch_mission_data(c["mid"], checks=["make verify"])
+    FakeSandboxes(app, 1)
+    assert call(app, c["director"], "complete_mission", report="R")[1]
+    assert not call(app, c["director"], "complete_mission", report="R", despite_failed_checks="no network")[1]
+    report = app.store.mission_data(c["mid"])["acceptance"]["report"]
+    assert "FAILED" in report and "no network" in report
+
+
+def test_a_task_can_ask_for_its_own_model_and_effort(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    plan(app, c, {"key": "A", "model": "haiku", "effort": "low"})
+    a = agent(app, task(app, "A")["assignee_agent_id"])
+    assert (a["model"], a["effort"]) == ("claude-haiku-5-5", "low")
+    with pytest.raises(OrchestrationError, match="unknown model"):
+        plan(app, c, {"key": "B", "model": "nope"})
+
+
+def test_a_long_mission_gets_the_users_long_budget_and_more_inspections(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    app.apply_global_settings({"limits": {"long_mission_budget_usd": 250, "max_inspections": 3}})
+    m = app.store.mission_row(app.orch.submit(c["tid"], "t", "b", c["lead"], profile="long")["id"])
+    assert json.loads(m["data"])["budget_usd"] == 250 and app.orch.max_inspections(m) == 5 and "A long mission" in app.orch.work_order(m)
+    app.apply_global_settings({"limits": {"long_mission_budget_usd": 0}})
+    m = app.store.mission_row(app.orch.submit(c["tid"], "t", "b", c["lead"], profile="long")["id"])
+    assert json.loads(m["data"])["budget_usd"] == 20                    # saying it is long does not raise what may be spent
+
+
+def test_a_question_s_default_applies_only_when_its_time_has_come(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    ask = dict(question="Blue or green?", options=[{"label": "Blue"}, {"label": "Green"}])
+    assert call(app, c["lead"], "ask_user", **ask, default="Red", default_after_minutes=60)[1]
+    assert call(app, c["lead"], "ask_user", **ask, default="Blue", default_after_minutes=5)[1]
+    q = call(app, c["lead"], "ask_user", **ask, default="Blue", default_after_minutes=60)[0]["question_id"]
+    app.orch.watchdog()
+    assert len(app.store.open_questions(c["tid"])) == 1
+    meta = app.store.message_obj(app.store.message_row(q))["meta"]
+    app.store.set_message_meta(q, {**meta, "default": {**meta["default"], "at": LONG_AGO}})
+    app.apply_global_settings({"limits": {"question_defaults": 0}})
+    app.orch.watchdog()
+    assert len(app.store.open_questions(c["tid"])) == 1                 # the user switched it off
+    app.apply_global_settings({"limits": {"question_defaults": 1}})
+    app.orch.watchdog()
+    assert not app.store.open_questions(c["tid"]) and "Blue" in got(app, c["lead"], "notice")[-1]["body"]
+    answer = app.store.message_obj(app.store.message_row(q))["meta"]["answer"]
+    assert (answer["via"], answer["option"]) == ("default", "Blue")
+
+
+# ------------------------------------------------------------------ everything at once
+def test_a_full_disk_stops_a_hand_in_cleanly(tmp_path, monkeypatch):
+    app = make_app(tmp_path)
+    c, a, _ = two_engineers(app)
+    call(app, a, "fs_edit", path="m.py", old_text="one", new_text="ONE")
+
+    def full(*_a, **_k):
+        raise OSError(28, "No space left on device")
+    real = app.workspaces._put
+    monkeypatch.setattr(app.workspaces, "_put", full)
+    assert done(app, a)[1] and task(app, "A")["status"] == "running" and (ws(app, c, "m.py")).read_text().startswith("one")
+    monkeypatch.setattr(app.workspaces, "_put", real)
+    assert not done(app, a)[1] and (ws(app, c, "m.py")).read_text().startswith("ONE")
+
+
+def test_a_restart_in_the_middle_loses_nothing(tmp_path):
+    app = make_app(tmp_path)
+    c, a, b = two_engineers(app)
+    call(app, a, "fs_write", path="half.py", content="half")
+    call(app, a, "decision_record", title="Port", content="8080")
+    child = stream(app, c)
+    app.db.run("UPDATE agents SET status='running' WHERE id=?", a)
+    app.db.conn.close()
+    app = make_app(tmp_path)
+    app.runtime.recover()
+    assert agent(app, a)["status"] == "queued" and "half" in call(app, a, "fs_read", path="half.py")[0]
+    assert "8080" in context(app, b)
+    assert not done(app, a)[1] and (ws(app, c, "half.py")).read_text() == "half"
+    finish(app, child)
+    assert task(app, "ws")["status"] == "done"
