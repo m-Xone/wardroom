@@ -6,10 +6,9 @@ every mission, and agents at work are told when one is added or replaced.
 """
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING
 
-from .db import dumps, new_id, now
+from .db import new_id, now
 from .recall import matches
 
 if TYPE_CHECKING:

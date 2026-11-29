@@ -12,16 +12,18 @@ const LIMITS = [
   ['max_concurrent_missions', 'Concurrent missions', 'Missions running at once; the rest wait in the queue'],
   ['max_review_rounds', 'Review rounds', 'Maximum number of reviews per task'],
   ['mission_budget_usd', 'Mission budget ($)', 'A mission that has spent this much pauses until you raise its budget. 0 for no limit'],
+  ['long_mission_budget_usd', 'Long mission budget ($)', 'For missions the lead marks as taking days. 0 to use the mission budget'],
   ['daily_budget_usd', 'Daily limit ($)', 'Once this much is spent, every agent pauses until tomorrow. 0 for no limit'],
+  ['max_inspections', 'Independent checks', 'How many times one report can be checked. Long missions get two more'],
   ['question_reminder_minutes', 'Question reminder (minutes)', 'How long before the lead reminds you, once, of an unanswered question. 0 for never'],
 ];
 // Spending ceilings are dollar amounts (estimated at list prices) and may be 0; the rest are counts of at least 1.
-const MONEY = ['mission_budget_usd', 'daily_budget_usd'];
+const MONEY = ['mission_budget_usd', 'long_mission_budget_usd', 'daily_budget_usd'];
 const ZERO_OK = [...MONEY, 'question_reminder_minutes'];
 // These three have a section of their own (below).
 const LINEAGE = ['lifespan_tokens', 'estate_size', 'legacy_reflection'];
 // 0 | 1 limits are switches, not number fields.
-const SWITCHES = ['acceptance'];
+const SWITCHES = ['acceptance', 'question_defaults'];
 
 const numberOrNull = (text) => (text === '' ? null : Number(text));
 const isNumber = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -34,7 +36,7 @@ export function LimitsSection({ settings }) {
   const switches = SWITCHES.filter((k) => k in limits);
   const numeric = known.filter((k) => k in limits).concat(extraKeys);
   const keys = numeric.concat(switches);
-  const labels = { ...Object.fromEntries(LIMITS.map(([k, label]) => [k, label])), acceptance: 'Independent check' };
+  const labels = { ...Object.fromEntries(LIMITS.map(([k, label]) => [k, label])), acceptance: 'Independent check', question_defaults: 'Default answers' };
   const s = useSlice(settings, 'limits', keys, labels);
   const rows = LIMITS.filter(([k]) => keys.includes(k)).concat(extraKeys.map((k) => [k, roleLabel(k), '']));
   const bad = numeric.filter((k) => !isNumber(s.form[k]) || s.form[k] < (ZERO_OK.includes(k) ? 0 : 1) || (!MONEY.includes(k) && !Number.isInteger(s.form[k])));
@@ -50,8 +52,11 @@ export function LimitsSection({ settings }) {
         <//>`)}
       </div>
       ${switches.includes('acceptance') ? html`<${Switch} checked=${s.form.acceptance === 1} label="Check every crew mission independently before its report is delivered"
-        hint="An independent inspector checks each crew’s report and can send it back once. A report that fails twice is delivered, marked as not accepted. Solo orders are never checked."
+        hint="An independent inspector checks each crew’s report and can send it back. A report that never passes is delivered, marked as not accepted. Solo orders are never checked."
         onChange=${(on) => s.patch({ acceptance: on ? 1 : 0 })} />` : null}
+      ${switches.includes('question_defaults') ? html`<${Switch} checked=${s.form.question_defaults === 1} label="Let the lead go on with a default when you do not answer"
+        hint="Only for choices that are easy to undo, and only after the time stated in the question. When off, questions wait for you."
+        onChange=${(on) => s.patch({ question_defaults: on ? 1 : 0 })} />` : null}
       ${!valid ? html`<${ErrorBox} error="Every limit needs a value. Counts are whole numbers of 1 or more; the spending limits and the question reminder may be 0." compact />` : null}
       <${SaveRow} s=${{ ...s, dirty: s.dirty && valid }} />
     </form>

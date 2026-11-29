@@ -52,6 +52,7 @@ export function Question({ message: m, author }) {
       <input class="input" type="text" value=${other} disabled=${busy} onInput=${(e) => setOther(e.target.value)}
         placeholder=${options.length ? 'Something else…' : 'Your answer…'} aria-label=${options.length ? 'Another answer' : 'Your answer'} />
       <button type="submit" class="btn btn-sm" disabled=${busy || !other.trim()}>Answer</button>
-    </form>` : answer && answer.via === 'message' ? html`<p class="question-note">Answered in the conversation.</p>` : null}
+    </form>` : answer && answer.via === 'default' ? html`<p class="question-note">No answer in time. The lead went on with ${answer.option}.</p>`
+      : answer && answer.via === 'message' ? html`<p class="question-note">Answered in the conversation.</p>` : null}
   </div>`;
 }

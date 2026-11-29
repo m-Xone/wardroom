@@ -23,7 +23,6 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import prompts
 from .db import dumps, new_id, now
 from .merge import MID, OURS, THEIRS, merge3
 from .orch_common import task_data

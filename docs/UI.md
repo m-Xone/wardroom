@@ -128,6 +128,7 @@ most likely to want:
   "set", and can be replaced or removed. None of it reaches sandboxes or hosted apps, and no agent can see it.
 * **Limits**: how much runs at once, the budget of a mission, the daily limit, and whether a crew's report is
   checked independently before it is delivered.
+* **Default answers** (in Limits): whether the lead may go on with a default it named when you do not answer in time.
 * **Lifespan and lessons**: when an agent hands over to a successor, and how many lessons a family keeps.
 * **Sandbox**, **Network access**, **Blocked requests**: where agents run code, what that code may connect to, and
   what was refused (with one click to allow it, for every thread or for one).

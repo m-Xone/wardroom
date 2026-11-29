@@ -137,7 +137,7 @@ to the **work queue** in one of two modes:
   and the new result and asked whether those findings were addressed. Approvals from earlier rounds stand. `reject`
   means the approach itself is wrong: the task is settled as failed with the rejection attached, the other reviews
   of that attempt are cancelled, and the director is told to re-plan; nothing goes back to the author. After
-  `max_review_rounds` attempts with objections outstanding the task is done with its findings marked unresolved,
+  `max_review_rounds` attempts with objections outstanding the task is `disputed` (a solo order: done, with its findings marked unresolved),
   and the director decides.
 * **Independent acceptance.** The director plans the work and judges it, so it is not the one who declares it
   finished (`acceptance.py`). `complete_mission` is refused while any task is open, unless the director abandons
@@ -240,7 +240,30 @@ Limits (`Settings`): concurrent agents overall, agents per mission, concurrent m
 missions are independently accepted, the default mission budget, the daily spending limit, the question reminder,
 and the three lineage limits of §4 (lifespan, estate size, legacy reflection).
 
+### Work that takes days
+
+* **Outages** (runtime.py). Failing to reach the model never fails a task. After a few failures with no success
+  anywhere, all agents pause and one of them probes until the API is back; then everyone resumes. Only an agent that
+  keeps failing while others succeed gives up its task.
+* **A plan that can be repaired.** `replaces` puts a new task in the place of a failed one; `update_task` changes
+  dependencies before work starts. A change to a running task's instructions reaches its assignee, who has to confirm
+  the revision to hand in. One quiet assignee is prompted, then reported, however busy the rest are.
+* **Jobs** (jobs.py). A background command is a durable row: it keeps its sandbox, and wakes its owner when it ends or
+  overruns. Crew agents may set one-off wake-ups.
+* **Working copies** (workspaces.py, merge.py, safefs.py). A planned task is done in a copy under
+  `.wardroom/work`, reviewed as a pinned copy under `.wardroom/reviews`, and merged three-way when done. Conflicts go
+  back to the author. Each landing is a version, stored outside the workspace. The host runs no version-control program
+  on files agents can write, and reaches them without following links.
+* **Workstreams** (workstreams.py). A task that is a mission: own director, crew, optional cap, and an inspector, so
+  each is a milestone. Nested at most twice. What it spends counts against the missions above it.
+* **Checks** (checks.py). Commands given with a task or mission, run by the system in the read-only review sandbox on a
+  copy of what is handed in. A check that cannot be run is reported as not run, never as passed.
+
 ## 4. Memory, lineage and succession
+
+**Decisions** (decisions.py) are a register of their own, per thread: choices, interfaces and constraints, in force
+across missions until superseded, shown to every new agent and announced to those at work. **Recall** (recall.py)
+searches memory by word stems, and transcripts including commands and their output.
 
 Agents do not live forever, and most live briefly: a specialist exists for one task, or for a few on the same
 piece of work. What outlives them is what they choose to write down for whoever comes next. The design goal is
@@ -294,6 +317,9 @@ of its role that left a bequest (in the same thread if there is one), and its ge
   are labelled as data from earlier agents.
 
 ### Old age and succession
+
+Age is checked between the model calls of a turn as well as at its end, and an agent whose context was compacted counts
+as past its lifespan whatever its size. Judges are not succeeded; they are told to save their findings instead.
 
 An agent's **age** is the prompt size of its latest model request. A long-lived agent (a lead above all) grows
 until every call re-reads a very large context, and server-side compaction, which stays on as a safety net, keeps

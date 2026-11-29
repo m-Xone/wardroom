@@ -96,7 +96,7 @@ export function sortAgents(list) {
 const STATUS_TONE = {
   idle: 'neutral', queued: 'warn', running: 'live', waiting: 'info', error: 'err', retired: 'neutral',
   working: 'live',
-  blocked: 'neutral', ready: 'info', review: 'review', done: 'ok', failed: 'err', cancelled: 'neutral',
+  blocked: 'neutral', ready: 'info', review: 'review', disputed: 'warn', done: 'ok', failed: 'err', cancelled: 'neutral',
   creating: 'warn', stopped: 'neutral', destroyed: 'neutral',
   starting: 'warn', crashed: 'err',
 };

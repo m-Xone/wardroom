@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING
 
-from .db import new_id, now, parse_ts
+from .db import now, parse_ts
 
 if TYPE_CHECKING:
     from .app import App

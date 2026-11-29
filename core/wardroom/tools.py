@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from . import models, prompts
 from .checks import run_checks
-from .db import NotFound, new_id, now, parse_ts
+from .db import NotFound, new_id, now
 from .decisions import DecisionError, working
 from .lineage import LineageError
 from .orchestrator import OrchestrationError, excerpt

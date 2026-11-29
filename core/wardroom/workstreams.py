@@ -13,7 +13,7 @@ import json
 from typing import TYPE_CHECKING
 
 from .db import dumps, new_id, now
-from .orch_common import OPEN_TASK, OrchestrationError, task_data
+from .orch_common import OrchestrationError, task_data
 from .store import OPEN_MISSION, TERMINAL_TASK
 
 if TYPE_CHECKING:
