@@ -739,8 +739,11 @@ async def workspace_restore(ctx: Ctx, a: dict):
     p = ctx.changeable(ctx.at(a.get("to") or a["path"]))
     if p.is_dir():
         raise ToolError("path is a directory")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(data)
+    shared = ctx.app.workspaces.shared(ctx.thread_id).resolve()
+    try:       # never through a link, even one put there after the path was checked
+        ctx.app.workspaces.tree(ctx.thread_id).write(p.relative_to(shared).as_posix(), data)
+    except OSError as e:
+        raise ToolError(f"could not write {a.get('to') or a['path']}: {e.strerror or e}") from e
     ctx.app.workspaces.note(ctx.agent["id"], p, data)
     return f"Restored {ctx.rel(p)} ({len(data)} bytes) from {a['version']}"
 

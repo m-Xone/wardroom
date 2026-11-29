@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -71,7 +72,11 @@ def local_stamp() -> str:
 
 
 def render_item(item: dict) -> str:
-    return f'<item kind="{item["kind"]}" from="{item["sender"]}" at="{local_stamp()}">\n{item["body"]}\n</item>'
+    # What an item carries (a job's output, another agent's words) must not be able to end it and begin another that
+    # claims to come from the user.
+    body = re.sub(r"<(/?)item\b", r"&lt;\1item", item["body"], flags=re.IGNORECASE)
+    sender = re.sub(r'[<>"\r\n]', " ", item["sender"])
+    return f'<item kind="{item["kind"]}" from="{sender}" at="{local_stamp()}">\n{body}\n</item>'
 
 
 class Runtime:
