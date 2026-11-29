@@ -166,6 +166,8 @@ class Sandboxes:
         mode = self.row_mode(row)
         if mode in CONTAINER_MODES:
             return ContainerBackend(d.engine if d and d.engine else Engine(self.cfg.docker))
+        if mode == "process" and self._process is None and d and d.mode == "process":
+            self._backend(d)          # a sandbox just created: nothing has asked for its backend yet
         if mode == "process" and self._process:
             return self._process
         return NullBackend("this sandbox belongs to a sandbox tier that is not available on this machine any more")

@@ -269,6 +269,7 @@ def test_a_crew_stops_at_its_budget_and_finishes_when_it_is_raised(tmp_path):
 
         app.orch.set_budget(mission["id"], 0)                                          # the user lifts it
         await until(lambda: app.store.mission_row(mission["id"])["status"] == "done", timeout=40, what="mission to finish")
+        await until(lambda: not app.runtime.turns, timeout=40, what="the last turns to end")      # a tool call may still be open
         from test_pipeline import assert_valid_transcript
         for a in app.db.all("SELECT id FROM agents WHERE thread_id=?", tid):
             assert_valid_transcript(app, a["id"])
