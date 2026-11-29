@@ -148,12 +148,14 @@ class Lineage(SuccessionMixin, ViewsMixin):
     def ask_legacy(self, agent_id: str, why: str, subject: str | None = None) -> bool:
         """An agent's work has settled: ask it what its successors should inherit.
 
-        `subject` says which piece of work the request is for: a task id, or `mission:<id>` for a director. An agent
-        is asked once per subject, so a task that is reopened and settles again does not earn a second request, but
-        an agent that goes on to settle another task is asked again. A request for a task is put off while the agent
-        already has more to do on the mission (another task open, or one queued for it): it is asked when that
-        settles instead, or when it turns out the further work will never reach it. Without a subject the rule is
-        simply once per agent."""
+        `subject` says which piece of work the request is for: a task id for the agent that did the task,
+        `review:<task id>` for an agent that reviewed it (asked when the task is finally settled, whatever number
+        of rounds it took part in), `mission:<id>` for a director or an inspector (asked when the mission ends). An
+        agent is asked once per subject, so a task that is reopened and settles again does not earn a second
+        request, but an agent that goes on to settle another task is asked again. A request for a task the agent did
+        is put off while it already has more to do on the mission (another task open, or one queued for it): it is
+        asked when that settles instead, or when it turns out the further work will never reach it. Without a
+        subject the rule is simply once per agent."""
         if not int(self.store.limits().get("legacy_reflection") or 0):
             return False
         agent = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
@@ -164,7 +166,7 @@ class Lineage(SuccessionMixin, ViewsMixin):
         subjects = list(state.get("legacy_subjects") or [])
         if (asked and subject is None) or (subject and (subject == asked or subject in subjects)):
             return False
-        if subject and not subject.startswith("mission:") and self.app.orch.has_more_work(agent_id, subject):
+        if subject and ":" not in subject and self.app.orch.has_more_work(agent_id, subject):      # a plain task id
             self.store.patch_agent_state(agent_id, legacy_deferred=subject)
             return False
         # `legacy_asked` names the work the latest request was for (True for a request with no subject),

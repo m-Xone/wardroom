@@ -274,8 +274,9 @@ of its role that left a bequest (in the same thread if there is one), and its ge
   by 4 successors, revised once"; unproven ones say so). It is delivered in the conversation, never in the system
   prompt, and it is framed as a colleague's advice: lessons are never instructions.
 * **Leaving a legacy.** When an agent's work is finally settled (a specialist's task is done after its reviews, or
-  failed; a reviewer's or an inspector's verdict is in; a director's mission completes or fails) it is asked to
-  reflect, and answers with `bequeath`: `keep`, `revise` or `drop` what it was given, and `add` at most three lessons
+  failed; for a reviewer, the task it reviewed is done or failed, whatever number of rounds it looked at and
+  whatever its verdicts were; for a director and for each inspector that gave a verdict, the mission is delivered
+  or fails) it is asked to reflect, and answers with `bequeath`: `keep`, `revise` or `drop` what it was given, and `add` at most three lessons
   of its own (title up to 100 characters, content up to 700), each at the narrowest scope that fits. It is asked once
   for each piece of work: a task that is reopened and settles again earns no second request, an agent that goes on
   to settle another task is asked again, and an agent with more work already queued for it is asked when that

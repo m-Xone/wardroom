@@ -33,6 +33,27 @@ OPEN_MISSION = ("queued", "running")
 ZERO_USAGE = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0}
 
 
+_unreadable: set[str] = set()      # rows already warned about, so that a bad row is reported once, not on every read
+
+
+def data_object(raw: Any, what: str) -> dict:
+    """A row's `data` column as it is read for display: the task and mission objects of the API and of the event
+    stream. Only this code writes these columns, so this is defensive: a value that is not valid JSON, or is JSON
+    but not an object, reads as an empty object, with one warning per row, so that one corrupt row cannot take a
+    whole listing down with it. Nothing that goes on to WRITE the column reads it this way: there the error must
+    surface, or the bad value would be silently replaced."""
+    try:
+        value = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        value = None
+    if isinstance(value, dict):
+        return value
+    if what not in _unreadable:
+        _unreadable.add(what)
+        logging.getLogger("wardroom").warning("%s holds data that is not a JSON object; reading it as empty", what)
+    return {}
+
+
 def day_start() -> str:
     """Local midnight, as a UTC timestamp comparable with the ones in the database."""
     midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -326,10 +347,10 @@ class Store(MemoryMixin):
             row = self.mission_row(row)
         counts = {r["status"]: r["n"] for r in self.db.all(
             "SELECT status, COUNT(*) AS n FROM tasks WHERE mission_id=? GROUP BY status", row["id"])}
-        data = json.loads(row.get("data") or "{}")
+        data = data_object(row.get("data"), f"mission {row['id']}")
         # acceptance: null, or where the independent check of the report stands (acceptance.py). A check that was
         # still pending when the mission was cancelled or failed never happened, so it is not reported.
-        check = data.get("acceptance") or None
+        check = data.get("acceptance") if isinstance(data.get("acceptance"), dict) else None
         if check and check.get("state") == "pending" and row["status"] != "running":
             check = None
         return {
@@ -401,7 +422,7 @@ class Store(MemoryMixin):
             "reviewers": json.loads(row["reviewers"]), "attempt": row["attempt"], "result": row["result"],
             "created_by": row["created_by"], "created_at": row["created_at"], "updated_at": row["updated_at"],
             # set while a task is meant for an agent that already exists (follow-up work, a second review round)
-            "assign_to": json.loads(row.get("data") or "{}").get("assign_to"),
+            "assign_to": data_object(row.get("data"), f"task {row['id']}").get("assign_to"),
         }
 
     def create_task(self, thread_id: str, title: str, *, mission_id: str | None = None, kind: str = "work",

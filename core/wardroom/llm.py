@@ -17,6 +17,7 @@ MockProvider is a deterministic scripted stand-in used for tests and for exercis
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import secrets
@@ -391,6 +392,22 @@ class MockProvider:
                 return "", [("bequeath", {"lessons": lessons})]
         return None
 
+    @staticmethod
+    def _order_filed(h: dict) -> str:
+        """What the scripted lead tells the user after `submit_work_order`, true to what the tool actually did: a
+        crew with a director, one specialist working alone, or nothing at all because the order was refused."""
+        result = next(r for r in h.get("tool_results", []) if r["name"] == "submit_work_order")
+        if result.get("is_error"):
+            return f"I could not put that on the work queue: {str(result.get('content'))[:300]}"
+        try:
+            order = json.loads(result.get("content") or "{}")
+        except ValueError:
+            order = {}
+        if isinstance(order, dict) and order.get("mode") == "solo":
+            return ("That's one well-defined job, so I've put it on the work queue as a solo order: one specialist does "
+                    "it, with no director, and reports straight back to me. I'll tell you when it lands.")
+        return "That's real work, so I've put it on the work queue as a mission. A director will staff a crew; I'll report back when it lands."
+
     def _lead(self, h: dict):
         done = self._done(h)
         if "bequeath" in done:
@@ -399,7 +416,7 @@ class MockProvider:
             return self._lineage(h)
         if done:
             if "submit_work_order" in done:
-                return "That's real work, so I've put it on the work queue as a mission. A director will staff a crew; I'll report back when it lands.", []
+                return self._order_filed(h), []
             if "memory_save" in done:
                 return "Noted. I'll remember that across threads.", []
             if "update_settings" in done:

@@ -149,7 +149,7 @@ class AcceptanceMixin:
         verdict = "approve" if verdict == "approve" else "revise"      # an inspector cannot reject a mission: it sends it back
         row = self.store.set_task(rt["id"], status="done", result=f"**Verdict: {verdict}**\n\n{findings}",
                                   data=dumps({**task_data(rt), "verdict": verdict}))
-        self.app.lineage.ask_legacy(agent["id"], f"your acceptance check {rt['key']} is recorded", subject=rt["id"])
+        # The inspector is asked for its legacy when the mission it checked ends (`_ask_inspectors`), not here.
         m = self.store.mission_row(rt["mission_id"])
         check = self._check(m["id"])
         if m["status"] != "running" or check.get("state") != "pending" or check.get("round") != task_data(rt).get("round"):
@@ -227,8 +227,20 @@ class AcceptanceMixin:
         self._report_to_lead(m, f"Mission \"{m['title']}\" finished.\n\n{final}", "done")
         if m["director_agent_id"]:
             self.app.lineage.ask_legacy(m["director_agent_id"], f"the mission \"{m['title']}\" is complete", subject=f"mission:{m['id']}")
+        self._ask_inspectors(m, "has been delivered")
         self._flush_deferred_legacy(m["id"])
         return obj
+
+    def _ask_inspectors(self, m: dict, outcome: str) -> None:
+        """The mission is over (delivered, or failed): ask each inspector that delivered a verdict on it what to
+        pass on, once. Not when its verdict went in, because a mission that is sent back is not finished, and the
+        outcome is part of what an inspector learns. One whose check could not be carried out has no verdict and
+        is not asked; nor is anyone when a mission is cancelled."""
+        for holder in dict.fromkeys(t["assignee_agent_id"] for t in self.db.all(
+                "SELECT assignee_agent_id FROM tasks WHERE mission_id=? AND kind='acceptance' AND status='done' "
+                "AND assignee_agent_id IS NOT NULL ORDER BY created_at, rowid", m["id"])):
+            self.app.lineage.ask_legacy(holder, f"the mission \"{m['title']}\", which you checked, {outcome}",
+                                        subject=f"mission:{m['id']}")
 
     def acceptance_note(self, m: dict) -> str | None:
         """Where the independent check stands, for a director that takes the seat over mid-mission."""

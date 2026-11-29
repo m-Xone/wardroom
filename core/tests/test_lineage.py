@@ -195,15 +195,17 @@ def test_reviewed_work_is_settled_only_when_the_reviews_are(tmp_path):
     assert app.store.task_row(task)["status"] == "review" and not items(app, writer, "legacy")
     first = reviewer_of(app, task)
     app.orch.submit_review(app.store.agent_row(first), "revise", "Tighten it.")
-    assert len(items(app, first, "legacy")) == 1                                 # the reviewer's own work is done
+    assert not items(app, first, "legacy")                                       # it may yet be shown the revision
     assert not items(app, writer, "legacy") and items(app, writer, "review_feedback")
     app.orch.complete_task(app.store.agent_row(writer), "second draft")
     second = reviewer_of(app, task)
     assert second == first and not items(app, writer, "legacy")                  # the reviewer who objected looks again itself
+    assert not items(app, first, "legacy")
     app.orch.submit_review(app.store.agent_row(second), "approve", "Good.")
     assert app.store.task_row(task)["status"] == "done"
     assert len(items(app, writer, "legacy")) == 1                                # the author: once, when its reviews are settled
-    assert len(items(app, first, "legacy")) == 2                                 # the reviewer: once for each review it handed in
+    assert len(items(app, first, "legacy")) == 1                                 # the reviewer: once too, for both its rounds
+    assert "which you reviewed, is done" in items(app, first, "legacy")[0]["body"]
     assert app.db.val("SELECT COUNT(*) FROM agents WHERE role='reviewer'") == 1
 
 
