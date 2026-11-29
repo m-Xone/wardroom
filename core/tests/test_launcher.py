@@ -495,6 +495,8 @@ def test_posix_stop_really_ends_a_process_group_that_ignores_sigterm(tmp_path: P
                 os.killpg(leader.pid, 0)
             except ProcessLookupError:
                 return True
+            except PermissionError:
+                return False        # macOS, while only a zombie is left for launchd to reap: gone in a moment
             return False
 
         ctl.stop_posix(leader.pid, group_gone, timeout=1.0)

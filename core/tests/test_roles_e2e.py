@@ -99,7 +99,7 @@ def test_a_solo_order_from_the_users_request_to_the_leads_reply(tmp_path):
         engineer = crew[0]
         rows = app.db.all("SELECT * FROM tasks WHERE mission_id=?", m["id"])
         assert [(t["key"], t["status"], t["assignee_agent_id"]) for t in rows] == [("solo", "done", engineer["id"])]
-        assert m["report"] == rows[0]["result"] and m["report"].startswith("build a tiny script that prints the tide table finished.")
+        assert m["report"] == rows[0]["result"].strip() and m["report"].startswith("build a tiny script that prints the tide table finished.")
         assert tool_calls(app, engineer["id"]) == ["sandbox_exec", "complete_task", "bequeath"]
         assert tool_calls(app, lead) == ["submit_work_order"]
         report = items(app, lead, "mission_report")

@@ -103,7 +103,8 @@ def test_symlink_chain_escape_is_caught(tmp_path: Path) -> None:
         add_link(tar, "x/y/z/up", "../../../top")  # resolves inside
         add_link(tar, "escape", "x/y/z/up/../..")  # lexically x/y, really the parent of the root
 
-    with pytest.raises(ArchiveError, match="outside"):
+    # Windows resolves such a chain differently and refuses it one check earlier.
+    with pytest.raises(ArchiveError, match="outside|does not resolve inside"):
         extract_archive(build(tmp_path, populate), tmp_path / "out", **LIMITS)
 
 
