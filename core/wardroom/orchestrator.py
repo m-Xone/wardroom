@@ -217,7 +217,8 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
                                              description=s.get("description", ""), role=s["role"], status="blocked",
                                              reviewers=list(dict.fromkeys(s.get("reviewers") or [])),
                                              created_by=agent["id"], key=(s.get("key") or "").strip() or None,
-                                             data={"assign_to": target} if target else None)
+                                             data={**({"assign_to": target} if target else {}),
+                                                   **({} if s.get("shared") else {"isolate": True})})
                 key_to_id[row["key"]] = row["id"]
                 created.append(row)
             for s, row in zip(specs, created):
@@ -459,6 +460,8 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
         deps = self._deps_section(t, by_id)
         if deps:
             parts.append(deps)
+        if task_data(t).get("isolate"):
+            parts.append(self.app.workspaces.context(t))
         stand_in = task_data(t).get("instead_of")
         if stand_in:
             parts.append(f"This task follows on from earlier work by {stand_in}, who was meant to carry it on but is not "
@@ -479,6 +482,8 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
         deps = self._deps_section(t, by_id)
         if deps:
             parts.append(deps)
+        if task_data(t).get("isolate"):
+            parts.append("Your earlier work has been merged into the workspace. " + self.app.workspaces.context(t))
         parts.append(f"You keep the context of your earlier work on this mission ({', '.join(earlier) or 'your earlier task'}): "
                      "the mission brief has not changed and is not repeated here.")
         if json.loads(t["reviewers"]):
@@ -553,14 +558,29 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
             row = self.store.set_task(t["id"], status="failed", result=result)
             self._work_settled(m, row, f"Task {t['key']} \"{t['title']}\" ({t['role']}) FAILED.\n\nReported by {agent['name']}:\n{excerpt(result, 3000)}")
             self.app.lineage.ask_legacy(agent["id"], f"task {t['key']} was closed as failed", subject=t["id"])
-        elif json.loads(t["reviewers"]):
+        elif json.loads(t["reviewers"]) and not task_data(t).get("merge_only"):
             row = self._start_reviews(t, result)
         else:
+            blocked = self._land(m, t)
+            if blocked:
+                raise OrchestrationError(blocked)
             row = self.store.set_task(t["id"], status="done", result=result)
             self._work_settled(m, row, f"Task {t['key']} \"{t['title']}\" ({t['role']}) is done.\n\nResult from {agent['name']}:\n{excerpt(result, 3000)}")
             self.app.lineage.ask_legacy(agent["id"], f"task {t['key']} is done", subject=t["id"])
         self.schedule(t["mission_id"])
         return self.store.task_obj(row)
+
+    def _land(self, m: dict, t: dict) -> str | None:
+        """Merge a finished task's working copy into the workspace. Returns why it could not be, or None."""
+        paths = self.app.workspaces.land(t)
+        if not paths:
+            data = task_data(t)
+            if data.pop("merge_only", None) or data.pop("conflicts", None):
+                data.pop("conflicts", None)
+                self.db.update("tasks", t["id"], data=dumps(data))
+            return None
+        return ("the workspace changed while this was being finished, and these files now conflict: " + ", ".join(paths[:20])
+                + ". Call `complete_task` again: it brings the changes into your copy for you to resolve")
 
     def abandon_task(self, agent: dict, reason: str) -> None:
         """An agent cannot continue its task at all (e.g. the model refused). Never leave the queue hanging on it."""
@@ -636,6 +656,10 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
             raise OrchestrationError(f"task {t['key']} is {t['status']}; only a disputed task can be accepted")
         if not note.strip():
             raise OrchestrationError("say in `note` why the reviewers' objections do not stand in the way; it is shown to whoever builds on this")
+        paths = self.app.workspaces.land(t)
+        if paths:
+            raise OrchestrationError(f"task {t['key']} cannot be merged into the workspace as it is: {', '.join(paths[:20])} changed there since. "
+                                     "Reopen it so its author can resolve that, or replace it")
         row = self.store.set_task(t["id"], status="done", data=dumps({**task_data(t), "accepted_note": note.strip()[:2000]}))
         self._ask_reviewers(row)
         self._settled(row)

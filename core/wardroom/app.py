@@ -21,6 +21,7 @@ from .runtime import Runtime
 from .sandbox import Sandboxes
 from .stoa_client import Stoa
 from .store import Store
+from .workspaces import Workspaces
 
 VERBOSITY = ("terse", "normal", "detailed")
 MAX_OPTIONS = 6
@@ -45,6 +46,7 @@ class App:
         self.orch = Orchestrator(self)
         self.lineage = Lineage(self)
         self.jobs = Jobs(self)
+        self.workspaces = Workspaces(self)
         self.decisions = Decisions(self)
         self.runtime = Runtime(self)
         self._runner: asyncio.Task | None = None
@@ -288,7 +290,7 @@ class App:
             if agent_ids:
                 marks = ",".join("?" * len(agent_ids))
                 self.db.run(f"DELETE FROM transcript WHERE agent_id IN ({marks})", *agent_ids)
-            for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "decisions", "usage_log", "events"):
+            for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "decisions", "workspace_versions", "usage_log", "events"):
                 self.db.run(f"DELETE FROM {table} WHERE thread_id=?", thread_id)
             # Thread- and mission-scope memory goes with the thread, and its history with it. Family lessons and
             # global memory stay: they belong to a role and to the user, not to this thread.

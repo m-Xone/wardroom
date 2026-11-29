@@ -22,7 +22,7 @@ WORKING = ["researcher", "analyst", "architect", "engineer", "designer", "writer
 REVIEW = ["reviewer", "challenger", "fact_checker", "inspector"]
 # The table of the brief, row by row: capability -> its tools, and who has it on a crew.
 TABLE = {
-    "write": (("fs_write", "fs_edit"), {"director", *WORKING}),
+    "write": (("fs_write", "fs_edit", "workspace_restore"), {"director", *WORKING}),
     "exec": (("sandbox_exec", "sandbox_list"), {"director", *WORKING, *REVIEW}),
     "manage_sandboxes": (("sandbox_create", "sandbox_destroy", "sandbox_expose"), {"director", "engineer", "designer", "tester", "analyst"}),
     "deploy": (("deploy_app",), {"director", "engineer", "designer"}),
@@ -106,9 +106,11 @@ def test_each_role_can_do_exactly_what_the_table_says_through_the_tools(tmp_path
     (workspace / "site").mkdir(parents=True)
     (workspace / "seed.txt").write_text("seed", encoding="utf-8")
     rights = tools.rights_role(role)
+    version = app.workspaces._version(agent["thread_id"], app.workspaces.scan(agent["thread_id"]), "v", None)
+    calls = {**CALLS, "workspace_restore": {"version": version, "path": "seed.txt", "to": "old.txt"}}
     for capability, (names, allowed) in TABLE.items():
         for name in names:
-            out, is_error = run_tool(app, agent, name, **CALLS[name])
+            out, is_error = run_tool(app, agent, name, **calls[name])
             if rights in allowed:
                 assert not is_error, (role, name, out)
             else:

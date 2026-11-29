@@ -177,7 +177,19 @@ class ReviewsMixin:
         missing = [r for r in reviews if r["status"] != "done"]
         gap = (f" Note: {len(missing)} of {len(reviews)} requested reviews could not be completed "
                f"({', '.join(r['role'] for r in missing)}).") if missing else ""
-        if not objections:
+        paths = self.app.workspaces.land(target) if not objections else []
+        if paths:
+            # Approved, but somebody else's work on the same lines landed first. The author resolves that; the reviewers
+            # have had their say, so the result is not sent round again.
+            self.store.set_task(target["id"], status="running", data=dumps({**task_data(target), "merge_only": True}))
+            self.store.push(target["assignee_agent_id"], "merge_conflict",
+                            f"Your result for task {target['key']} passed review, but other work was merged into the workspace meanwhile "
+                            f"and these files conflict: {', '.join(paths[:20])}.\n\nCall `complete_task`: it brings the other side into "
+                            "your copy and tells you what to resolve. Change nothing else, then call it again.", sender="workspace",
+                            data={"task_id": target["id"]})
+            self._notify_director(m, f"Task {target['key']} \"{target['title']}\" passed review but conflicts with work merged meanwhile "
+                                     f"({', '.join(paths[:8])}). Its author is resolving that; the resolution itself is not reviewed.", target)
+        elif not objections:
             done = self.store.set_task(target["id"], status="done")
             outcome = "is done and passed review" if verdicts else "is done, but NO review could be completed"
             self._work_settled(m, done, f"Task {target['key']} \"{target['title']}\" ({target['role']}) {outcome} "

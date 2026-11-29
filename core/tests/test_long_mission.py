@@ -476,3 +476,194 @@ def test_a_turn_that_uses_up_its_calls_goes_on_and_is_reported(tmp_path, monkeyp
             assert agent(app, c["worker"])["status"] == "queued" and not agent(app, c["worker"])["error"]
         assert "10 model calls" in got(app, c["director"], "task_update")[0]["body"]
     asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------ the workspace
+def ws(app, c, path=""):
+    return app.workspaces.shared(c["tid"]) / path
+
+
+def two_engineers(app, **spec):
+    c = crew(app)
+    (ws(app, c, "m.py")).write_text("one\ntwo\nthree\nfour\nfive\n")
+    plan(app, c, {"key": "A", **spec}, {"key": "B"})
+    return c, task(app, "A")["assignee_agent_id"], task(app, "B")["assignee_agent_id"]
+
+
+def done(app, aid, **kw):
+    return call(app, aid, "complete_task", result="r", **kw)
+
+
+def test_engineers_work_in_copies_and_both_changes_arrive(tmp_path):
+    app = make_app(tmp_path)
+    c, a, b = two_engineers(app)
+    call(app, a, "fs_edit", path="m.py", old_text="one", new_text="ONE")
+    call(app, b, "fs_edit", path="/workspace/m.py", old_text="five", new_text="FIVE")
+    call(app, b, "fs_write", path="new/b.txt", content="hi")
+    assert (ws(app, c, "m.py")).read_text().startswith("one") and "ONE" not in call(app, b, "fs_read", path="m.py")[0]
+    assert not done(app, a)[1] and not done(app, b)[1]
+    assert (ws(app, c, "m.py")).read_text() == "ONE\ntwo\nthree\nfour\nFIVE\n" and (ws(app, c, "new/b.txt")).read_text() == "hi"
+    assert not list(ws(app, c, ".wardroom/work").iterdir())
+
+
+def test_a_conflict_goes_back_to_its_author_and_is_never_guessed(tmp_path):
+    app = make_app(tmp_path)
+    c, a, b = two_engineers(app)
+    call(app, a, "fs_edit", path="m.py", old_text="three", new_text="A3")
+    call(app, b, "fs_edit", path="m.py", old_text="three", new_text="B3")
+    call(app, b, "fs_write", path="bin", content="x\x00b")
+    assert not done(app, a)[1]
+    text, err = done(app, b)
+    assert err and "m.py" in text and task(app, "B")["status"] == "running"
+    marked = (ws(app, c, app.workspaces.work_path(task(app, "B"))) / "m.py").read_text()
+    assert "B3" in marked and "A3" in marked and "B3" not in (ws(app, c, "m.py")).read_text()
+    assert done(app, b)[1]                                   # still marked
+    call(app, b, "fs_write", path="m.py", content="one\ntwo\nA3 and B3\nfour\nfive\n", overwrite=True)
+    assert not done(app, b)[1] and "A3 and B3" in (ws(app, c, "m.py")).read_text()
+
+
+def test_deleting_what_someone_else_changed_is_a_conflict(tmp_path):
+    app = make_app(tmp_path)
+    c, a, b = two_engineers(app)
+    call(app, a, "fs_edit", path="m.py", old_text="two", new_text="2")
+    call(app, b, "fs_list")
+    copy = ws(app, c, app.workspaces.work_path(task(app, "B")))
+    (copy / "m.py").unlink()
+    done(app, a)
+    assert done(app, b)[1] and (copy / "m.py.theirs").exists() and (ws(app, c, "m.py")).exists()
+    (copy / "m.py.theirs").unlink()
+    assert not done(app, b)[1] and not (ws(app, c, "m.py")).exists()
+
+
+def test_reviewers_read_what_was_handed_in_and_that_is_what_lands(tmp_path):
+    app = make_app(tmp_path)
+    c, a, b = two_engineers(app, reviewers=["reviewer"])
+    call(app, a, "fs_edit", path="m.py", old_text="one", new_text="REVIEWED")
+    assert not done(app, a)[1]
+    call(app, b, "fs_edit", path="m.py", old_text="five", new_text="MEANWHILE")
+    done(app, b)
+    copy = ws(app, c, app.workspaces.work_path(task(app, "A")))
+    (copy / "m.py").write_text("SNEAKED IN AFTER HAND-IN\n")
+    judge = app.db.val("SELECT assignee_agent_id FROM tasks WHERE review_of=?", task(app, "A")["id"])
+    seen = call(app, judge, "fs_read", path="m.py")[0]
+    assert "REVIEWED" in seen and "SNEAKED" not in seen and "MEANWHILE" not in seen
+    call(app, judge, "submit_review", verdict="approve", findings="ok")
+    assert (ws(app, c, "m.py")).read_text() == "REVIEWED\ntwo\nthree\nfour\nMEANWHILE\n" and task(app, "A")["status"] == "done"
+
+
+def test_rejected_work_never_reaches_the_workspace(tmp_path):
+    app = make_app(tmp_path)
+    c, a, _ = two_engineers(app, reviewers=["reviewer"])
+    call(app, a, "fs_edit", path="m.py", old_text="one", new_text="BAD")
+    done(app, a)
+    judge = app.db.val("SELECT assignee_agent_id FROM tasks WHERE review_of=?", task(app, "A")["id"])
+    call(app, judge, "submit_review", verdict="reject", findings="no")
+    assert task(app, "A")["status"] == "failed" and "BAD" not in (ws(app, c, "m.py")).read_text()
+
+
+def test_approved_work_that_conflicts_by_then_goes_back_to_its_author_only(tmp_path):
+    app = make_app(tmp_path)
+    c, a, b = two_engineers(app, reviewers=["reviewer"])
+    call(app, a, "fs_edit", path="m.py", old_text="three", new_text="A3")
+    done(app, a)
+    call(app, b, "fs_edit", path="m.py", old_text="three", new_text="B3")
+    done(app, b)
+    judge = app.db.val("SELECT assignee_agent_id FROM tasks WHERE review_of=?", task(app, "A")["id"])
+    call(app, judge, "submit_review", verdict="approve", findings="ok")
+    assert task(app, "A")["status"] == "running" and got(app, a, "merge_conflict")
+    assert done(app, a)[1]
+    call(app, a, "fs_write", path="m.py", content="A3 B3\n", overwrite=True)
+    assert not done(app, a)[1] and task(app, "A")["status"] == "done" and (ws(app, c, "m.py")).read_text() == "A3 B3\n"
+    assert app.db.val("SELECT COUNT(*) FROM tasks WHERE review_of=?", task(app, "A")["id"]) == 1
+
+
+def test_files_can_be_brought_back(tmp_path):
+    app = make_app(tmp_path)
+    c, a, b = two_engineers(app)
+    call(app, a, "fs_edit", path="m.py", old_text="one", new_text="ONE")
+    done(app, a)
+    history = call(app, c["director"], "workspace_history", path="m.py")[0]
+    assert [h["what"] for h in history] == ["A: A", "before"]
+    assert not call(app, c["director"], "workspace_restore", version=history[-1]["version"], path="m.py")[1]
+    assert (ws(app, c, "m.py")).read_text().startswith("one")
+    assert call(app, crew(app)["director"], "workspace_restore", version=history[-1]["version"], path="m.py")[1]     # another thread's
+
+
+def test_the_shared_workspace_is_not_overwritten_unread(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    call(app, c["director"], "fs_write", path="plan.md", content="director")
+    assert call(app, c["lead"], "fs_write", path="plan.md", content="lead")[1]
+    call(app, c["lead"], "fs_read", path="plan.md")
+    assert not call(app, c["lead"], "fs_write", path="plan.md", content="lead")[1]
+    assert call(app, c["director"], "fs_write", path="plan.md", content="director again")[1]
+    assert call(app, c["director"], "fs_write", path=".wardroom/work/x", content="x")[1]
+
+
+def test_an_heir_finds_its_predecessors_copy(tmp_path):
+    app = make_app(tmp_path)
+    c, a, _ = two_engineers(app)
+    call(app, a, "fs_write", path="half.py", content="done so far")
+    heir = app.lineage.succeed(agent(app, a), "x" * 200)
+    assert "done so far" in call(app, heir["id"], "fs_read", path="half.py")[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symbolic links")
+def test_links_left_by_agents_lead_nowhere(tmp_path):
+    app = make_app(tmp_path)
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "key").write_text("HOST SECRET")
+    c, a, b = two_engineers(app)
+    call(app, a, "fs_list")
+    copy = ws(app, c, app.workspaces.work_path(task(app, "A")))
+    (copy / "link").symlink_to(secret / "key")
+    (copy / "dir").symlink_to(secret)
+    assert not done(app, a)[1]
+    assert not (ws(app, c, "link")).exists() and not (ws(app, c, "dir")).exists()
+    call(app, b, "fs_list")
+    copy = ws(app, c, app.workspaces.work_path(task(app, "B")))
+    import shutil
+    shutil.rmtree(copy)
+    copy.symlink_to(secret)                                   # the whole copy replaced by a link to the host
+    for name, args in (("fs_read", {"path": "key"}), ("fs_write", {"path": "key2", "content": "x"}), ("fs_list", {})):
+        text, _ = call(app, b, name, **args)
+        assert "HOST SECRET" not in str(text)
+    done(app, b)
+    assert (secret / "key").read_text() == "HOST SECRET" and sorted(p.name for p in secret.iterdir()) == ["key"]
+    assert not any(b"HOST SECRET" in p.read_bytes() for p in (app.cfg.threads_dir / c["tid"]).rglob("*") if p.is_file() and not p.is_symlink())
+
+
+@pytest.mark.parametrize("base,ours,theirs,want", [
+    ("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n", "A\nb\nC\n"), ("a\n", "a\nx\n", "a\n", "a\nx\n"),
+    ("a\nb\n", "a\n", "a\nb\n", "a\n"), ("a\nb\n", "X\nb\n", "X\nb\n", "X\nb\n"),
+    ("a\nb\nc\nd\ne\n", "a\nc\nd\ne\n", "a\nb\nc\nd\nE\n", "a\nc\nd\nE\n"), ("a\n", "", "a\n", "")])
+def test_merge3_clean(base, ours, theirs, want):
+    from wardroom.merge import merge3
+    assert merge3(base, ours, theirs) == (want, 0) and merge3(base, theirs, ours) == (want, 0)
+
+
+def test_merge3_never_loses_a_line():
+    import random
+    from wardroom.merge import merge3
+    rnd = random.Random(5)
+    for n in range(1500):
+        base = [f"l{i}\n" for i in range(12)]
+
+        def edit(tag):
+            out = list(base)
+            for k in range(rnd.randint(0, 4)):
+                i = rnd.randrange(len(out) + 1)
+                op = rnd.choice("idr")
+                if op == "i":
+                    out.insert(i, f"{tag}{n}.{k}\n")
+                elif out and i < len(out):
+                    out[i:i + 1] = [f"{tag}{n}.{k}\n"] if op == "r" else []
+            return out
+        a, b = edit("A"), edit("B")
+        merged, conflicts = merge3("".join(base), "".join(a), "".join(b))
+        lines = merged.splitlines(keepends=True)
+        assert all(x in lines for x in a + b if x[0] in "AB")                       # every new line is in the result
+        if not conflicts:
+            for x in base:
+                assert (x in lines) == (x in a and x in b)

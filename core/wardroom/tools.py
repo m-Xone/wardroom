@@ -24,6 +24,8 @@ from .orchestrator import OrchestrationError, excerpt
 from .recall import matches
 from .sandbox import REVIEW_SANDBOX, SandboxError, clip, confine
 from .stoa_client import SKIP_DIRS, StoaError
+from .merge import OURS, THEIRS
+from .workspaces import Conflict
 
 if TYPE_CHECKING:
     from .app import App
@@ -41,6 +43,7 @@ class ToolError(Exception):
 class Ctx:
     app: "App"
     agent: dict            # fresh agents row
+    prefix: str = ""       # the directory of the thread's workspace this agent works in ('' = all of it; workspaces.py)
 
     @property
     def thread_id(self) -> str:
@@ -48,9 +51,48 @@ class Ctx:
 
     @property
     def workspace(self) -> Path:
-        ws = self.app.cfg.workspace(self.thread_id)
-        ws.mkdir(parents=True, exist_ok=True)
-        return ws
+        ws = self.app.workspaces.shared(self.thread_id)
+        if not self.prefix:
+            return ws
+        if (ws / self.prefix).resolve() != ws.resolve() / self.prefix:       # something put a link in its place
+            raise ToolError("your copy of the workspace is not a plain directory any more; tell the director")
+        return ws / self.prefix
+
+    def at(self, path: str | None) -> Path:
+        """The file an agent means by `path`. Job logs, and other copies, are named from the top of the workspace."""
+        rel = (path or ".").replace("\\", "/")
+        rel = rel.removeprefix("/workspace").lstrip("/") if rel.startswith("/workspace") else rel
+        if self.prefix and (rel == self.prefix or rel.startswith(self.prefix + "/")):
+            rel = rel[len(self.prefix):].lstrip("/") or "."
+        top = rel.removeprefix("./").startswith(".wardroom/")
+        return confine(self.app.workspaces.shared(self.thread_id) if top else self.workspace, rel)
+
+    def rel(self, p: Path) -> str:
+        try:
+            return p.relative_to(self.workspace.resolve()).as_posix()
+        except ValueError:
+            return p.relative_to(self.app.workspaces.shared(self.thread_id).resolve()).as_posix()
+
+    def workdir(self, workdir: str | None) -> str | None:
+        """Where a command starts. In a copy, /workspace means the copy."""
+        if not self.prefix:
+            return workdir
+        rel = (workdir or "").removeprefix("/workspace") if (workdir or "").startswith("/workspace") else (workdir or "")
+        if rel.startswith("/") and not (workdir or "").startswith("/workspace"):
+            return workdir
+        rel = rel.lstrip("/")
+        return f"/workspace/{rel}" if rel.startswith(".wardroom/") else f"/workspace/{self.prefix}/{rel}".rstrip("/")
+
+    def shell(self, command: str) -> str:
+        # git must not take a copy for part of a repository at the top of the workspace
+        return f"export GIT_CEILING_DIRECTORIES=/workspace/{self.prefix.rsplit('/', 1)[0]}; {command}" if self.prefix else command
+
+    def changeable(self, p: Path) -> Path:
+        if not self.prefix and (self.app.workspaces.shared(self.thread_id).resolve() / ".wardroom") in p.parents:
+            raise ToolError("files under .wardroom belong to the system and to agents at work; they are not changed from here")
+        if self.prefix and self.workspace.resolve() not in p.parents:
+            raise ToolError("you change files only in your own copy of the workspace")
+        return p
 
 
 Handler = Callable[[Ctx, dict], Awaitable[Any]]
@@ -121,6 +163,9 @@ def validate(t: Tool, args: Any) -> str | None:
     return None
 
 
+IN_WORKSPACE = {"fs_read", "fs_write", "fs_edit", "fs_list", "fs_search", "sandbox_exec", "deploy_app", "workspace_restore"}
+
+
 async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, bool]:
     """Run one tool call. Returns (result text, is_error)."""
     t = REGISTRY.get(name)
@@ -139,7 +184,8 @@ async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, b
     if denied:
         return denied, True
     try:
-        result = await t.handler(Ctx(app, current), args)
+        prefix = await app.workspaces.open(current) if name in IN_WORKSPACE else ""
+        result = await t.handler(Ctx(app, current, prefix), args)
     except (ToolError, OrchestrationError, SandboxError, StoaError, ValueError, NotFound) as e:
         return str(e), True
     except Exception as e:  # a bug in a handler must not kill the agent's turn
@@ -154,7 +200,7 @@ async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, b
 # may do with it is decided here, where the tool runs, and nowhere else. The lead is not a crew agent: it keeps
 # everything on its own list. `roles: None` means everyone on a crew.
 CAPABILITIES: dict[str, dict] = {
-    "write": {"tools": ("fs_write", "fs_edit"), "what": "change files in the workspace",
+    "write": {"tools": ("fs_write", "fs_edit", "workspace_restore"), "what": "change files in the workspace",
               "roles": frozenset({"director", *prompts.WORKING_ROLE_IDS})},
     "exec": {"tools": ("sandbox_exec", "sandbox_list"), "what": "run commands in a sandbox", "roles": None},
     "manage_sandboxes": {"tools": ("sandbox_create", "sandbox_destroy", "sandbox_expose"),
@@ -271,6 +317,8 @@ async def get_task(ctx: Ctx, a: dict):
           "depends_on": {"type": "array", "items": S, "description": "Keys of tasks whose results this task needs; they are passed to the assignee."},
           "reviewers": {"type": "array", "items": {"type": "string", "enum": prompts.REVIEW_ROLE_IDS},
                         "description": "Review roles that must approve the result before it counts as done."},
+          "shared": {"type": "boolean", "description": "Work directly in the shared workspace instead of a copy merged when the task is done. "
+                     "Only for work that must be visible to others while it goes on, such as running a shared service."},
           "replaces": s("Optional: the key of a failed, disputed or no longer wanted task that this one takes the place "
                         "of. Whatever was waiting for the old task then waits for this one; the old task is cancelled if still open."),
           "assign_to": s("Optional: the exact name of an agent already on this mission, of the same role, who did the "
@@ -316,6 +364,16 @@ async def update_task(ctx: Ctx, a: dict):
        "revision": {"type": "integer", "description": "Only when your task was changed while you worked on it: the revision you were told, to confirm you have read it."}},
       ["result"])
 async def complete_task(ctx: Ctx, a: dict):
+    if (a.get("status") or "done") == "done":
+        ctx.app.orch.check_revision(ctx.agent, a.get("revision"))
+        try:
+            await ctx.app.workspaces.hand_in(ctx.app.store.task_row(ctx.agent["task_id"]))
+        except Conflict as e:
+            raise ToolError("Not handed in yet: work merged into the workspace since you started conflicts with yours in "
+                            f"{', '.join(e.paths[:20])}. The other side is now in your copy: text files show both versions between "
+                            f"`{OURS}` and `{THEIRS}`; for a file that is not text, or was deleted, the other version (if any) is beside "
+                            "it with `.theirs` added to its name. Keep what both intended, remove the marks and the `.theirs` files, "
+                            "check that it still works, then call complete_task again") from e
     t = ctx.app.orch.complete_task(ctx.agent, a["result"], a.get("status") or "done", a.get("revision"))
     whom = "lead" if ctx.app.orch.is_solo(t["mission_id"]) else "director"
     note = {"review": "Your result is now with the reviewers; you will be woken if they request changes.",
@@ -378,11 +436,11 @@ async def complete_mission(ctx: Ctx, a: dict):
 async def sandbox_exec(ctx: Ctx, a: dict):
     sb, told = await _sandbox_for(ctx, a.get("sandbox"))
     if a.get("background"):
-        job = await ctx.app.sandboxes.exec_background(sb, a["command"], a.get("workdir"))
+        job = await ctx.app.sandboxes.exec_background(sb, ctx.shell(a["command"]), ctx.workdir(a.get("workdir")))
         ctx.app.jobs.add(ctx.agent, sb, a["command"], job, a.get("expect_minutes"), a.get("keep_hours"))
         return {"note": "Started. Read the log with fs_read; stop it with `kill <pid>` via sandbox_exec. You are woken when it ends"
                         + (", so end your turn if there is nothing else to do." if a.get("expect_minutes") else "."), **job}
-    r = await ctx.app.sandboxes.exec(sb, a["command"], a.get("timeout_seconds") or 180, a.get("workdir"), ctx.agent["id"])
+    r = await ctx.app.sandboxes.exec(sb, ctx.shell(a["command"]), a.get("timeout_seconds") or 180, ctx.workdir(a.get("workdir")), ctx.agent["id"])
     head = f"exit_code: {r['exit_code']}" + (" (timed out)" if r["timed_out"] else "") + f"  duration: {r['duration_s']}s\n"
     return told + head + (clip(r["output"]) if r["output"] else "(no output)")
 
@@ -483,10 +541,11 @@ def _is_binary(data: bytes) -> bool:
        "offset": {"type": "integer", "description": "First line to return, 1-based (default 1)."},
        "limit": {"type": "integer", "description": "Maximum number of lines (default 2000)."}}, ["path"])
 async def fs_read(ctx: Ctx, a: dict):
-    p = confine(ctx.workspace, a["path"])
+    p = ctx.at(a["path"])
     if not p.is_file():
         raise ToolError(f"not a file: {a['path']}")
     data = p.read_bytes()
+    ctx.app.workspaces.note(ctx.agent["id"], p, data)
     if _is_binary(data):
         return f"[binary file, {len(data)} bytes]"
     lines = data.decode("utf-8", "replace").splitlines()
@@ -500,18 +559,25 @@ async def fs_read(ctx: Ctx, a: dict):
 
 
 @tool("fs_write", "both", """Create or overwrite a file in the shared thread workspace with the given content. Parent
-      directories are created. Prefer fs_edit for small changes to existing files.""",
-      {"path": s("Path relative to the workspace root."), "content": s("The complete file content.")},
+      directories are created. Prefer fs_edit for small changes to existing files. A file that exists and that you have
+      not read, or that changed since you read it, is not overwritten unless you pass overwrite.""",
+      {"path": s("Path relative to the workspace root."), "content": s("The complete file content."),
+       "overwrite": {"type": "boolean", "description": "Replace the file whatever is in it now. Only when you mean to discard that."}},
       ["path", "content"])
 async def fs_write(ctx: Ctx, a: dict):
     if len(a["content"]) > MAX_FILE_WRITE:
         raise ToolError("content too large for a single write; split the file or generate it with a script in the sandbox")
-    p = confine(ctx.workspace, a["path"])
+    p = ctx.at(a["path"])
     if p == ctx.workspace.resolve() or p.is_dir():
         raise ToolError("path is a directory")
+    ctx.changeable(p)
+    if not a.get("overwrite") and ctx.app.workspaces.stale(ctx.agent["id"], p):
+        raise ToolError(f"{a['path']} exists, and what is in it now is not what you last read or wrote there: someone may have changed it. "
+                        "Read it first and keep what they did, or pass overwrite: true if you mean to discard it")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(a["content"], encoding="utf-8", newline="\n")
-    return f"Wrote {len(a['content'])} characters to {p.relative_to(ctx.workspace.resolve()).as_posix()}"
+    ctx.app.workspaces.note(ctx.agent["id"], p, a["content"].encode("utf-8"))
+    return f"Wrote {len(a['content'])} characters to {ctx.rel(p)}"
 
 
 @tool("fs_edit", "both", """Edit a workspace file by exact string replacement. old_text must match the file exactly and
@@ -520,7 +586,7 @@ async def fs_write(ctx: Ctx, a: dict):
        "new_text": s("Replacement text."), "replace_all": {"type": "boolean", "description": "Replace every occurrence."}},
       ["path", "old_text", "new_text"])
 async def fs_edit(ctx: Ctx, a: dict):
-    p = confine(ctx.workspace, a["path"])
+    p = ctx.changeable(ctx.at(a["path"]))
     if not p.is_file():
         raise ToolError(f"not a file: {a['path']}")
     text = p.read_text(encoding="utf-8")
@@ -531,6 +597,7 @@ async def fs_edit(ctx: Ctx, a: dict):
         raise ToolError(f"old_text occurs {count} times; add surrounding context to make it unique, or set replace_all")
     p.write_text(text.replace(a["old_text"], a["new_text"]) if a.get("replace_all")
                  else text.replace(a["old_text"], a["new_text"], 1), encoding="utf-8", newline="\n")
+    ctx.app.workspaces.note(ctx.agent["id"], p, p.read_bytes())
     return f"Edited {a['path']} ({count if a.get('replace_all') else 1} replacement(s))"
 
 
@@ -558,8 +625,9 @@ def _walk(root: Path, base: Path, depth: int, out: list[str], limit: int = 600) 
       {"path": s("Directory relative to the workspace root (default: the root)."),
        "depth": {"type": "integer", "description": "How many levels to descend (default 2, max 6)."}})
 async def fs_list(ctx: Ctx, a: dict):
+    p = ctx.at(a.get("path"))
     base = ctx.workspace.resolve()
-    p = confine(base, a.get("path") or ".")
+    base = base if p == base or base in p.parents else ctx.app.workspaces.shared(ctx.thread_id).resolve()
     if not p.is_dir():
         raise ToolError(f"not a directory: {a.get('path')}")
     out: list[str] = []
@@ -598,10 +666,35 @@ async def fs_search(ctx: Ctx, a: dict):
         rx = re.compile(a["pattern"])
     except re.error as e:
         raise ToolError(f"invalid regular expression: {e}") from e
+    p = ctx.at(a.get("path"))
     base = ctx.workspace.resolve()
+    base = base if p == base or base in p.parents else ctx.app.workspaces.shared(ctx.thread_id).resolve()
     out: list[str] = []
-    await asyncio.to_thread(_search, confine(base, a.get("path") or "."), base, rx, a.get("glob"), out)
+    await asyncio.to_thread(_search, p, base, rx, a.get("glob"), out)
     return "\n".join(out) + ("\n… [more matches not shown]" if len(out) >= 200 else "") if out else "No matches."
+
+
+@tool("workspace_history", "both", """Versions of this thread's workspace: one for each task whose work was merged in, newest first.
+      Give a path to see only the versions in which that file changed.""",
+      {"path": s("Optional: one file, relative to the workspace root.")})
+async def workspace_history(ctx: Ctx, a: dict):
+    rows = await asyncio.to_thread(ctx.app.workspaces.history, ctx.thread_id, (a.get("path") or "").strip().lstrip("/") or None)
+    return rows or "No versions yet: nothing has been merged into the workspace."
+
+
+@tool("workspace_restore", "both", """Bring one file back as it was in an earlier version of the workspace (see workspace_history).
+      It is written where you work; give `to` to put it beside the present one.""",
+      {"version": s("Version id, e.g. wv_1a2b3c4d5e6f."), "path": s("The file, relative to the workspace root."),
+       "to": s("Optional: write it to this path instead.")}, ["version", "path"])
+async def workspace_restore(ctx: Ctx, a: dict):
+    data, _ = await asyncio.to_thread(ctx.app.workspaces.read_version, ctx.thread_id, a["version"], a["path"].strip().lstrip("/"))
+    p = ctx.changeable(ctx.at(a.get("to") or a["path"]))
+    if p.is_dir():
+        raise ToolError("path is a directory")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    ctx.app.workspaces.note(ctx.agent["id"], p, data)
+    return f"Restored {ctx.rel(p)} ({len(data)} bytes) from {a['version']}"
 
 
 # ====================================================================== memory & notes
@@ -858,7 +951,7 @@ async def consult_ancestors(ctx: Ctx, a: dict):
 async def deploy_app(ctx: Ctx, a: dict):
     if not APP_NAME.match(a["name"]):
         raise ToolError("invalid app name: use 3-40 lowercase letters, digits and '-', starting with a letter")
-    source = confine(ctx.workspace, a["source_dir"])
+    source = ctx.at(a["source_dir"])
     manifest: dict = {"kind": a["kind"], "description": a.get("description") or "", "thread_id": ctx.thread_id}
     if a["kind"] == "service":
         if not a.get("start"):

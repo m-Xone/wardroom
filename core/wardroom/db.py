@@ -100,6 +100,10 @@ CREATE TABLE IF NOT EXISTS decisions (
   status TEXT NOT NULL, supersedes TEXT, superseded_by TEXT, agent_id TEXT, author TEXT, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS decisions_thread ON decisions (thread_id, status);
 
+CREATE TABLE IF NOT EXISTS workspace_versions (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, task_id TEXT, label TEXT NOT NULL, manifest TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS workspace_versions_thread ON workspace_versions (thread_id);
+
 CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, sandbox_id TEXT NOT NULL, command TEXT NOT NULL,
   pid TEXT NOT NULL, log_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL,
