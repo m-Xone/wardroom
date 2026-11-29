@@ -234,6 +234,7 @@ class Sandboxes:
                         await self.egress.ensure_proxy(d)        # its only way out must be up, or we say so
                     if state == "running":
                         return row if row["status"] == "running" else self._set(row["id"], status="running")
+                    self.app.jobs.lost(row["id"], "its sandbox was not running any more")
                     if state == "stopped" and await backend.start(row):
                         return self._set(row["id"], status="running", last_used_at=now())
                 # The sandbox is gone (engine restart, manual cleanup), or it was built for an isolation tier or a
@@ -245,6 +246,7 @@ class Sandboxes:
 
     async def _retire(self, row: dict, d: Detection | None, status: str) -> dict:
         await self._backend_for(row, d).remove(row)
+        self.app.jobs.lost(row["id"], "its sandbox was replaced or destroyed")
         for p in json.loads(row["previews"]):
             await self.app.stoa.delete_preview(p.get("id", ""))
         return self._set(row["id"], status=status, previews="[]")
@@ -330,6 +332,7 @@ class Sandboxes:
     async def stop(self, sandbox_id: str) -> dict:
         row = self.row(sandbox_id)
         await self._backend_for(row, self.cached()).stop(row)
+        self.app.jobs.lost(row["id"], "its sandbox was stopped")
         return self._set(sandbox_id, status="stopped")
 
     async def destroy(self, sandbox_id: str) -> dict:
@@ -346,7 +349,7 @@ class Sandboxes:
     async def reap_idle(self) -> None:
         cutoff = time.time() - IDLE_STOP_SECONDS
         for row in self.app.db.all("SELECT * FROM sandboxes WHERE status='running'"):
-            if parse_ts(row["last_used_at"]).timestamp() < cutoff:
+            if parse_ts(row["last_used_at"]).timestamp() < cutoff and not self.app.jobs.keeps_alive(row["id"]):
                 await self.stop(row["id"])
         await self.reconcile()
 
@@ -430,6 +433,10 @@ class Sandboxes:
         job = await self._backend_for(row, self.cached()).exec_background(row, command, self._workdir(workdir))
         self._set(row["id"], last_used_at=now())
         return job
+
+    async def job_state(self, row: dict, job: dict) -> tuple[str, int | None, str]:
+        """(running | done | lost | unknown, exit code, end of the log) of a background job."""
+        return await self._backend_for(row, self.cached()).job_state(row, job)
 
     async def expose(self, row: dict, port: int) -> str:
         if self.row_mode(row) not in CONTAINER_MODES:

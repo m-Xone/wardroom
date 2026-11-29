@@ -151,7 +151,7 @@ def test_the_read_only_sandbox_arguments_container_and_process():
                     "--chdir", "/workspace/src", "--setenv", "HOME", "/scratch"]
     assert args.count("--bind") == 1 and args[args.index("--bind") + 2] == "/scratch"      # the one writable path is not the workspace
     assert background_script("/workspace", "npm start", ".wardroom/jobs/ab.log", detach=True, base="/scratch") == \
-        "mkdir -p /scratch/.wardroom/jobs && cd /workspace && nohup sh -c 'npm start' > /scratch/.wardroom/jobs/ab.log 2>&1 & echo $!"
+        '''mkdir -p /scratch/.wardroom/jobs && cd /workspace && nohup sh -c 'sh -c "$1" & p=$!; trap "kill $p" TERM INT; wait $p; c=$?; echo $c > "$2"; exit $c' job 'npm start' /scratch/.wardroom/jobs/ab.log.exit > /scratch/.wardroom/jobs/ab.log 2>&1 & echo $!'''
 
 
 def test_review_roles_always_run_in_the_read_only_review_sandbox(tmp_path, monkeypatch):

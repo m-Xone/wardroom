@@ -369,13 +369,17 @@ async def complete_mission(ctx: Ctx, a: dict):
        "sandbox": s("Sandbox name (default 'main')."),
        "timeout_seconds": {"type": "integer", "description": "Kill the command after this long (default 180, max 3600)."},
        "workdir": s("Working directory, absolute or relative to /workspace."),
-       "background": {"type": "boolean", "description": "Start and return immediately; output goes to a log file."}},
+       "background": {"type": "boolean", "description": "Start and return immediately; output goes to a log file."},
+       "expect_minutes": {"type": "integer", "description": "background: how long you expect it to take. Give it for work with an end (a build, a training run, a long test): you can then end your turn, and are woken when it finishes or overruns. Leave it out for a server."},
+       "keep_hours": {"type": "integer", "description": "background: keep the sandbox running for it this long (default 24, max 168)."}},
       ["command"])
 async def sandbox_exec(ctx: Ctx, a: dict):
     sb, told = await _sandbox_for(ctx, a.get("sandbox"))
     if a.get("background"):
         job = await ctx.app.sandboxes.exec_background(sb, a["command"], a.get("workdir"))
-        return {"note": "Started. Read the log with fs_read; stop it with `kill <pid>` via sandbox_exec.", **job}
+        ctx.app.jobs.add(ctx.agent, sb, a["command"], job, a.get("expect_minutes"), a.get("keep_hours"))
+        return {"note": "Started. Read the log with fs_read; stop it with `kill <pid>` via sandbox_exec. You are woken when it ends"
+                        + (", so end your turn if there is nothing else to do." if a.get("expect_minutes") else "."), **job}
     r = await ctx.app.sandboxes.exec(sb, a["command"], a.get("timeout_seconds") or 180, a.get("workdir"), ctx.agent["id"])
     head = f"exit_code: {r['exit_code']}" + (" (timed out)" if r["timed_out"] else "") + f"  duration: {r['duration_s']}s\n"
     return told + head + (clip(r["output"]) if r["output"] else "(no output)")
@@ -409,6 +413,13 @@ async def _sandbox_for(ctx: Ctx, asked: str | None) -> tuple[dict, str]:
             raise ToolError(f"There is no sandbox named '{name}', and a {prompts.role_label(role)} may not create one. Run in "
                             "'main' (leave `sandbox` out), or ask the director to have the sandbox you need created.")
     return await sandboxes.ensure(ctx.thread_id, name, ctx.agent["id"]), ""
+
+
+@tool("job_list", "both", "List the background jobs you and your crew started in this thread, newest first, with status and exit code.")
+async def job_list(ctx: Ctx, a: dict):
+    rows = ctx.app.db.all("SELECT j.id, j.command, j.pid, j.log_path, j.status, j.exit_code, j.started_at, j.finished_at, a.name AS owner FROM jobs j "
+                          "LEFT JOIN agents a ON a.id=j.agent_id WHERE j.thread_id=? ORDER BY j.started_at DESC LIMIT 40", ctx.thread_id)
+    return rows or "No background jobs."
 
 
 @tool("sandbox_create", "both", """Create an additional named sandbox for this thread: a clean environment, a different
@@ -928,8 +939,9 @@ async def todo_list(ctx: Ctx, a: dict):
     return rows or "The task list is empty."
 
 
-@tool("schedule_wakeup", "lead", """Schedule a future wake-up for yourself: a reminder, a follow-up check, or a recurring
-      job. When it fires you receive a `wakeup` item containing your note. Give either delay_seconds or at; add
+@tool("schedule_wakeup", "both", """Schedule a future wake-up for yourself: a reminder, a follow-up check, or (lead only) a
+      recurring job. On a crew, use it to look again at something slow instead of waiting in a loop (at most 24 hours
+      ahead). When it fires you receive a `wakeup` item containing your note. Give either delay_seconds or at; add
       every_seconds to repeat.""",
       {"note": s("What to do when woken. Write it for your future self; include the context you will need."),
        "delay_seconds": {"type": "integer", "description": "Fire this many seconds from now."},
@@ -952,6 +964,13 @@ async def schedule_wakeup(ctx: Ctx, a: dict):
     else:
         raise ToolError("give delay_seconds, at, or every_seconds")
     every = a.get("every_seconds")
+    if ctx.agent["role"] != "lead":
+        if every is not None:
+            raise ToolError("only the lead may set a recurring wake-up; set the next one each time you are woken")
+        if delay > 86_400:
+            raise ToolError("on a crew a wake-up can be at most 24 hours ahead")
+        if not ctx.app.lineage.has_future(ctx.agent):
+            raise ToolError("you have no open work to be woken for")
     if every is not None and every < 60:
         raise ToolError("every_seconds must be at least 60")
     row = {"id": new_id("sc"), "thread_id": ctx.thread_id, "agent_id": ctx.agent["id"], "note": a["note"],
@@ -961,13 +980,13 @@ async def schedule_wakeup(ctx: Ctx, a: dict):
     return {"id": row["id"], "next_run_at": row["next_run_at"], "repeats_every_seconds": every}
 
 
-@tool("list_wakeups", "lead", "List your scheduled wake-ups.")
+@tool("list_wakeups", "both", "List your scheduled wake-ups.")
 async def list_wakeups(ctx: Ctx, a: dict):
     rows = ctx.app.db.all("SELECT id, note, next_run_at, every_seconds FROM schedules WHERE agent_id=? AND enabled=1 ORDER BY next_run_at", ctx.agent["id"])
     return rows or "Nothing scheduled."
 
 
-@tool("cancel_wakeup", "lead", "Cancel a scheduled wake-up.", {"id": s("Schedule id (from list_wakeups).")}, ["id"])
+@tool("cancel_wakeup", "both", "Cancel a scheduled wake-up.", {"id": s("Schedule id (from list_wakeups).")}, ["id"])
 async def cancel_wakeup(ctx: Ctx, a: dict):
     n = ctx.app.db.run("DELETE FROM schedules WHERE id=? AND agent_id=?", a["id"], ctx.agent["id"]).rowcount
     ctx.app.events.emit("schedule.changed", {"thread_id": ctx.thread_id}, ctx.thread_id)

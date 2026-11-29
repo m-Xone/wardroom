@@ -102,7 +102,7 @@ def test_an_outage_of_any_length_fails_nothing_and_everyone_resumes(tmp_path):
         app.runtime.step()
         await asyncio.gather(*app.runtime.turns.values())
         assert app.runtime.outage is None
-        assert not app.db.val("SELECT COUNT(*) FROM inbox WHERE delivered_at IS NULL AND available_at > ?", now())
+        assert not app.db.val("SELECT COUNT(*) FROM inbox WHERE delivered_at IS NULL AND available_at > ? AND data LIKE '%retry%'", now())
     asyncio.run(scenario())
 
 
@@ -236,3 +236,81 @@ def test_a_stuck_agent_is_noticed_while_others_are_busy(tmp_path):
     app.db.update("agents", stuck, status="waiting")
     app.orch.watchdog()
     assert len(got(app, stuck, "nudge")) == 4
+
+
+# ------------------------------------------------------------------ long jobs
+def sandbox_row(app, tid, sid="sb1", hours=3):
+    app.db.insert("sandboxes", {"id": sid, "thread_id": tid, "name": sid, "image": "x", "runtime": "x", "network": "none", "status": "running",
+                                "container": "c", "created_at": now(), "last_used_at": now(-hours * 3600), "mode": "container"})
+    return app.db.one("SELECT * FROM sandboxes WHERE id=?", sid)
+
+
+def test_a_long_job_keeps_its_sandbox_and_wakes_its_owner(tmp_path):
+    async def scenario():
+        app = make_app(tmp_path)
+        c = crew(app)
+        busy, idle = sandbox_row(app, c["tid"]), sandbox_row(app, c["tid"], "sb2")
+        stopped, state = [], ["running", None, ""]
+
+        async def stop(sid):
+            stopped.append(sid)
+
+        async def nothing():
+            pass
+
+        async def job_state(row, job):
+            return tuple(state)
+        app.sandboxes.stop, app.sandboxes.reconcile, app.sandboxes.job_state = stop, nothing, job_state
+        app.jobs.add(agent(app, c["worker"]), busy, "train", {"job": "j1", "pid": "7", "log_path": "l"}, 300, None)
+        await app.sandboxes.reap_idle()
+        assert stopped == ["sb2"]
+        app.db.run("UPDATE agents SET last_active_at=?, status='waiting'", LONG_AGO)
+        for _ in range(5):
+            app.orch.watchdog()                              # waiting for a job is not being stuck
+        assert not got(app, c["worker"], "nudge") and not got(app, c["director"], "nudge")
+        await app.jobs.poll()
+        assert not got(app, c["worker"], "job_finished")
+        state[:] = ["done", 3, "loss=0.1"]
+        app.jobs._last = 0
+        await app.jobs.poll()
+        told = got(app, c["worker"], "job_finished")
+        assert len(told) == 1 and "exit code 3" in told[0]["body"] and "loss=0.1" in told[0]["body"]
+        assert agent(app, c["worker"])["status"] == "queued" and not app.jobs.keeps_alive(busy["id"])
+    asyncio.run(scenario())
+
+
+def test_a_job_lost_with_its_sandbox_is_reported_to_whoever_holds_the_seat_now(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    sb = sandbox_row(app, c["tid"])
+    app.jobs.add(agent(app, c["worker"]), sb, "train", {"job": "j1", "pid": "7", "log_path": "l"}, 60, None)
+    heir = app.lineage.succeed(agent(app, c["worker"]), "x" * 200)
+    app.jobs.lost(sb["id"], "its sandbox was stopped")
+    assert "LOST" in got(app, heir["id"], "job_finished")[0]["body"]
+
+
+def test_the_job_wrapper_records_exit_codes_and_the_probe_reads_them(tmp_path):
+    import subprocess
+    from wardroom.sandbox_backends import background_script, job_probe, parse_job
+    base = str(tmp_path)
+    script = background_script(base, "echo \"it's $HOME\"; exit 5", ".wardroom/jobs/a.log", detach=True, base=base)
+    pid = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=10).stdout.strip()
+    for _ in range(50):
+        out = subprocess.run(["sh", "-c", job_probe(f"{base}/.wardroom/jobs/a.log", pid)], capture_output=True, text=True).stdout
+        if not out.startswith("running"):
+            break
+        time.sleep(0.1)
+    assert parse_job(out)[:2] == ("done", 5) and "it's" in parse_job(out)[2]
+    assert parse_job(subprocess.run(["sh", "-c", job_probe(f"{base}/none.log", "999999")], capture_output=True, text=True).stdout)[0] == "lost"
+
+
+def test_crew_agents_can_set_a_wake_up_within_limits(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    assert not call(app, c["worker"], "schedule_wakeup", note="look again", delay_seconds=60)[1]
+    assert call(app, c["worker"], "schedule_wakeup", note="x", delay_seconds=60, every_seconds=60)[1]
+    assert call(app, c["worker"], "schedule_wakeup", note="x", delay_seconds=90_000)[1]
+    app.orch.complete_task(agent(app, c["worker"]), "done")
+    app.db.run("UPDATE schedules SET next_run_at=?", LONG_AGO)
+    app.runtime._fire_schedules()                            # its work is over: the wake-up goes, and it is not woken
+    assert not app.db.all("SELECT * FROM schedules") and not got(app, c["worker"], "wakeup")

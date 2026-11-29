@@ -12,6 +12,7 @@ from .config import Config
 from .db import DB, dumps, now
 from .endpoint import Endpoint
 from .events import Events
+from .jobs import Jobs
 from .lineage import Lineage
 from .llm import make_provider
 from .orchestrator import Orchestrator
@@ -42,6 +43,7 @@ class App:
         self.sandboxes = Sandboxes(self)
         self.orch = Orchestrator(self)
         self.lineage = Lineage(self)
+        self.jobs = Jobs(self)
         self.runtime = Runtime(self)
         self._runner: asyncio.Task | None = None
 
@@ -284,7 +286,7 @@ class App:
             if agent_ids:
                 marks = ",".join("?" * len(agent_ids))
                 self.db.run(f"DELETE FROM transcript WHERE agent_id IN ({marks})", *agent_ids)
-            for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "usage_log", "events"):
+            for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "usage_log", "events"):
                 self.db.run(f"DELETE FROM {table} WHERE thread_id=?", thread_id)
             # Thread- and mission-scope memory goes with the thread, and its history with it. Family lessons and
             # global memory stay: they belong to a role and to the user, not to this thread.

@@ -95,6 +95,12 @@ CREATE TABLE IF NOT EXISTS schedules (
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, note TEXT NOT NULL, next_run_at TEXT NOT NULL,
   every_seconds INTEGER, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
 
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, sandbox_id TEXT NOT NULL, command TEXT NOT NULL,
+  pid TEXT NOT NULL, log_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL,
+  finished_at TEXT, keep_until TEXT NOT NULL, expect_until TEXT, overdue_told INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS jobs_running ON jobs (status, sandbox_id);
+
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, thread_id TEXT, agent_id TEXT, type TEXT NOT NULL,
   data TEXT NOT NULL);

@@ -168,6 +168,8 @@ class Runtime:
         return role if role in ("lead", "director") else "crew"
 
     def _periodic(self) -> None:
+        if self.app.db.val("SELECT COUNT(*) FROM jobs WHERE status='running'"):
+            asyncio.create_task(self.app.jobs.poll())
         if time.monotonic() - self._last_watchdog > WATCHDOG_SECONDS:
             self._last_watchdog = time.monotonic()
             self.app.orch.watchdog()
@@ -182,7 +184,8 @@ class Runtime:
     def _fire_schedules(self) -> None:
         ts = now()
         for s in self.app.db.all("SELECT * FROM schedules WHERE enabled=1 AND next_run_at <= ?", ts):
-            if not self.app.db.one("SELECT id FROM agents WHERE id=?", s["agent_id"]):
+            owner = self.app.db.one("SELECT * FROM agents WHERE id=?", s["agent_id"])
+            if not owner or (owner["role"] != "lead" and not self.app.lineage.has_future(owner)):      # gone, or its work is over
                 self.app.db.run("DELETE FROM schedules WHERE id=?", s["id"])
                 continue
             self.store.push(s["agent_id"], "wakeup", s["note"], sender="schedule", data={"schedule_id": s["id"]})

@@ -170,6 +170,7 @@ class SuccessionMixin:
         tasks = [r["id"] for r in db.all("SELECT id FROM tasks WHERE assignee_agent_id=?", elder["id"])]
         db.run("UPDATE tasks SET assignee_agent_id=? WHERE assignee_agent_id=?", heir["id"], elder["id"])
         schedules = db.run("UPDATE schedules SET agent_id=? WHERE agent_id=?", heir["id"], elder["id"]).rowcount
+        db.run("UPDATE jobs SET agent_id=? WHERE agent_id=?", heir["id"], elder["id"])
         # Requests to reflect or to hand over were for the elder alone; the rest of its queue goes with the seat.
         db.run("UPDATE inbox SET delivered_at=? WHERE agent_id=? AND delivered_at IS NULL AND kind IN ('succession','legacy')",
                ts, elder["id"])

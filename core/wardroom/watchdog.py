@@ -278,9 +278,10 @@ class WatchdogMixin:
         return data, int(data.get("nudges") or 0)
 
     def _waiting_on_something(self, agent_id: str) -> bool:
-        """Something will wake this agent by itself: an item in its queue, or a wake-up it set."""
+        """Something will wake this agent by itself: an item in its queue, a wake-up it set, a job it is waiting for."""
         return bool(self.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1", agent_id)
-                    or self.db.val("SELECT COUNT(*) FROM schedules WHERE agent_id=? AND enabled=1", agent_id))
+                    or self.db.val("SELECT COUNT(*) FROM schedules WHERE agent_id=? AND enabled=1", agent_id)
+                    or self.app.jobs.awaited_by(agent_id))
 
     def _quiet_tasks(self, m: dict) -> None:
         for t in self.db.all("SELECT t.*, a.status AS a_status, a.last_active_at AS a_last, a.name AS a_name FROM tasks t JOIN agents a ON "
@@ -393,6 +394,8 @@ class WatchdogMixin:
                                    f"Message {who} to get it moving again, or cancel the mission (and resubmit it as a crew "
                                    "mission if it needs someone to plan around a problem). Tell the user if they are waiting "
                                    "on this work.")
+            return
+        if self._waiting_on_something(m["director_agent_id"]):
             return
         if stall["nudges"] < MAX_NUDGES:
             stall["nudges"] += 1

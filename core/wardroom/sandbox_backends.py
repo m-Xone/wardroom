@@ -221,9 +221,27 @@ def timeout_argv(timeout: int, shell: str, command: str) -> list[str]:
 def background_script(workdir: str, command: str, log: str, detach: bool, base: str = "/workspace") -> str:
     """`base` is where the job's log goes: the workspace, or /scratch in a sandbox that cannot write the workspace."""
     start = f"mkdir -p {base}/.wardroom/jobs && cd {shlex.quote(workdir)} && "
-    if detach:
-        return start + f"nohup sh -c {shlex.quote(command)} > {base}/{log} 2>&1 & echo $!"
-    return start + f"exec nohup sh -c {shlex.quote(command)} > {base}/{log} 2>&1"
+    # An outer shell records the exit code next to the log, whatever the command itself does with its own shell, and
+    # passes a `kill` on to the command.
+    run = f"nohup sh -c 'sh -c \"$1\" & p=$!; trap \"kill $p\" TERM INT; wait $p; c=$?; echo $c > \"$2\"; exit $c' job {shlex.quote(command)} {base}/{log}.exit > {base}/{log} 2>&1"
+    return start + (f"{run} & echo $!" if detach else f"exec {run}")
+
+
+def job_probe(log: str, pid: str) -> str:
+    """Prints `done <code>`, `running` or `lost`, then the end of the log. The exit file is read again after the
+    process is found gone: it is written last, so a job can end between the two looks."""
+    q = shlex.quote
+    seen = f"[ -s {q(log)}.exit ] && echo done $(cat {q(log)}.exit)"
+    return f"{{ {seen}; }} || {{ kill -0 {int(pid)} 2>/dev/null && echo running; }} || {{ {seen}; }} || echo lost; tail -c 3000 {q(log)} 2>/dev/null"
+
+
+def parse_job(out: str) -> tuple[str, int | None, str]:
+    first, _, tail = out.partition("\n")
+    words = first.split()
+    if words[:1] == ["done"]:
+        code = words[1] if len(words) > 1 else ""
+        return "done", int(code) if code.lstrip("-").isdigit() and len(code) < 8 else None, tail
+    return (words[0], None, tail) if words and words[0] in ("running", "lost") else ("unknown", None, "")
 
 
 def read_only(row: dict) -> bool:
@@ -269,6 +287,11 @@ class ContainerBackend:
             raise SandboxError(f"could not start background job: {err.strip()[-500:]}")
         return {"job": job, "pid": out.strip(), **told}
 
+    async def job_state(self, row: dict, job: dict) -> tuple[str, int | None, str]:
+        log = job["log_path"] if job["log_path"].startswith("/") else f"/workspace/{job['log_path']}"
+        rc, out, _ = await self.engine.run("exec", row["container"], "sh", "-c", job_probe(log, job["pid"]), timeout=20)
+        return parse_job(out) if rc == 0 or out else ("unknown", None, "")
+
     async def stop(self, row: dict) -> None:
         await self.engine.run("stop", "-t", "3", row["container"], timeout=60)
 
@@ -284,6 +307,7 @@ class ProcessBackend:
     def __init__(self, bwrap: str, cfg: "Config"):
         self.bwrap, self.cfg = bwrap, cfg
         self.jobs: dict[str, list] = {}
+        self.by_job: dict[str, object] = {}
 
     def _workspace(self, row: dict) -> Path:
         workspace = self.cfg.workspace(row["thread_id"])
@@ -329,6 +353,7 @@ class ProcessBackend:
             raise SandboxError(f"could not start background job: {e}") from e
         jobs = self.jobs.setdefault(row["id"], [])
         jobs.append(proc)
+        self.by_job[job] = proc
 
         async def reap() -> None:
             await proc.wait()
@@ -338,6 +363,23 @@ class ProcessBackend:
         asyncio.ensure_future(reap())
         note = f"{told['note']} {PROCESS_JOB_LIFETIME}" if "note" in told else PROCESS_JOB_NOTE
         return {"job": job, "pid": str(proc.pid), **told, "note": note}
+
+    async def job_state(self, row: dict, job: dict) -> tuple[str, int | None, str]:
+        proc = self.by_job.get(job["id"])
+        if proc is None:
+            return "lost", None, "Wardroom restarted, and in this sandbox tier background jobs end with it"
+        tail = ""
+        try:       # read inside the sandbox's own view, so that a link left in place of the log leads nowhere
+            argv, env = self.exec_argv(row, f"tail -c 3000 {shlex.quote(job['log_path'])}", 10, "/workspace", "sh")
+            p = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                                                     stderr=asyncio.subprocess.DEVNULL, env=env)
+            tail = (await asyncio.wait_for(p.communicate(), 15))[0].decode("utf-8", "replace")
+        except (OSError, asyncio.TimeoutError):
+            pass
+        if proc.returncode is None:
+            return "running", None, tail
+        self.by_job.pop(job["id"], None)
+        return "done", proc.returncode, tail
 
     async def stop(self, row: dict) -> None:
         for proc in self.jobs.pop(row["id"], []):
@@ -366,6 +408,9 @@ class NullBackend:
 
     async def exec_background(self, row: dict, command: str, workdir: str) -> dict:
         raise SandboxError(self.reason)
+
+    async def job_state(self, row: dict, job: dict) -> tuple[str, int | None, str]:
+        return "unknown", None, ""
 
     async def stop(self, row: dict) -> None:
         return None
