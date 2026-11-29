@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 MIN_TESTAMENT = 200            # characters; shorter than this cannot cover what a successor needs
 FORCE_AFTER_TURNS = 2          # further turns an elder may end without bequeathing before the system hands over for it
+ELDER_REMINDER_CALLS = 25      # model calls after being asked, within turns, before an elder is reminded ...
+ELDER_FORCE_CALLS = 80         # ... and before the system hands the seat over for it
 GROWTH_BEFORE_AGEING = 2       # an agent is not asked to retire of old age until its prompt is this many times its first
 HANDOVER_MESSAGES = 30
 TESTAMENT_COVERS = ("what this seat is doing and for whom, what is decided, what is open, commitments made, traps, "
@@ -90,11 +92,48 @@ class SuccessionMixin:
         lifespan = self.lifespan()
         if not lifespan or prompts.is_review_role(agent["role"]) or not self.has_future(agent):
             return
+        if self._past_lifespan(agent_id, state, lifespan):
+            self.request_succession(agent, "age")
+
+    def _past_lifespan(self, agent_id: str, state: dict, lifespan: int) -> bool:
+        if state.get("compacted"):          # its context was already summarised once: its size now says nothing
+            return True
         age = self.store.age_tokens(agent_id)
         # Succession only helps if the heir starts much lighter than the elder. An agent whose prompt has not grown
         # well past its size at birth would hand over to an heir just as old, and that one to the next, on every
         # turn; so a lifespan set below a seat's starting size never triggers on its own.
-        if age >= lifespan and age >= GROWTH_BEFORE_AGEING * int(state.get("birth_tokens") or 0):
+        return age >= lifespan and age >= GROWTH_BEFORE_AGEING * int(state.get("birth_tokens") or 0)
+
+    def mid_turn(self, agent_id: str) -> None:
+        """Called between the model calls of a turn, which can be a very long one. An agent past its lifespan is asked
+        to hand over now rather than when the turn ends, while it still has everything in context; one that was asked
+        and works on is reminded, and in the end succeeded by the system. A judge is not succeeded (its verdict is its
+        own), so it is told to write down what it has found before its context is summarised."""
+        agent = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
+        if not agent or agent["status"] == "retired":
+            return
+        state, lifespan = self.store.agent_state(agent_id), self.lifespan()
+        if state.get("elder"):
+            if not self.has_future(agent):
+                return
+            calls = int(state.get("elder_calls") or 0) + 1
+            self.store.patch_agent_state(agent_id, elder_calls=calls)
+            if calls == ELDER_REMINDER_CALLS:
+                self.store.push(agent_id, "notice", "You were asked to hand your seat over and have not yet. Stop at the next point where "
+                                                    "a successor could pick up, and call `bequeath` with a `testament`: without it your "
+                                                    "successor starts from the records alone.", sender="lineage")
+            elif calls >= ELDER_FORCE_CALLS:
+                self.succeed(agent, "", forced=True)
+            return
+        if not lifespan or not self._past_lifespan(agent_id, state, lifespan):
+            return
+        if prompts.is_review_role(agent["role"]):
+            if not state.get("checkpoint_asked"):
+                self.store.patch_agent_state(agent_id, checkpoint_asked=True)
+                self.store.push(agent_id, "notice", "Your context is nearly full and will be summarised. Save what you have established so far "
+                                                    "with `memory_save` (scope 'mission'): what you checked, how, and what you found. `recall` "
+                                                    "searches your own earlier steps afterwards.", sender="lineage")
+        elif self.has_future(agent):
             self.request_succession(agent, "age")
 
     # ================================================================== asking for the hand-over
@@ -170,6 +209,7 @@ class SuccessionMixin:
         tasks = [r["id"] for r in db.all("SELECT id FROM tasks WHERE assignee_agent_id=?", elder["id"])]
         db.run("UPDATE tasks SET assignee_agent_id=? WHERE assignee_agent_id=?", heir["id"], elder["id"])
         schedules = db.run("UPDATE schedules SET agent_id=? WHERE agent_id=?", heir["id"], elder["id"]).rowcount
+        db.run("UPDATE jobs SET agent_id=? WHERE agent_id=?", heir["id"], elder["id"])
         # Requests to reflect or to hand over were for the elder alone; the rest of its queue goes with the seat.
         db.run("UPDATE inbox SET delivered_at=? WHERE agent_id=? AND delivered_at IS NULL AND kind IN ('succession','legacy')",
                ts, elder["id"])

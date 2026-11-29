@@ -10,8 +10,9 @@ A task may require approval from review roles. The rounds are built so that each
   reject     the approach itself is wrong. The task is settled as `failed` with the rejection attached, the other
              reviews of that attempt are cancelled, and the director is told to re-plan. Nothing goes back to
              the author.
-  the bound  after `max_review_rounds` attempts with objections outstanding the task is done with
-             `review_unresolved`, and the director (or, in a solo order, the lead) decides.
+  the bound  after `max_review_rounds` attempts with objections outstanding the task is `disputed`: its director
+             decides, and nothing that depends on it starts before that. (A solo order is delivered with
+             `review_unresolved`, and the lead decides.)
 
 A second-round review is an ordinary review task (key `T.r<attempt>.<role>`) whose data names the reviewer it is
 meant for (`assign_to`) and the review it follows (`prior`); the scheduler gives it to that agent, or to a fresh
@@ -176,7 +177,19 @@ class ReviewsMixin:
         missing = [r for r in reviews if r["status"] != "done"]
         gap = (f" Note: {len(missing)} of {len(reviews)} requested reviews could not be completed "
                f"({', '.join(r['role'] for r in missing)}).") if missing else ""
-        if not objections:
+        paths = self.app.workspaces.land(target) if not objections else []
+        if paths:
+            # Approved, but somebody else's work on the same lines landed first. The author resolves that; the reviewers
+            # have had their say, so the result is not sent round again.
+            self.store.set_task(target["id"], status="running", data=dumps({**task_data(target), "merge_only": True}))
+            self.store.push(target["assignee_agent_id"], "merge_conflict",
+                            f"Your result for task {target['key']} passed review, but other work was merged into the workspace meanwhile "
+                            f"and these files conflict: {', '.join(paths[:20])}.\n\nCall `complete_task`: it brings the other side into "
+                            "your copy and tells you what to resolve. Change nothing else, then call it again.", sender="workspace",
+                            data={"task_id": target["id"]})
+            self._notify_director(m, f"Task {target['key']} \"{target['title']}\" passed review but conflicts with work merged meanwhile "
+                                     f"({', '.join(paths[:8])}). Its author is resolving that; the resolution itself is not reviewed.", target)
+        elif not objections:
             done = self.store.set_task(target["id"], status="done")
             outcome = "is done and passed review" if verdicts else "is done, but NO review could be completed"
             self._work_settled(m, done, f"Task {target['key']} \"{target['title']}\" ({target['role']}) {outcome} "
@@ -197,6 +210,16 @@ class ReviewsMixin:
                             sender="reviewers", data={"task_id": target["id"]})
         else:
             tdata = {**task_data(target), "review_unresolved": True}
+            if not self.is_solo(m):
+                self.store.set_task(target["id"], status="disputed", data=dumps(tdata))
+                self._notify_director(m, f"Task {target['key']} \"{target['title']}\" used all {target['attempt']} review rounds and "
+                                         "reviewers still object, so it is DISPUTED, not done. Nothing that depends on it starts "
+                                         "until you decide with `update_task`: status 'accept' (with a note saying why the "
+                                         "objections do not matter), 'reopen' (with a note), or 'cancelled'; or file a "
+                                         f"replacement with `plan_tasks` and `replaces`.{gap}\n\n{summary}\n\nLatest result:\n"
+                                         f"{excerpt(target['result'], 2500)}", target)
+                self.schedule(target["mission_id"])
+                return
             done = self.store.set_task(target["id"], status="done", data=dumps(tdata))
             self._work_settled(m, done, f"Task {target['key']} \"{target['title']}\" used all {target['attempt']} review rounds and "
                                         f"reviewers still object. It is marked done with UNRESOLVED review findings; decide whether "

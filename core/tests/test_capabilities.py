@@ -22,7 +22,7 @@ WORKING = ["researcher", "analyst", "architect", "engineer", "designer", "writer
 REVIEW = ["reviewer", "challenger", "fact_checker", "inspector"]
 # The table of the brief, row by row: capability -> its tools, and who has it on a crew.
 TABLE = {
-    "write": (("fs_write", "fs_edit"), {"director", *WORKING}),
+    "write": (("fs_write", "fs_edit", "workspace_restore"), {"director", *WORKING}),
     "exec": (("sandbox_exec", "sandbox_list"), {"director", *WORKING, *REVIEW}),
     "manage_sandboxes": (("sandbox_create", "sandbox_destroy", "sandbox_expose"), {"director", "engineer", "designer", "tester", "analyst"}),
     "deploy": (("deploy_app",), {"director", "engineer", "designer"}),
@@ -106,9 +106,11 @@ def test_each_role_can_do_exactly_what_the_table_says_through_the_tools(tmp_path
     (workspace / "site").mkdir(parents=True)
     (workspace / "seed.txt").write_text("seed", encoding="utf-8")
     rights = tools.rights_role(role)
+    version = app.workspaces._version(agent["thread_id"], app.workspaces.scan(agent["thread_id"]), "v", None)
+    calls = {**CALLS, "workspace_restore": {"version": version, "path": "seed.txt", "to": "old.txt"}}
     for capability, (names, allowed) in TABLE.items():
         for name in names:
-            out, is_error = run_tool(app, agent, name, **CALLS[name])
+            out, is_error = run_tool(app, agent, name, **calls[name])
             if rights in allowed:
                 assert not is_error, (role, name, out)
             else:
@@ -151,7 +153,7 @@ def test_the_read_only_sandbox_arguments_container_and_process():
                     "--chdir", "/workspace/src", "--setenv", "HOME", "/scratch"]
     assert args.count("--bind") == 1 and args[args.index("--bind") + 2] == "/scratch"      # the one writable path is not the workspace
     assert background_script("/workspace", "npm start", ".wardroom/jobs/ab.log", detach=True, base="/scratch") == \
-        "mkdir -p /scratch/.wardroom/jobs && cd /workspace && nohup sh -c 'npm start' > /scratch/.wardroom/jobs/ab.log 2>&1 & echo $!"
+        '''mkdir -p /scratch/.wardroom/jobs && cd /workspace && nohup sh -c 'sh -c "$1" & p=$!; trap "kill $p" TERM INT; wait $p; c=$?; echo $c > "$2"; exit $c' job 'npm start' /scratch/.wardroom/jobs/ab.log.exit > /scratch/.wardroom/jobs/ab.log 2>&1 & echo $!'''
 
 
 def test_review_roles_always_run_in_the_read_only_review_sandbox(tmp_path, monkeypatch):

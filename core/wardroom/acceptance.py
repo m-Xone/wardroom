@@ -12,7 +12,7 @@ result against the brief and finishes with `submit_review`:
 
 This cannot go round for ever and cannot hide a failed check:
 
-  * at most MAX_INSPECTIONS inspections are started for one mission. A `complete_mission` after that delivers the
+  * at most `max_inspections` inspections (a setting; two more for a long mission) are started for one mission. A `complete_mission` after that delivers the
     report without another, and if the last inspection sent the work back, the report ends with a section headed
     "Not independently accepted" that quotes those findings (state `skipped`).
   * an inspector that cannot do its job (refusal, API error, crash, no verdict after being prompted) does not hold
@@ -52,6 +52,11 @@ class AcceptanceMixin:
 
     def _acceptance_on(self) -> bool:
         return bool(int(self.store.limits().get("acceptance", 1) or 0))
+
+    def max_inspections(self, m: dict) -> int:
+        """How many independent checks a mission's report may get. A long mission, whose report covers more, gets more."""
+        extra = 2 if json.loads(m["data"] or "{}").get("profile") == "long" and not self.parent_of(m) else 0
+        return max(1, int(self.store.limits().get("max_inspections") or MAX_INSPECTIONS)) + extra
 
     def _check(self, mission_id: str) -> dict:
         """The acceptance record of a mission, {} when there is none."""
@@ -93,8 +98,10 @@ class AcceptanceMixin:
             self._close_tasks(m["id"])
             abandoned = list(self.store.mission_data(m["id"]).get("abandoned_tasks") or []) + [t["key"] for t in still_open]
             self.store.patch_mission_data(m["id"], emit=False, abandoned_tasks=abandoned)
+        for t in still_open:
+            self._cancel_child(self.store.task_row(t["id"]))
         started = int(check.get("round") or 0)
-        if not self._acceptance_on() or self.is_solo(m) or started >= MAX_INSPECTIONS:
+        if not self._acceptance_on() or self.is_solo(m) or started >= self.max_inspections(m):
             return self._deliver(m, report)
         return self._start_inspection(m, report, started + 1)
 
@@ -125,7 +132,7 @@ class AcceptanceMixin:
             board.append(f"- {r['key']} ({r['role']}) \"{r['title']}\": {r['status']}" + ("; " + "; ".join(notes) if notes else ""))
         parts = [f"# Independent acceptance check ({t['key']}) of the mission: {m['title']}\n\nThe director has declared this "
                  "mission finished. You took no part in it. Decide whether it did what was asked, before the report below is "
-                 f"delivered to the user. This is check {round_no} of at most {MAX_INSPECTIONS}.",
+                 f"delivered to the user. This is check {round_no} of at most {self.max_inspections(m)}.",
                  f"## The mission brief (verbatim)\n{m['brief']}",
                  "## Done when (the acceptance criteria)\n" + (data.get("done_when") or
                                                                 "The work order states no separate criteria: take the definition of done from the brief."),
@@ -159,14 +166,14 @@ class AcceptanceMixin:
             return self.store.task_obj(row)
         round_no = int(check["round"])
         self.store.patch_mission_data(m["id"], acceptance={**check, "state": "sent_back", "findings": findings, "unresolved": True})
-        if round_no < MAX_INSPECTIONS:
+        if round_no < self.max_inspections(m):
             after = "A fresh inspector will then check it once more."
         else:
             after = ("That was the last independent check. Your next `complete_mission` delivers the report to the lead as you "
                      "write it, with these findings attached under \"Not independently accepted\" for the user to read, so "
                      "fix what can be fixed and say in the report what was done about each finding.")
         self.store.push(m["director_agent_id"], "acceptance_feedback",
-                        f"The independent check of your report (check {round_no} of at most {MAX_INSPECTIONS}) did not accept "
+                        f"The independent check of your report (check {round_no} of at most {self.max_inspections(m)}) did not accept "
                         "the mission. It is still open, and nothing has been delivered to the lead.\n\n"
                         f"## The inspector's findings\n{findings}\n\n"
                         "Deal with each finding: plan the missing work (`plan_tasks`; use `assign_to` to give a fix to the agent "
@@ -203,7 +210,7 @@ class AcceptanceMixin:
             check.update(findings=accepted, unresolved=False)
             section = ("\n\n## Independent check\nBefore this report was delivered, an inspector that took no part in the work "
                        f"checked the result against the brief and accepted it (check {check.get('round')} of at most "
-                       f"{MAX_INSPECTIONS}). Its findings:\n\n{quoted(accepted)}")
+                       f"{self.max_inspections(m)}). Its findings:\n\n{quoted(accepted)}")
         elif unavailable is not None:
             state = "unavailable"
             section = ("\n\n## Independent check not carried out\nThis report was to be checked by an independent inspector "
@@ -247,10 +254,10 @@ class AcceptanceMixin:
         check = self._check(m["id"])
         if check.get("state") == "pending":
             return (f"## Acceptance\nThe report has been handed in and an independent inspector is checking it (check "
-                    f"{check.get('round')} of at most {MAX_INSPECTIONS}). There is nothing to do until that is finished; you "
+                    f"{check.get('round')} of at most {self.max_inspections(m)}). There is nothing to do until that is finished; you "
                     "are woken with the findings if the mission is sent back.")
         if check.get("state") == "sent_back":
-            return (f"## Acceptance\nThe independent check (check {check.get('round')} of at most {MAX_INSPECTIONS}) sent the "
+            return (f"## Acceptance\nThe independent check (check {check.get('round')} of at most {self.max_inspections(m)}) sent the "
                     f"mission back with these findings, which are yours to deal with before calling `complete_mission` again:\n\n"
                     f"{quoted(check.get('findings'))}")
         return None

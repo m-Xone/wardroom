@@ -97,7 +97,9 @@ Errors: non-2xx with `{"error": "human readable message"}`.
                               // names the task. acceptance: the independent check of a mission, key "accept.<n>", role
                               // "inspector", created by "system". A solo mission's one work task has the key "solo"
   "title": "string", "description": "markdown", "role": "researcher",
-  "status": "blocked",        // blocked | ready | running | review | done | failed | cancelled
+  "status": "blocked",        // blocked | ready | running | review | disputed | done | failed | cancelled
+                              // disputed: the review rounds ran out with objections (or a workstream's report was not accepted);
+                              // what depends on it waits until the director accepts, reopens, replaces or cancels it
                               // a work task that a reviewer rejected is `failed`, and its result ends with "## Rejected in review"
   "assignee_agent_id": null,  // one agent can be the assignee of several tasks over a mission: follow-up work goes to the
                               // agent that did the original, and a second review round to the reviewer who objected
@@ -375,6 +377,9 @@ hold a few more than `limit`.
                 "lifespan_tokens": 120000,     // 0..2000000; prompt size at which an agent is asked to hand over; 0 = never of old age
                 "estate_size": 12,             // 3..40; active lessons per bucket of the estate, and shown to a newborn per bucket
                 "legacy_reflection": 1,        // 0 | 1; 1 = an agent whose work has settled is asked what to pass on
+                "max_inspections": 2,          // 1..10; independent checks of one report (a long mission gets two more)
+                "question_defaults": 1,        // 0 | 1; a question's stated default applies when its time has passed
+                "long_mission_budget_usd": 0,  // 0 = the same as mission_budget_usd
                 "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
                                                //   before it is delivered (`Mission.acceptance`); read when the report is handed in
   "sandbox":  { "available": true,              // false = no code can be run on this machine (mode "off")

@@ -20,7 +20,8 @@ import time
 from typing import TYPE_CHECKING
 
 from .db import dumps, now, parse_ts
-from .orch_common import (BUDGET_WARNING, MAX_NUDGES, STALL_SECONDS, WAIT_REMINDER_SECONDS, excerpt, finish_tool)
+from .orch_common import (BUDGET_WARNING, MAX_NUDGES, STALL_SECONDS, TASK_QUIET_SECONDS, WAIT_REMINDER_SECONDS,
+                          excerpt, finish_tool, task_data)
 from .store import OPEN_MISSION, day_start
 
 if TYPE_CHECKING:
@@ -47,6 +48,10 @@ class WatchdogMixin:
     def _tell_lead(self, m: dict, body: str, wake: bool = True) -> None:
         lead = self.store.thread_row(m["thread_id"])["lead_agent_id"]
         self.store.push(lead, "mission_hold", body, sender="mission control", data={"mission_id": m["id"]}, wake=wake)
+        up = self.parent_of(m)
+        boss = self.store.mission_row(up["mission"])["director_agent_id"] if up else None
+        if boss:                      # a workstream's director answers to the director above it, who can do something about it
+            self.store.push(boss, "mission_hold", body, sender="mission control", data={"mission_id": m["id"]}, wake=wake)
 
     def _board(self, mission_id: str) -> str:
         rows = self.db.all("SELECT key, title, status FROM tasks WHERE mission_id=? AND kind='work' ORDER BY created_at, rowid", mission_id)
@@ -67,8 +72,8 @@ class WatchdogMixin:
         """Why this agent may not call the model right now: 'daily', 'budget', or None."""
         if self.daily_hold():
             return "daily"
-        if agent["mission_id"] and self._hold_reason(self.store.mission_row(agent["mission_id"])) == "budget":
-            return "budget"
+        if agent["mission_id"] and any(self._hold_reason(m) == "budget" for m in self.lineage_of(agent["mission_id"])):
+            return "budget"            # its own mission's, or that of a mission it is a workstream of
         return None
 
     def announce_daily_hold(self, thread_id: str) -> None:
@@ -91,9 +96,10 @@ class WatchdogMixin:
         """Called after every model call: warn whoever drives the mission (its director; the specialist of a solo
         order) as the budget runs down, and pause the mission when it is spent."""
         self._daily = None
-        if not agent["mission_id"]:
-            return
-        m = self.store.mission_row(agent["mission_id"])
+        for m in self.lineage_of(agent["mission_id"]) if agent["mission_id"] else []:
+            self._account(m)
+
+    def _account(self, m: dict) -> None:
         data = json.loads(m["data"] or "{}")
         budget = float(data.get("budget_usd") or 0)
         if m["status"] != "running" or not budget or self._hold_reason(m) == "budget":
@@ -101,8 +107,9 @@ class WatchdogMixin:
         spent = self.store.mission_spent(m["id"])
         if spent >= budget:
             self._hold(m, "budget", f"${spent:.2f} spent of a ${budget:.2f} budget")
-            for a in self.db.all("SELECT id FROM agents WHERE mission_id=? AND status='queued'", m["id"]):
-                self.store.set_agent(a["id"], status="waiting", activity="paused at the mission budget")
+            for mission_id in self.store.mission_family(m["id"]):
+                for a in self.db.all("SELECT id FROM agents WHERE mission_id=? AND status='queued'", mission_id):
+                    self.store.set_agent(a["id"], status="waiting", activity="paused at the mission budget")
             self.store.add_message(m["thread_id"], "notice", f"Mission paused at its budget: {m['title']}",
                                    meta={"kind": "mission_hold", "mission_id": m["id"], "reason": "budget",
                                          "spent_usd": spent, "budget_usd": budget})
@@ -148,7 +155,8 @@ class WatchdogMixin:
                                 f"The user raised this mission's budget: it now has {limit} (${spent:.2f} spent so far). "
                                 "It was paused; pick up where the crew left off.", sender="mission control", wake=wake)
             self._tell_lead(m, f"The user raised the budget of mission \"{m['title']}\" ({limit}); it is running again.", wake=False)
-            self.schedule(mission_id)
+            for family in self.store.mission_family(mission_id):
+                self.schedule(family)
             self.app.runtime.poke()
         return self.store.mission_obj(mission_id)
 
@@ -223,6 +231,23 @@ class WatchdogMixin:
                             "question and its options are still open in the thread, so do not call `ask_user` again.",
                             sender="mission control", data={"question_id": q["id"]})
 
+    def _question_defaults(self) -> None:
+        """A question may say what the lead will assume if it is not answered by a certain time. That time has come."""
+        if not int(self.store.limits().get("question_defaults", 1) or 0):
+            return
+        for q in self.store.open_questions():
+            default = q["meta"].get("default") or {}
+            if not default.get("at") or default["at"] > now():
+                continue
+            self.app._close_question(q, default["option"], "default", default["option"])
+            self.store.add_message(q["thread_id"], "notice", f"No answer by the time given, so the lead goes on with: {default['option']}. "
+                                   "Write in the thread to change that.", meta={"kind": "question_default", "question_id": q["id"]})
+            lead = self.store.thread_row(q["thread_id"])["lead_agent_id"]
+            self.store.push(lead, "notice", f"The user has not answered your question \"{excerpt(' '.join(q['content'].split()), 400)}\" by the time you "
+                                            f"gave, so the default you named applies: \"{default['option']}\". This is not the user's decision: tell "
+                                            "whoever was waiting, and keep what is done because of it easy to undo.", sender="mission control",
+                            data={"question_id": q["id"]})
+
     def _progress_marker(self, mission_id: str) -> str:
         """Changes whenever the mission's tasks or conversation change. A prompt that produces no change leaves it alone,
         which is what lets the prompt counter reset on real progress without resetting on the prompts themselves."""
@@ -238,9 +263,10 @@ class WatchdogMixin:
         one reminder to the lead), or stuck (its assignees, then its director, are prompted; if that changes nothing
         it is parked and the lead is told). Nothing here cancels work: a held mission carries on the moment any of
         its agents is woken."""
-        if self.daily_hold():
+        if self.daily_hold() or self.app.runtime.outage:
             return
         self._question_reminders()
+        self._question_defaults()
         for m in self.db.all("SELECT * FROM missions WHERE status='running'"):
             data = json.loads(m["data"] or "{}")
             hold = data.get("hold") or {}
@@ -250,9 +276,11 @@ class WatchdogMixin:
             if not agents:
                 self.schedule(m["id"])      # a mission with tasks and nobody on them yet: staff what is ready
                 continue
-            if any(a["status"] in ("running", "queued") for a in agents):
+            if any(a["status"] in ("running", "queued") for a in agents) or self.children_of(m["id"]):
                 if hold:
                     self.store.patch_mission_data(m["id"], hold=None)
+                else:
+                    self._quiet_tasks(m)    # others are busy, which must not hide one that has stopped
                 continue
             # Only items that will wake someone count as pending work. A broadcast (wake=0) is read whenever its
             # recipient next runs, so it must not make a quiet mission look busy.
@@ -263,6 +291,50 @@ class WatchdogMixin:
             if time.time() - newest < STALL_SECONDS:
                 continue
             self._sort_quiet(m, data, hold, agents)
+
+    def _nudges(self, t: dict, agent_id: str) -> tuple[dict, int]:
+        """(task data, prompts so far). The count starts again once the agent has done something since the last
+        prompt beyond answering it, so a long task is never out of prompts because of trouble days ago."""
+        data = task_data(t)
+        steps = self.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id=?", agent_id) or 0
+        if data.get("nudges") and steps - int(data.get("nudged_at_step", steps)) > 2:
+            data["nudges"] = 0
+        data["nudged_at_step"] = steps
+        return data, int(data.get("nudges") or 0)
+
+    def _waiting_on_something(self, agent_id: str) -> bool:
+        """Something will wake this agent by itself: an item in its queue, a wake-up it set, a job it is waiting for."""
+        return bool(self.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1", agent_id)
+                    or self.db.val("SELECT COUNT(*) FROM schedules WHERE agent_id=? AND enabled=1", agent_id)
+                    or self.app.jobs.awaited_by(agent_id))
+
+    def _quiet_tasks(self, m: dict) -> None:
+        for t in self.db.all("SELECT t.*, a.status AS a_status, a.last_active_at AS a_last, a.name AS a_name FROM tasks t JOIN agents a ON "
+                             "a.id=t.assignee_agent_id WHERE t.mission_id=? AND t.status='running' AND a.status IN ('idle','waiting')", m["id"]):
+            if task_data(t).get("workstream"):
+                continue                 # its director waits for a crew of its own, which is watched as a mission
+            aid = t["assignee_agent_id"]
+            if time.time() - parse_ts(t["a_last"]).timestamp() < TASK_QUIET_SECONDS or self._waiting_on_something(aid) \
+                    or self.store.agent_state(aid).get("stopped_by_user"):
+                continue
+            data, n = self._nudges(t, aid)
+            if n < MAX_NUDGES:
+                data["nudges"] = n + 1
+                self.db.update("tasks", t["id"], data=dumps(data))
+                self._nudge_assignee(t)
+            elif not data.get("stuck_told"):
+                data["stuck_told"] = True
+                self.db.update("tasks", t["id"], data=dumps(data))
+                self._notify_director(m, f"Task {t['key']} \"{t['title']}\" is stuck: {t['a_name']} has done nothing for "
+                                         f"{int((time.time() - parse_ts(t['a_last']).timestamp()) // 60)} minutes and did not act on "
+                                         f"{MAX_NUDGES} prompts. Message it, or replace the task with `plan_tasks` and `replaces`.", t)
+
+    def _nudge_assignee(self, t: dict) -> None:
+        self.store.push(t["assignee_agent_id"], "nudge",
+                        f"Your task {t['key']} \"{t['title']}\" is still open and nothing is in progress. If you are "
+                        f"waiting on someone, message them now. Otherwise finish the work and call `{finish_tool(t)}`"
+                        + ("." if finish_tool(t) == "submit_review" else
+                           " (use status 'failed' with an explanation if you cannot)."))
 
     def _sort_quiet(self, m: dict, data: dict, hold: dict, agents: list[dict]) -> None:
         """One mission that has been completely quiet for a while: find out why, and act on it."""
@@ -320,15 +392,14 @@ class WatchdogMixin:
             stall = {"marker": marker, "nudges": 0}
         nudged = False
         for t in self.db.all("SELECT * FROM tasks WHERE mission_id=? AND status='running' AND assignee_agent_id IS NOT NULL", m["id"]):
-            tdata = json.loads(t["data"])
-            if tdata.get("nudges", 0) < MAX_NUDGES:
-                tdata["nudges"] = tdata.get("nudges", 0) + 1
+            if task_data(t).get("workstream") or self._waiting_on_something(t["assignee_agent_id"]):
+                nudged = True             # it will be woken without our help
+                continue
+            tdata, n = self._nudges(t, t["assignee_agent_id"])
+            if n < MAX_NUDGES:
+                tdata["nudges"] = n + 1
                 self.db.update("tasks", t["id"], data=dumps(tdata))
-                self.store.push(t["assignee_agent_id"], "nudge",
-                                f"Your task {t['key']} \"{t['title']}\" is still open and nothing is in progress. If you are "
-                                f"waiting on someone, message them now. Otherwise finish the work and call `{finish_tool(t)}`"
-                                + ("." if finish_tool(t) == "submit_review" else
-                                   " (use status 'failed' with an explanation if you cannot)."))
+                self._nudge_assignee(t)
                 nudged = True
         if nudged:
             return
@@ -350,6 +421,8 @@ class WatchdogMixin:
                                    f"Message {who} to get it moving again, or cancel the mission (and resubmit it as a crew "
                                    "mission if it needs someone to plan around a problem). Tell the user if they are waiting "
                                    "on this work.")
+            return
+        if self._waiting_on_something(m["director_agent_id"]):
             return
         if stall["nudges"] < MAX_NUDGES:
             stall["nudges"] += 1

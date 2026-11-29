@@ -17,6 +17,8 @@ const KINDS = {
   context: 'what it was told at the start', legacy: 'asked what to pass on', succession: 'asked to hand over',
   inheritance: 'handover from its predecessor', question_reminder: 'reminder of an open question',
   review_request: 'a revision to review again', acceptance_feedback: 'sent back by the inspector',
+  task_changed: 'its task changed', decision: 'a decision', mission_note: 'a note for the crew', job_finished: 'a background job ended',
+  merge_conflict: 'a merge conflict',
   reply: 'reply to you', question: 'question to you',
 };
 

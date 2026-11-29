@@ -185,6 +185,7 @@ def test_unresolved_reviews_and_rejections_are_on_the_inspectors_board(tmp_path)
     app.orch.submit_review(assignee(app, c["mid"], "doc.r1.reviewer"), "revise", "not good enough")
     app.orch.complete_task(assignee(app, c["mid"], "plan-b"), "design")
     app.orch.submit_review(assignee(app, c["mid"], "plan-b.r1.challenger"), "reject", "wrong approach")
+    app.orch.update_task(app.store.agent_row(c["director"]), "doc", status="accept", note="good enough for a draft")
     hand_in(app, c)
     body = last(app, assignee(app, c["mid"], "accept.1")["id"], "task_assignment")["body"]
     assert '- doc (writer) "Task doc": done; finished with review findings UNRESOLVED' in body

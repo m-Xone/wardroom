@@ -35,7 +35,7 @@ jobs:
           cache: pip
           cache-dependency-path: ops/requirements.txt
       - run: python -m pip install -r ops/requirements.txt pytest
-      - run: python -m pytest core/tests stoa -q
+      - run: python -m pytest core/tests stoa -q -o faulthandler_timeout=240
 
   web:
     name: Web app syntax

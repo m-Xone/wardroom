@@ -12,7 +12,7 @@ import { acceptanceWarning, acceptanceWords, checkVerdictWords, isSolo, rejected
 import { TERMINAL, gist, missionProgress, tasksOf, taskRef, verdictOf, verdictWords } from './words.js';
 
 const NONE = [];
-const TASK_WORDS = { blocked: 'waiting for other tasks', ready: 'next up', running: 'in progress', review: 'in review', done: 'done',
+const TASK_WORDS = { blocked: 'waiting for other tasks', ready: 'next up', running: 'in progress', review: 'in review', disputed: 'disputed in review', done: 'done',
   failed: 'failed', cancelled: 'cancelled' };
 
 function State({ status, words }) {

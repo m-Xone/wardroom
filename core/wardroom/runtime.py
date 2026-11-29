@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -29,9 +30,14 @@ if TYPE_CHECKING:
 POLL_SECONDS = 0.25
 WATCHDOG_SECONDS = 20
 MAX_MODEL_CALLS_PER_TURN = 400
+LONG_TURNS_REPORT = 2          # the director hears about an agent after every this many turns at that limit
 LEGACY_TURN_CALLS = 6          # model calls in a turn woken only to reflect on a legacy; then it ends quietly
 RETIRED_TURN_CALLS = 2         # model calls an agent gets after handing its seat over, to end its turn
 MAX_RETRIES = 6
+OUTAGE_AFTER = 3               # consecutive failures of one agent, with no success anywhere, that mean the API is down
+PROBE_SECONDS = (30, 60, 120, 300)      # while it is down, one agent tries again this often (the last one repeats)
+LEAD_SLOTS = 6                 # turns leads may take on top of the agent limit, so the user can always reach one
+DIRECTOR_SLOTS = 2             # ... and directors, so a full crew cannot keep its own director from running
 INTERRUPTED_TOOL = ("Interrupted: the system restarted before this tool call finished, so its effects are unknown. "
                     "Check the current state before retrying.")
 
@@ -52,12 +58,25 @@ HELD_NOTE = ("Your last turn was paused before it finished because a spending li
              "limit has since been lifted. Continue where you left off.")
 
 
+def shown(text: str, limit: int = 1500) -> str:
+    """A memory as a session starts with it; never cut without saying so."""
+    return text if len(text) <= limit else text[:limit] + " … [cut; memory_search has it in full]"
+
+
+def agent_state_retries(state: dict) -> bool:
+    return bool(state.get("retries") or state.get("retry_since"))
+
+
 def local_stamp() -> str:
     return datetime.now().astimezone().isoformat(timespec="minutes")
 
 
 def render_item(item: dict) -> str:
-    return f'<item kind="{item["kind"]}" from="{item["sender"]}" at="{local_stamp()}">\n{item["body"]}\n</item>'
+    # What an item carries (a job's output, another agent's words) must not be able to end it and begin another that
+    # claims to come from the user.
+    body = re.sub(r"<(/?)item\b", r"&lt;\1item", item["body"], flags=re.IGNORECASE)
+    sender = re.sub(r'[<>"\r\n]', " ", item["sender"])
+    return f'<item kind="{item["kind"]}" from="{sender}" at="{local_stamp()}">\n{body}\n</item>'
 
 
 class Runtime:
@@ -70,6 +89,9 @@ class Runtime:
         self._wake = asyncio.Event()
         self._stopping = False
         self._last_watchdog = 0.0
+        self.turn_roles: dict[str, str] = {}
+        self.outage: dict | None = None         # {kind, detail, since, probes, next_probe} while the model API is down
+        self.last_ok = 0.0                      # when a model call last succeeded (time.time())
         self._tool_lists = {kind: tools.tool_list(kind) for kind in ("lead", "crew")}
 
     # ================================================================== supervisor
@@ -116,13 +138,21 @@ class Runtime:
         self._fire_schedules()
         self.app.orch.tick()
         self.app.sandboxes.tick()      # new egress decisions from the proxy's log
-        capacity = self.store.limits()["max_concurrent_agents"] - len(self.turns)
+        # Leads and directors have a few slots of their own, on top of the limit: however many specialists are in the
+        # middle of long turns, the user can reach a lead and a director can react to what its crew hands in.
+        limit = self.store.limits()["max_concurrent_agents"]
+        busy = {"lead": 0, "director": 0, "crew": 0}
+        for aid in self.turns:
+            busy[self._pool(self.turn_roles.get(aid, ""))] += 1
+        probing = self._outage_step()
+        if probing is False:
+            return self._periodic()
         over_daily = self.app.orch.daily_hold()
         for agent_id in self.store.wakeable_agents():
             if agent_id in self.turns:
                 continue
             # Spending ceilings: the work stays in the agent's queue, undelivered, until the ceiling lifts.
-            agent = self.app.db.one("SELECT thread_id, mission_id FROM agents WHERE id=?", agent_id)
+            agent = self.app.db.one("SELECT thread_id, mission_id, role FROM agents WHERE id=?", agent_id)
             if not agent:
                 continue
             if over_daily:
@@ -130,10 +160,27 @@ class Runtime:
                 continue
             if self.app.orch.spending_hold(agent):
                 continue
-            if capacity <= 0:
-                break          # stays 'queued' in its own work queue until a slot frees up
-            capacity -= 1
+            pool = self._pool(agent["role"])
+            total = sum(busy.values())
+            room = {"lead": busy["lead"] < LEAD_SLOTS or total < limit,
+                    "director": busy["crew"] + busy["director"] < limit + DIRECTOR_SLOTS,
+                    "crew": busy["crew"] + busy["director"] < limit}[pool]
+            if not room:
+                continue       # stays 'queued' in its own work queue until a slot frees up
+            busy[pool] += 1
+            self.turn_roles[agent_id] = agent["role"]
             self.turns[agent_id] = asyncio.create_task(self._guarded_turn(agent_id))
+            if probing:
+                break          # one agent finds out whether the API is back; the others wait for its answer
+        self._periodic()
+
+    @staticmethod
+    def _pool(role: str) -> str:
+        return role if role in ("lead", "director") else "crew"
+
+    def _periodic(self) -> None:
+        if self.app.db.val("SELECT COUNT(*) FROM jobs WHERE status='running'"):
+            asyncio.create_task(self.app.jobs.poll())
         if time.monotonic() - self._last_watchdog > WATCHDOG_SECONDS:
             self._last_watchdog = time.monotonic()
             self.app.orch.watchdog()
@@ -148,7 +195,8 @@ class Runtime:
     def _fire_schedules(self) -> None:
         ts = now()
         for s in self.app.db.all("SELECT * FROM schedules WHERE enabled=1 AND next_run_at <= ?", ts):
-            if not self.app.db.one("SELECT id FROM agents WHERE id=?", s["agent_id"]):
+            owner = self.app.db.one("SELECT * FROM agents WHERE id=?", s["agent_id"])
+            if not owner or (owner["role"] != "lead" and not self.app.lineage.has_future(owner)):      # gone, or its work is over
                 self.app.db.run("DELETE FROM schedules WHERE id=?", s["id"])
                 continue
             self.store.push(s["agent_id"], "wakeup", s["note"], sender="schedule", data={"schedule_id": s["id"]})
@@ -196,6 +244,7 @@ class Runtime:
             self._give_up_task(agent_id, f"an internal error stopped this agent: {e}")
         finally:
             self.turns.pop(agent_id, None)
+            self.turn_roles.pop(agent_id, None)
             self.interrupts.discard(agent_id)
             self.poke()
 
@@ -234,14 +283,15 @@ class Runtime:
             lines += ["", "## The user's standing instructions", profile["instructions"]]
         memories = self.store.memory_list(kind="memory", scope="global", limit=80)
         lines += ["", "## Shared memory about the user"]
-        lines += [f"- **{m['title']}**: {m['content'][:700]}" for m in memories] or ["(nothing saved yet)"]
+        lines += [f"- **{m['title']}**: {shown(m['content'])}" for m in memories] or ["(nothing saved yet)"]
         # Project knowledge for the thread. Lessons live in the same scope but belong to one role: they are shown
         # below, to the agents of that role only, with their track record.
         local = [m for m in self.store.memory_list(scope="thread", thread_id=agent["thread_id"], limit=400)
                  if m["kind"] != "lesson"][:40]
         if local:
             lines += ["", "## Memory and notes for this thread"]
-            lines += [f"- [{m['kind']}] **{m['title']}**: {m['content'][:700]}" for m in local]
+            lines += [f"- [{m['kind']}] **{m['title']}**: {shown(m['content'])}" for m in local]
+        lines += self.app.decisions.context(agent["thread_id"])
         notes = self.store.memory_list(kind="note", scope="global", limit=60)
         if notes:
             lines += ["", "## Shared notes (titles only; read them with memory_search)"] + [f"- {n['title']}" for n in notes]
@@ -377,7 +427,9 @@ class Runtime:
                 store.add_usage(agent_id, models.billing_id(res.model, agent["model"]), res.usage)
                 self.app.lineage.note_birth(agent_id)
                 self.app.orch.account(agent)
-                store.patch_agent_state(agent_id, retries=0)
+                if agent_state_retries(store.agent_state(agent_id)):
+                    store.patch_agent_state(agent_id, retries=0, retry_since=None)
+                self._api_ok()
                 inbox_hint, result_hint = [], []
                 if res.stop_reason == "refusal":
                     stop = "refusal"
@@ -385,6 +437,8 @@ class Runtime:
                     break
                 if res.content:
                     store.append_transcript(agent_id, "assistant", res.content)
+                if any(b.get("type") == "compaction" for b in res.content):
+                    store.patch_agent_state(agent_id, compacted=True)      # it has outgrown its context, whatever its size now
                 if res.stop_reason == "pause_turn":
                     continue          # a server-side tool loop paused; re-sending resumes it
                 calls = [b for b in res.content if b.get("type") == "tool_use"]
@@ -428,9 +482,10 @@ class Runtime:
                 self._system_notes(agent)
                 if interrupted:
                     raise Interrupted()
+                self.app.lineage.mid_turn(agent_id)       # a long turn must not outgrow its context before it can hand over
             else:
-                stop = "error"
-                store.set_agent(agent_id, error=f"turn exceeded {MAX_MODEL_CALLS_PER_TURN} model calls and was stopped")
+                stop = "long"
+                self._long_turn(agent_id)
         except Interrupted:
             stop = "interrupted"
         except Held as h:
@@ -447,10 +502,25 @@ class Runtime:
 
         self._finish(agent_id, final, stop, used)
         self.app.events.emit("agent.turn_finished", {"agent_id": agent_id, "turn": turn,
-                                                     "stop": "end_turn" if stop == "capped" else stop},
+                                                     "stop": "end_turn" if stop in ("capped", "long") else stop},
                              agent["thread_id"], agent_id)
 
     # ================================================================== turn outcomes
+    def _long_turn(self, agent_id: str) -> None:
+        """A turn used up its model calls. The work is not over: the agent is woken to go on in a new turn. Whoever
+        drives the mission is told now and then, in case the agent is going round in circles."""
+        agent = self.store.agent_row(agent_id)
+        if agent["status"] == "retired":
+            return
+        n = int(self.store.agent_state(agent_id).get("long_turns") or 0) + 1
+        self.store.patch_agent_state(agent_id, long_turns=n)
+        self.store.push(agent_id, "notice", f"Your turn reached {MAX_MODEL_CALLS_PER_TURN} model calls and was ended to let the system "
+                                            "catch up. Check you are making progress and not repeating yourself, then continue.")
+        if n % LONG_TURNS_REPORT == 0 and agent["mission_id"] and agent["role"] not in ("lead", "director"):
+            m = self.store.mission_row(agent["mission_id"])
+            self.app.orch._notify_director(m, f"{agent['name']} has made {n * MAX_MODEL_CALLS_PER_TURN} model calls on its task without "
+                                              "handing it in. Check that it is getting somewhere; message it, or replace the task.")
+
     def _rest_status(self, agent: dict) -> str:
         """Status of an agent that is not running: 'waiting' while it still owns open work, else 'idle'."""
         if agent["role"] == "lead":
@@ -482,9 +552,9 @@ class Runtime:
             task = self.app.db.one("SELECT * FROM tasks WHERE id=?", agent["task_id"])
             unread = self.app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1", agent_id)
             if task and task["status"] == "running" and "send_message" not in used and not unread:
-                data = json.loads(task["data"])
-                if data.get("nudges", 0) < 2:
-                    data["nudges"] = data.get("nudges", 0) + 1
+                data, n = self.app.orch._nudges(task, agent_id)
+                if n < 2 and not self.app.orch._waiting_on_something(agent_id):
+                    data["nudges"] = n + 1
                     self.app.db.update("tasks", task["id"], data=json.dumps(data))
                     how = "call `submit_review` with your verdict" if finish_tool(task) == "submit_review" else \
                         "call `complete_task` (status 'failed' with an explanation if you cannot)"
@@ -533,11 +603,18 @@ class Runtime:
             return
         state = self.store.agent_state(agent["id"])
         retries = state.get("retries", 0) + 1
-        if e.retryable and retries <= MAX_RETRIES:
-            delay = e.retry_after or min(15 * 2 ** (retries - 1), 600)
-            self.store.patch_agent_state(agent["id"], retries=retries)
+        since = state.get("retry_since") or time.time()
+        # Being unable to reach the model is nobody's failure, so it never fails a task by itself: the agent keeps
+        # trying, however long it takes. The one exception is an agent that goes on failing while calls by others
+        # succeed; then the trouble is in its own request, and waiting will not cure it. (A rate limit always lifts.)
+        alone = e.kind != "rate_limit" and self.last_ok > since
+        if e.retryable and not (alone and retries > MAX_RETRIES):
+            delay = e.retry_after or min(15 * 2 ** min(retries - 1, 6), 600)
+            self.store.patch_agent_state(agent["id"], retries=retries, retry_since=since)
+            if e.kind != "rate_limit" and retries >= OUTAGE_AFTER and not alone:
+                self._api_down(agent, e)
             self.store.push(agent["id"], "notice", "A transient model API error interrupted your last turn. Continue where you left off.",
-                            delay=delay)
+                            delay=delay, data={"retry": True})
             self.store.set_agent(agent["id"], status="waiting", activity=f"retrying in {int(delay)}s after an API error", error=str(e))
             return
         self.store.patch_agent_state(agent["id"], retries=0, error_kind=e.kind)
@@ -547,6 +624,41 @@ class Runtime:
             # A credential problem is the user's to fix and every agent resumes when it is. Anything else will not
             # fix itself, so hand the task back to the director rather than leaving the mission waiting on it.
             self._give_up_task(agent["id"], f"the model API would not run this agent: {e}")
+
+    # ================================================================== the model API being down
+    def _api_down(self, agent: dict, e: LLMError) -> None:
+        if self.outage:
+            return
+        self.outage = {"kind": e.kind, "detail": str(e), "since": now(), "probes": 0,
+                       "next_probe": time.monotonic() + PROBE_SECONDS[0]}
+        self.app.log.warning("the model API is down, pausing all agents: %s", e)
+        self._notice(agent, "The model API cannot be reached, so all agents are paused. Nothing has failed or been "
+                            f"cancelled; work resumes by itself when the API is back. ({e})", str(e))
+
+    def _outage_step(self) -> bool | None:
+        """None: the API is up. False: it is down and it is not time to try it. True: let one agent try it now."""
+        if not self.outage:
+            return None
+        if self.turns or time.monotonic() < self.outage["next_probe"]:
+            return False
+        n = self.outage["probes"]
+        self.outage.update(probes=n + 1, next_probe=time.monotonic() + PROBE_SECONDS[min(n, len(PROBE_SECONDS) - 1)])
+        if not self.store.wakeable_agents():        # everyone is waiting out a retry delay: bring one forward
+            self.app.db.run("UPDATE inbox SET available_at=? WHERE id=(SELECT MIN(i.id) FROM inbox i JOIN agents a ON "
+                            "a.id=i.agent_id WHERE i.delivered_at IS NULL AND i.data LIKE '%\"retry\":true%' AND "
+                            "a.status != 'retired')", now())
+        return True
+
+    def _api_ok(self) -> None:
+        self.last_ok = time.time()
+        if not self.outage:
+            return
+        self.app.log.info("the model API is back (down since %s)", self.outage["since"])
+        self.outage = None
+        ts = now()
+        self.app.db.run("UPDATE inbox SET available_at=? WHERE delivered_at IS NULL AND available_at > ? AND "
+                        "data LIKE '%\"retry\":true%'", ts, ts)
+        self.poke()
 
     def _give_up_task(self, agent_id: str, why: str) -> None:
         """A specialist that cannot continue returns its task to the director as failed, so it can be re-planned."""

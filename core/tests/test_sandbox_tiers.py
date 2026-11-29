@@ -333,7 +333,7 @@ def test_bwrap_arguments_are_a_pure_function():
     assert BWRAP_ENV["HOME"] == "/workspace/.home" and set(BWRAP_ENV) == {"PATH", "HOME", "LANG", "TERM"}
     assert timeout_argv(90, "bash", "make test") == ["timeout", "--signal=TERM", "--kill-after=10", "90", "bash", "-c", "make test"]
     assert background_script("/workspace/app", "npm start", ".wardroom/jobs/ab.log", detach=False) == \
-        "mkdir -p /workspace/.wardroom/jobs && cd /workspace/app && exec nohup sh -c 'npm start' > /workspace/.wardroom/jobs/ab.log 2>&1"
+        '''mkdir -p /workspace/.wardroom/jobs && cd /workspace/app && exec nohup sh -c 'sh -c "$1" & p=$!; trap "kill $p" TERM INT; wait $p; c=$?; echo $c > "$2"; exit $c' job 'npm start' /workspace/.wardroom/jobs/ab.log.exit > /workspace/.wardroom/jobs/ab.log 2>&1'''
 
 
 # ---------------------------------------------------------------------------------------------- lifecycle
@@ -386,8 +386,8 @@ def test_gvisor_sandbox_on_a_provisioned_host_is_launched_as_before(tmp_path, mo
         assert result["exit_code"] == 0 and "ran in the fake sandbox" in result["output"]
         job = await app.sandboxes.exec_background(row, "sleep 5", "app")
         assert engine.calls("exec")[-1] == ["exec", row["container"], "sh", "-c",
-                                            "mkdir -p /workspace/.wardroom/jobs && cd /workspace/app && nohup sh -c 'sleep 5' "
-                                            f"> /workspace/.wardroom/jobs/{job['job']}.log 2>&1 & echo $!"]
+                                            '''mkdir -p /workspace/.wardroom/jobs && cd /workspace/app && nohup sh -c 'sh -c "$1" & p=$!; trap "kill $p" TERM INT; wait $p; c=$?; echo $c > "$2"; exit $c' job 'sleep 5' '''
+                                            f"/workspace/.wardroom/jobs/{job['job']}.log.exit > /workspace/.wardroom/jobs/{job['job']}.log 2>&1 & echo $!"]
         assert job["log_path"] == f".wardroom/jobs/{job['job']}.log" and "note" not in job
 
         assert (await app.sandboxes.ensure(tid))["id"] == row["id"] and len(engine.calls("run")) == 1
