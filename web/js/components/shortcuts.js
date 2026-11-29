@@ -7,29 +7,29 @@ import { Modal } from './overlays.js';
 
 const MOD = /Mac|iPhone|iPad/.test((typeof navigator !== 'undefined' && navigator.platform) || '') ? '⌘' : 'Ctrl';
 
-const GO = { t: links.home(), a: links.activity(), f: links.feed(), m: links.memory(), l: links.lineage(), p: links.apps(), s: links.settings() };
+const GO = { t: links.home(), a: links.activity(), f: links.feed(), h: links.allHands(), m: links.memory(), l: links.lineage(), p: links.apps(), s: links.settings() };
 
 // Each row is [keys, what it does, 'or' when the keys are alternatives rather than a chord or a sequence].
 export const SHORTCUTS = [
   ['Anywhere', [
     [[MOD, 'K'], 'Jump to a thread, an agent, a page or a setting'],
-    [['/'], 'The same, when you are not typing'],
+    [['/'], 'Jump, when you are not typing'],
     [['?'], 'This list'],
     [['N'], 'New thread'],
-    [['Esc'], 'Close whatever is open on top: a dialog, a menu, a drawer'],
+    [['Esc'], 'Close the open dialog, menu or drawer'],
   ]],
   ['Go to', [
     [['G', 'T'], 'Threads'], [['G', 'A'], 'Activity'], [['G', 'F'], 'Feed'], [['G', 'M'], 'Memory'],
-    [['G', 'L'], 'Lineage'], [['G', 'P'], 'Apps'], [['G', 'S'], 'Settings'],
+    [['G', 'L'], 'Lineage'], [['G', 'P'], 'Apps'], [['G', 'S'], 'Settings'], [['G', 'H'], 'All Hands'],
   ]],
   ['In a thread', [
     [['M'], 'Mission control, and back to the conversation'],
     [['J'], 'Next thread in the list'], [['K'], 'Previous thread'],
     [['Enter'], 'Send the message'], [['Shift', 'Enter'], 'A new line in the message'],
-    [['Esc'], 'Leave the message box, so that single keys act as shortcuts again'],
+    [['Esc'], 'Leave the message box, so single-key shortcuts work'],
   ]],
   ['In lists, menus and tabs', [
-    [['↑', '↓'], 'Move through a list of threads, families or results, and through a menu', 'or'],
+    [['↑', '↓'], 'Move through a list or menu', 'or'],
     [['←', '→'], 'Move between tabs', 'or'],
     [['Home', 'End'], 'First and last', 'or'],
   ]],

@@ -1,17 +1,18 @@
 // Wardroom web app entry: shell (nav rail), router and boot sequence.
-import { html, render, useCallback, useEffect, useErrorBoundary, useState } from './lib/preact.js';
+import { html, render, useCallback, useEffect, useErrorBoundary, useRef, useState } from './lib/preact.js';
 import { Icon } from './lib/icons.js';
 import { installCopyHandler } from './lib/markdown.js';
 import { plural } from './lib/format.js';
 import { systemStatus } from './lib/status.js';
 import { useTheme } from './lib/theme.js';
 import { actions, connect, useStore } from './store.js';
-import { links, useRoute } from './router.js';
+import { links, navigate, useRoute } from './router.js';
 import { OverlayHost } from './components/overlays.js';
 import { CommandPalette } from './components/palette.js';
 import { ShortcutsHelp, useGlobalKeys } from './components/shortcuts.js';
 import { Button, cx } from './components/ui.js';
 import { ThreadsPage } from './pages/threads.js';
+import { AllHandsPage } from './pages/all-hands.js';
 import { ActivityThreadPage } from './pages/activity-thread.js';
 import { ActivityGlobalPage } from './pages/activity-global.js';
 import { AgentPage } from './pages/agent.js';
@@ -30,7 +31,7 @@ const NAV = [
   { id: 'apps', label: 'Apps', icon: 'apps', href: links.apps() },
   { id: 'settings', label: 'Settings', icon: 'settings', href: links.settings() },
 ];
-const PAGE_NAMES = { threads: 'Threads', activity: 'Activity', agent: 'Agent', feed: 'Feed', memory: 'Memory', lineage: 'Lineage',
+const PAGE_NAMES = { threads: 'Threads', activity: 'Activity', agent: 'Agent', feed: 'Feed', 'all-hands': 'All Hands', memory: 'Memory', lineage: 'Lineage',
   apps: 'Apps', settings: 'Settings' };
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘' : 'Ctrl+';
 
@@ -58,12 +59,7 @@ function Rail({ route, onJump }) {
 
   return html`<nav class="rail" aria-label="Primary">
     <a class="rail-brand" href=${links.home()} aria-label="Wardroom, go to threads" title="Wardroom">
-      <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
-        <rect width="32" height="32" rx="8" fill="var(--accent)" />
-        <path d="M8.2 11.4H17q7 0 10.2 4.6Q24 20.6 17 20.6H8.2q-2.2 0-2.2-2.200v-4.800q0-2.200 2.200-2.200Z" fill="var(--accent-fg)"/>
-        <g fill="var(--accent-fg)"><circle cx="10.4" cy="8.200" r="1.550"/><circle cx="16.2" cy="8.200" r="1.550"/><circle cx="21.6" cy="9.500" r="1.550"/>
-          <circle cx="10.4" cy="23.8" r="1.550"/><circle cx="16.2" cy="23.8" r="1.550"/><circle cx="21.6" cy="22.5" r="1.550"/></g>
-      </svg>
+      <img src="logo.svg" width="34" height="34" alt="" />
     </a>
     <button type="button" class="rail-link rail-jump" onClick=${onJump} title=${`Jump to anything (${MOD}K, or /)`}
       aria-label="Jump to a thread, an agent, a page or a setting" aria-keyshortcuts="Control+K Meta+K /">
@@ -117,8 +113,9 @@ function PageBoundary({ route, children }) {
   return children;
 }
 
-function Page({ route }) {
+function Page({ route, onExitRoom }) {
   switch (route.page) {
+    case 'all-hands': return html`<${AllHandsPage} onExit=${onExitRoom} />`;
     case 'activity':
       return route.threadId
         ? html`<${ActivityThreadPage} key=${route.threadId} threadId=${route.threadId} query=${route.query} />`
@@ -142,6 +139,12 @@ function App() {
   const agentName = useStore((s) => (route.agentId && s.agents[route.agentId] ? s.agents[route.agentId].name : ''));
   const [palette, setPalette] = useState(false);
   const [help, setHelp] = useState(false);
+
+  // Leaving All Hands goes back to the page it was opened from.
+  const inRoom = route.page === 'all-hands';
+  const cameFrom = useRef(links.home());
+  useEffect(() => { if (!inRoom) cameFrom.current = location.hash || links.home(); }, [route]);
+  const exitRoom = useCallback(() => navigate(cameFrom.current), []);
 
   const openPalette = useCallback((toggle) => { setHelp(false); setPalette((open) => (toggle ? !open : true)); }, []);
   const openHelp = useCallback(() => { setPalette(false); setHelp(true); }, []);
@@ -167,7 +170,9 @@ function App() {
       ${conn === 'down' ? html`<div class="conn-banner" role="status">
         <${Icon} name="alert" size=${14} /> Live connection lost. Reconnecting; what you see may be stale.
       </div>` : null}
-      <${PageBoundary} route=${route}><${Page} route=${route} /><//>
+      ${inRoom ? null : html`<div class="topbar"><a class="ah-open" href=${links.allHands()} title="See every agent in a live 3D room">
+        <${Icon} name="orbit" size=${15} /> All Hands</a></div>`}
+      <${PageBoundary} route=${route}><${Page} route=${route} onExitRoom=${exitRoom} /><//>
     </main>
     <${OverlayHost} />
     ${palette ? html`<${CommandPalette} onClose=${() => setPalette(false)} onHelp=${openHelp} />` : null}

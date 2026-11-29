@@ -10,10 +10,10 @@ const LIMITS = [
   ['max_concurrent_agents', 'Concurrent agents', 'Agents running at the same time, across all threads'],
   ['max_agents_per_mission', 'Agents per mission', 'Agents working at once on one mission; further tasks wait their turn'],
   ['max_concurrent_missions', 'Concurrent missions', 'Missions running at once; the rest wait in the queue'],
-  ['max_review_rounds', 'Review rounds', 'How many times a task can bounce through review'],
-  ['mission_budget_usd', 'Mission budget ($)', 'A mission pauses once its crew has spent this much, until you raise it. 0 for no limit'],
-  ['daily_budget_usd', 'Daily limit ($)', 'Every agent pauses for the rest of the day once this much is spent. 0 for no limit'],
-  ['question_reminder_minutes', 'Question reminder (minutes)', 'The lead reminds you, once, of a question you have not answered after this long. 0 for never'],
+  ['max_review_rounds', 'Review rounds', 'Maximum number of reviews per task'],
+  ['mission_budget_usd', 'Mission budget ($)', 'A mission that has spent this much pauses until you raise its budget. 0 for no limit'],
+  ['daily_budget_usd', 'Daily limit ($)', 'Once this much is spent, every agent pauses until tomorrow. 0 for no limit'],
+  ['question_reminder_minutes', 'Question reminder (minutes)', 'How long before the lead reminds you, once, of an unanswered question. 0 for never'],
 ];
 // Spending ceilings are dollar amounts (estimated at list prices) and may be 0; the rest are counts of at least 1.
 const MONEY = ['mission_budget_usd', 'daily_budget_usd'];
@@ -39,7 +39,7 @@ export function LimitsSection({ settings }) {
   const rows = LIMITS.filter(([k]) => keys.includes(k)).concat(extraKeys.map((k) => [k, roleLabel(k), '']));
   const bad = numeric.filter((k) => !isNumber(s.form[k]) || s.form[k] < (ZERO_OK.includes(k) ? 0 : 1) || (!MONEY.includes(k) && !Number.isInteger(s.form[k])));
   const valid = !bad.length;
-  return html`<${Section} id="set-limits" title="Limits" desc="Guard rails on how much work runs at once and what it may cost, and when to be reminded. Costs are estimated at list prices.">
+  return html`<${Section} id="set-limits" title="Limits" desc="How much work runs at once, what it may cost, and when to remind you. Costs are estimated at list prices.">
     <form class="set-form" onSubmit=${(e) => { e.preventDefault(); if (valid) s.save(); }}>
       <div class="limit-grid">
         ${rows.map(([k, label, hint]) => html`<${Field} key=${k} label=${label} hint=${hint}>
@@ -50,7 +50,7 @@ export function LimitsSection({ settings }) {
         <//>`)}
       </div>
       ${switches.includes('acceptance') ? html`<${Switch} checked=${s.form.acceptance === 1} label="Check every crew mission independently before its report is delivered"
-        hint="An inspector that took no part in the work checks the result against the brief. It can send the mission back to its director once; a report that still does not pass after the second check is delivered anyway, clearly marked as not accepted. Switched off, reports are delivered as the director wrote them. Solo orders are never checked."
+        hint="An independent inspector checks each crew’s report and can send it back once. A report that fails twice is delivered, marked as not accepted. Solo orders are never checked."
         onChange=${(on) => s.patch({ acceptance: on ? 1 : 0 })} />` : null}
       ${!valid ? html`<${ErrorBox} error="Every limit needs a value. Counts are whole numbers of 1 or more; the spending limits and the question reminder may be 0." compact />` : null}
       <${SaveRow} s=${{ ...s, dirty: s.dirty && valid }} />
@@ -77,26 +77,26 @@ export function LineageSection({ settings }) {
   }
   const valid = !problems.length;
   const lifeNote = !isNumber(life) ? '' : life === 0 ? 'Agents never retire of old age.'
-    : `Now ${fmtTokens(life)} tokens. A lead reaches this after a long conversation; most specialists never do.`;
+    : `Currently ${fmtTokens(life)} tokens. Leads reach this after a long conversation; most specialists never do.`;
   return html`<${Section} id="set-lineage" title="Lifespan and lessons"
-    desc="When an agent hands its seat to a successor, and how much each family passes down. See Lineage for the families themselves.">
+    desc="When an agent hands over to a successor, and how many lessons it passes on.">
     <form class="set-form" onSubmit=${(e) => { e.preventDefault(); if (valid) s.save(); }}>
       <div class="field-row">
         ${'lifespan_tokens' in s.form ? html`<${Field} label="Agent lifespan (tokens)"
-          hint=${`An agent whose context grows past this writes a testament and hands over to a successor that starts light. 0 means never. ${lifeNote}`}>
+          hint=${`When an agent’s context grows past this, it writes a handover note (its testament) and a successor takes over. 0 for never. ${lifeNote}`}>
           <input class="input" type="number" min="0" max=${LIFESPAN_MAX} step="1000" inputmode="numeric" value=${life == null ? '' : life}
             aria-invalid=${problems.length && !(isNumber(life) && life >= 0 && life <= LIFESPAN_MAX && Number.isInteger(life)) ? 'true' : null}
             onInput=${(e) => s.patch({ lifespan_tokens: numberOrNull(e.target.value) })} />
         <//>` : null}
         ${'estate_size' in s.form ? html`<${Field} label="Lessons kept per family"
-          hint=${`The most lessons a role keeps, and a new agent is shown, at each level (${ESTATE_MIN} to ${ESTATE_MAX}). When a family is full, a new lesson displaces the lowest-ranked one that you have not pinned or locked.`}>
+          hint=${`Maximum lessons kept for a role, and shown to each new agent, at each level (${ESTATE_MIN} to ${ESTATE_MAX}). At the limit, a new lesson replaces the lowest-ranked one that is not pinned or locked.`}>
           <input class="input" type="number" min=${ESTATE_MIN} max=${ESTATE_MAX} step="1" inputmode="numeric" value=${estate == null ? '' : estate}
             aria-invalid=${problems.length && !(isNumber(estate) && estate >= ESTATE_MIN && estate <= ESTATE_MAX && Number.isInteger(estate)) ? 'true' : null}
             onInput=${(e) => s.patch({ estate_size: numberOrNull(e.target.value) })} />
         <//>` : null}
       </div>
       ${'legacy_reflection' in s.form ? html`<${Switch} checked=${s.form.legacy_reflection === 1} label="Ask agents for lessons when they finish"
-        hint="An agent whose work has settled is asked, once, what it would pass on to the next agent of its role. Switched off, families stop learning; existing lessons are still inherited."
+        hint="Each agent is asked once, when its work is done, what to pass on. When off, no new lessons are requested, but existing ones are still inherited."
         onChange=${(on) => s.patch({ legacy_reflection: on ? 1 : 0 })} />` : null}
       ${!valid ? html`<${ErrorBox} error=${problems.join(' ')} compact />` : null}
       <${SaveRow} s=${{ ...s, dirty: s.dirty && valid }} />

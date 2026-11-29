@@ -274,7 +274,7 @@ export function MissionSection({ mission: m, tasks, agents, now, onOpenAgent, on
         ${work.map((t) => html`<${PlanRow} key=${t.id} task=${t} ctx=${ctx} open=${openId === t.id}
           onToggle=${() => setOpenId(openId === t.id ? null : t.id)} onOpenAgent=${onOpenAgent} />`)}
       </ol>` : html`<p class="muted">${open ? (solo ? 'Its one task appears here when the specialist starts.'
-          : m.director_agent_id ? 'The director is still planning; tasks appear here as they are filed.' : 'Tasks appear here as they are filed.')
+          : m.director_agent_id ? 'The director is still planning; tasks appear here as they are created.' : 'Tasks appear here as they are created.')
         : 'This was handled without delegating any tasks.'}</p>`}
     </div>` : null}
     ${m.done_when && !solo ? html`<div class="mission-part mission-donewhen">

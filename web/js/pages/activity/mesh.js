@@ -71,8 +71,8 @@ function Between({ model, pair, agentsById, threadId, onClose }) {
         <${Clamp} height=${130}><${Markdown} text=${m.body} class="md-compact" /><//>
       </li>`)}
     </ol>` : html`<p class="muted">${withYou && threadId
-      ? html`What you and the lead say to each other is the thread's conversation. <a href=${links.thread(threadId)}>Open the conversation</a>`
-      : 'Neither has sent the other a message yet. Messages between them will be listed here as they pass.'}</p>`}
+      ? html`Your messages with the lead are in the conversation. <a href=${links.thread(threadId)}>Open the conversation</a>`
+      : 'No messages between them yet.'}</p>`}
   </section>`;
 }
 
@@ -104,7 +104,7 @@ function Legend({ model, compact }) {
     <span><svg width="26" height="8" aria-hidden="true"><path class="mesh-key-quiet" d="M1 4H25" /></svg> who assigns, reviews, reports</span>
     ${anyRunning ? html`<span><svg width="14" height="14" aria-hidden="true"><circle class="mesh-key-ring" cx="7" cy="7" r="5.5" /></svg> working now</span>` : null}
     ${anyRetired ? html`<span><svg width="14" height="14" aria-hidden="true"><circle class="mesh-key-retired" cx="7" cy="7" r="5.5" /></svg> retired</span>` : null}
-    ${compact ? null : html`<span class="mesh-legend-note">Colour is the sender's role. Select a line to read what passed along it.</span>`}
+    ${compact ? null : html`<span class="mesh-legend-note">Colour is the sender's role. Select a line to read its messages.</span>`}
   </p>`;
 }
 
@@ -130,7 +130,7 @@ export function Mesh({ threadId, agents, missions, tasks, bus, leadId, agentsByI
 
   const summary = !agentCount ? '' : model.messages
     ? `${plural(agentCount, 'agent')}, ${plural(model.messages, 'message')} along ${plural(links_, 'line')}${bus.length >= 300 ? ' (the latest messages only)' : ''}.`
-    : `${plural(agentCount, 'agent')}. Nobody has messaged anybody yet; the lines show who works for whom.`;
+    : `${plural(agentCount, 'agent')}. No messages yet. Lines show who works for whom.`;
 
   return html`<section class=${cx('mesh', compact && 'is-compact')} aria-label=${label}>
     ${compact ? null : html`<div class="mesh-bar">
@@ -145,8 +145,8 @@ export function Mesh({ threadId, agents, missions, tasks, bus, leadId, agentsByI
       </div>
     </div>`}
     <div class="mesh-body" ref=${box}>
-      ${!model.nodes.length ? html`<p class="muted">${compact ? 'It has not been connected to anyone yet. Lines appear when it is given work or exchanges a message.'
-          : 'No agents to draw yet. They appear here as the lead hands out work.'}</p>`
+      ${!model.nodes.length ? html`<p class="muted">${compact ? 'Not connected to anyone yet.'
+          : 'No agents yet.'}</p>`
         : table ? html`<${Connections} model=${model} agentsById=${agentsById} selected=${live} onSelect=${setSelected} now=${now} />`
         : html`<${MeshGraph} model=${model} bus=${bus} selected=${live} onSelect=${setSelected} label=${label} />
           <${Legend} model=${model} compact=${compact} />`}

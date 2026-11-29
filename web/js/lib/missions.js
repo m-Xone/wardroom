@@ -72,7 +72,7 @@ export function acceptanceWarning(m) {
   const a = acceptanceOf(m);
   if (!a || !a.attention) return '';
   return a.state === 'skipped'
-    ? 'This report was delivered without passing its independent check: the inspector sent it back and the limit of two checks was reached. Read it with that in mind.'
+    ? 'This report failed both of its independent checks, so read it with care.'
     : 'The independent check could not be carried out, so this report was delivered unchecked.';
 }
 

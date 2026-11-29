@@ -61,9 +61,8 @@ export function LineageIndex() {
         ${error && !data ? html`<${ErrorBox} error=${error} onRetry=${reload} />` : null}
         ${loading && !data ? html`<${Loading} label="Loading families…" />` : null}
         ${data ? html`
-          <p class="lin-intro">Agents of one role form a family. Each new agent descends from the most recent of its role that left lessons,
-            inherits them, and is asked for its own when its work is done.${deepest && deepest.generations > 1
-              ? ` The longest line so far is the ${deepest.label.toLowerCase()} family’s, ${plural(deepest.generations, 'generation')} deep.` : ''}</p>
+          <p class="lin-intro">Agents of the same role form a family, passing lessons from one to the next.${deepest && deepest.generations > 1
+              ? ` Longest line: ${deepest.label.toLowerCase()}, ${plural(deepest.generations, 'generation')}.` : ''}</p>
           ${withLife.length ? html`<ul class="lin-fams" onKeyDown=${arrowNav('a.lin-fam')}>
             ${withLife.map((f) => {
               const m = newest[f.role];
@@ -78,8 +77,7 @@ export function LineageIndex() {
                 </a>
               </li>`;
             })}
-          </ul>` : html`<p class="lin-empty">No family has begun. Start a thread: its lead is the first of the lead family, and the crews it
-            commissions start the others. Each family’s agents, generations and lessons will be listed here.</p>`}
+          </ul>` : html`<p class="lin-empty">No families yet. Start a thread to begin the first.</p>`}
           ${empty.length && withLife.length ? html`<p class="lin-note muted">No agents yet in: ${empty.map((f, i) => html`${i ? ', ' : ''}<a class="mm-quiet-link"
             href=${links.lineage(f.role)}>${f.label}</a>`)}.</p>` : null}` : null}
       </div>

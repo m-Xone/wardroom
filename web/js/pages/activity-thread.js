@@ -89,8 +89,7 @@ export function ActivityThreadPage({ threadId, query }) {
           startCollapsed=${i > 0 && m.status !== 'running' && m.status !== 'queued'} />`)}
         ${!shown.length ? html`<section class="mission">
           <h2 class="mission-title">No missions in this thread</h2>
-          <p class="muted">The lead agent has handled everything here itself. When you ask for something substantial it sends one specialist
-            or commissions a crew under a director, and the plan, the progress and the result show up on this page.</p>
+          <p class="muted">The lead has handled everything itself so far. Larger jobs show their plan and progress here.</p>
         </section>` : null}
       </div>
       <${CrewPanel} agents=${agents} tasks=${tasks} usage=${usage} bus=${bus} onOpenAgent=${openAgent} selectedId=${query.agent}

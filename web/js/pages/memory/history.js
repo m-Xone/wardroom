@@ -37,7 +37,7 @@ function describe(e) {
       : e.note === 'dropped by successors' ? html`Retired when ${who} dropped it: successors had dropped it more often than they kept it`
       : html`${who} retired it`, tone: 'warn' };
     case 'restored': return { text: html`${who} restored it`, tone: 'ok' };
-    case 'displaced': return { text: e.agent_id ? html`Retired to make room: ${who} added a newer lesson to a full estate`
+    case 'displaced': return { text: e.agent_id ? html`Retired to make room: ${who} added a newer lesson when the family was full`
       : 'Retired to make room for a newer lesson', tone: 'warn' };
     default: return { text: html`${who}: ${String(e.op || 'changed').replace(/_/g, ' ')}` };
   }

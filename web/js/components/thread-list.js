@@ -32,8 +32,7 @@ export async function deleteThread(thread, { isOpen } = {}) {
     danger: true,
     confirmLabel: 'Delete thread',
     requireText: phrase,
-    body: html`<p><strong>${title || 'This thread'}</strong> will be deleted together with its conversation, every agent
-      working in it, their sandboxes and the workspace files. This cannot be undone.</p>`,
+    body: html`<p><strong>${title || 'This thread'}</strong> will be deleted, along with its conversation, agents, sandboxes and workspace files. This cannot be undone.</p>`,
   });
   if (!ok) return;
   const done = await attempt(() => api.deleteThread(thread.id), 'Thread deleted');
@@ -127,8 +126,7 @@ export function ThreadList({ activeId, onPick }) {
   else if (!open.length && !archived.length) {
     body = q.trim()
       ? html`<${Empty} icon="search" title="No matches">Nothing matches “${q.trim()}”.<//>`
-      : html`<${Empty} icon="threads" title="No threads yet">Each piece of work gets a thread: a conversation with its own lead agent.
-          They are listed here, newest first, with what each is doing and whether it needs you.<//>`;
+      : html`<${Empty} icon="threads" title="No threads yet">Start one to put an agent to work.<//>`;
   } else {
     body = html`
       <ul class="thread-items">${open.map(item)}</ul>

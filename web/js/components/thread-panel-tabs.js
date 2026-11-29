@@ -45,8 +45,7 @@ export function PanelMemory({ threadId }) {
     ${error && !data ? html`<${ErrorBox} error=${error} onRetry=${reload} compact />` : null}
     ${loading && !data ? html`<${Loading} />` : null}
     ${data && !items.length ? html`<${Empty} icon="memory" title="No thread memory yet">
-      Project knowledge that only matters inside this thread: what the lead saves, what each mission’s crew notes down,
-      and lessons for one role in this thread.<//>` : null}
+      What agents learn that only matters in this thread.<//>` : null}
     ${own.length ? html`<section class="mm-group" aria-label="This thread">
       ${byMission.size ? html`<h3 class="mm-group-title"><span>This thread</span><span class="mm-group-count">${own.length}</span></h3>` : null}
       <${MemoryRows} items=${own} ctx=${ctx} onChanged=${reload} label="Memory of this thread" />
@@ -158,7 +157,7 @@ export function PanelSchedule({ threadId }) {
     ${error && !items.length ? html`<${ErrorBox} error=${error} onRetry=${reload} compact />` : null}
     ${loading && !data ? html`<${Loading} />` : null}
     ${data && !items.length ? html`<${Empty} icon="clock" title="No scheduled wake-ups">
-      Agents can schedule themselves to wake later or on a recurring basis. Ask the lead to check back at a time and it will appear here.<//>` : null}
+      Ask the lead to check back at a certain time.<//>` : null}
     <ul class="sched-list">
       ${items.map((sc) => {
         const agent = agents[sc.agent_id];

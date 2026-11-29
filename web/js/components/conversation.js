@@ -81,7 +81,7 @@ export function Conversation({ thread, loadError, onRetryLoad }) {
   if (!messages && loadError) body = html`<${ErrorBox} error=${loadError} onRetry=${onRetryLoad} />`;
   else if (!messages) body = html`<${Loading} label="Loading conversation…" />`;
   else if (!list.length && !visiblePending.length) {
-    body = html`<${Empty} icon="threads" title="No messages yet">Tell the lead agent what you need. Ask a question, or hand over real work and it will open a mission.<//>`;
+    body = html`<${Empty} icon="threads" title="No messages yet">Tell the lead what you need.<//>`;
   } else {
     body = html`<div class="conv-inner">
       ${rows}

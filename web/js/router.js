@@ -7,6 +7,7 @@
 //   #/agent/<id>            one agent: live stream, steering, traffic, lineage   (?tab=)
 //   #/feed  #/feed/<id>     the feed: every thread, or one thread as a channel   (?post=&filter=&agent=&mission=)
 //   #/lineage  #/lineage/<role>   families of agents and what they have learned   (?thread=)
+//   #/all-hands            every living agent in one live 3D room
 //   #/memory  #/apps
 //   #/settings  #/settings/<section>   settings, scrolled to one section (access, endpoint, profile, models, limits,
 //                                      lineage, sandbox, network, blocked, appearance, system)
@@ -31,6 +32,7 @@ export function parseHash(hash) {
   if (seg[0] === 'feed') return { page: 'feed', threadId: seg[1] || null, query };
   if (seg[0] === 'lineage') return { page: 'lineage', threadId: null, role: seg[1] || null, query };
   if (seg[0] === 'settings') return { page: 'settings', threadId: null, section: seg[1] || null, query };
+  if (seg[0] === 'all-hands') return { page: 'all-hands', threadId: null, query };
   if (seg[0] === 'memory' || seg[0] === 'apps') return { page: seg[0], threadId: null, query };
   return { page: 'threads', threadId: null, query };
 }
@@ -53,6 +55,7 @@ export const links = {
   agent: (id, query) => withQuery(`#/agent/${encodeURIComponent(id)}`, query),
   feed: (threadId, query) => withQuery(threadId ? `#/feed/${encodeURIComponent(threadId)}` : '#/feed', query),
   lineage: (role, query) => withQuery(role ? `#/lineage/${encodeURIComponent(role)}` : '#/lineage', query),
+  allHands: () => '#/all-hands',
   memory: () => '#/memory',
   apps: () => '#/apps',
   settings: (section) => (section ? `#/settings/${encodeURIComponent(section)}` : '#/settings'),

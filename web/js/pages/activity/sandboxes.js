@@ -28,7 +28,7 @@ function Terminal({ sandbox }) {
     </div>
     <div class="term" ref=${ref} onScroll=${onScroll} role="log" aria-label=${`Output of sandbox ${sandbox.name}`} tabindex="0">
       ${!runs.length ? html`<div class="term-empty">Output appears here while agents run commands in this sandbox.
-        Earlier runs are not replayed; only what happens while this page is open.</div>` : null}
+        Earlier output is not shown.</div>` : null}
       ${runs.map((r) => {
         const who = r.agent_id && agents[r.agent_id] ? agents[r.agent_id].name : null;
         return html`<div class="term-run" key=${r.exec_id}>
@@ -67,8 +67,7 @@ function SandboxRow({ sandbox: sb, selected, onSelect, now, refusals, policyMode
     if (kind === 'destroy') {
       const ok = await confirmDialog({
         title: `Destroy sandbox “${sb.name}”?`, danger: true, confirmLabel: 'Destroy sandbox',
-        body: html`<p>The container and everything inside it that is not in the thread workspace will be removed.
-          Any agent using it will have its commands fail. This cannot be undone.</p>`,
+        body: html`<p>The container, and everything in it outside the thread workspace, will be removed. Commands from any agent still using it will fail. This cannot be undone.</p>`,
       });
       if (!ok) return;
     }
@@ -138,7 +137,7 @@ export function SandboxesView({ sandboxes }) {
     const off = sbx && (sbx.mode === 'off' || sbx.available === false);
     return html`<${Empty} icon="box" title=${off ? 'Code cannot be run on this machine' : 'No sandboxes'}>${off
       ? html`${sbx.isolation || 'No sandbox is available.'} <a href=${links.settings('sandbox')}>See Settings</a> for what to install.`
-      : `Agents create a sandbox (${sbx ? tierWords(sbx.mode, sbx.runtime) : 'an isolated container'}) when they need to run code. Each is listed here with how it is isolated, what it can reach, and its live output.`}<//>`;
+      : `Agents create one (${sbx ? tierWords(sbx.mode, sbx.runtime) : 'an isolated container'}) when they need to run code.`}<//>`;
   }
   return html`<section class="sandboxes" aria-label="Sandboxes">
     <ul class="sb-list">

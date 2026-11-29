@@ -119,7 +119,7 @@ function PanelTodos({ threadId }) {
     ${state.error && !todos.length ? html`<${ErrorBox} error=${state.error} onRetry=${load} compact />` : null}
     ${state.loading && !todos.length ? html`<${Loading} />` : null}
     ${!state.loading && !state.error && !todos.length ? html`<${Empty} icon="list" title="Nothing on the list">
-      To-dos are shared with this thread's agents: they can add to the list and check items off.<//>` : null}
+      This thread’s agents can add and check off to-dos too.<//>` : null}
     ${open.length ? html`<ul class="todos">${open.map((t) => html`<${TodoRow} key=${t.id} todo=${t} />`)}</ul>` : null}
     ${closed.length ? html`<details class="todo-closed" open=${open.length === 0}>
       <summary class="section-title">Completed · ${closed.length}</summary>

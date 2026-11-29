@@ -52,7 +52,7 @@ export function ClaudeSettings({ ep }) {
     const s = await rereadClaude();
     const now = s.endpoint.claude_settings;
     if (now.error) return;                     // the sentence above says what is wrong with the file
-    toast(now.enabled ? 'Claude Code settings read again; what changed is in use' : 'Read. Nothing is in use until you switch it on.', 'ok');
+    toast(now.enabled ? 'Claude Code settings reloaded. Changes are in use.' : 'Settings read. Nothing is used until you switch this on.', 'ok');
   });
 
   const turn = (on) => act('switch', async () => {
@@ -74,8 +74,7 @@ export function ClaudeSettings({ ep }) {
           : html`<span class="ep-dialog-path">${now.path_shown}</span> has nothing Wardroom can use yet (no <code>env</code> values).`}</p>
         ${moves ? html`<p><strong>Every model call, the credential in use and every conversation will be sent to ${now.base_url_host}</strong>${' '}
           instead of ${destination(fresh)}.</p>` : null}
-        <p>Wardroom reads the file where it is, when it starts and when you press Re-read. Nothing from it is copied into Wardroom, and
-          anything you set here yourself still wins.</p>
+        <p>Wardroom reads this file at startup and when you press Re-read. Nothing is copied, and values you set in Wardroom override it.</p>
       </div>`,
     });
     if (!yes) return;
@@ -117,7 +116,7 @@ export function ClaudeSettings({ ep }) {
 
     <div class="ep-claude-controls">
       <${Switch} checked=${!!cs.enabled} busy=${busy === 'switch'} disabled=${!cs.enabled && !cs.exists} label="Use these"
-        hint=${cs.enabled ? 'Read where it is, not copied. Anything you set below takes its place, name by name.'
+        hint=${cs.enabled ? 'Read directly from the file, not copied. Values you set below override it.'
           : cs.exists ? 'Off. Switching it on shows you what is in the file and asks before anything changes.'
             : 'There is no file to use at this path.'}
         onChange=${turn} />
@@ -138,7 +137,7 @@ export function ClaudeSettings({ ep }) {
       </div></li>`)}</ul>
     </div>` : null}
 
-    ${overridden.length ? html`<p class="net-note">${list(overridden)} ${overridden.length === 1 ? 'is' : 'are'} also set in Wardroom, which wins.</p>` : null}
+    ${overridden.length ? html`<p class="net-note">${list(overridden)} ${overridden.length === 1 ? 'is' : 'are'} also set in Wardroom, which takes precedence.</p>` : null}
     ${skipped.length ? html`<div class="ep-skipped">
       <p class="net-note">${plural(skipped.length, 'name')} in the file ${skipped.length === 1 ? 'is' : 'are'} not used:</p>
       <ul>${skipped.map((s) => html`<li key=${s.name}><span class="net-host">${s.name}</span><span class="ep-skip-why">${s.reason}</span></li>`)}</ul>

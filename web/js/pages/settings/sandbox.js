@@ -23,7 +23,7 @@ export function SandboxSection({ settings }) {
   const reduced = !off && !!sb.reduced;
   const tone = off ? 'err' : reduced ? 'warn' : 'ok';
   const lead = off ? 'Code execution is unavailable on this machine.'
-    : reduced ? 'Isolation is reduced on this machine.' : 'Agent code runs at the strongest isolation Wardroom has.';
+    : reduced ? 'Isolation is reduced on this machine.' : 'Agent code runs with the strongest isolation Wardroom offers.';
   const forced = sb.configured && sb.configured !== 'auto';
   const facts = [
     sb.engine ? `Engine: ${sb.engine}` : null,
@@ -35,13 +35,12 @@ export function SandboxSection({ settings }) {
     <div class="sbx-state">
       <p class="sbx-lead"><span class=${cx('status-dot', `tone-${tone}`)} aria-hidden="true"></span><strong>${lead}</strong></p>
       ${sb.isolation ? html`<p class="sbx-line">${sb.isolation}</p>` : null}
-      ${off ? html`<p class="sbx-line">What still works: reading and writing files in a thread’s workspace, web search and fetch, memory, and everything else that does not run code.
-        Agents are told to say that code could not be run, not to guess at what it would have done.</p>` : null}
-      ${reduced ? html`<p class="sbx-line">This is weaker than the gVisor tier, where agent code never talks to this machine’s kernel directly.</p>` : null}
+      ${off ? html`<p class="sbx-line">Everything that does not run code still works, including workspace files, web search and memory. Agents are told to say when code could not be run, rather than guess its result.</p>` : null}
+      ${reduced ? html`<p class="sbx-line">This is weaker than the gVisor tier, which keeps agent code from using this machine’s kernel directly.</p>` : null}
       ${sb.improve ? html`<p class="sbx-line"><span class="sbx-label">To improve it</span> ${sb.improve}</p>` : null}
     </div>
     ${sb.detail || facts.length ? html`<details class="sbx-detail">
-      <summary>What was found on this machine</summary>
+      <summary>What Wardroom found on this machine</summary>
       ${sb.detail ? html`<p>${sb.detail}</p>` : null}
       ${facts.length ? html`<p class="muted">${facts.join(' · ')}</p>` : null}
     </details>` : null}

@@ -99,7 +99,7 @@ export function FamilyPage({ role, query = {} }) {
                   : html`<${FamilyTree} agents=${agents} role=${role} mode=${wide ? 'across' : 'down'} selectedId=${selected}
                       onSelect=${(id) => setSelected(id === selected ? null : id)} />`}
                 ${view === 'table' ? null : html`<p class="lin-legend">
-                  <span class="lin-key is-heir" aria-hidden="true"></span> handed its seat to an heir
+                  <span class="lin-key is-heir" aria-hidden="true"></span> handed over to a successor
                   <span class="lin-key is-descent" aria-hidden="true"></span> inherited its lessons
                   <span class="lin-legend-note">Retired agents are muted. Select an agent to read its testament and bequest.</span>
                 </p>`}
@@ -109,7 +109,7 @@ export function FamilyPage({ role, query = {} }) {
                 onClose=${() => setSelected(null)} />` : null}
             </div>`
             : html`<p class="lin-empty">${threadId ? `No ${label.toLowerCase()} has worked in “${threadName}” yet.`
-              : `No ${label.toLowerCase()} has been created yet. The first one starts this family; each later one descends from the most recent that left lessons.`}</p>`}
+              : `No ${label.toLowerCase()} has been created yet.`}</p>`}
         </section>
 
         <section class="lin-section" aria-label="What the family knows">
@@ -117,8 +117,7 @@ export function FamilyPage({ role, query = {} }) {
             <h2 class="part-label">What the family knows</h2>
             <${Button} size="sm" icon="plus" onClick=${() => setCreating(true)}>New lesson<//>
           </div>
-          ${!active.length ? html`<p class="lin-empty">No lessons yet. When ${aRole(label)} finishes its work it is asked what it would pass on;
-            what it writes appears here and is shown to the next ${label.toLowerCase()} when it starts. You can also write one yourself.</p>` : null}
+          ${!active.length ? html`<p class="lin-empty">No lessons yet. When ${aRole(label)} finishes its work, it leaves lessons here for the next. You can also write one yourself.</p>` : null}
           ${everywhere.length ? html`<div class="mm-group">
             ${here.length || threadId ? html`<h3 class="mm-group-title"><span>In every thread</span><span class="mm-group-count">${everywhere.length}</span></h3>` : null}
             <${MemoryRows} items=${everywhere} ctx=${ctx} onChanged=${reload} label="Lessons in every thread" />

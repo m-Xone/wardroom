@@ -35,7 +35,7 @@ export function attentionWords(item) {
       return { label: 'site blocked', text: `A sandbox was refused ${item.host || item.title}${item.count > 1 ? ` ${item.count} times` : ''}. Allow it if the work needs it.`,
         href: links.settings('blocked') };
     case 'daily_limit':
-      return { label: 'daily limit reached', text: `Today’s spending limit is reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
+      return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };
     default:
       return { label: String(item.kind || 'needs you').replace(/[_-]+/g, ' '), text: item.detail || item.title || 'Something needs you.',

@@ -66,7 +66,7 @@ export function BusView({ messages, agents: agentList }) {
     <div class="bus-wrap">
       <div class="bus-scroll" ref=${ref} onScroll=${onScroll} role="log" aria-label="Messages" tabindex="0">
         ${!shown.length ? html`<${Empty} icon="bus" title=${messages.length ? 'No messages for this agent' : 'No messages yet'}>
-            ${messages.length ? 'Try another agent or clear the filter.' : 'Agents coordinate here: hand-offs, questions, findings and review feedback.'}<//>`
+            ${messages.length ? 'Try another agent or clear the filter.' : 'Messages between agents appear here.'}<//>`
           : html`<ol class="bus-list">
             ${messages.length > shown.length && !filter ? html`<li class="bus-trim muted">Showing the latest ${shown.length} messages</li>` : null}
             ${shown.map((m) => {

@@ -27,12 +27,12 @@ export function FocusedThread({ postId, onClose, back }) {
     ${!data && loading ? html`<${Loading} label="Loading the thread…" />`
       : !data ? html`<div class="feed-thread-gone">
           ${error && error.status !== 404 ? html`<${ErrorBox} error=${error} compact />`
-            : html`<p class="muted">This post is no longer in the feed. Its thread or what it was built from has been deleted.</p>`}
+            : html`<p class="muted">This post is no longer in the feed because its source was deleted.</p>`}
         </div>`
       : html`<div class="feed-thread-body">
           <${Post} post=${data.root} />
           ${count ? html`<ol class="convo-replies">${data.replies.map((p) => html`<li key=${p.id}><${Post} post=${p} reply /></li>`)}</ol>`
-            : html`<p class="feed-thread-none muted">Nobody has answered this yet. Replies appear here as they are posted.</p>`}
+            : html`<p class="feed-thread-none muted">No replies yet.</p>`}
         </div>`}
   </section>`;
 }
@@ -83,6 +83,6 @@ export function People({ threadId }) {
     </ul>
     ${retired ? html`<p class="feed-people-note">${plural(retired, 'agent')} retired and handed ${retired === 1 ? 'its seat' : 'their seats'} on.
       ${' '}<a href=${links.lineage(null, threadId ? { thread: threadId } : null)}>See the lineage</a></p>` : null}
-    ${!threadId && !present.length ? html`<p class="feed-people-note">When agents are working in any thread, they are listed here with what they are doing.</p>` : null}
+    ${!threadId && !present.length ? html`<p class="feed-people-note">Working agents are listed here.</p>` : null}
   </section>`;
 }

@@ -49,8 +49,8 @@ function TuneDialog({ agent, onClose }) {
     <form class="dialog-form" onSubmit=${save}>
       <${Field} label="Model"><${Select} value=${model} onChange=${setModel} options=${models} data-autofocus /><//>
       <${Field} label="Effort" hint="How hard the model thinks before it answers."><${Select} value=${effort} onChange=${setEffort} options=${efforts} /><//>
-      <p class="dialog-text">The change applies from its next model call; a call already under way finishes on the old setting.
-        ${agent.role === 'lead' ? ' For a lead this is the thread’s own setting, so the conversation notes the change.' : ' Only this agent changes: the rest of the crew keeps what it has.'}</p>
+      <p class="dialog-text">The change applies from its next model call; a call already in progress keeps the old setting.
+        ${agent.role === 'lead' ? ' This changes the thread’s setting, and is noted in the conversation.' : ' Only this agent changes; the rest of the crew does not.'}</p>
       <div class="dialog-actions">
         <${Button} variant="ghost" onClick=${onClose}>Cancel<//>
         <${Button} variant="primary" type="submit" busy=${busy} disabled=${!changed}>Change<//>
@@ -93,9 +93,9 @@ export function Steering({ ctx, traffic, compact }) {
 
   if (agent.status === 'retired') {
     return html`<div class="steer is-retired">
-      <p>${name} has retired, so it can no longer be told anything or stopped.
-        ${heir ? html` <${AgentLink} agent=${heir} class="role-text" /> took over its seat${heir.status === 'retired' ? ' and has since retired too' : ': steer that agent instead'}.`
-          : ' Nobody holds its seat now.'}</p>
+      <p>${name} has retired and can no longer be messaged or stopped.
+        ${heir ? html` <${AgentLink} agent=${heir} class="role-text" /> took over${heir.status === 'retired' ? ' and has since retired too' : '. Message that agent instead'}.`
+          : ' It has no successor.'}</p>
     </div>`;
   }
 
@@ -132,10 +132,9 @@ export function Steering({ ctx, traffic, compact }) {
   };
   const retire = async () => {
     const ok = await confirmDialog({
-      title: `Hand ${name}'s seat to a successor?`, confirmLabel: 'Hand over',
-      body: html`<p><strong>${name}</strong> is asked to write a testament: what it was doing, what has been decided and what is
-        still open. A fresh agent then takes over its seat with that note, its work and its queue, and an empty context.</p>
-        <p>${name} retires for good. Its transcript stays readable.</p>`,
+      title: `Replace ${name} with a successor?`, confirmLabel: 'Hand over',
+      body: html`<p><strong>${name}</strong> will write a testament covering its work, decisions and open questions. A new agent then takes over its work and queue with that note and an empty context.</p>
+        <p>${name} retires permanently. You can still read its transcript.</p>`,
     });
     if (ok) await attempt(() => api.retireAgent(id), `${name} was asked to hand over`);
   };
@@ -153,11 +152,11 @@ export function Steering({ ctx, traffic, compact }) {
     }
   };
 
-  const stopTitle = running ? `Stop: ${name} ends the turn it is in at the next safe point. It keeps what it has done and sleeps until something wakes it.`
+  const stopTitle = running ? `Stop: ${name} ends its turn at the next safe point. It keeps its work and sleeps until something wakes it.`
     : `${name} is not running, so there is nothing to stop.`;
   const redirectTitle = !running ? `${name} is not running: just send your message.`
     : !content ? 'Type the new instruction first.'
-    : `Stop and redirect: ends the turn ${name} is in, then sends what you typed, so it wakes with the new instruction instead of carrying on.`;
+    : `Stop and redirect: ends ${name}’s turn, then sends it your new instruction.`;
 
   return html`<div class=${cx('steer', compact && 'is-compact')}>
     <${Waiting} items=${waiting} now=${now} />

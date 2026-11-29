@@ -16,6 +16,7 @@ const PAGES = [
   ['Threads', links.home(), 'threads', 'conversations home'],
   ['Activity', links.activity(), 'activity', 'running agents missions spend today'],
   ['Feed', links.feed(), 'feed', 'posts channels timeline'],
+  ['All Hands', links.allHands(), 'orbit', '3d room live agents messages'],
   ['Memory', links.memory(), 'memory', 'notes lessons about you'],
   ['Lineage', links.lineage(), 'lineage', 'families generations heirs'],
   ['Apps', links.apps(), 'apps', 'deployed web apps stoa'],
@@ -223,7 +224,7 @@ export function CommandPalette({ onClose, onHelp }) {
             </span>
             ${item.keys ? html`<kbd class="kbd">${item.keys}</kbd>` : query ? html`<span class="palette-kind">${KIND_WORD[item.kind]}</span>` : null}
           </li>`)}
-        ${!shown.length ? html`<li class="palette-empty" role="presentation">Nothing matches “${query.trim()}”. Try part of a thread’s title, an agent’s name or role, or a setting.</li>` : null}
+        ${!shown.length ? html`<li class="palette-empty" role="presentation">Nothing matches “${query.trim()}”.</li>` : null}
       </ul>
       <p class="palette-foot" aria-hidden="true"><span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> to move</span><span><kbd class="kbd">Enter</kbd> to open</span>
         <span class="palette-count">${query.trim() ? `${shown.length}${shown.length >= MAX_RESULTS ? '+' : ''} of ${items.length}` : ''}</span></p>

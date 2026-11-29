@@ -50,7 +50,7 @@ export function DefaultsSection({ settings }) {
     const m = (settings.models || []).find((x) => x.id === id);
     return m && m.input_per_mtok != null ? `$${m.input_per_mtok} in / $${m.output_per_mtok} out per million tokens` : null;
   };
-  return html`<${Section} id="set-models" title="Models" desc="Defaults for new threads and missions. A per-role override applies to every agent of that role, in a crew or working alone.">
+  return html`<${Section} id="set-models" title="Models" desc="Defaults for new threads and missions. A role override applies to every agent of that role.">
     <form class="set-form" onSubmit=${s.save}>
       <div class="field-row">
         <${Field} label="Lead model" hint=${price(s.form.lead_model)}><${Select} value=${s.form.lead_model || ''} onChange=${(v) => s.patch({ lead_model: v })} options=${models} /><//>
@@ -94,7 +94,7 @@ export function SystemSection({ settings, conn }) {
   const stoa = settings.stoa || {};
   const mode = settings.llm ? settings.llm.mode : 'unknown';
   const tier = sb.mode || (sb.available ? 'gvisor' : 'off');
-  return html`<${Section} id="set-system" title="System status" desc="Read-only view of what this Wardroom instance can do right now.">
+  return html`<${Section} id="set-system" title="System status" desc="What Wardroom can do right now.">
     <ul class="sys-list">
       <${Row} label="LLM mode" tone=${mode === 'live' ? 'ok' : 'warn'} value=${mode}
         detail=${mode === 'mock' ? 'Scripted offline provider for testing; no real model calls' : 'Real model calls'} />

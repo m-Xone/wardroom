@@ -18,8 +18,8 @@ function ValueField({ name, value, onInput, masked, label, inputRef, placeholder
 
 function Notes({ row }) {
   const notes = [];
-  if (row.source === 'settings' && row.overrides_claude) notes.push('Takes the place of the value in Claude Code settings.');
-  if (row.overrides_process) notes.push('Takes the place of a value the service was started with, which comes back if this is removed.');
+  if (row.source === 'settings' && row.overrides_claude) notes.push('Overrides the value in Claude Code settings.');
+  if (row.overrides_process) notes.push('Overrides a value the service was started with. Remove this to restore it.');
   if (row.name === HEADERS_VAR) notes.push('Extra request headers, sent with every model call.');
   return notes.length ? html`<p class="ep-row-note">${notes.join(' ')}</p>` : null;
 }
@@ -67,7 +67,7 @@ function OwnRow({ row, busy, run }) {
     if (row.secret) {
       const yes = await confirmDialog({
         title: `Remove ${row.name}?`, danger: true, confirmLabel: 'Remove',
-        body: html`<p>Its value is taken out of the Wardroom service at once and deleted. Wardroom cannot show it to you again. ${back}</p>`,
+        body: html`<p>Its value is deleted and stops being used immediately. Wardroom cannot show it to you again. ${back}</p>`,
       });
       if (!yes) return;
     }
@@ -121,7 +121,7 @@ function AddRow({ ep, busy, run, seed }) {
     if (existing && existing.source === 'settings') { setError(`${n.name} is already set. Change it in its row above.`); return; }
     const v = checkValue(n.name, value);
     if (v.error) { setError(v.error); return; }
-    const said = existing ? `${n.name} set. It takes the place of the value in Claude Code settings.` : `${n.name} set`;
+    const said = existing ? `${n.name} set. It overrides the value in Claude Code settings.` : `${n.name} set`;
     if (await run('add', { [n.name]: v.value }, said, setError)) { setName(''); setValue(''); setShow(false); setError(''); }
   };
 
@@ -136,8 +136,8 @@ function AddRow({ ep, busy, run, seed }) {
         <${Button} size="sm" type="submit" icon="plus" busy=${busy === 'add'} disabled=${!name.trim() || !value.trim() || (!!busy && busy !== 'add')}>Add<//>
       </span>
     </div>
-    ${headers ? html`<p class="ep-row-note">One header per line, as <span class="net-host">Name: Value</span>. Sent with every model call; kept like a secret.</p>`
-      : secret ? html`<p class="ep-row-note">Kept like a secret: once saved, Wardroom shows only that it is set.</p>` : null}
+    ${headers ? html`<p class="ep-row-note">One header per line, as <span class="net-host">Name: Value</span>. Sent with every model call and stored as a secret.</p>`
+      : secret ? html`<p class="ep-row-note">Stored as a secret: once saved, its value is never shown.</p>` : null}
     ${error ? html`<p class="net-error" role="alert">${error}</p>` : null}
   </form>`;
 }
@@ -165,7 +165,7 @@ export function EnvVariables({ ep }) {
   const fromFile = rows.filter((r) => r.source === 'claude');
   return html`<div class="net-block">
     <h3 class="net-title">Environment variables <span class="net-count">${rows.length || 'none'}</span></h3>
-    <p class="net-note">Set for the Wardroom service itself, where the model SDK and its network stack read the ones they know:
+    <p class="net-note">Set for the Wardroom service. Common uses:
       a credential (<span class="net-host">ANTHROPIC_AUTH_TOKEN</span>), a proxy (<span class="net-host">HTTPS_PROXY</span>,${' '}
       <span class="net-host">NO_PROXY</span>), a certificate bundle (<span class="net-host">SSL_CERT_FILE</span>), extra request headers
       (<span class="net-host">${HEADERS_VAR}</span>).</p>
@@ -174,8 +174,7 @@ export function EnvVariables({ ep }) {
     </ul>` : null}
     <${AddRow} ep=${ep} busy=${busy} run=${run} seed=${seed} />
     ${fromFile.length ? html`<div class="ep-from-file">
-      <p class="net-note"><strong>From Claude Code settings</strong> <span class="net-count">${fromFile.length}</span> · Read from the file, so they are
-        changed there. Set the same name here and Wardroom’s value takes its place.</p>
+      <p class="net-note"><strong>From Claude Code settings</strong> <span class="net-count">${fromFile.length}</span> · To change these, edit the file, or set the same name here to override it.</p>
       <ul class="ep-rows" aria-label="Variables from Claude Code settings">
         ${fromFile.map((row) => html`<${FileRow} key=${row.name} row=${row} busy=${busy} onOverride=${(name) => setSeed({ name })} />`)}
       </ul>

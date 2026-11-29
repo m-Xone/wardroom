@@ -155,8 +155,8 @@ function SuccessionNotice({ message }) {
   const age = from && from.age;
   const old = age && age.lifespan > 0 && age.tokens >= age.lifespan;
   const why = `${old ? `${fromName}’s context had grown to ${fmtTokens(age.tokens)} tokens, past the ${fmtTokens(age.lifespan)} lifespan set in Settings.`
-    : 'An agent hands its seat over when its context has grown past the lifespan set in Settings, or when you ask it to retire.'}`
-    + ` ${toName} starts light, with the testament ${fromName} wrote and the seat’s records, and now receives everything addressed to ${fromName}.`;
+    : 'An agent hands over when its context grows past the lifespan set in Settings, or when you ask it to.'}`
+    + ` ${toName} starts fresh with ${fromName}’s testament and records, and now receives everything sent to ${fromName}.`;
   const role = (from && from.role) || (to && to.role);
   return html`<div class="notice notice-succession">
     <div class="notice-inline">

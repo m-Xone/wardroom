@@ -33,9 +33,9 @@ export function checkHost(input) {
   let name = String(input == null ? '' : input).trim().toLowerCase();
   if (!name) return { error: 'Type a host name, such as example.com.' };
   if (/\s/.test(name)) return { error: 'A host name has no spaces. Add one site at a time.' };
-  if (name.includes('://')) return { error: 'Leave out the scheme (https://): only the host name, such as example.com.' };
-  if (name.includes('/')) return { error: 'Leave out the path: only the host name, such as example.com.' };
-  if (name.includes('@')) return { error: 'That looks like an address with a user name. Only the host name, such as example.com.' };
+  if (name.includes('://')) return { error: 'Leave out https://. Enter only the host name, such as example.com.' };
+  if (name.includes('/')) return { error: 'Leave out the path. Enter only the host name, such as example.com.' };
+  if (name.includes('@')) return { error: 'Leave out the user name. Enter only the host name, such as example.com.' };
   if (name.endsWith('.') && !name.endsWith('..')) name = name.slice(0, -1);
   const v4 = IPV4.exec(name);
   if (v4) {
@@ -52,7 +52,7 @@ export function checkHost(input) {
       }
       return { host: bare };          // an IPv6 address: the server normalises it and has the final say
     }
-    return { error: 'Leave out the port: only the host name. Ports are set separately, in Settings.' };
+    return { error: 'Leave out the port. Ports are set separately in Settings.' };
   }
   if (!name.includes('.') || /^\*\.[^.]+$/.test(name)) {
     return { error: 'A bare top-level name (localhost, *.com) is not accepted. Use a full host name, such as example.com.' };

@@ -82,6 +82,18 @@ its independent check stands.
 *What it is for:* the same activity read as a conversation: what agents say to each other, hand in and decide, with
 replies under what they answer. Each thread is a channel. You can reply to a post, and save one to memory.
 
+## All Hands
+
+*What it is for:* seeing everyone at once. The button in the top-right corner of every page opens a live 3D room: each
+thread is a table, its lead and crew sit around it, and you stand in the middle. A working agent glows and moves.
+
+*Worth knowing:* drag to tilt, right-drag or Shift-drag to pan, scroll to zoom; with the keyboard, arrow keys pan,
+Shift with the arrow keys tilts, and `+` / `-` zoom. A message flies from sender to recipient as it is sent (blue
+between agents, white between you and a lead, an amber box for work assigned or handed in) and is listed under
+*Messages*. Select an agent to see what it is doing and open its page. `Esc` leaves. Archived threads and retired
+agents are not shown, and in a very large room only the 400 most relevant agents are. With "reduce motion" on,
+messages light up a line instead of flying.
+
 ## Memory
 
 *What it is for:* what agents are told when they start. Four levels: facts about you (every thread), lessons of a
@@ -132,7 +144,7 @@ shortcuts" in the palette.
 | `/` | The same |
 | `?` | The list of shortcuts |
 | `N` | New thread |
-| `G` then `T` `A` `F` `M` `L` `P` `S` | Go to Threads, Activity, Feed, Memory, Lineage, Apps, Settings |
+| `G` then `T` `A` `F` `H` `M` `L` `P` `S` | Go to Threads, Activity, Feed, All Hands, Memory, Lineage, Apps, Settings |
 | `M` | In a thread: mission control, and back to the conversation |
 | `J` / `K` | On the Threads page: next / previous thread |
 | `↑` `↓` `Home` `End` | Move through the thread list, the family list, the palette's results, a menu |

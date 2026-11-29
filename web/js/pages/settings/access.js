@@ -59,7 +59,7 @@ export function ApiKeySection({ settings }) {
     if (ok) apply(await attempt(call, `Saved ${what} removed`));
   };
   return html`<${Section} id="set-access" title="Model access"
-    desc="How Wardroom authenticates to the Claude API. It uses the first of: an API key saved here, an OAuth token saved here, the OAuth sign-in on this machine.">
+    desc="How Wardroom authenticates to the Claude API. It uses the first one it finds: an API key saved here, an OAuth token saved here, or the OAuth sign-in on this machine.">
     <div class="row-wrap set-keystate">
       <${Badge} tone=${info.present ? 'ok' : 'warn'}><${Icon} name="key" size=${11} /> ${info.present ? 'Ready' : 'Not signed in'}<//>
       <span class="muted">Using: ${CREDENTIAL_SOURCES[info.source] || info.source || 'unknown'}</span>
@@ -69,9 +69,9 @@ export function ApiKeySection({ settings }) {
 
     <div class="set-keyform">
       <h3 class="set-title">Sign in with OAuth</h3>
-      <p class="muted set-keystate">Recommended, and needs no API key. From the Wardroom folder run the launcher's login command (<code>.\\wardroom.ps1 login</code>${' '}on Windows,
-        <code>./wardroom login</code>${' '}on macOS and Linux) and approve in the browser tab it points you to. The sign-in is stored next to the service, on the machine or WSL distro it runs in, and renews itself;
-        Wardroom picks it up on its own (use Re-check if agents were already waiting).</p>
+      <p class="muted set-keystate">Recommended. No API key needed. In the Wardroom folder, run the launcher's login command (<code>.\\wardroom.ps1 login</code>${' '}on Windows,${' '}
+        <code>./wardroom login</code>${' '}on macOS and Linux) and approve the sign-in in your browser. It is stored where Wardroom runs (this machine or the WSL distro) and renews itself.
+        Wardroom detects it automatically. If agents were already waiting, use Re-check.</p>
     </div>
 
     <${SecretForm} label=${stored.auth_token ? 'Replace the saved OAuth token' : 'Or paste an OAuth token'} placeholder="Paste the token"
@@ -80,8 +80,8 @@ export function ApiKeySection({ settings }) {
       onSave=${async (v) => apply(await attempt(() => api.putAuthToken(v), 'OAuth token saved'))}
       onRemove=${() => remove('OAuth token', () => api.deleteAuthToken())} />
 
-    <${SecretForm} label=${stored.api_key ? 'Replace the saved API key' : 'Or pass through an API key'} placeholder="Paste the key"
-      hint="Takes precedence over OAuth while it is saved."
+    <${SecretForm} label=${stored.api_key ? 'Replace the saved API key' : 'Or use an API key'} placeholder="Paste the key"
+      hint="While saved, this is used instead of OAuth."
       stored=${!!stored.api_key} saveLabel="Save key" removeLabel="Remove key"
       onSave=${async (v) => apply(await attempt(() => api.putApiKey(v), 'API key saved'))}
       onRemove=${() => remove('API key', () => api.deleteApiKey())} />

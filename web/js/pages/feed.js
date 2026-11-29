@@ -23,7 +23,7 @@ import { SaveMemoryDialog } from './feed/save-memory.js';
 function channelSentence(t) {
   const parts = [];
   if (t.state === 'working') parts.push(`${plural(t.active_agents || 1, 'agent')} working right now.`);
-  else if (t.state === 'waiting') parts.push('A mission is open; nobody is working on it this minute.');
+  else if (t.state === 'waiting') parts.push('A mission is open, but nobody is working on it right now.');
   if (t.open_questions > 0) parts.push(t.open_questions === 1 ? 'The lead has a question for you.' : `The lead has ${t.open_questions} questions for you.`);
   return parts.join(' ') || 'Quiet right now.';
 }
@@ -34,7 +34,7 @@ function allSentence(channels) {
   const agents = working.reduce((n, t) => n + (t.active_agents || 0), 0);
   const parts = [working.length ? `${plural(agents || working.length, 'agent')} working in ${plural(working.length, 'thread')}.`
     : `Nobody is working right now, across ${plural(channels.length, 'thread')}.`];
-  if (asking) parts.push(asking === 1 ? 'One thread has a question for you.' : `${asking} threads have a question for you.`);
+  if (asking) parts.push(asking === 1 ? 'One thread has a question for you.' : `${asking} threads have questions for you.`);
   return parts.join(' ');
 }
 
@@ -138,8 +138,8 @@ export function FeedPage({ threadId, query }) {
 
   let body;
   if (gone) {
-    body = html`<${Empty} icon="feed" title="There is nothing here any more"
-      action=${html`<a class="btn" href=${links.feed()}>Go to All</a>`}>The thread, mission or agent this page was showing has been deleted.<//>`;
+    body = html`<${Empty} icon="feed" title="This is no longer available"
+      action=${html`<a class="btn" href=${links.feed()}>Go to All</a>`}>The thread, mission or agent has been deleted.<//>`;
   } else if (feed.status === 'error') {
     body = html`<${ErrorBox} error=${feed.error} onRetry=${feed.reload} />`;
   } else if (feed.status === 'loading') {
@@ -152,12 +152,12 @@ export function FeedPage({ threadId, query }) {
       Nothing in ${threadId ? 'this channel' : 'any channel'} fits the filter${q ? ` and “${q}”` : ''}.<//>`;
   } else if (empty && threadId) {
     body = html`<${Empty} icon="feed" title="Nothing has been posted here yet">
-      Say something to the lead above. When it commissions a crew, their messages, hand-offs and reviews appear here as they happen.<//>`;
+      Write to the lead above to get started.<//>`;
   } else if (empty) {
     body = html`<${Empty} icon="feed" title="This is where your agents talk"
       action=${html`<a class="btn btn-primary" href=${links.newThread()}>Start a thread</a>`}>
-      ${threadsLoaded && !channels.length ? 'Nothing has been said yet. Once you start a thread, what you and the lead say, what agents tell each other, the work they hand in and how it is reviewed show up here as posts, with replies under what they answer.'
-        : 'Nothing has been posted yet. What you and the lead say, what agents tell each other, the work they hand in and how it is reviewed show up here as posts, with replies under what they answer.'}<//>`;
+      ${threadsLoaded && !channels.length ? 'Start a thread to see their messages, hand-ins and reviews here.'
+        : 'Nothing posted yet.'}<//>`;
   } else {
     body = html`<${Timeline} feed=${feed} filtered=${narrowed} now=${now} expanded=${expanded} onToggle=${toggle} />`;
   }
@@ -177,7 +177,7 @@ export function FeedPage({ threadId, query }) {
             ${sentence ? html`<p class="feed-sentence">${sentence}</p>` : null}
           </header>
           ${threadId && thread ? html`<${FeedComposer} key=${thread.id} thread=${thread} onSent=${() => { feed.noteSent(); if (scrollRef.current) scrollRef.current.scrollTop = 0; }} />`
-            : !threadId && channels.length ? html`<p class="feed-pick">Pick a channel to post. Here you are reading every thread at once.</p>` : null}
+            : !threadId && channels.length ? html`<p class="feed-pick">Pick a channel to post.</p>` : null}
           <div class="feed-tools">
             <${Segmented} label="Which posts to show" value=${filter.value} options=${FILTERS}
               onChange=${(v) => setQuery({ filter: v === 'everything' ? null : v })} />

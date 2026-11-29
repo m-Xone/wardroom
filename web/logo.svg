@@ -1,7 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Wardroom">
-  <!-- The wardroom table seen from above: shaped to the hull, the crew seated along both sides. -->
-  <rect width="32" height="32" rx="8" fill="#3b5bdb"/>
-  <path d="M8.2 11.4H17q7 0 10.2 4.6Q24 20.6 17 20.6H8.2q-2.2 0-2.2-2.200v-4.800q0-2.200 2.200-2.200Z" fill="#ffffff"/>
-  <g fill="#ffffff"><circle cx="10.4" cy="8.200" r="1.550"/><circle cx="16.2" cy="8.200" r="1.550"/><circle cx="21.6" cy="9.500" r="1.550"/>
-    <circle cx="10.4" cy="23.8" r="1.550"/><circle cx="16.2" cy="23.8" r="1.550"/><circle cx="21.6" cy="22.5" r="1.550"/></g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Wardroom">
+  <!-- A W folded from one ribbon: the pale strips are its back, so they sit behind the white ones. -->
+  <rect width="64" height="64" rx="15" fill="#26347f"/>
+  <path d="M17.5 46H28.5L37.5 23H26.5ZM35.5 46H46.5L56 18H45Z" fill="#93a8ff"/>
+  <path d="M8 18H19L28.5 46H17.5ZM26.5 23H37.5L46.5 46H35.5Z" fill="#fff"/>
 </svg>
