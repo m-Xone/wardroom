@@ -80,7 +80,9 @@ def test_settled_by_the_bound_on_rounds_or_by_a_rejection(tmp_path):
     review(app, c, "doc.r1.reviewer", "revise")
     app.orch.complete_task(agent(app, writer), "draft 2")
     assert asked(app, r["reviewer"]) == [0]
-    review(app, c, "doc.r2.reviewer", "revise")                    # the rounds run out: done, with findings unresolved
+    review(app, c, "doc.r2.reviewer", "revise")                    # the rounds run out: disputed, so not settled yet
+    assert task(app, c["mid"], "doc")["status"] == "disputed" and asked(app, r["reviewer"], writer) == [0, 0]
+    app.orch.update_task(agent(app, c["director"]), "doc", status="accept", note="the point is cosmetic")
     assert task(app, c["mid"], "doc")["status"] == "done" and asked(app, r["reviewer"], writer) == [1, 1]
 
     # A rejection in the second round: the rejecter, the reviewer whose second look was cut short by it, and the

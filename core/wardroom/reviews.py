@@ -10,8 +10,9 @@ A task may require approval from review roles. The rounds are built so that each
   reject     the approach itself is wrong. The task is settled as `failed` with the rejection attached, the other
              reviews of that attempt are cancelled, and the director is told to re-plan. Nothing goes back to
              the author.
-  the bound  after `max_review_rounds` attempts with objections outstanding the task is done with
-             `review_unresolved`, and the director (or, in a solo order, the lead) decides.
+  the bound  after `max_review_rounds` attempts with objections outstanding the task is `disputed`: its director
+             decides, and nothing that depends on it starts before that. (A solo order is delivered with
+             `review_unresolved`, and the lead decides.)
 
 A second-round review is an ordinary review task (key `T.r<attempt>.<role>`) whose data names the reviewer it is
 meant for (`assign_to`) and the review it follows (`prior`); the scheduler gives it to that agent, or to a fresh
@@ -197,6 +198,16 @@ class ReviewsMixin:
                             sender="reviewers", data={"task_id": target["id"]})
         else:
             tdata = {**task_data(target), "review_unresolved": True}
+            if not self.is_solo(m):
+                self.store.set_task(target["id"], status="disputed", data=dumps(tdata))
+                self._notify_director(m, f"Task {target['key']} \"{target['title']}\" used all {target['attempt']} review rounds and "
+                                         "reviewers still object, so it is DISPUTED, not done. Nothing that depends on it starts "
+                                         "until you decide with `update_task`: status 'accept' (with a note saying why the "
+                                         "objections do not matter), 'reopen' (with a note), or 'cancelled'; or file a "
+                                         f"replacement with `plan_tasks` and `replaces`.{gap}\n\n{summary}\n\nLatest result:\n"
+                                         f"{excerpt(target['result'], 2500)}", target)
+                self.schedule(target["mission_id"])
+                return
             done = self.store.set_task(target["id"], status="done", data=dumps(tdata))
             self._work_settled(m, done, f"Task {target['key']} \"{target['title']}\" used all {target['attempt']} review rounds and "
                                         f"reviewers still object. It is marked done with UNRESOLVED review findings; decide whether "

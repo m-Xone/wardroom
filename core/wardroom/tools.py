@@ -269,6 +269,8 @@ async def get_task(ctx: Ctx, a: dict):
           "depends_on": {"type": "array", "items": S, "description": "Keys of tasks whose results this task needs; they are passed to the assignee."},
           "reviewers": {"type": "array", "items": {"type": "string", "enum": prompts.REVIEW_ROLE_IDS},
                         "description": "Review roles that must approve the result before it counts as done."},
+          "replaces": s("Optional: the key of a failed, disputed or no longer wanted task that this one takes the place "
+                        "of. Whatever was waiting for the old task then waits for this one; the old task is cancelled if still open."),
           "assign_to": s("Optional: the exact name of an agent already on this mission, of the same role, who did the "
                          "earlier work this task follows from (e.g. 'Engineer 2'). Leave out for a fresh agent. Review "
                          "roles are always staffed fresh.")},
@@ -291,23 +293,28 @@ async def plan_tasks(ctx: Ctx, a: dict):
 
 
 @tool("update_task", "crew", """Director only. Change a task: edit its title or description, cancel it
-      (status 'cancelled'), or send a finished task back to its assignee for more work (status 'reopen' with a note).""",
+      (status 'cancelled'), send a finished or disputed task back to its assignee for more work (status 'reopen' with a
+      note), or accept a disputed task over its reviewers' objections (status 'accept' with a note saying why). An
+      assignee already at work is told about a changed title or description. depends_on replaces what a task that has
+      not started waits for.""",
       {"task": s("Task key or id."), "title": S, "description": S,
-       "status": s("Optional transition.", enum=["cancelled", "reopen"]),
-       "note": s("With 'reopen': what the assignee should do.")}, ["task"])
+       "depends_on": {"type": "array", "items": S, "description": "The full new list of task keys; only before work starts."},
+       "status": s("Optional transition.", enum=["cancelled", "reopen", "accept"]),
+       "note": s("With 'reopen': what the assignee should do. With 'accept': why the objections do not stand in the way.")}, ["task"])
 async def update_task(ctx: Ctx, a: dict):
     return ctx.app.orch.update_task(ctx.agent, a["task"], title=a.get("title"), description=a.get("description"),
-                                    status=a.get("status"), note=a.get("note"))
+                                    status=a.get("status"), note=a.get("note"), depends_on=a.get("depends_on"))
 
 
 @tool("complete_task", "crew", """Hand off your assigned task. Call this when the work is finished (or when you have
       established that it cannot be done). The result is what the director and other agents build on, so make it stand
       alone: what you did, what you found or produced, paths of artifacts, evidence, caveats and open questions.""",
       {"result": s("The full hand-off, in Markdown."),
-       "status": s("'done' (default) or 'failed' if you could not complete the task.", enum=["done", "failed"])},
+       "status": s("'done' (default) or 'failed' if you could not complete the task.", enum=["done", "failed"]),
+       "revision": {"type": "integer", "description": "Only when your task was changed while you worked on it: the revision you were told, to confirm you have read it."}},
       ["result"])
 async def complete_task(ctx: Ctx, a: dict):
-    t = ctx.app.orch.complete_task(ctx.agent, a["result"], a.get("status") or "done")
+    t = ctx.app.orch.complete_task(ctx.agent, a["result"], a.get("status") or "done", a.get("revision"))
     whom = "lead" if ctx.app.orch.is_solo(t["mission_id"]) else "director"
     note = {"review": "Your result is now with the reviewers; you will be woken if they request changes.",
             "done": f"Recorded. The {whom} has been notified.", "failed": f"Recorded as failed. The {whom} has been notified."}

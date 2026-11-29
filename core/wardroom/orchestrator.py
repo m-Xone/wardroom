@@ -30,10 +30,10 @@ from . import prompts
 from .acceptance import AcceptanceMixin
 from .db import dumps, new_id, now
 from .orch_common import (BUDGET_WARNING, JUDGING_KINDS, MAX_INSPECTIONS, MAX_NUDGES, OPEN_TASK,  # noqa: F401
-                          STALL_SECONDS, WAIT_REMINDER_SECONDS, OrchestrationError, excerpt, task_data)
+                          STALL_SECONDS, WAIT_REMINDER_SECONDS, OrchestrationError, excerpt, quoted, task_data)
 from .reviews import ReviewsMixin
 from .solo import SoloMixin
-from .store import OPEN_MISSION, TERMINAL_TASK
+from .store import OPEN_MISSION, SETTLED_FOR_AUTHOR, TERMINAL_TASK
 from .watchdog import WatchdogMixin
 
 if TYPE_CHECKING:
@@ -207,6 +207,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
                     raise OrchestrationError(f"task '{key or s.get('title')}' depends on unknown task '{d}'")
             targets.append(self._continuing_target(m, s, key or s.get("title") or ""))
         self._check_acyclic(specs)
+        replaced = [self._replaced_task(m, s, specs) for s in specs]
         created: list[dict] = []
         key_to_id = dict(existing)
         with self.db.tx():
@@ -224,6 +225,13 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
                 if deps:
                     # through the store, so the live views learn what each task is waiting for
                     self.store.set_task(row["id"], depends_on=dumps(deps))
+            for row, old in zip(created, replaced):
+                if old:
+                    self._repoint(m["id"], old["id"], row["id"])
+            self._refuse_cycles(m["id"])
+        for old in replaced:
+            if old and old["status"] not in TERMINAL_TASK:
+                self._cancel_task(m, old)
         self.schedule(m["id"])
         return [self.store.task_obj(self.store.task_row(r["id"])) for r in created]
 
@@ -263,6 +271,52 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
         if not living:
             raise OrchestrationError(f"task '{label}': {row['name']} has retired and nobody holds its seat.{hint}")
         return living["id"]
+
+    def _replaced_task(self, m: dict, spec: dict, specs: list[dict]) -> dict | None:
+        """`replaces` of one planned task, checked: the task of this mission whose place it takes."""
+        ref = spec.get("replaces")
+        if not ref:
+            return None
+        old = self.db.one("SELECT * FROM tasks WHERE mission_id=? AND kind='work' AND (key=? OR id=?)", m["id"], ref, ref)
+        if not old:
+            raise OrchestrationError(f"`replaces` names '{ref}', and there is no work task of that key in this mission")
+        if old["status"] == "done":
+            raise OrchestrationError(f"task {old['key']} is done, so there is nothing to replace; plan follow-up work instead")
+        if sum(1 for x in specs if x.get("replaces") == ref) > 1:
+            raise OrchestrationError(f"two tasks in this plan replace '{ref}'; only one can take its place")
+        return old
+
+    def _repoint(self, mission_id: str, old_id: str, new_id_: str) -> None:
+        """Whatever was waiting for the old task now waits for the new one."""
+        for t in self.db.all("SELECT * FROM tasks WHERE mission_id=? AND status IN ('blocked','ready') AND id != ?", mission_id, new_id_):
+            deps = json.loads(t["depends_on"])
+            if old_id in deps:
+                self._set_deps(t, [new_id_ if d == old_id else d for d in deps])
+
+    def _set_deps(self, t: dict, deps: list[str]) -> None:
+        data = task_data(t)
+        data.pop("dep_failed_notified", None)
+        self.store.set_task(t["id"], depends_on=dumps(list(dict.fromkeys(deps))), status="blocked", data=dumps(data))
+
+    def _refuse_cycles(self, mission_id: str) -> None:
+        """Over the whole board, not just one call's specs. Raising undoes the caller's transaction."""
+        rows = {t["id"]: t for t in self.db.all("SELECT id, key, depends_on FROM tasks WHERE mission_id=?", mission_id)}
+        state: dict[str, int] = {}
+        for root in rows:
+            stack = [(root, iter(json.loads(rows[root]["depends_on"])))] if root not in state else []
+            if stack:
+                state[root] = 1
+            while stack:
+                node, it = stack[-1]
+                nxt = next((d for d in it if d in rows and state.get(d) != 2), None)
+                if nxt is None:
+                    state[node] = 2
+                    stack.pop()
+                elif state.get(nxt) == 1:
+                    raise OrchestrationError(f"dependency cycle involving task '{rows[nxt]['key']}'")
+                else:
+                    state[nxt] = 1
+                    stack.append((nxt, iter(json.loads(rows[nxt]["depends_on"]))))
 
     @staticmethod
     def _check_acyclic(specs: list[dict]) -> None:
@@ -378,8 +432,14 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
         deps = [by_id[d] for d in json.loads(t["depends_on"]) if d in by_id]
         if not deps:
             return None
-        return "# Results of the tasks yours depends on\n\n" + "\n\n".join(
-            f"## {d['key']}: {d['title']} ({d['role']})\n{excerpt(d['result'], 8000)}" for d in deps)
+        def part(d: dict) -> str:
+            text = f"## {d['key']}: {d['title']} ({d['role']})\n"
+            if task_data(d).get("review_unresolved"):
+                why = task_data(d).get("accepted_note") or "no reason was given"
+                text += (f"**Reviewers still objected to this when the director accepted it** ({why}). Their findings:\n"
+                         f"{quoted(self._last_objections(d), 2500)}\n\n")
+            return text + excerpt(d["result"], 8000)
+        return "# Results of the tasks yours depends on\n\n" + "\n\n".join(part(d) for d in deps)
 
     def assignment(self, m: dict, t: dict, by_id: dict[str, dict] | None = None) -> tuple[str, dict, str]:
         """What a specialist is handed for task `t`: (text, item data, the sender's name). Built when the task is
@@ -475,7 +535,18 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
             raise OrchestrationError(f"task {t['key']} is not assigned to you any more")
         return t
 
-    def complete_task(self, agent: dict, result: str, status: str = "done") -> dict:
+    def check_revision(self, agent: dict, revision: int | None) -> None:
+        """A task whose instructions changed while it was being done is handed in only by someone who has read them."""
+        t = self._own_task(agent, "work")
+        current = int(task_data(t).get("revision") or 1)
+        if current > 1 and revision != current:
+            raise OrchestrationError(f"the instructions of task {t['key']} were changed while you worked on it (revision "
+                                     f"{current}). They now read:\n\n# {t['title']}\n\n{t['description']}\n\nMake sure your "
+                                     f"result meets them, then call `complete_task` again with `revision`: {current}")
+
+    def complete_task(self, agent: dict, result: str, status: str = "done", revision: int | None = None) -> dict:
+        if status != "failed":
+            self.check_revision(agent, revision)
         t = self._own_task(agent, "work")
         m = self.store.mission_row(t["mission_id"])
         if status == "failed":
@@ -517,19 +588,57 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
             raise OrchestrationError("the independent check of the mission belongs to the system: it cannot be edited, cancelled or reopened")
         fields = {k: v for k, v in changes.items() if k in ("title", "description") and v}
         status = changes.get("status")
+        if changes.get("depends_on") is not None:
+            if t["status"] not in ("blocked", "ready") or t["assignee_agent_id"]:
+                raise OrchestrationError(f"task {t['key']} is {t['status']}: dependencies can only change before work starts")
+            board = {x["key"]: x["id"] for x in self.db.all("SELECT key, id FROM tasks WHERE mission_id=?", m["id"])}
+            unknown = [d for d in changes["depends_on"] if d not in board and d not in board.values()]
+            if unknown:
+                raise OrchestrationError(f"unknown task(s) in depends_on: {', '.join(map(str, unknown))}")
+            with self.db.tx():
+                self._set_deps(t, [board.get(d, d) for d in changes["depends_on"]])
+                self._refuse_cycles(m["id"])
+            t = self.store.task_row(t["id"])
         if status == "cancelled":
             if t["status"] in TERMINAL_TASK:
                 raise OrchestrationError(f"task {t['key']} is already {t['status']}")
-            fields["status"] = "cancelled"
-            if t["assignee_agent_id"]:
-                self.app.runtime.interrupt(t["assignee_agent_id"])
+            self._cancel_task(m, t)
+        elif status == "accept":
+            return self._accept_disputed(m, t, changes.get("note") or "")
         elif status == "reopen":
             fields.update(self._reopen(agent, t, changes.get("note") or ""))
         elif status:
-            raise OrchestrationError("status can only be set to 'cancelled' or 'reopen'")
-        row = self.store.set_task(t["id"], **fields) if fields else t
-        if status == "cancelled":
-            self._cancelled(m, row)
+            raise OrchestrationError("status can only be set to 'cancelled', 'reopen' or 'accept'")
+        edited = [k for k in ("title", "description") if k in fields and fields[k] != t[k]]
+        if edited and not status and t["assignee_agent_id"] and t["status"] in ("running", "review"):
+            data = task_data(t)
+            data["revision"] = int(data.get("revision") or 1) + 1
+            fields["data"] = dumps(data)
+        row = self.store.set_task(t["id"], **fields) if fields else self.store.task_row(t["id"])
+        if "data" in fields and edited:
+            self.store.push(t["assignee_agent_id"], "task_changed",
+                            f"The director changed your task {row['key']} (revision {task_data(row)['revision']}). It now reads:\n\n"
+                            f"# {row['title']}\n\n{row['description']}\n\nWork to this from now on. When you hand it in, pass "
+                            f"`revision`: {task_data(row)['revision']} to `complete_task` to confirm you have read it.",
+                            sender=agent["name"], data={"task_id": t["id"]}, wake=t["status"] == "running")
+        self.schedule(m["id"])
+        return self.store.task_obj(self.store.task_row(t["id"]))
+
+    def _cancel_task(self, m: dict, t: dict) -> None:
+        row = self.store.set_task(t["id"], status="cancelled")
+        if t["assignee_agent_id"]:
+            self.app.runtime.interrupt(t["assignee_agent_id"])
+        self._cancelled(m, row)
+
+    def _accept_disputed(self, m: dict, t: dict, note: str) -> dict:
+        """The director overrules the reviewers of a disputed task, on the record."""
+        if t["status"] != "disputed":
+            raise OrchestrationError(f"task {t['key']} is {t['status']}; only a disputed task can be accepted")
+        if not note.strip():
+            raise OrchestrationError("say in `note` why the reviewers' objections do not stand in the way; it is shown to whoever builds on this")
+        row = self.store.set_task(t["id"], status="done", data=dumps({**task_data(t), "accepted_note": note.strip()[:2000]}))
+        self._ask_reviewers(row)
+        self._settled(row)
         self.schedule(m["id"])
         return self.store.task_obj(row)
 
@@ -538,7 +647,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
         on one thing at a time, and a reopened task alongside a running one could be handed in as the other."""
         if t["kind"] != "work":
             raise OrchestrationError("only a work task can be reopened; a review is settled together with the task it reviewed")
-        if t["status"] not in TERMINAL_TASK or not t["assignee_agent_id"]:
+        if t["status"] not in SETTLED_FOR_AUTHOR or not t["assignee_agent_id"]:
             raise OrchestrationError("only a finished task that had an assignee can be reopened")
         holder = self.store.living_heir(t["assignee_agent_id"])
         if not holder:
@@ -549,7 +658,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
                                      f"Wait until {busy['key']} is settled, or plan the extra work as a new task with "
                                      f"assign_to \"{holder['name']}\": it takes that up as soon as it is free")
         data = task_data(t)
-        for stale in ("rereview", "review_unresolved", "rejected_by"):      # the next round of reviews starts afresh
+        for stale in ("rereview", "review_unresolved", "rejected_by", "accepted_note"):      # the next round of reviews starts afresh
             data.pop(stale, None)
         self.store.set_agent(holder["id"], task_id=t["id"])
         self.store.push(holder["id"], "review_feedback",

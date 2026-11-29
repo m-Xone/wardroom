@@ -20,7 +20,8 @@ import time
 from typing import TYPE_CHECKING
 
 from .db import dumps, now, parse_ts
-from .orch_common import (BUDGET_WARNING, MAX_NUDGES, STALL_SECONDS, WAIT_REMINDER_SECONDS, excerpt, finish_tool)
+from .orch_common import (BUDGET_WARNING, MAX_NUDGES, STALL_SECONDS, TASK_QUIET_SECONDS, WAIT_REMINDER_SECONDS,
+                          excerpt, finish_tool, task_data)
 from .store import OPEN_MISSION, day_start
 
 if TYPE_CHECKING:
@@ -238,7 +239,7 @@ class WatchdogMixin:
         one reminder to the lead), or stuck (its assignees, then its director, are prompted; if that changes nothing
         it is parked and the lead is told). Nothing here cancels work: a held mission carries on the moment any of
         its agents is woken."""
-        if self.daily_hold():
+        if self.daily_hold() or self.app.runtime.outage:
             return
         self._question_reminders()
         for m in self.db.all("SELECT * FROM missions WHERE status='running'"):
@@ -253,6 +254,8 @@ class WatchdogMixin:
             if any(a["status"] in ("running", "queued") for a in agents):
                 if hold:
                     self.store.patch_mission_data(m["id"], hold=None)
+                else:
+                    self._quiet_tasks(m)    # others are busy, which must not hide one that has stopped
                 continue
             # Only items that will wake someone count as pending work. A broadcast (wake=0) is read whenever its
             # recipient next runs, so it must not make a quiet mission look busy.
@@ -263,6 +266,47 @@ class WatchdogMixin:
             if time.time() - newest < STALL_SECONDS:
                 continue
             self._sort_quiet(m, data, hold, agents)
+
+    def _nudges(self, t: dict, agent_id: str) -> tuple[dict, int]:
+        """(task data, prompts so far). The count starts again once the agent has done something since the last
+        prompt beyond answering it, so a long task is never out of prompts because of trouble days ago."""
+        data = task_data(t)
+        steps = self.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id=?", agent_id) or 0
+        if data.get("nudges") and steps - int(data.get("nudged_at_step", steps)) > 2:
+            data["nudges"] = 0
+        data["nudged_at_step"] = steps
+        return data, int(data.get("nudges") or 0)
+
+    def _waiting_on_something(self, agent_id: str) -> bool:
+        """Something will wake this agent by itself: an item in its queue, or a wake-up it set."""
+        return bool(self.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1", agent_id)
+                    or self.db.val("SELECT COUNT(*) FROM schedules WHERE agent_id=? AND enabled=1", agent_id))
+
+    def _quiet_tasks(self, m: dict) -> None:
+        for t in self.db.all("SELECT t.*, a.status AS a_status, a.last_active_at AS a_last, a.name AS a_name FROM tasks t JOIN agents a ON "
+                             "a.id=t.assignee_agent_id WHERE t.mission_id=? AND t.status='running' AND a.status IN ('idle','waiting')", m["id"]):
+            aid = t["assignee_agent_id"]
+            if time.time() - parse_ts(t["a_last"]).timestamp() < TASK_QUIET_SECONDS or self._waiting_on_something(aid) \
+                    or self.store.agent_state(aid).get("stopped_by_user"):
+                continue
+            data, n = self._nudges(t, aid)
+            if n < MAX_NUDGES:
+                data["nudges"] = n + 1
+                self.db.update("tasks", t["id"], data=dumps(data))
+                self._nudge_assignee(t)
+            elif not data.get("stuck_told"):
+                data["stuck_told"] = True
+                self.db.update("tasks", t["id"], data=dumps(data))
+                self._notify_director(m, f"Task {t['key']} \"{t['title']}\" is stuck: {t['a_name']} has done nothing for "
+                                         f"{int((time.time() - parse_ts(t['a_last']).timestamp()) // 60)} minutes and did not act on "
+                                         f"{MAX_NUDGES} prompts. Message it, or replace the task with `plan_tasks` and `replaces`.", t)
+
+    def _nudge_assignee(self, t: dict) -> None:
+        self.store.push(t["assignee_agent_id"], "nudge",
+                        f"Your task {t['key']} \"{t['title']}\" is still open and nothing is in progress. If you are "
+                        f"waiting on someone, message them now. Otherwise finish the work and call `{finish_tool(t)}`"
+                        + ("." if finish_tool(t) == "submit_review" else
+                           " (use status 'failed' with an explanation if you cannot)."))
 
     def _sort_quiet(self, m: dict, data: dict, hold: dict, agents: list[dict]) -> None:
         """One mission that has been completely quiet for a while: find out why, and act on it."""
@@ -320,15 +364,14 @@ class WatchdogMixin:
             stall = {"marker": marker, "nudges": 0}
         nudged = False
         for t in self.db.all("SELECT * FROM tasks WHERE mission_id=? AND status='running' AND assignee_agent_id IS NOT NULL", m["id"]):
-            tdata = json.loads(t["data"])
-            if tdata.get("nudges", 0) < MAX_NUDGES:
-                tdata["nudges"] = tdata.get("nudges", 0) + 1
+            if self._waiting_on_something(t["assignee_agent_id"]):
+                nudged = True             # it will be woken without our help
+                continue
+            tdata, n = self._nudges(t, t["assignee_agent_id"])
+            if n < MAX_NUDGES:
+                tdata["nudges"] = n + 1
                 self.db.update("tasks", t["id"], data=dumps(tdata))
-                self.store.push(t["assignee_agent_id"], "nudge",
-                                f"Your task {t['key']} \"{t['title']}\" is still open and nothing is in progress. If you are "
-                                f"waiting on someone, message them now. Otherwise finish the work and call `{finish_tool(t)}`"
-                                + ("." if finish_tool(t) == "submit_review" else
-                                   " (use status 'failed' with an explanation if you cannot)."))
+                self._nudge_assignee(t)
                 nudged = True
         if nudged:
             return

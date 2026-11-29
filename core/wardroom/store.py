@@ -29,6 +29,9 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   "acceptance": 1}
 
 TERMINAL_TASK = ("done", "failed", "cancelled")
+# `disputed`: the review rounds ran out with reviewers still objecting. The author's part is over, but the task is not
+# done: nothing that depends on it starts until the director accepts it, reopens it, replaces it or cancels it.
+SETTLED_FOR_AUTHOR = (*TERMINAL_TASK, "disputed")
 OPEN_MISSION = ("queued", "running")
 ZERO_USAGE = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0}
 
@@ -450,7 +453,7 @@ class Store(MemoryMixin):
         self.events.emit("task.updated", {"task": self.task_obj(row)}, row["thread_id"])
         # An agent may hold several tasks over its life (follow-up work goes to whoever did the original). A change
         # to one that is finished must not release it from another that is still open.
-        if row["status"] in TERMINAL_TASK and row["assignee_agent_id"] and not self.open_task_of(row["assignee_agent_id"]):
+        if row["status"] in SETTLED_FOR_AUTHOR and row["assignee_agent_id"] and not self.open_task_of(row["assignee_agent_id"]):
             self._release(row["assignee_agent_id"])
         if row["mission_id"]:
             self.events.emit("mission.updated", {"mission": self.mission_obj(row["mission_id"])}, row["thread_id"])

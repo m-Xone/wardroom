@@ -114,11 +114,11 @@ def test_the_bound_on_rounds_still_ends_the_loop(tmp_path):
     app.orch.complete_task(agent(app, writer), "draft 2")
     assert review(app, c, "doc.r2.reviewer", "revise", "ROUND-TWO: still not.") == reviewer      # the same agent throughout
     row = task(app, c["mid"], "doc")
-    assert (row["status"], row["attempt"], json.loads(row["data"])["review_unresolved"]) == ("done", 2, True)
+    assert (row["status"], row["attempt"], json.loads(row["data"])["review_unresolved"]) == ("disputed", 2, True)
     told = last(app, c["director"], "task_update")["body"]
-    assert "used all 2 review rounds" in told and "UNRESOLVED" in told and "ROUND-TWO: still not." in told
+    assert "used all 2 review rounds" in told and "DISPUTED" in told and "ROUND-TWO: still not." in told
     assert reviews(app, c) == {"doc.r1.reviewer": "done", "doc.r2.reviewer": "done"}             # and no third round
-    assert len(items(app, writer, "review_feedback")) == 1 and len(items(app, writer, "legacy")) == 1
+    assert len(items(app, writer, "review_feedback")) == 1 and len(items(app, writer, "legacy")) == 0      # not settled yet
     with pytest.raises(OrchestrationError):
         app.orch.complete_task(agent(app, writer), "draft 3")
 

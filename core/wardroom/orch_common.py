@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 STALL_SECONDS = 120            # how long a mission may be completely quiet before the watchdog looks at it
+TASK_QUIET_SECONDS = 600       # how long one task's assignee may sit still, whatever the rest of the crew is doing
 MAX_NUDGES = 3                 # prompts to a stuck assignee or director before giving up on prompting
 WAIT_REMINDER_SECONDS = 1800   # an unanswered question to the lead earns it one reminder after this long
 BUDGET_WARNING = 0.8           # the director is told when this share of the mission budget is spent
