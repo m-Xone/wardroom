@@ -231,6 +231,8 @@ def test_names_from_the_file_that_cannot_be_used_are_skipped_and_listed(tmp_path
     home = clean(monkeypatch, tmp_path)
     marker = tmp_path / "helper-was-run"
     path_before = os.environ.get("PATH")
+    untouchable = ("WARDROOM_HOME", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_MODEL", "E_NUMBER", "ANTHROPIC_CUSTOM_HEADERS")
+    env_before = {n: os.environ.get(n) for n in untouchable}        # whatever the machine running the tests has
     claude_file(home / ".claude", {
         "E_FROM_FILE": "file-value",
         "E_NUMBER": 5, "E_FLAG": True, "E_NULL": None, "E_LIST": ["a"], "E_OBJECT": {"a": 1},                 # not strings
@@ -260,7 +262,7 @@ def test_names_from_the_file_that_cannot_be_used_are_skipped_and_listed(tmp_path
     # Only the one good name is in force. Nothing reserved moved, the base URL is untouched, and nothing in the
     # file was run: it is read for its `env` and for nothing else.
     assert [r["name"] for r in out["endpoint"]["env"]] == ["E_FROM_FILE"] and os.environ.get("PATH") == path_before
-    assert all(n not in os.environ for n in ("WARDROOM_HOME", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_MODEL", "E_NUMBER", "ANTHROPIC_CUSTOM_HEADERS"))
+    assert {n: os.environ.get(n) for n in untouchable} == env_before
     assert out["endpoint"]["base_url_source"] == "default" and app.endpoint.client_options() == {} and not marker.exists()
     assert app.endpoint.wire_model(OPUS) == OPUS
 
@@ -383,7 +385,10 @@ def test_inside_wsl_the_windows_side_is_offered_but_not_used(tmp_path, monkeypat
     # Not WSL, or no such folder: nothing is offered and nothing fails.
     assert endpoint(wsl=False, mnt_root=mnt).describe()["claude_settings"]["candidates"] == []
     assert endpoint(wsl=True, mnt_root=tmp_path / "no-such-mnt").describe()["claude_settings"]["candidates"] == []
-    assert app.endpoint.describe()["claude_settings"]["candidates"] == []
+    # The app's own endpoint looks at the machine the tests run on. Outside WSL that offers nothing; inside WSL it may
+    # offer real Windows-side files, by path only: whichever it is, nothing is opened.
+    real = app.endpoint.describe()["claude_settings"]["candidates"]
+    assert (real == [] or app.endpoint.wsl) and all(c.endswith("/.claude/settings.json") for c in real) and opened == []
     # At most five.
     for i in range(6):
         claude_file(mnt / "e" / "Users" / f"user{i}" / ".claude", {})
