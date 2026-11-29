@@ -136,6 +136,8 @@ export const api = {
   putAuthToken: (token) => put('/settings/auth-token', { token }),
   deleteAuthToken: () => del('/settings/auth-token'),
   recheckCredentials: () => post('/settings/credentials/recheck'),
+  // the model endpoint and environment are part of settings: patchSettings({endpoint: …}); this re-reads Claude Code's file
+  reloadEndpoint: () => post('/settings/endpoint/reload'),
   missionTimeline: (id) => get(`/missions/${encodeURIComponent(id)}/timeline`),
   health: () => get('/health'),
 };

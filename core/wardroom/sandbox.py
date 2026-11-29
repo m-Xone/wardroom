@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 from .db import dumps, new_id, now, parse_ts
 from .egress import INT_NETWORK, PROXY_IP, Egress, proxy_env
+from .procenv import child_env
 from .sandbox_backends import (CONTAINER_MODES, ContainerBackend, Engine, NullBackend, ProcessBackend, RunSpec,
                                SandboxError, container_user, host_path, kill, read_only as row_read_only, run_args)
 from .sandbox_detect import Detection, detect, no_sandbox, report
@@ -389,7 +390,8 @@ class Sandboxes:
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env=env if env is not None else child_env())      # never the variables set in Settings (procenv.py)
         except (OSError, NotImplementedError, ValueError) as e:
             raise SandboxError(f"cannot run the sandbox command: {e}") from e
         head, tail, total = "", "", 0

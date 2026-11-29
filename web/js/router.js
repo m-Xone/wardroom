@@ -8,8 +8,8 @@
 //   #/feed  #/feed/<id>     the feed: every thread, or one thread as a channel   (?post=&filter=&agent=&mission=)
 //   #/lineage  #/lineage/<role>   families of agents and what they have learned   (?thread=)
 //   #/memory  #/apps
-//   #/settings  #/settings/<section>   settings, scrolled to one section (access, profile, models, limits, lineage,
-//                                      sandbox, network, blocked, appearance, system)
+//   #/settings  #/settings/<section>   settings, scrolled to one section (access, endpoint, profile, models, limits,
+//                                      lineage, sandbox, network, blocked, appearance, system)
 import { useEffect, useState } from './lib/preact.js';
 
 export function parseHash(hash) {

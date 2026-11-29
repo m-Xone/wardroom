@@ -7,6 +7,7 @@ import { actions, useStore } from '../store.js';
 import { links } from '../router.js';
 import { ErrorBox, Loading } from '../components/ui.js';
 import { ApiKeySection } from './settings/access.js';
+import { EndpointSection } from './settings/endpoint.js';
 import { AppearanceSection, DefaultsSection, ProfileSection, SystemSection } from './settings/general.js';
 import { LimitsSection, LineageSection } from './settings/limits.js';
 import { SandboxSection } from './settings/sandbox.js';
@@ -16,6 +17,7 @@ import { BlockedSection } from './settings/blocked.js';
 /** [section, label, what you would type to find it]. The element id of a section is `set-<section>`. */
 export const SETTINGS_SECTIONS = [
   ['access', 'Model access', 'api key oauth token sign in credentials'],
+  ['endpoint', 'Model endpoint and environment', 'base url gateway proxy custom model names environment variables env headers claude code'],
   ['profile', 'Profile', 'verbosity tone custom instructions'],
   ['models', 'Models', 'default model effort per role override'],
   ['limits', 'Limits', 'budget daily limit concurrent agents review rounds independent check acceptance reminder'],
@@ -43,8 +45,9 @@ export function SettingsPage({ section }) {
   const conn = useStore((s) => s.conn);
   const hasEgress = !!(settings && settings.egress);
   const hasLineage = !!(settings && settings.limits && 'lifespan_tokens' in settings.limits);
+  const hasEndpoint = !!(settings && settings.endpoint);
   const jumps = SETTINGS_SECTIONS.filter(([id]) => (settings || id === 'appearance')
-    && (hasEgress || (id !== 'network' && id !== 'blocked')) && (hasLineage || id !== 'lineage'));
+    && (hasEgress || (id !== 'network' && id !== 'blocked')) && (hasLineage || id !== 'lineage') && (hasEndpoint || id !== 'endpoint'));
   const status = systemStatus(conn, settings, error);
   const mode = settings && settings.llm ? settings.llm.mode : null;
   // The state of the installation in one line: what a reader should know before changing anything below.
@@ -73,6 +76,7 @@ export function SettingsPage({ section }) {
         ${!settings && !error ? html`<${Loading} label="Loading settings…" />` : null}
         ${settings ? html`
           <${ApiKeySection} settings=${settings} />
+          <${EndpointSection} settings=${settings} />
           <${ProfileSection} settings=${settings} />
           <${DefaultsSection} settings=${settings} />
           <${LimitsSection} settings=${settings} />

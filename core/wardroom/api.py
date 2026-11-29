@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
-import os
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -25,6 +24,7 @@ from .feed import Feed
 from .memory_outline import memory_outline
 from .orchestrator import OrchestrationError
 from .sandbox import SandboxError, confine
+from .secretfile import write_private
 from .stoa_client import StoaError
 from .store import Conflict, NotFound, transcript_item
 from .timeline import mission_timeline
@@ -545,6 +545,8 @@ def create_app(cfg: Config) -> FastAPI:
             # (file | token | env | profile | federation | none | mock), kind (api_key | oauth | none), detail.
             "llm": {"mode": core.provider.mode, "api_key": core.provider.credentials(),
                     "stored": {"api_key": cfg.api_key_path.is_file(), "auth_token": cfg.auth_token_path.is_file()}},
+            # where model calls go and the service's extra variables (§1.6); no secret value is ever in it
+            "endpoint": core.endpoint.describe(),
             "models": [{"id": m.id, "label": m.label, "input_per_mtok": m.input, "output_per_mtok": m.output}
                        for m in models.CATALOG.values()],
             "efforts": models.EFFORTS,
@@ -569,10 +571,7 @@ def create_app(cfg: Config) -> FastAPI:
     def store_secret(path: Path, value: str) -> None:
         if any(ch.isspace() for ch in value) or len(value) < 8:
             raise ValueError("that does not look like a credential (it must be a single token with no spaces)")
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(value)
+        write_private(path, value)           # mode 0600, swapped into place in one step
 
     async def credentials_changed() -> dict:
         core.events.emit("settings.changed", {})
@@ -606,6 +605,13 @@ def create_app(cfg: Config) -> FastAPI:
     async def recheck_credentials():
         """Call after signing in outside Wardroom (`ant auth login`): re-reads the environment and wakes stalled agents."""
         return await credentials_changed()
+
+    @r.post("/settings/endpoint/reload")
+    async def reload_endpoint():
+        """Read Claude Code's settings file again. In use: what changed in it takes effect now. Not in use: this is
+        the only thing that opens the file, so the user can see what turning it on would do; nothing is applied."""
+        core.reload_endpoint()
+        return await settings_obj()
 
     @r.get("/health")
     async def health():

@@ -59,6 +59,19 @@ def get(model_id: str) -> Model:
     return CATALOG.get(model_id) or PRICE_ONLY.get(model_id) or Model(model_id, model_id, 0, 0, 0, 0, 0)
 
 
+def family(model_id: str) -> str:
+    """'opus' for 'claude-opus-5-5': the family a model belongs to ('' if the id does not say)."""
+    parts = model_id.split("-")
+    return parts[1] if len(parts) > 2 and parts[0] == "claude" else ""
+
+
+def billing_id(reported: str | None, requested: str) -> str:
+    """The model a request is priced and recorded under. The API's own answer when it names a model we have prices
+    for (a refusal fallback served by another model is priced as that model). Otherwise the model that was asked
+    for: a custom endpoint may send it under another name, and a gateway may report whatever it likes."""
+    return reported if reported and (reported in CATALOG or reported in PRICE_ONLY) else requested
+
+
 def cost_usd(model_id: str, usage: dict) -> float:
     m = get(model_id)
     creation = usage.get("cache_creation") or {}

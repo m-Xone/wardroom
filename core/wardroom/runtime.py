@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from . import prompts, tools
+from . import models, prompts, tools
 from .db import now
 from .llm import SILENT, LLMError, LLMRequest, LLMResult
 from .orch_common import finish_tool
@@ -374,7 +374,7 @@ class Runtime:
                 store.set_agent(agent_id, activity="thinking", last_active_at=now())
                 res = await self._call_model(agent, self._request(agent, inbox_hint, result_hint), turn)
                 made += 1
-                store.add_usage(agent_id, res.model or agent["model"], res.usage)
+                store.add_usage(agent_id, models.billing_id(res.model, agent["model"]), res.usage)
                 self.app.lineage.note_birth(agent_id)
                 self.app.orch.account(agent)
                 store.patch_agent_state(agent_id, retries=0)

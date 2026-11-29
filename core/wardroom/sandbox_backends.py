@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
+from .procenv import child_env
+
 if TYPE_CHECKING:
     from .config import Config
 
@@ -86,9 +88,11 @@ class Engine:
 
     async def run(self, *args: str, timeout: float = 120) -> tuple[int, str, str]:
         try:
+            # With the environment the service was started with: variables the user set in Settings (which may be
+            # credentials, or a proxy that Podman would copy into every container) are not handed to the engine.
             proc = await asyncio.create_subprocess_exec(
                 self.binary, *args, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=child_env())
         except FileNotFoundError:
             return 127, "", f"'{self.binary}' is not installed or not on the PATH"
         except (OSError, NotImplementedError, ValueError) as e:

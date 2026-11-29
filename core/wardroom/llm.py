@@ -23,10 +23,13 @@ import os
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 from . import models
 from .config import Config
+
+if TYPE_CHECKING:
+    from .endpoint import Endpoint
 
 DeltaFn = Callable[[int, str, str, "str | None"], None]   # (block index, kind, text, tool name)
 
@@ -93,10 +96,11 @@ CULPRITS = [
 class LiveProvider:
     mode = "live"
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, endpoint: "Endpoint | None" = None):
         self.cfg = cfg
+        self.endpoint = endpoint        # the user's custom base URL, model names, headers and variables (endpoint.py)
         self._client = None
-        self._client_key: str | None = None
+        self._client_key: tuple | None = None
         self._dropped: dict[str, set[str]] = {}
 
     # -- credentials -----------------------------------------------------------------------------
@@ -115,14 +119,28 @@ class LiveProvider:
             return None
 
     def credentials(self) -> dict:
-        """Describe the credential the next model call will use."""
+        """Describe the credential the next model call will use, and where it is sent when that is not Anthropic's
+        own API: with a custom base URL, the credential and every conversation go to that address."""
+        info = self._credential()
+        host = self.endpoint.sent_to() if self.endpoint and info["present"] else None
+        if host:
+            info["detail"] = f"{info['detail'].rstrip('.')}. This credential and every conversation are sent to {host}."
+        return info
+
+    def _env_origin(self, name: str) -> str:
+        """Where a credential variable comes from: the service's own environment, or one of the user's layers."""
+        source = self.endpoint.source_of(name) if self.endpoint else None
+        return {"settings": f"{name} set in Settings (environment variables)",
+                "claude": f"{name} from Claude Code's settings"}.get(source, f"{name} in the service environment")
+
+    def _credential(self) -> dict:
         if self._read(self.cfg.api_key_path):
             return {"present": True, "source": "file", "kind": "api_key", "detail": "API key saved in Wardroom"}
         if self._read(self.cfg.auth_token_path):
             return {"present": True, "source": "token", "kind": "oauth",
                     "detail": f"OAuth token saved in Wardroom. It is not refreshed: when it expires, sign in with {LOGIN_COMMAND} instead."}
         if os.environ.get("ANTHROPIC_API_KEY"):
-            return {"present": True, "source": "env", "kind": "api_key", "detail": "ANTHROPIC_API_KEY in the service environment"}
+            return {"present": True, "source": "env", "kind": "api_key", "detail": self._env_origin("ANTHROPIC_API_KEY")}
         try:
             from anthropic.lib.credentials import CredentialsFile, StaticToken, default_credentials
             found = default_credentials()
@@ -133,7 +151,7 @@ class LiveProvider:
             return {"present": False, "source": "none", "kind": "none",
                     "detail": f"Not signed in. Run {LOGIN_COMMAND} (OAuth), or save a token or API key here."}
         if isinstance(found.provider, StaticToken):
-            return {"present": True, "source": "env", "kind": "oauth", "detail": "ANTHROPIC_AUTH_TOKEN in the service environment"}
+            return {"present": True, "source": "env", "kind": "oauth", "detail": self._env_origin("ANTHROPIC_AUTH_TOKEN")}
         if isinstance(found.provider, CredentialsFile):
             return {"present": True, "source": "profile", "kind": "oauth",
                     "detail": "Signed in with `ant auth login` (OAuth; refreshed automatically)"}
@@ -147,18 +165,23 @@ class LiveProvider:
             # Left to itself the SDK sends ANTHROPIC_AUTH_TOKEN as a bare bearer token, without the OAuth beta
             # flag; treat it like a pasted token so it goes through the same provider path.
             token = os.environ.get("ANTHROPIC_AUTH_TOKEN") or None
-        marker = f"key:{key}" if key else f"token:{token}" if token else "<ambient>"
+        # The client is rebuilt when the credential changes or when the user's endpoint settings do: the base URL
+        # and headers are constructor arguments, and the SDK and its HTTP stack read the environment (a proxy, a CA
+        # bundle, a credential variable) when a client is made. The endpoint is known by a counter, never by value.
+        version = self.endpoint.version if self.endpoint else 0
+        marker = (f"key:{key}" if key else f"token:{token}" if token else "<ambient>", version)
         if self._client is None or marker != self._client_key:
+            options = self.endpoint.client_options() if self.endpoint else {}       # base_url, default_headers
             try:
                 if key:
-                    self._client = anthropic.AsyncAnthropic(api_key=key, max_retries=4)
+                    self._client = anthropic.AsyncAnthropic(api_key=key, max_retries=4, **options)
                 elif token:
                     # As a credentials provider (not `auth_token=`), so the SDK adds the OAuth beta header the
                     # API requires for bearer tokens.
                     from anthropic.lib.credentials import StaticToken
-                    self._client = anthropic.AsyncAnthropic(credentials=StaticToken(token), max_retries=4)
+                    self._client = anthropic.AsyncAnthropic(credentials=StaticToken(token), max_retries=4, **options)
                 else:
-                    self._client = anthropic.AsyncAnthropic(max_retries=4)
+                    self._client = anthropic.AsyncAnthropic(max_retries=4, **options)
             except Exception as e:
                 raise LLMError("auth", f"Claude credentials could not be loaded ({e}). {SIGN_IN_HINT}") from e
             self._client_key = marker
@@ -207,7 +230,9 @@ class LiveProvider:
             thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
             betas.append("thinking-binding-controls-2026-08-01")
         kw: dict = dict(
-            model=req.model,
+            # The name this model goes by at the user's endpoint, if they set one. Only this string changes: features,
+            # prices and everything stored keep the catalogue id in `req.model`.
+            model=self.endpoint.wire_model(req.model) if self.endpoint else req.model,
             max_tokens=req.max_tokens,
             system=system,
             tools=tools,
@@ -265,9 +290,13 @@ class LiveProvider:
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
         import anthropic
 
-        creds = self.credentials()
+        # Error text ends up on the agent and in its thread, so it names the kind of credential and says that a
+        # custom endpoint is in use, but not the address or anything else the user set for it (that is in Settings).
+        creds = self._credential()
         if not creds["present"]:
             raise LLMError("auth", f"No usable Claude credentials. {creds['detail']}")
+        custom = (" Model calls are going to a custom endpoint: check the base URL, model names and variables under "
+                  "Settings, Model endpoint and environment.") if self.endpoint and self.endpoint.sent_to() else ""
         feats = self._features(req.model)
         json_retries = 0
         while True:
@@ -285,9 +314,9 @@ class LiveProvider:
                                                         culprit, req.model, str(e)[:300])
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
                 raise LLMError("auth", f"The Claude API refused the credential in use ({creds['detail']}): {e}. "
-                                       f"{SIGN_IN_HINT}") from e
+                                       f"{SIGN_IN_HINT}{custom}") from e
             except anthropic.NotFoundError as e:
-                raise LLMError("bad_request", f"Unknown model or endpoint ({req.model}): {e}") from e
+                raise LLMError("bad_request", f"Unknown model or endpoint ({req.model}): {e}.{custom}") from e
             except anthropic.RateLimitError as e:
                 retry_after = None
                 try:
@@ -300,7 +329,7 @@ class LiveProvider:
                     raise LLMError("overloaded", f"Claude API error {e.status_code}: {e}", retryable=True) from e
                 raise LLMError("other", f"Claude API error {e.status_code}: {e}") from e
             except anthropic.APIConnectionError as e:
-                raise LLMError("connection", f"Could not reach the Claude API: {e}", retryable=True) from e
+                raise LLMError("connection", f"Could not reach the Claude API: {e}.{custom}", retryable=True) from e
             except anthropic.AnthropicError as e:
                 # Includes the SDK's CredentialsError: an expired or revoked OAuth sign-in fails here, at refresh.
                 text = str(e).lower()
@@ -558,5 +587,5 @@ class MockProvider:
         return "", [("complete_task", {"result": f"{task.get('title', 'Task')} finished. Evidence: {outputs or 'n/a'}"})]
 
 
-def make_provider(cfg: Config) -> Provider:
-    return MockProvider() if cfg.llm_mode == "mock" else LiveProvider(cfg)
+def make_provider(cfg: Config, endpoint: "Endpoint | None" = None) -> Provider:
+    return MockProvider() if cfg.llm_mode == "mock" else LiveProvider(cfg, endpoint)

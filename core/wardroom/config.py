@@ -59,6 +59,11 @@ class Config:
     def auth_token_path(self) -> Path:
         return self.home / "secrets" / "anthropic_auth_token"
 
+    @property
+    def env_path(self) -> Path:
+        """Environment variables set in Settings (endpoint.py): one JSON object, name -> value, mode 0600."""
+        return self.home / "secrets" / "env.json"
+
     def workspace(self, thread_id: str) -> Path:
         return self.threads_dir / thread_id / "workspace"
 

@@ -10,6 +10,7 @@ import time
 from . import models
 from .config import Config
 from .db import DB, dumps, now
+from .endpoint import Endpoint
 from .events import Events
 from .lineage import Lineage
 from .llm import make_provider
@@ -33,7 +34,10 @@ class App:
         self.db = DB(cfg.db_path)
         self.events = Events(self.db)
         self.store = Store(self.db, self.events)
-        self.provider = make_provider(cfg)
+        # The user's custom endpoint and environment variables, in force before the provider exists: its first
+        # client must already see them.
+        self.endpoint = Endpoint(cfg, self.db)
+        self.provider = make_provider(cfg, self.endpoint)
         self.stoa = Stoa(cfg)
         self.sandboxes = Sandboxes(self)
         self.orch = Orchestrator(self)
@@ -51,6 +55,7 @@ class App:
             self._runner.cancel()
             await asyncio.gather(self._runner, return_exceptions=True)
         await self.stoa.close()
+        self.endpoint.close()              # the process environment is as the service was started
 
     # ------------------------------------------------------------------ conversation entry point
     def post_user_message(self, thread_id: str, content: str) -> dict:
@@ -188,6 +193,9 @@ class App:
         return applied
 
     def apply_global_settings(self, patch: dict) -> None:
+        # The model endpoint and environment: checked in full before anything in this request is stored, and put in
+        # force last, so that a request with an invalid part leaves it exactly as it was.
+        endpoint = self.endpoint.check(patch["endpoint"]) if patch.get("endpoint") is not None else None
         if isinstance(patch.get("egress"), dict):       # the sandbox network policy; validated before anything is stored
             self.sandboxes.egress.apply(patch["egress"])
         if isinstance(patch.get("profile"), dict):
@@ -249,6 +257,15 @@ class App:
                 if patch["limits"].get(key) is not None:
                     limits[key] = round(max(0.0, min(float(patch["limits"][key]), 100_000.0)), 2)
             self.db.set_setting("limits", limits)
+        if endpoint is not None and self.endpoint.commit(endpoint):
+            self.runtime.resume_errors()        # the next model call uses it; agents stopped on an error get another go
+        self.events.emit("settings.changed", {})
+        self.runtime.poke()
+
+    def reload_endpoint(self) -> None:
+        """Read Claude Code's settings file again (the user asked). What changed in it takes effect at once."""
+        if self.endpoint.reload():
+            self.runtime.resume_errors()
         self.events.emit("settings.changed", {})
         self.runtime.poke()
 
