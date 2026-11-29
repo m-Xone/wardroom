@@ -1,7 +1,7 @@
 // Client-side state: one mutable root object whose top-level slices are replaced
 // immutably, a batched notifier, and a single EventSource feeding it.
 import { useEffect, useReducer, useRef } from './lib/preact.js';
-import { api, EVENTS_URL } from './api.js';
+import { api, eventsUrl } from './api.js';
 
 const LIVE_BLOCK_MAX = 24000;     // chars kept per streaming block
 const BUS_MAX = 600;              // bus messages kept per thread
@@ -333,7 +333,7 @@ export function connect() {
   set({ conn: 'connecting' });
   let source;
   try {
-    source = new EventSource(EVENTS_URL);
+    source = new EventSource(eventsUrl());
   } catch (e) {
     set({ conn: 'down' });
     reopenTimer = setTimeout(connect, 4000);

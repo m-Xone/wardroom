@@ -11,6 +11,7 @@ import asyncio
 import fnmatch
 import json
 import re
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,7 @@ from .lineage import LineageError
 from .orchestrator import OrchestrationError, excerpt
 from .recall import matches
 from .sandbox import REVIEW_SANDBOX, SandboxError, clip, confine
+from .safefs import Tree
 from .stoa_client import SKIP_DIRS, StoaError
 from .merge import OURS, THEIRS
 from .workspaces import Conflict
@@ -67,6 +69,32 @@ class Ctx:
             rel = rel[len(self.prefix):].lstrip("/") or "."
         top = rel.removeprefix("./").startswith(".wardroom/")
         return confine(self.app.workspaces.shared(self.thread_id) if top else self.workspace, rel)
+
+    def place(self, p: Path) -> tuple[Tree, str]:
+        """How to reach a checked path: through the workspace, one component at a time, following no link. Sandboxed
+        code can change the tree after any check, so the path is never simply opened."""
+        shared = self.app.workspaces.shared(self.thread_id).resolve()
+        rel = p.relative_to(shared).as_posix()
+        return Tree(shared), "" if rel == "." else rel
+
+    def is_dir(self, p: Path) -> bool:
+        tree, rel = self.place(p)
+        return not rel or tree.is_dir(rel)
+
+    def load(self, p: Path, asked: str) -> bytes:
+        tree, rel = self.place(p)
+        try:
+            return tree.read(rel)[0]
+        except OSError:
+            raise ToolError(f"not a file: {asked}") from None
+
+    def save(self, p: Path, data: bytes, asked: str) -> None:
+        tree, rel = self.place(p)
+        try:
+            tree.rewrite(rel, data)
+        except OSError as e:
+            raise ToolError(f"could not write {asked}: {e.strerror or e}") from e
+        self.app.workspaces.note(self.agent["id"], p, data)
 
     def rel(self, p: Path) -> str:
         try:
@@ -590,9 +618,7 @@ def _is_binary(data: bytes) -> bool:
        "limit": {"type": "integer", "description": "Maximum number of lines (default 2000)."}}, ["path"])
 async def fs_read(ctx: Ctx, a: dict):
     p = ctx.at(a["path"])
-    if not p.is_file():
-        raise ToolError(f"not a file: {a['path']}")
-    data = p.read_bytes()
+    data = ctx.load(p, a["path"])
     ctx.app.workspaces.note(ctx.agent["id"], p, data)
     if _is_binary(data):
         return f"[binary file, {len(data)} bytes]"
@@ -616,15 +642,13 @@ async def fs_write(ctx: Ctx, a: dict):
     if len(a["content"]) > MAX_FILE_WRITE:
         raise ToolError("content too large for a single write; split the file or generate it with a script in the sandbox")
     p = ctx.at(a["path"])
-    if p == ctx.workspace.resolve() or p.is_dir():
+    if p == ctx.workspace.resolve() or ctx.is_dir(p):
         raise ToolError("path is a directory")
     ctx.changeable(p)
-    if not a.get("overwrite") and ctx.app.workspaces.stale(ctx.agent["id"], p):
+    if not a.get("overwrite") and ctx.app.workspaces.stale(ctx.agent["id"], p, *ctx.place(p)):
         raise ToolError(f"{a['path']} exists, and what is in it now is not what you last read or wrote there: someone may have changed it. "
                         "Read it first and keep what they did, or pass overwrite: true if you mean to discard it")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(a["content"], encoding="utf-8", newline="\n")
-    ctx.app.workspaces.note(ctx.agent["id"], p, a["content"].encode("utf-8"))
+    ctx.save(p, a["content"].encode("utf-8"), a["path"])
     return f"Wrote {len(a['content'])} characters to {ctx.rel(p)}"
 
 
@@ -635,9 +659,7 @@ async def fs_write(ctx: Ctx, a: dict):
       ["path", "old_text", "new_text"])
 async def fs_edit(ctx: Ctx, a: dict):
     p = ctx.changeable(ctx.at(a["path"]))
-    if not p.is_file():
-        raise ToolError(f"not a file: {a['path']}")
-    raw = p.read_bytes().decode("utf-8")
+    raw = ctx.load(p, a["path"]).decode("utf-8")
     # A file keeps the line endings it has: changing them all would make every line of it differ from everyone else's.
     crlf = "\r\n" in raw and "\n" not in raw.replace("\r\n", "")
     text = raw.replace("\r\n", "\n") if crlf else raw
@@ -647,29 +669,27 @@ async def fs_edit(ctx: Ctx, a: dict):
     if count > 1 and not a.get("replace_all"):
         raise ToolError(f"old_text occurs {count} times; add surrounding context to make it unique, or set replace_all")
     text = text.replace(a["old_text"], a["new_text"]) if a.get("replace_all") else text.replace(a["old_text"], a["new_text"], 1)
-    p.write_bytes((text.replace("\r\n", "\n").replace("\n", "\r\n") if crlf else text).encode("utf-8"))
-    ctx.app.workspaces.note(ctx.agent["id"], p, p.read_bytes())
+    ctx.save(p, (text.replace("\r\n", "\n").replace("\n", "\r\n") if crlf else text).encode("utf-8"), a["path"])
     return f"Edited {a['path']} ({count if a.get('replace_all') else 1} replacement(s))"
 
 
-def _walk(root: Path, base: Path, depth: int, out: list[str], limit: int = 600) -> None:
+def _walk(tree: Tree, under: str, shown: str, depth: int, out: list[str], limit: int = 600) -> None:
     try:
-        entries = sorted(root.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
+        entries = sorted(tree.entries(under), key=lambda e: (not stat.S_ISDIR(e[1].st_mode), e[0].lower()))
     except OSError:
         return
-    for e in entries:
+    for name, st in entries:
         if len(out) >= limit:
             return
-        rel = e.relative_to(base).as_posix()
-        if e.is_dir():
+        rel = f"{shown}/{name}" if shown else name
+        if stat.S_ISDIR(st.st_mode):
             out.append(rel + "/")
-            if depth > 1 and e.name not in SKIP_DIRS and not e.is_symlink():
-                _walk(e, base, depth - 1, out, limit)
+            if depth > 1 and name not in SKIP_DIRS:
+                _walk(tree, f"{under}/{name}" if under else name, rel, depth - 1, out, limit)
+        elif stat.S_ISLNK(st.st_mode):
+            out.append(f"{rel}  (link)")
         else:
-            try:
-                out.append(f"{rel}  ({e.stat().st_size} bytes)")
-            except OSError:
-                out.append(rel)
+            out.append(f"{rel}  ({st.st_size} bytes)")
 
 
 @tool("fs_list", "both", "List files and directories in the shared thread workspace.",
@@ -679,33 +699,32 @@ async def fs_list(ctx: Ctx, a: dict):
     p = ctx.at(a.get("path"))
     base = ctx.workspace.resolve()
     base = base if p == base or base in p.parents else ctx.app.workspaces.shared(ctx.thread_id).resolve()
-    if not p.is_dir():
+    if not ctx.is_dir(p):
         raise ToolError(f"not a directory: {a.get('path')}")
     out: list[str] = []
-    await asyncio.to_thread(_walk, p, base, max(1, min(int(a.get("depth") or 2), 6)), out)
+    shown = p.relative_to(base).as_posix()
+    await asyncio.to_thread(_walk, *ctx.place(p), "" if shown == "." else shown, max(1, min(int(a.get("depth") or 2), 6)), out)
     return "\n".join(out) + ("\n… [listing truncated]" if len(out) >= 600 else "") if out else "(empty)"
 
 
-def _search(root: Path, base: Path, rx: re.Pattern, glob: str | None, out: list[str], limit: int = 200) -> None:
-    for dirpath, dirnames, filenames in __import__("os").walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-        for fn in filenames:
-            if glob and not fnmatch.fnmatch(fn, glob):
+def _search(tree: Tree, under: str, shown: str, rx: re.Pattern, glob: str | None, out: list[str], limit: int = 200) -> None:
+    try:
+        for rel, st in tree.files(SKIP_DIRS, under):
+            if st.st_size > 2_000_000 or (glob and not fnmatch.fnmatch(rel.rsplit("/", 1)[-1], glob)):
                 continue
-            f = Path(dirpath) / fn
             try:
-                if f.stat().st_size > 2_000_000:
-                    continue
-                data = f.read_bytes()
+                data, _ = tree.read(f"{under}/{rel}" if under else rel, 2_000_000)
             except OSError:
                 continue
             if _is_binary(data):
                 continue
             for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
                 if rx.search(line):
-                    out.append(f"{f.relative_to(base).as_posix()}:{n}: {line.strip()[:240]}")
+                    out.append(f"{shown}/{rel}:{n}: {line.strip()[:240]}" if shown else f"{rel}:{n}: {line.strip()[:240]}")
                     if len(out) >= limit:
                         return
+    except OSError:
+        return
 
 
 @tool("fs_search", "both", "Search file contents in the shared thread workspace with a regular expression.",
@@ -721,7 +740,8 @@ async def fs_search(ctx: Ctx, a: dict):
     base = ctx.workspace.resolve()
     base = base if p == base or base in p.parents else ctx.app.workspaces.shared(ctx.thread_id).resolve()
     out: list[str] = []
-    await asyncio.to_thread(_search, p, base, rx, a.get("glob"), out)
+    shown = p.relative_to(base).as_posix()
+    await asyncio.to_thread(_search, *ctx.place(p), "" if shown == "." else shown, rx, a.get("glob"), out)
     return "\n".join(out) + ("\n… [more matches not shown]" if len(out) >= 200 else "") if out else "No matches."
 
 
@@ -740,14 +760,9 @@ async def workspace_history(ctx: Ctx, a: dict):
 async def workspace_restore(ctx: Ctx, a: dict):
     data, _ = await asyncio.to_thread(ctx.app.workspaces.read_version, ctx.thread_id, a["version"], a["path"].strip().lstrip("/"))
     p = ctx.changeable(ctx.at(a.get("to") or a["path"]))
-    if p.is_dir():
+    if ctx.is_dir(p):
         raise ToolError("path is a directory")
-    shared = ctx.app.workspaces.shared(ctx.thread_id).resolve()
-    try:       # never through a link, even one put there after the path was checked
-        ctx.app.workspaces.tree(ctx.thread_id).write(p.relative_to(shared).as_posix(), data)
-    except OSError as e:
-        raise ToolError(f"could not write {a.get('to') or a['path']}: {e.strerror or e}") from e
-    ctx.app.workspaces.note(ctx.agent["id"], p, data)
+    ctx.save(p, data, a.get("to") or a["path"])
     return f"Restored {ctx.rel(p)} ({len(data)} bytes) from {a['version']}"
 
 

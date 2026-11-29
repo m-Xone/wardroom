@@ -169,10 +169,21 @@ def service_env(ctx: Context, mock: bool = False) -> dict[str, str]:
 
 # ---------------------------------------------------------------- talking to what is running
 
-def http_json(url: str, *, method: str = "GET", timeout: float = 3.0) -> Any:
+def core_json(ctx: Context, path: str, *, method: str = "GET", timeout: float = 3.0) -> Any:
+    """`http_json` to the core's API, with this install's token (core/wardroom/access.py)."""
+    try:
+        token = (ctx.home / "secrets" / "api_token").read_text(encoding="utf-8").strip()
+    except OSError:
+        token = ""
+    return http_json(f"{ctx.probe_url}{path}", method=method, timeout=timeout, token=token)
+
+
+def http_json(url: str, *, method: str = "GET", timeout: float = 3.0, token: str = "") -> Any:
     """The JSON body of a 2xx answer from a local service, or None for anything else. Never through a proxy."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     request = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None)
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
     try:
         with opener.open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8", "replace"))
@@ -492,15 +503,22 @@ def port_problem(port: int, variable: str, state: str) -> str | None:
     return f"Port {port} cannot be used (the operating system reserves it or another program holds it). Set {variable} to another port."
 
 
+def signed_in_url(ctx: Context) -> str:
+    """The app's address with a single-use sign-in code, good for two minutes."""
+    made = core_json(ctx, "/api/login-code", method="POST")
+    return f"{ctx.url}/#login={made['code']}" if isinstance(made, dict) and made.get("code") else ctx.url
+
+
 def open_browser(ctx: Context) -> None:
+    url = signed_in_url(ctx)
     graphical = ctx.platform in ("win32", "darwin") or bool(ctx.env.get("DISPLAY") or ctx.env.get("WAYLAND_DISPLAY"))
     if not graphical:       # a server or an SSH session: do not start a text browser in the terminal
-        say(f"Open {ctx.url} in a browser.")
+        say(f"Open {url} in a browser (within two minutes; '{ctx.cli} open' makes a new link).")
         return
     try:
-        webbrowser.open(ctx.url)
+        webbrowser.open(url)
     except Exception:       # no usable browser is not a reason to fail a start
-        say(f"Open {ctx.url} in a browser.")
+        say(f"Open {url} in a browser (within two minutes; '{ctx.cli} open' makes a new link).")
 
 
 def cmd_start(ctx: Context, mock: bool = False, foreground: bool = False, browser: bool = True) -> int:
@@ -935,7 +953,7 @@ def cmd_status(ctx: Context) -> int:
             return 1
         say(f"Wardroom is not running. Start it with:  {ctx.cli} start")
         return 3
-    settings = http_json(f"{ctx.probe_url}/api/settings", timeout=45)
+    settings = core_json(ctx, "/api/settings", timeout=45)
     say(f"Wardroom {as_text(dig(settings, 'version')) or '(unknown version)'} is running at {ctx.url}")
     if not ours:
         say(f"  note         : it was not started by this launcher with this data directory ({another_install(ctx.platform)})")
@@ -1000,7 +1018,7 @@ def cmd_doctor(ctx: Context) -> int:
                      f"then run '{ctx.cli} restart'.")
     elif engine.name and not engine.reachable:
         notes.append(f"Start {engine.name} (its daemon or desktop app is not answering) to get container isolation.")
-    settings = http_json(f"{ctx.probe_url}/api/settings", timeout=45) if ours and core_is_up(ctx) else None
+    settings = core_json(ctx, "/api/settings", timeout=45) if ours and core_is_up(ctx) else None
     if isinstance(settings, dict):
         sandbox, why_not = dig(settings, "sandbox"), "the core gave no sandbox report"
     elif installed:
@@ -1098,7 +1116,7 @@ def cmd_login(ctx: Context) -> int:
     if code != 0:
         raise LauncherError(f"The sign-in did not complete (exit {code}). Run '{ctx.cli} login' again.")
     if core_is_up(ctx):
-        settings = http_json(f"{ctx.probe_url}/api/settings/credentials/recheck", method="POST", timeout=45)
+        settings = core_json(ctx, "/api/settings/credentials/recheck", method="POST", timeout=45)
         say(f"\nWardroom is now using: {as_text(dig(settings, 'llm', 'api_key', 'detail')) or 'see Settings > Model access'}")
     else:
         say(f"\nSigned in. Start Wardroom with:  {ctx.cli} start")
@@ -1112,7 +1130,7 @@ def cmd_auth(ctx: Context) -> int:
     else:
         say(f"Anthropic's ant CLI is not installed, so there is no sign-in to show. '{ctx.cli} login' explains how to get it.")
     if core_is_up(ctx):
-        credential = dig(http_json(f"{ctx.probe_url}/api/settings", timeout=45), "llm", "api_key")
+        credential = dig(core_json(ctx, "/api/settings", timeout=45), "llm", "api_key")
         say(f"\nWardroom is using: {as_text(dig(credential, 'source')) or 'unknown'} - {as_text(dig(credential, 'detail'))}")
     return 0
 

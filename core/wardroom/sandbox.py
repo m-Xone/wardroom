@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 from .db import dumps, new_id, now, parse_ts
 from .egress import INT_NETWORK, PROXY_IP, Egress, proxy_env
 from .procenv import child_env
-from .sandbox_backends import (CONTAINER_MODES, ContainerBackend, Engine, NullBackend, ProcessBackend, RunSpec,
+from .sandbox_backends import (check_image, CONTAINER_MODES, ContainerBackend, Engine, NullBackend, ProcessBackend, RunSpec,
                                SandboxError, container_user, host_path, kill, read_only as row_read_only, run_args)
 from .sandbox_detect import Detection, detect, no_sandbox, report
 
@@ -222,6 +222,8 @@ class Sandboxes:
         read_only = read_only or name == REVIEW_SANDBOX
         if not name.replace("-", "").replace("_", "").isalnum() or len(name) > 40:
             raise SandboxError("sandbox name must be 1-40 characters of letters, digits, '-' or '_'")
+        if image:
+            check_image(image)
         d = await self.require()
         lock = self._locks.setdefault(f"{thread_id}/{name}", asyncio.Lock())
         async with lock:

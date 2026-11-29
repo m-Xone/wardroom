@@ -349,9 +349,12 @@ class Workspaces:
     def note(self, agent_id: str, path: Path, data: bytes) -> None:
         self.seen[(agent_id, str(path))] = self.digest(data)
 
-    def stale(self, agent_id: str, path: Path) -> bool:
+    def stale(self, agent_id: str, path: Path, tree: Tree, rel: str) -> bool:
         """Whether writing this file would replace content the agent has not seen."""
-        return path.is_file() and self.seen.get((agent_id, str(path))) != self.digest(path.read_bytes())
+        try:
+            return self.seen.get((agent_id, str(path))) != self.digest(tree.read(rel)[0])
+        except OSError:
+            return False          # there is no such file
 
     def context(self, t: dict) -> str:
         return (f"You work in your own copy of the workspace, `/workspace/{self.work_path(t)}`: the `fs_*` tools and the directory your "

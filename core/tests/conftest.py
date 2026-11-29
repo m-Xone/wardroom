@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from wardroom import procenv  # noqa: E402
+from wardroom import api, procenv  # noqa: E402
 
 
 @pytest.fixture(scope="session")
@@ -26,5 +26,6 @@ def _own_environment(monkeypatch, _no_claude_config):
     # Where Claude Code's settings would be looked for by default: an empty folder made for this test run, never
     # the home directory of whoever runs the tests. A test that wants a file there says where itself.
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(_no_claude_config))
+    monkeypatch.setattr(api, "AUTH_REQUIRED", False)       # test_access.py turns it back on
     yield
     procenv.restore_all()       # runs before monkeypatch puts its own changes back

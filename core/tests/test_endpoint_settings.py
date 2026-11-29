@@ -191,7 +191,7 @@ def test_patch_stores_each_part_where_it_belongs(tmp_path, monkeypatch):
     assert app.db.get_setting("endpoint") == {"base_url": GATEWAY + "/v1", "model_names": {OPUS: "my-opus", SONNET: "my-sonnet"},
                                               "claude_settings": {"enabled": False, "path": ""}}
     assert json.loads(app.cfg.env_path.read_text(encoding="utf-8")) == {"E_PLAIN": "plain-value", "E_TOKEN": FAKE_TOKEN}
-    assert [p.name for p in app.cfg.env_path.parent.iterdir()] == ["env.json"]            # no temporary file left behind
+    assert sorted(p.name for p in app.cfg.env_path.parent.iterdir()) == ["api_token", "env.json"]            # no temporary file left behind
 
     # Partial merges: "" clears one model name, null removes one variable, the rest stays.
     status, out = patch(api, {"model_names": {OPUS: ""}, "env": {"E_PLAIN": None, "E_KEPT": "kept"}})

@@ -26,6 +26,10 @@ os.environ.update({
 })
 sys.path.insert(0, str(REPO / "core"))
 
-from wardroom.__main__ import main  # noqa: E402
+from wardroom import api, config  # noqa: E402
+from wardroom.__main__ import serve  # noqa: E402
 
-main()
+cfg = config.load()
+app = api.create_app(cfg)
+print(f"Open within two minutes:  http://127.0.0.1:{port}/#login={app.state.access.new_code()}", flush=True)
+serve(app, cfg)

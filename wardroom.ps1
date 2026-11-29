@@ -39,6 +39,16 @@ $TaskName = 'Wardroom'
 function Invoke-Wsl { param([string[]]$WslArgs) & $WslExe -d $Distro @WslArgs }
 function Get-RepoPath { (Invoke-Wsl @('--', 'wslpath', '-a', ($PSScriptRoot -replace '\\', '/'))).Trim() }
 function Get-LinuxUser { (Invoke-Wsl @('--', 'id', '-un')).Trim() }
+# The API needs this install's token, which lives inside the distro.
+function Get-ApiHeaders {
+  $token = (& $WslExe -d $Distro -- bash "$(Get-RepoPath)/ops/ctl.sh" api-token | Out-String).Trim()
+  @{ Authorization = "Bearer $token" }
+}
+function Open-Wardroom {
+  $url = $CoreUrl
+  try { $url = "$CoreUrl/#login=" + (Invoke-RestMethod -Method Post -Headers (Get-ApiHeaders) "$ProbeUrl/api/login-code").code } catch { }
+  Start-Process $url
+}
 function Test-Up {
   try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 "$ProbeUrl/api/health").StatusCode -eq 200 } catch { $false }
 }
@@ -168,15 +178,15 @@ switch ($Command) {
     if ($LASTEXITCODE -ne 0) { throw "Provisioning failed (exit $LASTEXITCODE)." }
     Write-Host "`nDone. Start it with:  .\wardroom.ps1 start"
   }
-  'start'   { Start-Wardroom; if ((Test-Up) -and -not $NoBrowser) { Start-Process $CoreUrl } }
+  'start'   { Start-Wardroom; if ((Test-Up) -and -not $NoBrowser) { Open-Wardroom } }
   'stop'    { Stop-Wardroom }
   'restart' { Stop-Wardroom; Start-Sleep 1; Start-Wardroom }
-  'open'    { Start-Process $CoreUrl }
+  'open'    { Open-Wardroom }
   'logs'    { $repo = Get-RepoPath; Invoke-Wsl @('--', 'bash', "$repo/ops/ctl.sh", 'logs', '60') }
   'doctor'  { $repo = Get-RepoPath; Invoke-Wsl @('--', 'bash', "$repo/ops/doctor.sh"); exit $LASTEXITCODE }
   'status'  {
     if (Test-Up) {
-      $s = Invoke-RestMethod "$ProbeUrl/api/settings"
+      $s = Invoke-RestMethod -Headers (Get-ApiHeaders) "$ProbeUrl/api/settings"
       Write-Host "Wardroom $($s.version) is running at $CoreUrl"
       Write-Host "  model access : $($s.llm.mode) - $(if ($s.llm.api_key.present) { 'ready' } else { 'NOT SIGNED IN' }): $($s.llm.api_key.detail)"
       Write-Host "  sandboxes    : $(if ($s.sandbox.available) { 'ready' } else { 'NOT READY' }) - $($s.sandbox.detail)"
@@ -192,7 +202,7 @@ switch ($Command) {
     & $WslExe -d $Distro -- bash "$repo/ops/ctl.sh" login
     if ($LASTEXITCODE -ne 0) { throw "The sign-in did not complete (exit $LASTEXITCODE). Run '.\wardroom.ps1 login' again." }
     if (Test-Up) {
-      $s = Invoke-RestMethod -Method Post "$ProbeUrl/api/settings/credentials/recheck"
+      $s = Invoke-RestMethod -Method Post -Headers (Get-ApiHeaders) "$ProbeUrl/api/settings/credentials/recheck"
       Write-Host "`nWardroom is now using: $($s.llm.api_key.detail)"
     } else { Write-Host "`nSigned in. Start Wardroom with:  .\wardroom.ps1 start" }
   }
@@ -200,7 +210,7 @@ switch ($Command) {
     $repo = Get-RepoPath
     Invoke-Wsl @('--', 'bash', "$repo/ops/ctl.sh", 'auth')
     if (Test-Up) {
-      $c = (Invoke-RestMethod "$ProbeUrl/api/settings").llm.api_key
+      $c = (Invoke-RestMethod -Headers (Get-ApiHeaders) "$ProbeUrl/api/settings").llm.api_key
       Write-Host "`nWardroom is using: $($c.source) - $($c.detail)"
     }
   }
