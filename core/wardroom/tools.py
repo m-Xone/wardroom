@@ -637,14 +637,17 @@ async def fs_edit(ctx: Ctx, a: dict):
     p = ctx.changeable(ctx.at(a["path"]))
     if not p.is_file():
         raise ToolError(f"not a file: {a['path']}")
-    text = p.read_text(encoding="utf-8")
+    raw = p.read_bytes().decode("utf-8")
+    # A file keeps the line endings it has: changing them all would make every line of it differ from everyone else's.
+    crlf = "\r\n" in raw and "\n" not in raw.replace("\r\n", "")
+    text = raw.replace("\r\n", "\n") if crlf else raw
     count = text.count(a["old_text"])
     if count == 0:
         raise ToolError("old_text was not found in the file (it must match exactly, including whitespace)")
     if count > 1 and not a.get("replace_all"):
         raise ToolError(f"old_text occurs {count} times; add surrounding context to make it unique, or set replace_all")
-    p.write_text(text.replace(a["old_text"], a["new_text"]) if a.get("replace_all")
-                 else text.replace(a["old_text"], a["new_text"], 1), encoding="utf-8", newline="\n")
+    text = text.replace(a["old_text"], a["new_text"]) if a.get("replace_all") else text.replace(a["old_text"], a["new_text"], 1)
+    p.write_bytes((text.replace("\r\n", "\n").replace("\n", "\r\n") if crlf else text).encode("utf-8"))
     ctx.app.workspaces.note(ctx.agent["id"], p, p.read_bytes())
     return f"Edited {a['path']} ({count if a.get('replace_all') else 1} replacement(s))"
 
