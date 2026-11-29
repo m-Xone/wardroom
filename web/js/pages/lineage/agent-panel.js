@@ -63,8 +63,8 @@ export function AgentPanel({ agentId, summary, onClose }) {
 
       <h3 class="part-label">Testament</h3>
       ${fresh.testament ? html`<${Clamp}><${Markdown} text=${fresh.testament} class="md-compact" /><//>`
-        : html`<p class="muted lin-panel-line">${retired ? 'It was succeeded without leaving a testament. Its heir started from the records alone.'
-          : 'None. An agent writes a testament only when it hands its seat to a successor.'}</p>`}
+        : html`<p class="muted lin-panel-line">${retired ? 'It left no testament. Its successor started from its records alone.'
+          : 'None. Agents write a testament only when handing over to a successor.'}</p>`}
 
       <h3 class="part-label">Bequest</h3>
       ${ops.length ? html`<ul class="lin-bequest">
@@ -73,8 +73,8 @@ export function AgentPanel({ agentId, summary, onClose }) {
           <span class="lin-bq-text"><span class="lin-bq-title">${e.title || 'a lesson that has since been deleted'}</span>
             ${e.note && !/^changed:/.test(e.note) && e.note !== 'dropped by successors' ? html`<span class="lin-bq-note"> — ${e.note}</span>` : null}</span>
         </li>`))}
-      </ul>` : html`<p class="muted lin-panel-line">${retired ? 'It left no lessons of its own, and passed no verdict on the ones it was given.'
-        : 'Nothing yet. An agent is asked what it would pass on when its work has settled.'}</p>`}
+      </ul>` : html`<p class="muted lin-panel-line">${retired ? 'It left no lessons and did not judge the ones it inherited.'
+        : 'Nothing yet. It is asked when its work is done.'}</p>`}
 
       ${fresh.estate.length ? html`<details class="lin-estate">
         <summary>It was given ${plural(fresh.estate.length, 'lesson')} at birth</summary>

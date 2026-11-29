@@ -107,7 +107,7 @@ function PortList({ ports }) {
 const ENFORCED = {
   proxy: 'Enforced by Wardroom’s egress proxy.',
   firewall: 'Enforced by this machine’s firewall.',
-  none: 'Not in force right now: no sandbox on this machine has a network.',
+  none: 'Not in effect: no sandbox on this machine has network access.',
 };
 
 export function NetworkSection({ settings }) {
@@ -161,10 +161,10 @@ export function NetworkSection({ settings }) {
   ];
 
   return html`<${Section} id="set-network" title="Network access for sandboxes"
-    desc="What code running in a sandbox may connect to. This is yours to decide: no agent can change it, and nothing an agent reads can widen it.">
+    desc="What sandboxed code may connect to. Only you can change this; agents cannot.">
     ${eg.enforced_by === 'none' ? html`<div class="sbx-state">
       <p class="sbx-lead"><span class="status-dot tone-neutral" aria-hidden="true"></span><strong>${ENFORCED.none}</strong></p>
-      <p class="sbx-line">${eg.detail || ''} The policy below is kept, and applies as soon as a sandbox with a network can run here.</p>
+      <p class="sbx-line">${eg.detail || ''} The policy below will apply once a sandbox with network access can run here.</p>
       <p class="sbx-line"><span class="sbx-label">Under this policy</span> ${state}</p>
     </div>` : html`<div class="sbx-state">
       <p class="sbx-lead"><span class=${cx('status-dot', mode === 'public' ? 'tone-warn' : 'tone-ok')} aria-hidden="true"></span><strong>${state}</strong></p>
@@ -179,15 +179,15 @@ export function NetworkSection({ settings }) {
         <span class="mm-scope-text"><span class="mm-scope-label">${o.label}${eg.default_mode === o.value ? html`<span class="net-default"> · the default on this machine</span>` : null}</span>
           <span class="mm-scope-hint">${o.hint}</span></span>
       </label>`)}
-      <p class="net-note">${eg.configured_mode == null ? `You have not chosen: this machine’s default (${eg.default_mode === 'public' ? 'public internet' : 'allowlist'}) is in use. ${eg.default_mode === 'public'
-        ? 'It is public here because this machine has the firewalled bridge that keeps sandboxes away from it and from your network.'
-        : 'It is the allowlist here because, without the firewalled bridge of a provisioned Linux host, a proxy is the only way to keep sandboxes away from this computer.'}`
+      <p class="net-note">${eg.configured_mode == null ? `Using this machine’s default (${eg.default_mode === 'public' ? 'public internet' : 'allowlist'}). ${eg.default_mode === 'public'
+        ? 'A firewall here keeps sandboxes away from this machine and your network.'
+        : 'Without the firewall of a provisioned Linux host, only a proxy can keep sandboxes away from this computer.'}`
         : html`You chose this. <button type="button" class="link-btn" disabled=${!!busy}
             onClick=${() => change('mode', { mode: null }, 'Back to this machine’s default')}>Go back to this machine’s default (${eg.default_mode === 'public' ? 'public internet' : 'allowlist'})</button>`}</p>
     </fieldset>
 
     <div class=${cx('net-lists', mode === 'public' && 'is-idle')}>
-      ${mode === 'public' ? html`<p class="net-note">The lists below are not in use while sandboxes can reach the public internet. They are kept for when you switch back.</p>` : null}
+      ${mode === 'public' ? html`<p class="net-note">The lists below are ignored while sandboxes can reach the public internet, but kept in case you switch back.</p>` : null}
       <div class="net-block">
         <h3 class="net-title">Your allowed sites <span class="net-count">${allow.length}</span></h3>
         <${HostList} hosts=${allow} label="your allowed sites" onAdd=${(h) => allowHostEverywhere(h)} onRemove=${(h) => removeHostEverywhere(h)}
@@ -196,7 +196,7 @@ export function NetworkSection({ settings }) {
       <div class="net-block">
         <h3 class="net-title">Built-in package sites <span class="net-count">${eg.use_defaults === false ? 'off' : defaults.length}</span></h3>
         <${Switch} checked=${eg.use_defaults !== false} busy=${busy === 'defaults'} label="Allow the built-in package sites"
-          hint="PyPI, npm, Yarn, nodejs.org, GitHub, crates.io and the Go module proxy, so that installs work without listing each one."
+          hint="PyPI, npm, Yarn, nodejs.org, GitHub, crates.io and the Go module proxy, so installs work without listing each site."
           onChange=${(on) => change('defaults', { use_defaults: on }, on ? 'Built-in package sites allowed' : 'Built-in package sites no longer allowed')} />
         <details class="sbx-detail">
           <summary>The ${plural(defaults.length, 'built-in site')}</summary>
@@ -205,15 +205,14 @@ export function NetworkSection({ settings }) {
       </div>
       <div class="net-block">
         <h3 class="net-title">Ports</h3>
-        <p class="net-note">Which ports a listed site can be reached on. 80 and 443 carry ordinary web traffic.</p>
+        <p class="net-note">Ports allowed on listed sites. Ordinary web traffic uses 80 and 443.</p>
         <${PortList} ports=${ports} />
       </div>
     </div>
 
     <p class="net-limits"><strong>What an allowlist does and does not stop.</strong> It narrows where a sandbox can connect; it does not inspect what is sent.
       A sandbox can still send data to any site you allow: if github.com is allowed, it can push to any repository there, and a site on a shared CDN
-      can front for another. Only HTTP and HTTPS are carried, so there is no SSH (use https:// remotes), no raw sockets and no UDP. Removing a site does
-      not cut a connection that is already open. The model provider’s own web search and web fetch run on the provider’s servers and are not covered,
-      and neither are apps deployed to Stoa.</p>
+      may give access to other sites. Only HTTP and HTTPS are allowed, so there is no SSH (use https:// remotes), no raw sockets and no UDP. Removing a site does
+      not close connections that are already open. The allowlist does not cover apps deployed to Stoa, or the model provider’s web search and fetch, which run on its servers.</p>
   <//>`;
 }

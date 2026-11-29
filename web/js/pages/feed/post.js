@@ -37,7 +37,7 @@ function Body({ post }) {
     </div>
     ${long ? html`<button type="button" class="link-btn post-more" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}>
       ${open ? 'Show less' : 'Show more'}</button>` : null}
-    ${post.truncated && (open || !long) ? html`<p class="post-note">This is the first 4,000 characters. The rest is one click away, in “${openTarget(post).label}”.</p>` : null}
+    ${post.truncated && (open || !long) ? html`<p class="post-note">Showing the first 4,000 characters. For the rest, use “${openTarget(post).label}”.</p>` : null}
   </div>`;
 }
 

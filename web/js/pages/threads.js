@@ -19,20 +19,20 @@ const MOD = /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘' : 'Ctrl+';
 // What a first message could be, and what each one shows off. Clicking one puts it in the box; nothing is sent.
 // (The offline mock model is scripted: it sends one specialist only for a message that starts with "quick:".)
 const tries = (mock) => [
-  ['What can you do, and how do you work?', 'A question: the lead answers it itself.'],
-  [`${mock ? 'quick: write' : 'Write'} a script that renames my photos by the date they were taken`, 'A well-defined job: one specialist does it and reports back.'],
+  ['What can you do, and how do you work?', 'The lead answers.'],
+  [`${mock ? 'quick: write' : 'Write'} a script that renames my photos by the date they were taken`, 'One specialist does it.'],
   ['Research the options for a personal budgeting app, build a small prototype and write up what you recommend',
-    'Real work: a director plans it, a crew does it, an inspector checks the result.'],
+    'A crew does it, led by a director.'],
 ];
 
 const MAP = [
-  ['Threads', links.home(), 'Your conversations. Each row says what its agents are doing and whether it needs you.'],
-  ['Activity', links.activity(), 'Who is working right now, on what, and what today has cost. Open a thread’s mission control from here to watch a crew.'],
-  ['Feed', links.feed(), 'What the agents say to each other, as a timeline you can read and reply in.'],
-  ['Memory', links.memory(), 'What agents are told when they start: facts about you, project notes, and the lessons each role has learned.'],
-  ['Lineage', links.lineage(), 'Agents of one role form a family. Each generation inherits the last one’s lessons.'],
-  ['Apps', links.apps(), 'Web apps your agents build and deploy, with their logs and releases.'],
-  ['Settings', links.settings(), 'Model access, spending limits, the sandbox agents run code in, and what it may reach on the network.'],
+  ['Threads', links.home(), 'Your conversations, and which ones need you.'],
+  ['Activity', links.activity(), 'Who is working, on what, and today’s cost.'],
+  ['Feed', links.feed(), 'What agents say to each other. You can reply.'],
+  ['Memory', links.memory(), 'Facts about you, project notes and lessons.'],
+  ['Lineage', links.lineage(), 'How lessons pass between agents of the same role.'],
+  ['Apps', links.apps(), 'Web apps your agents deploy.'],
+  ['Settings', links.settings(), 'Model access, spending, sandbox and network.'],
 ];
 
 function NewThread({ onOpenList, narrow }) {
@@ -69,14 +69,11 @@ function NewThread({ onOpenList, narrow }) {
     <div class=${cx('new-thread', firstRun && 'is-first')}>
       <div class="new-thread-inner">
         <h3 class="new-thread-title">${firstRun ? 'Welcome to Wardroom' : 'What should we work on?'}</h3>
-        <p class="new-thread-sub">${firstRun ? html`Wardroom is a team of AI agents that works for you. You talk to one of them, a <strong>lead</strong>,
-            in a thread. It answers what it can itself; for real work it sends one specialist, or commissions a crew under a director, and
-            brings you the result. A crew’s report is checked by an independent inspector before you get it.`
-          : `Your first message opens a thread with its own lead agent. Ask a question, or describe real work: the lead sends one
-            specialist for a well-defined job, or commissions a crew under a director for anything larger.`}</p>
+        <p class="new-thread-sub">${firstRun ? html`Tell a <strong>lead</strong> agent what you need. It answers directly, or puts a specialist or a whole crew on it.`
+          : `Ask a question or hand over a job, big or small.`}</p>
         ${noKey ? html`<div class="new-thread-warn"><${Icon} name="key" size=${14} /> Agents cannot run yet: Wardroom has no access to a model.
           <a href=${links.settings('access')}>Sign in or add a key in Settings</a></div>` : null}
-        <${Composer} draftKey="new" placeholder=${firstRun ? 'Say what you need, in your own words' : 'Describe what you need'}
+        <${Composer} draftKey="new" placeholder=${firstRun ? 'Describe what you need' : 'Describe what you need'}
           sending=${sending} onSend=${create} autoFocus seed=${seed} />
         ${firstRun ? html`
           <div class="first-part">
@@ -87,17 +84,16 @@ function NewThread({ onOpenList, narrow }) {
                 <span class="first-why">${why}</span>
               </li>`)}
             </ul>
-            ${mock ? html`<p class="first-note">This instance runs on the offline mock model, so what agents say and do is scripted: good for looking
-              around, not for real work.</p>` : null}
+            ${mock ? html`<p class="first-note">Running on the offline mock model: agents’ answers are scripted.</p>` : null}
             ${noCode && !mock ? html`<p class="first-note">Agents cannot run code on this machine yet. Everything else works.
               <a href=${links.settings('sandbox')}> See what to install</a>.</p>` : null}
           </div>
           <div class="first-part">
-            <h4 class="part-label">Where things will show up</h4>
+            <h4 class="part-label">Find your way around</h4>
             <dl class="first-map">
               ${MAP.map(([name, href, what]) => html`<div key=${name} class="first-map-row"><dt><a href=${href}>${name}</a></dt><dd>${what}</dd></div>`)}
             </dl>
-            <p class="first-note">Press <kbd class="kbd">${MOD}K</kbd> anywhere to jump to a thread, an agent or a setting, and <kbd class="kbd">?</kbd> for the other shortcuts.</p>
+            <p class="first-note"><kbd class="kbd">${MOD}K</kbd> to jump anywhere, <kbd class="kbd">?</kbd> for all shortcuts.</p>
           </div>` : null}
       </div>
     </div>

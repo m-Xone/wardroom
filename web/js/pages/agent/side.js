@@ -39,7 +39,7 @@ function TrafficRow({ item: i, agentsById, now }) {
     ${i.body ? html`<button type="button" class="tr-gist" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}
       title=${open ? 'Hide the message' : 'Read the whole message'}>${open ? 'Hide' : (line || 'Read the message')}</button>` : null}
     ${open ? html`<div class="tr-body"><${Clamp} height=${320}><${Markdown} text=${i.body} class="md-compact" /><//>
-      ${i.truncated ? html`<p class="muted">Cut at 4,000 characters; the stream has all of it.</p>` : null}</div>` : null}
+      ${i.truncated ? html`<p class="muted">Showing the first 4,000 characters. The full text is in the stream.</p>` : null}</div>` : null}
   </li>`;
 }
 
@@ -56,8 +56,7 @@ function TalkingTo({ ctx, traffic, now }) {
     ${items.length ? html`<ul class="tr-list">
       ${items.map((i) => html`<${TrafficRow} key=${i.id} item=${i} agentsById=${agentsById} now=${now} />`)}
     </ul>` : traffic.loading ? html`<p class="side-empty">Loading…</p>`
-      : traffic.error ? null : html`<p class="side-empty">Nothing has reached its queue and it has sent nothing. Assignments, messages from
-        other agents, review feedback and anything you tell it will be listed here, newest first.</p>`}
+      : traffic.error ? null : html`<p class="side-empty">Nothing sent or received yet.</p>`}
     ${traffic.hasMore ? html`<button type="button" class="link-btn side-more" disabled=${traffic.more} onClick=${traffic.loadMore}>
       ${traffic.more ? 'Loading…' : 'Show earlier traffic'}</button>` : null}
   </section>`;
@@ -101,8 +100,7 @@ function Lineage({ ctx, lineage }) {
   const nothing = !ancestors.length && !heir && !children.length && !estate.length && !bequest.length;
   return html`<section class="side-sec" aria-label="Lineage">
     <h2 class="part-label">Lineage</h2>
-    ${nothing ? html`<p class="side-empty">Generation ${agent.generation || 1}: the first of its line here. It inherited nothing and has passed
-      nothing on yet. When its work settles it is asked what to leave for those who come after.</p>` : null}
+    ${nothing ? html`<p class="side-empty">Generation ${agent.generation || 1}: the first of its line. It has not passed anything on yet.</p>` : null}
     ${ancestors.length || heir || children.length ? html`<ul class="ln-chain">
       ${heir ? html`<li><span class="ln-rel">succeeded by</span><${AgentLink} agent=${heir} class="role-text" />
         <span class="ln-gen">${familyLine(heir, agent, threads)}</span></li>` : null}
@@ -120,7 +118,7 @@ function Lineage({ ctx, lineage }) {
         <span class="ln-title">${b.title || 'an item since deleted'}</span>
         ${b.note ? html`<span class="ln-note">${b.note}</span>` : null}
       </li>`)}</ul>` : null}
-    <p class="ln-line">${family}: everyone of its role, and what they have learned.</p>
+    <p class="ln-line">${family}: every agent in this role, and what they have learned.</p>
   </section>`;
 }
 
@@ -149,7 +147,7 @@ function Usage({ ctx }) {
       ${calls ? html`<strong>${plural(calls, 'model call')}</strong> over ${plural(agent.turns || 0, 'turn')}, costing <strong>${fmtCost(u.cost_usd)}</strong>.`
         : html`<strong>${fmtCost(u.cost_usd)}</strong> spent over ${plural(agent.turns || 0, 'turn')}.`}
       ${' '}It has read ${fmtTokens(prompt)} tokens, ${cached}% of them from cache, and written ${fmtTokens(u.output_tokens)}.</p>`
-      : html`<p class="side-empty">It has not called the model yet, so it has cost nothing.</p>`}
+      : html`<p class="side-empty">No model calls yet.</p>`}
   </section>`;
 }
 

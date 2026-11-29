@@ -74,9 +74,8 @@ function BaseUrl({ ep }) {
     ${error ? html`<p class="net-error" role="alert">${error}</p>` : null}
     ${custom ? html`<p class="ep-warn"><span class="status-dot tone-warn" aria-hidden="true"></span><span>The credential in use and every
       conversation are sent to <strong>${host || ep.effective_base_url}</strong>${ep.base_url_source === 'settings' ? '.'
-        : html`. That address comes from ${WHERE_FROM[ep.base_url_source]}; one saved here takes its place.`}</span></p>`
-      : html`<p class="net-note">Empty means Anthropic’s own address. Set one to send model calls through a gateway or to another deployment;
-        plain <span class="net-host">http://</span> is accepted only for this machine or a private address.</p>`}
+        : html`. That address comes from ${WHERE_FROM[ep.base_url_source]}; an address saved here overrides it.`}</span></p>`
+      : html`<p class="net-note">Leave empty to use Anthropic’s own address. Plain <span class="net-host">http://</span> is accepted only for this machine or a private address.</p>`}
   </div>`;
 }
 
@@ -109,8 +108,8 @@ function ModelRow({ model, ep, busy, run }) {
       </span>
     </form>
     ${source === 'variable' ? html`<p class="ep-row-note">Sent as <span class="net-host">${sent}</span>, which
-      <span class="net-host"> ${variable}</span> supplies (from ${from}). A name saved here takes its place.</p>` : null}
-    ${source === 'settings' ? html`<p class="ep-row-note">Sent as <span class="net-host">${sent}</span>. Empty the field and save to stop renaming it here.</p>` : null}
+      <span class="net-host"> ${variable}</span> supplies (from ${from}). A name saved here overrides it.</p>` : null}
+    ${source === 'settings' ? html`<p class="ep-row-note">Sent as <span class="net-host">${sent}</span>. To stop renaming it, clear the field and save.</p>` : null}
     ${error ? html`<p class="net-error" role="alert">${error}</p>` : null}
   </li>`;
 }
@@ -133,8 +132,7 @@ function ModelNames({ ep, models }) {
   };
   return html`<div class="net-block">
     <h3 class="net-title">Model names</h3>
-    <p class="net-note">The name each model is sent under, for an endpoint that calls it something else. Only the name on the wire changes:
-      Wardroom still shows, stores and prices the model under its own name.</p>
+    <p class="net-note">Use these if your endpoint calls a model by another name. Wardroom still shows and prices it under its own name.</p>
     <ul class="ep-rows" aria-label="Model names">
       ${models.map((m) => html`<${ModelRow} key=${m.id} model=${m} ep=${ep} busy=${busy} run=${run} />`)}
     </ul>
@@ -153,11 +151,10 @@ export function EndpointSection({ settings }) {
   const state = `${direct ? 'Using Anthropic’s API directly' : `Model calls go to ${destination(ep)}`}${extras.length ? `, with ${extras.join(' and ')}` : ''}.`;
 
   return html`<${Section} id="set-endpoint" title="Model endpoint and environment"
-    desc="Where Wardroom’s model calls go, what each model is called there, and variables for the Wardroom service. For a gateway, a proxy or another deployment; most installations leave all of it empty.">
+    desc="For sending model calls through a gateway, a proxy or another deployment. Most people can leave this empty.">
     <div class="sbx-state">
       <p class="sbx-lead"><span class=${cx('status-dot', direct ? 'tone-ok' : 'tone-info')} aria-hidden="true"></span><strong>${state}</strong></p>
-      ${mock ? html`<p class="sbx-line">This instance runs on the offline mock model, so nothing is sent anywhere now. What you set here is stored and
-        put in force, and is used as soon as Wardroom runs on the real model.</p>` : null}
+      ${mock ? html`<p class="sbx-line">Wardroom is running on the offline mock model, so nothing is sent. These settings take effect once it uses a real model.</p>` : null}
     </div>
     <div class="net-lists">
       <${ClaudeSettings} ep=${ep} />
@@ -165,9 +162,6 @@ export function EndpointSection({ settings }) {
       <${ModelNames} ep=${ep} models=${models} />
       <${EnvVariables} ep=${ep} />
     </div>
-    <p class="net-limits"><strong>What this reaches, and what it does not.</strong> It applies to Wardroom’s own model calls, from the next call on,
-      with no restart; agents that had stopped on an error are given another go. It is not passed to sandboxes, to apps hosted by Stoa or to the
-      sandboxes’ network proxy, and no agent can read or change it. A variable you remove goes back to whatever the service was started with.
-      Values are kept in a private file next to the saved credentials, never in the database.</p>
+    <p class="net-limits"><strong>What this affects.</strong> Changes apply to Wardroom’s own model calls from the next call, without a restart. Agents that stopped on an error try again. These settings are not passed to sandboxes, their network proxy, or apps hosted by Stoa, and no agent can read or change them. Removing a variable restores the value the service was started with. Values are kept in a private file beside the saved credentials, never in the database.</p>
   <//>`;
 }

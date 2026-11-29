@@ -27,7 +27,7 @@ function AgentRow({ agent: a, titles, now }) {
     <span class="ga-who"><${AgentAvatar} agent=${a} size=${24} /><${AgentLink} agent=${a} class="role-text" /></span>
     <${ThreadLink} id=${a.thread_id} titles=${titles} />
     <span class="ga-doing">${doing}</span>
-    <span class="ga-for" title=${running ? 'How long the turn it is in has run' : 'How long it has been like this'}>${since ? `for ${elapsed(since, null, now)}` : ''}</span>
+    <span class="ga-for" title=${running ? 'How long its current turn has run' : 'How long it has been in this state'}>${since ? `for ${elapsed(since, null, now)}` : ''}</span>
   </li>`;
 }
 
@@ -106,13 +106,12 @@ export function ActivityGlobalPage() {
       ${global ? html`<div class="ga">
         <p class=${cx('ga-today', over && 'is-over')}>
           ${usage.requests ? html`Today: <strong>${fmtCost(usage.cost_usd)}</strong>${limit ? ` of a ${fmtCost(limit)} daily limit` : ' spent, with no daily limit set'},
-            across ${plural(usage.requests, 'model call')}.${over ? ' The limit is reached: agents wait until tomorrow or until you raise it in Settings.' : ''}
+            across ${plural(usage.requests, 'model call')}.${over ? ' The limit has been reached. Agents wait until tomorrow or until you raise it in Settings.' : ''}
             ${' '}${fmtTokens(prompt)} tokens read, ${cached}% of them from cache; ${fmtTokens(usage.output_tokens)} written.`
             : `No model calls yet today${limit ? `; the daily limit is ${fmtCost(limit)}` : ''}.`}
           ${global.queue_depth ? ` ${plural(global.queue_depth, 'item')} ${global.queue_depth === 1 ? 'is' : 'are'} waiting in work queues.` : null}
         </p>
-        ${quiet ? html`<p class="ga-quiet">Agents wake when you write in a thread, when a mission reports back, or when a follow-up they scheduled
-          comes due. Whoever is working will be listed here, with what they are doing and for how long.</p>` : null}
+        ${quiet ? html`<p class="ga-quiet">Agents wake for your messages, mission reports and scheduled follow-ups.</p>` : null}
 
         ${held.length ? html`<section class="ga-sec" aria-label="Missions on hold">
           <h2 class="part-label">On hold</h2>

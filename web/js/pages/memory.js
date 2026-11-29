@@ -48,20 +48,20 @@ function summary(o) {
 function emptyText(sel, status, names, legacyOff) {
   if (sel.q) return ['Nothing matches', `No ${status === 'retired' ? 'retired ' : ''}item has “${sel.q}” in its title, content or tags.`];
   if (status === 'retired') {
-    return ['Nothing is retired here', 'A lesson that successors drop more often than they keep, or that is displaced from a full estate, is kept here with the reason, and can be restored. So is anything you retire yourself.'];
+    return ['Nothing is retired here', 'Retired lessons are kept here and can be restored.'];
   }
-  if (sel.level === 'notes') return ['No notes yet', 'Notes are longer documents: a style guide, a glossary, standing instructions. Every agent is shown their titles and can look one up when it needs it. Leads write them when you ask, and you can add your own.'];
+  if (sel.level === 'notes') return ['No notes yet', 'Longer documents agents can look up, such as a style guide or glossary. Add one, or ask a lead to.'];
   if (sel.level === 'family') {
-    const off = legacyOff ? ' Asking for lessons is switched off in Settings, so none will arrive until it is switched on.' : '';
-    return sel.role ? [`The ${names.role} family has no lessons yet`, `When ${aRole(names.role)} finishes its work it is asked what it would pass on. What it writes appears here, and the next ${names.role.toLowerCase()} is shown it when it starts.${off}`]
-      : ['No lessons yet', `When an agent finishes its work it is asked what it would pass on to the next agent of its role. Those lessons appear here, each with a record of who kept, revised or dropped it.${off}`];
+    const off = legacyOff ? ' Lessons are switched off in Settings.' : '';
+    return sel.role ? [`The ${names.role} family has no lessons yet`, `When ${aRole(names.role)} finishes its work, it leaves lessons here for the next.${off}`]
+      : ['No lessons yet', `When an agent finishes its work, it leaves lessons here for the next agent in its role.${off}`];
   }
   if (sel.level === 'thread') {
-    if (sel.mission) return ['This mission has no notes', 'A crew keeps working knowledge here while a mission runs: a decision, an interface, a trap. It is shown to crew members who join later.'];
-    if (sel.thread) return ['This thread has no memory yet', 'The thread’s lead saves project knowledge here, crews keep working notes for each mission, and agents leave lessons that only apply to this thread.'];
-    return ['No thread has memory yet', 'Project knowledge for one thread lives here: what its lead saves, what each mission’s crew notes down, and lessons that only apply in that thread.'];
+    if (sel.mission) return ['This mission has no notes', 'Crews keep working notes here for members who join later.'];
+    if (sel.thread) return ['This thread has no memory yet', 'Project knowledge, mission notes and lessons for this thread appear here.'];
+    return ['No thread has memory yet', 'Knowledge that only matters in one thread appears here.'];
   }
-  return ['Nothing about you yet', 'Leads save facts and preferences here as they learn them (“prefers metric units”, “works in Lisbon”), and you can add your own. Every agent is told these when it starts.'];
+  return ['Nothing about you yet', 'Leads save things like “prefers metric units”. You can add your own.'];
 }
 
 /** Split a flat list into the headed groups a selection calls for. Each group: {key, title, hue, href, line, items, ctx}. */

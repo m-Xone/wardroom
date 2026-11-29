@@ -50,7 +50,7 @@ function TaskRows({ task: t, agent, tasks, agentsById, threadId, current, missio
       ${verdict ? html`<span class=${cx('verdict', `is-${verdict}`)}>${check ? checkVerdictWords(verdict, t.status) : verdictWords(verdict)}</span>` : null}
       ${!mine && t.assignee_agent_id ? html`<span>now held by <${Who} id=${t.assignee_agent_id} agentsById=${agentsById} /></span>` : null}
     </p>
-    ${waiting ? html`<p class="wk-line muted">A follow-up to work it did earlier. It starts once what it is on now is settled.</p>` : null}
+    ${waiting ? html`<p class="wk-line muted">A follow-up to earlier work. It starts when the current task is done.</p>` : null}
     ${target ? html`<p class="wk-line">The work is by <${Who} id=${target.assignee_agent_id} role=${target.role} agentsById=${agentsById} />${
       target.attempt > 1 ? `, on attempt ${target.attempt}` : ''}.</p>` : null}
     ${deps.length ? html`<p class="wk-line">Depends on ${deps.map((d, i) => html`${i ? ', ' : ''}<span key=${d.id}>${taskRef(d)} (${TASK_WORDS[d.status] || statusLabel(d.status)})</span>`)}</p>` : null}
@@ -93,7 +93,7 @@ function MissionRows({ mission: m, tasks, now, threadId, agentsById, showDirecto
     </p>
     <p class="wk-line">${missionLine(m, now, tasks)} ${budget}</p>
     ${showDirector ? html`<p class="wk-line">${m.director_agent_id ? html`Directed by <${Who} id=${m.director_agent_id} agentsById=${agentsById} />.`
-      : isSolo(m) ? 'A solo order: one specialist does all of it and reports straight to the lead. No director, no crew.'
+      : isSolo(m) ? 'A solo order: one specialist does all the work and reports directly to the lead.'
       : m.status !== 'queued' ? 'No director.' : 'No director yet.'}</p>` : null}
     ${open && m.hold ? html`<p class="wk-line wk-hold">On hold. ${holdText(m)}</p>` : null}
     ${unchecked ? html`<p class="wk-line wk-hold">${unchecked}</p>` : acceptance ? html`<p class="wk-line">Its report ${open ? 'is' : 'was'} ${acceptance}.</p>` : null}
@@ -109,7 +109,7 @@ function OpenQuestion({ threadId }) {
     <p class="wk-title"><a href=${links.thread(threadId)}>${asked.length > 1 ? `${asked.length} questions` : 'A question'} waiting for you</a></p>
     ${asked.map((q) => html`<p class="wk-line" key=${q.id}>“${gist(q.content, 220)}”
       ${(q.meta.options || []).length ? html` <span class="muted">(${q.meta.options.map((o) => o.label).join(' / ')})</span>` : null}</p>`)}
-    <p class="wk-line muted">Answer it in the conversation; the lead carries on from your answer.</p>
+    <p class="wk-line muted">Answer it in the conversation and the lead will continue.</p>
   </div>`;
 }
 
@@ -124,7 +124,7 @@ export function Work({ ctx, now }) {
       ${thread && thread.open_questions > 0 && thread.lead_agent_id === agent.id ? html`<${OpenQuestion} threadId=${threadId} />` : null}
       ${open.map((m) => html`<${MissionRows} key=${m.id} mission=${m} tasks=${tasks} now=${now} threadId=${threadId} agentsById=${agentsById} showDirector />`)}
       ${!open.length ? html`<p class="side-empty">${closed ? `No mission is open. ${plural(closed, 'mission')} finished earlier in this thread.`
-        : 'It has not commissioned a mission. When you ask for something substantial it files one, and it shows up here.'}
+        : 'No missions commissioned yet.'}
         ${closed ? html` <a href=${links.threadActivity(threadId)}>Mission control</a>` : null}</p>` : null}`;
   } else if (!mine.length && mission) {
     body = html`<${MissionRows} mission=${mission} tasks=${tasks} now=${now} threadId=${threadId} agentsById=${agentsById} showDirector=${agent.role !== 'director'} />`;
@@ -135,7 +135,7 @@ export function Work({ ctx, now }) {
       ${mission ? html`<p class="wk-line wk-foot">Part of <a href=${links.threadActivity(threadId, { mission: mission.id })}>${mission.title}</a>${
         mission.director_agent_id && mission.director_agent_id !== agent.id ? html`, directed by <${Who} id=${mission.director_agent_id} agentsById=${agentsById} />` : ''}.</p>` : null}`;
   } else {
-    body = html`<p class="side-empty">It holds no task and no mission right now.</p>`;
+    body = html`<p class="side-empty">No task or mission right now.</p>`;
   }
   return html`<section class="side-sec" aria-label="Work"><h2 class="part-label">Work</h2>${body}</section>`;
 }

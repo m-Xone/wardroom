@@ -24,15 +24,16 @@ Wardroom is two Python services (the core on port 7700, Stoa on 7800) and a web 
 ### Windows with WSL2 (strongest isolation)
 
 Everything runs inside a WSL2 distro, where Docker Engine, gVisor and a sandbox firewall can be installed; Windows
-only needs a browser. With the distro in place (`wsl --install -d Ubuntu-24.04`), from PowerShell in this folder:
+only needs a browser. Install the distro first (`wsl --install -d Ubuntu-24.04`), then run
+this from PowerShell in this folder:
 
 ```powershell
 .\wardroom.ps1 install -Mode wsl   # once: Docker Engine, gVisor, isolated networks + firewall, sandbox image, Python env (as root inside the distro)
 .\wardroom.ps1 start               # starts core (:7700) and Stoa (:7800), opens http://localhost:7700
 ```
 
-After that install, every command uses the WSL install by itself (`-Mode auto`, the default, picks `wsl` when the
-distro has Wardroom in it; each command prints the mode it chose). `-Distro <name>` names another distro.
+After that, every command uses the WSL install automatically: `-Mode auto`, the default, picks `wsl` when Wardroom is
+installed in the distro, and each command prints the mode it chose. Use `-Distro <name>` for another distro.
 
 ### Windows, native (no WSL)
 
@@ -42,8 +43,9 @@ distro has Wardroom in it; each command prints the mode it chose). `-Distro <nam
 ```
 
 Needs Python 3.11+ for Windows (from [python.org](https://www.python.org/downloads/windows/)). With Docker Desktop
-or Podman running, sandboxes are ordinary containers; without one there is no sandbox (`.\wardroom.ps1 doctor` says
-which, and what would improve it). If a WSL install exists too, add `-Mode native` to address this one.
+or Podman running, sandboxes are ordinary containers; without either, there is no sandbox. Run
+`.\wardroom.ps1 doctor` to see which you have and how to improve it. If you also have a WSL install, add `-Mode native`
+to use this one.
 
 ### macOS
 
@@ -52,10 +54,10 @@ which, and what would improve it). If a WSL install exists too, add `-Mode nativ
 ./wardroom start
 ```
 
-Needs Python 3.11+, from anywhere: PATH is searched first, then Homebrew, MacPorts, python.org, pyenv, asdf, mise,
-conda, Nix and uv. To choose the one the environment is built on, put it first for the install:
-`PATH="/path/to/python/bin:$PATH" ./wardroom install`. Docker Desktop, OrbStack, Colima and Podman all give the `container` tier; with none of them
-there is no sandbox. `./wardroom doctor` reports what it found.
+Needs Python 3.11+. The installer searches PATH first, then Homebrew, MacPorts, python.org, pyenv, asdf, mise, conda,
+Nix and uv. To choose a specific Python, put it first on PATH: `PATH="/path/to/python/bin:$PATH" ./wardroom install`.
+Docker Desktop, OrbStack, Colima and Podman all give the `container` tier; without one of them, there is no sandbox.
+`./wardroom doctor` reports what it found.
 
 ### Debian and Ubuntu
 
@@ -85,15 +87,15 @@ No API key is needed:
 ./wardroom login                   # Windows: .\wardroom.ps1 login      ('auth' shows who is signed in)
 ```
 
-This is an OAuth sign-in to the Claude API made with Anthropic's `ant` CLI; the SDK inside Wardroom reads and renews
-it by itself. In WSL and on Linux the CLI is fetched for you into `~/.local/bin`; on macOS and native Windows
-`login` uses it if it is installed and otherwise tells you where to get it. The sign-in lasts some weeks; when it
-runs out, agents stop with a notice in their thread and `login` again fixes it. Usage is billed to the Claude
+This signs in to the Claude API with OAuth, using Anthropic's `ant` CLI. Wardroom reads and renews the sign-in
+automatically. In WSL and on Linux the CLI is fetched for you into `~/.local/bin`; on macOS and native Windows
+`login` uses it if it is installed and otherwise tells you where to get it. The sign-in lasts a few weeks. When it
+expires, agents stop with a notice in their thread; run `login` again to fix it. Usage is billed to the Claude
 Console organization you pick at sign-in (the API is billed separately from a claude.ai plan).
-Alternatives, both in **Settings → Model access**: paste an OAuth token (Wardroom cannot renew a pasted one), or pass
-through an API key, which takes precedence while saved. Saved secrets live in files under `secrets` in the data
-directory (mode `0600` on macOS and Linux; on Windows they rely on the permissions of your profile folder). Until
-some credential exists, agents stop with a clear notice and resume once it does.
+Alternatives, both in **Settings → Model access**: paste an OAuth token (Wardroom cannot renew a pasted one), or save an
+API key, which takes precedence over OAuth. Saved secrets live in files under `secrets` in the data
+directory (mode `0600` on macOS and Linux; on Windows they rely on the permissions of your profile folder). Without
+a credential, agents stop with a notice and resume once you add one.
 
 ### Everyday commands
 
@@ -105,9 +107,9 @@ On Windows, `.\wardroom.ps1 autostart` / `unautostart` starts Wardroom when you 
 
 ## Isolation
 
-Agents run code they wrote, steered by things they read, so that code runs in a sandbox. Wardroom uses the
-strongest tier the machine offers and tells you which one it got (`doctor`, `status`, and the Settings page), with
-what would improve it:
+Agents write and run code, and what they read can influence it, so that code runs in a sandbox. Wardroom uses the
+strongest tier your machine offers. `doctor`, `status` and the Settings page show which one that is and how to improve
+it:
 
 | Tier | What stands between agent code and your computer | Where you get it |
 |---|---|---|
@@ -116,7 +118,7 @@ what would improve it:
 | `process` | A bubblewrap process sandbox | Linux with bubblewrap and no container engine |
 | `off` | Nothing: no sandbox is available | anywhere, when none of the above is installed or allowed |
 
-Nothing has to be configured: a machine that cannot run containers or VMs still runs Wardroom, at a lower tier.
+No configuration is needed: Wardroom still runs, at a lower tier, on a machine without containers or VMs.
 Stoa follows the same idea for the apps it hosts: gVisor when the engine has it, the engine's default runtime
 otherwise, and static apps only when there is no engine. On macOS and Windows hosts Stoa reaches app containers
 through loopback ports the engine publishes, and temporary previews of a sandbox port are not available (deployed

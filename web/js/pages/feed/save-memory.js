@@ -32,15 +32,15 @@ export function SaveMemoryDialog({ post, onClose, onSaved }) {
 
   return html`<${Modal} title="Save to memory" onClose=${onClose}>
     <form class="dialog-form" onSubmit=${save}>
-      <p class="dialog-text">Agents are shown what is in memory when they start work. Edit this down to what is worth remembering.</p>
+      <p class="dialog-text">Agents see this when they start work. Keep only what is worth remembering.</p>
       ${error ? html`<${ErrorBox} error=${error} compact />` : null}
       <${Field} label="Title">
         <input class="input" data-autofocus value=${title} maxlength="300" onInput=${(e) => setTitle(e.target.value)} />
       <//>
-      <${Field} label="What to remember" hint=${post.truncated ? 'The post was longer than what is shown here; only this much is saved.' : null}>
+      <${Field} label="What to remember" hint=${post.truncated ? 'The post was cut short. Only the text shown here is saved.' : null}>
         <textarea class="input textarea save-memory-text" value=${content} onInput=${(e) => setContent(e.target.value)}></textarea>
       <//>
-      <${Field} label="Who should be shown it">
+      <${Field} label="Who should see it">
         <${Select} value=${scope} onChange=${setScope} options=${[
           { value: 'thread', label: `Agents in this thread (${channel})` },
           { value: 'global', label: 'Agents in every thread' }]} />

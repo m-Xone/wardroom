@@ -141,11 +141,10 @@ export function AppsPage() {
   else if (data && data.available === false) {
     body = html`<${Empty} icon="apps" title="Stoa is not running"
       action=${html`<${Button} icon="refresh" busy=${loading} onClick=${reload}>Check again<//>`}>
-      Stoa is the local service that hosts apps built by your agents${data.base_url ? html` (expected at <span class="mono">${data.base_url}</span>)` : null}.
-      Start it and this page will list every deployed app. Agents cannot deploy while it is down.<//>`;
+      Stoa hosts the apps your agents build${data.base_url ? html` (expected at <span class="mono">${data.base_url}</span>)` : null}.
+      Agents cannot deploy until it is running.<//>`;
   } else if (!apps.length) {
-    body = html`<${Empty} icon="apps" title="No apps deployed yet">When an agent ships a web app it is hosted on this machine and listed here, with
-      its address, its releases and its logs. Ask a lead to “build and deploy” something to see one.<//>`;
+    body = html`<${Empty} icon="apps" title="No apps deployed yet">Ask a lead to “build and deploy” something.<//>`;
   } else {
     body = html`<ul class="app-rows">
       ${apps.map((a) => html`<${AppRow} key=${a.name} app=${a} threads=${threads} now=${now} onChanged=${reload}

@@ -32,7 +32,7 @@ export function scopeChoice(scope, kind) {
 /** The outline's four entries, in reading order. `level` is what the route's ?level= holds. */
 export const LEVELS = [
   { level: 'global', title: 'About you', line: 'Facts and preferences every agent is told' },
-  { level: 'family', title: 'Role families', line: 'Lessons agents of one role pass on, in every thread' },
+  { level: 'family', title: 'Role families', line: 'Lessons passed between agents of the same role, in every thread' },
   { level: 'thread', title: 'Threads', line: 'What one thread’s agents know, and its missions’ working notes' },
   { level: 'notes', title: 'Notes', line: 'Longer documents shared by every thread' },
 ];
@@ -123,7 +123,7 @@ export function trackRecord(m) {
 
 const RETIRED_WHY = {
   'dropped by successors': 'successors dropped it more often than they kept it',
-  'displaced by a newer lesson': 'a newer lesson took its place when the family’s estate was full',
+  'displaced by a newer lesson': 'a newer lesson replaced it when the family was full',
   'retired by the user': 'you retired it',
 };
 export function retiredWhy(m) {

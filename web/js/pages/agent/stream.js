@@ -11,7 +11,7 @@ import { Clamp } from './data.js';
 
 const NONE = [];
 const EMPTY_VIEW = {
-  thoughts: 'No thinking has been recorded here. It appears when the model shares a summary of its reasoning, and streams live while a turn runs.',
+  thoughts: 'No thinking recorded. It appears when the model shares its reasoning.',
   messages: 'Nothing received or sent in this stretch of the transcript.',
   tools: 'No tool calls in this stretch of the transcript.',
 };
@@ -146,7 +146,7 @@ export function AgentStream({ agent, who, heir, view = 'all', onView, testament,
   else if (t.error && !items.length) body = html`<${ErrorBox} error=${t.error} onRetry=${() => actions.loadTranscript(agentId)} />`;
   else if (!items.length && !streaming && !running) {
     body = html`<p class="st-empty">${retired ? `${agent.name} retired without taking a turn, so there is nothing to read.`
-      : `${agent.name} has not taken a turn yet. What it is told, what it thinks, what it says and every tool it calls will appear here as it happens.`}</p>`;
+      : `${agent.name} has not taken a turn yet.`}</p>`;
   } else {
     body = html`<div class="st">
       ${t.hasMore ? html`<div class="st-edge">
@@ -172,7 +172,7 @@ export function AgentStream({ agent, who, heir, view = 'all', onView, testament,
               <span class="st-msg-who">the handover note it left${heir ? html` for <${AgentLink} agent=${heir} class="role-text" />` : ''}</span></div>
             <${Clamp} height=${360}><${Markdown} text=${testament} class="md-compact" /><//>
           </div>` : testamentKnown ? html`<p class="st-empty">It handed over without leaving a testament.</p>` : null}
-          <p class="st-end">This is where ${agent.name}'s transcript ends. It has retired, so this is history: nothing more will be added.</p>
+          <p class="st-end">${agent.name} has retired. This is the end of its transcript.</p>
         </div>
       </div>` : null}
     </div>`;

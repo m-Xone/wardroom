@@ -112,8 +112,7 @@ export function EgressLog({ threadId, onClose }) {
     </div>
     ${error && !data ? html`<${ErrorBox} error=${error} onRetry=${reload} />` : null}
     ${loading && !data ? html`<${Loading} label="Loading the log…" />` : null}
-    ${data && !rows.length ? html`<p class="log-empty">Nothing yet. Every request a sandbox makes through the egress proxy is recorded here, allowed or refused.
-      Sandboxes on a direct, firewalled route do not pass through the proxy and are not listed.</p>` : null}
+    ${data && !rows.length ? html`<p class="log-empty">Nothing yet. Requests through the egress proxy are recorded here, whether allowed or refused. Sandboxes on a direct, firewalled route bypass the proxy and are not listed.</p>` : null}
     ${rows.length ? html`<div class="log-wrap"><table class="lin-table log-table">
       <thead><tr><th scope="col">When</th><th scope="col">Decision</th><th scope="col">Host</th><th scope="col">Why</th>${threadId ? null : html`<th scope="col">Thread</th>`}</tr></thead>
       <tbody>${rows.map((r) => html`<tr key=${r.id} class=${r.action === 'deny' ? 'is-deny' : null}>
@@ -149,14 +148,13 @@ export function BlockedSection() {
   const lead = !data ? '' : !rows.length ? 'No request has been refused.'
     : `${plural(rows.length, 'site')} refused${settled ? `, ${settled} of them allowed since` : ''}.`;
   return html`<${Section} id="set-blocked" title="Blocked requests"
-    desc="Sites a sandbox tried to reach and was refused. Allow adds the site to your list above, for every thread; the menu beside it allows it for one thread only.">
+    desc="Sites that sandboxes were not allowed to reach. Allow adds a site to your list for every thread; use the menu beside it to allow it for one thread.">
     ${error && !data ? html`<${ErrorBox} error=${error} onRetry=${reload} compact />` : null}
     ${loading && !data ? html`<${Loading} />` : null}
     ${data ? html`<p class="blk-lead"><span>${lead}</span>
       <button type="button" class="link-btn" onClick=${() => setLog(true)}>Open the full log</button></p>` : null}
-    ${data && !rows.length ? html`<p class="net-empty">When code in a sandbox asks for a site that is not on the allowlist, the request is refused and the site appears here
-      within a second or two, with the thread that asked.</p>` : null}
-    ${rows.length && mode === 'public' ? html`<p class="net-note">Sandboxes can reach the public internet now, so these were refused earlier, or for a reason a list cannot change.</p>` : null}
+    ${data && !rows.length ? html`<p class="net-empty">Nothing blocked yet.</p>` : null}
+    ${rows.length && mode === 'public' ? html`<p class="net-note">Sandboxes can reach the public internet now, so these were refused earlier or for a reason the allowlist cannot change.</p>` : null}
     ${rows.length ? html`<${BlockedRows} rows=${shown} now=${now} onChanged=${reload} />` : null}
     ${rows.length > 8 ? html`<button type="button" class="link-btn blk-more" onClick=${() => setAll(!all)}>${all ? 'Show fewer' : `Show all ${rows.length}`}</button>` : null}
     ${log ? html`<${EgressLog} onClose=${() => setLog(false)} />` : null}

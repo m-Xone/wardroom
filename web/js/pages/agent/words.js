@@ -194,11 +194,11 @@ export function deliveryWords(agent) {
   const name = agent.name || 'It';
   if (agent.role === 'lead') {
     return agent.status === 'running'
-      ? `${name} is mid-turn. Your message goes into the conversation and is folded in at its next step.`
+      ? `${name} is mid-turn. Your message goes into the conversation, and it will read it at its next step.`
       : `Goes into the conversation as a message from you, and wakes ${name}.`;
   }
-  if (agent.status === 'running') return `${name} is mid-turn: your message is folded in at its next step.`;
-  if (agent.status === 'queued') return `${name} is queued to run and reads this when its turn starts.`;
-  if (agent.status === 'error') return `${name} stopped on an error. A message wakes it to try again.`;
+  if (agent.status === 'running') return `${name} is mid-turn and will read your message at its next step.`;
+  if (agent.status === 'queued') return `${name} is queued and will read this when its turn starts.`;
+  if (agent.status === 'error') return `${name} stopped on an error. Send a message to have it try again.`;
   return `${name} is asleep. A message wakes it.`;
 }

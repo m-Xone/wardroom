@@ -77,7 +77,7 @@ function audience(form, roles, threadTitle, missionTitle) {
   }
   if (form.scope === 'mission') return `The crew of ${missionTitle ? `“${missionTitle}”` : 'the chosen mission'} and the thread’s lead can read this.`;
   if (form.scope === 'thread') return `Every agent working in ${where} is told this when it starts.`;
-  return form.kind === 'note' ? 'Every agent is shown this note’s title when it starts and can look the note up, in every thread.'
+  return form.kind === 'note' ? 'Every agent, in every thread, sees this note’s title when it starts and can look it up.'
     : 'Every agent is told this when it starts, in every thread.';
 }
 
@@ -126,7 +126,7 @@ export function WhereFields({ form, patch, fixedThread }) {
         options=${[{ value: '', label: 'Choose a thread…' }].concat(threadChoices)} />
     <//>` : null}
     ${form.scope === 'mission' && form.thread_id ? html`<${Field} label="Mission"
-      hint=${missions.data && !missionList.length ? 'This thread has no missions yet, so there is nothing to attach this to. Keep it with the thread instead.' : null}>
+      hint=${missions.data && !missionList.length ? 'This thread has no missions yet. Keep this with the thread instead.' : null}>
       ${missions.error ? html`<${ErrorBox} error=${missions.error} onRetry=${missions.reload} compact />`
         : html`<${Select} value=${form.mission_id || ''} onChange=${(mission_id) => patch({ mission_id: mission_id || null })} aria-label="Mission"
             disabled=${!missions.data}
@@ -213,13 +213,13 @@ export function MemoryEditor({ item, defaults, fixedThread, onSaved, onDeleted, 
 
   const placeholder = form.kind === 'lesson' ? 'The lesson in a few words' : form.kind === 'note' ? 'Note title' : 'What should agents remember?';
   const contentHint = form.kind === 'lesson'
-    ? 'Say what a capable successor would get wrong without it, and the case that taught it. Agents read this as a colleague’s advice, not an instruction.'
+    ? 'Say what a successor might get wrong, and the case that taught this. Agents treat it as advice, not an instruction.'
     : null;
 
   return html`<form class="mem-editor mm-editor" onSubmit=${save}>
     ${error ? html`<${ErrorBox} error=${error} compact />` : null}
     ${changedUnderneath ? html`<p class="text-warn mm-editor-gaps" role="status">This ${kindWord(item.kind)} was changed by someone else while you
-      had it open. What you typed is kept; saving sends only the fields you changed here.</p>` : null}
+      had it open. Your edits are kept, and saving updates only the fields you changed.</p>` : null}
     <div class="mm-editor-kind">
       <${Segmented} label="Kind" value=${form.kind} onChange=${(kind) => patch({ kind })}
         options=${['memory', 'note', 'lesson'].map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
