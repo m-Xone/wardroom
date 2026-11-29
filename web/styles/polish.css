@@ -1,0 +1,105 @@
+/* What ties the pages together: the "needs you" signal, the command palette, the shortcuts overlay, the first-run
+   welcome, and the words a mission's independent check is shown in. Loaded last. */
+
+/* ---- needs you: one calm signal, the same everywhere. An amber dot and a few words; a count where it helps. ---- */
+.need-dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
+.need { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--warn); font-size: var(--fs-sm); font-weight: 600; text-decoration: none; }
+a.need:hover { text-decoration: underline; }
+.thread-meta .need { font-size: var(--fs-xs); flex: 0 1 auto; }
+.thread-meta .need + .thread-state { flex: 1 1 0; }
+
+.rail-jump { width: calc(100% - 12px); margin-bottom: 2px; }
+.rail-needs {
+  display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 6px 4px 5px; border-radius: var(--r);
+  color: var(--warn); font-size: 10px; font-weight: 600; line-height: 1.15; text-align: center; position: relative;
+}
+.rail-needs:hover { background: var(--warn-soft); }
+.rail-needs .need-dot { position: absolute; top: 9px; left: calc(50% - 15px); }
+.rail-needs-n { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+/* ---- command palette ---- */
+.palette-overlay { place-items: start center; padding-top: min(14vh, 120px); z-index: 500; }
+.palette {
+  width: min(640px, 100%); max-height: min(70vh, 620px); display: flex; flex-direction: column; overflow: hidden;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-lg); box-shadow: var(--shadow-3);
+  animation: pop-in 0.12s ease;
+}
+.palette-field { display: flex; align-items: center; gap: 10px; padding: 0 14px; border-bottom: 1px solid var(--border); flex: none; color: var(--text-3); }
+.palette-input { flex: 1; min-width: 0; height: 48px; border: 0; background: none; outline: none; font-size: var(--fs-lg); color: var(--text); }
+.palette-input::placeholder { color: var(--text-3); }
+.palette-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 6px; }
+.palette-group { padding: 10px 10px 4px; font-size: var(--fs-xs); font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; color: var(--text-3); }
+.palette-group:first-child { padding-top: 4px; }
+.palette-item { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 5px 10px; border-radius: var(--r-sm); cursor: pointer; }
+.palette-item.is-active { background: var(--accent-soft); }
+.palette-icon { color: var(--text-3); }
+.palette-item .need-dot, .palette-role { margin: 0 4px; }
+.palette-role { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: hsl(var(--rh) var(--role-s) var(--role-l)); }
+.palette-text { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; }
+.palette-label { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.palette-item.is-need .palette-label { font-weight: 500; white-space: normal; overflow: visible; }
+.palette-item.is-need .palette-text { flex-direction: column; gap: 1px; }
+.palette-hint { color: var(--text-3); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; min-width: 0; }
+.palette-kind { color: var(--text-3); font-size: var(--fs-xs); white-space: nowrap; }
+.palette-empty { padding: 22px 14px; color: var(--text-3); text-align: center; }
+.palette-foot { display: flex; align-items: center; gap: 16px; padding: 7px 14px; border-top: 1px solid var(--border); color: var(--text-3); font-size: var(--fs-xs); flex: none; }
+.palette-foot .kbd { margin-right: 3px; }
+.palette-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+
+/* ---- keyboard shortcuts overlay ---- */
+.keys { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 18px 28px; }
+.keys-group .part-label { margin-bottom: 4px; }
+.keys-list { margin: 0; border-top: 1px solid var(--border); }
+.keys-row { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.keys-row dt { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.keys-row dd { margin: 0; color: var(--text-2); }
+.keys-then { color: var(--text-3); font-size: var(--fs-xs); }
+
+/* ---- the first minute: a new install explains itself ---- */
+.new-thread.is-first { place-items: start center; }
+.new-thread.is-first .new-thread-inner { margin: 6vh 0 24px; gap: 14px; }
+.first-part { margin-top: 14px; }
+.first-tries { border-top: 1px solid var(--border); }
+.first-tries li { display: flex; flex-direction: column; gap: 1px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.first-try { text-align: left; color: var(--accent-text); font-weight: 550; overflow-wrap: anywhere; }
+.first-try:hover { text-decoration: underline; }
+.first-why, .first-note { color: var(--text-3); font-size: var(--fs-sm); }
+.first-note { margin-top: 10px; }
+.first-map { margin: 0; border-top: 1px solid var(--border); }
+.first-map-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--border); }
+.first-map-row dt { font-weight: 600; }
+.first-map-row dd { margin: 0; color: var(--text-2); }
+
+/* ---- missions: what kind it is, and the independent check of its report ---- */
+.notice-kind { color: var(--text-3); }
+.notice-warning { margin: 2px 0 0; font-size: var(--fs-sm); max-width: 70ch; }
+.notice-mission.is-unchecked { border-left-color: var(--warn); }
+.checks { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--border); }
+.check-row { padding: 9px 2px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
+.check-line { display: flex; align-items: center; gap: 10px; margin: 0; }
+.check-row .clamp { padding-left: 26px; }
+.check-findings { color: var(--text-2); }
+.mission-state > span { min-width: 0; }
+.mission-state a { color: inherit; }
+
+/* ---- small truths ---- */
+@media (hover: none) { .thread-preview { padding-right: 30px; } }     /* room for the always-visible row menu */
+.tl-more { align-self: flex-start; font-size: var(--fs-sm); padding-left: calc(var(--tl-name) + 12px); }
+.agh-links { display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: var(--fs-sm); }
+.sb-readonly { color: var(--text-2); }
+.role-row-kind { font-size: var(--fs-xs); white-space: nowrap; flex: none; }
+.set-nav a[aria-current="true"] { color: var(--text); font-weight: 600; }
+.page-head .page-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 700px) {
+  .rail-jump { width: auto; flex: none; padding: 5px 8px 3px; margin: 0; }
+  .rail-needs { flex-direction: row; gap: 3px; padding: 4px 6px; }
+  .rail-needs .need-dot { position: static; }
+  .rail-needs-label { display: none; }
+  .palette-overlay { padding-top: 10px; }
+  .palette { max-height: 80vh; }
+  .palette-foot span:not(.palette-count) { display: none; }
+  .first-map-row { grid-template-columns: 1fr; gap: 0; }
+  /* the sentence of state moves under the title instead of disappearing */
+  .page-head .page-sub { flex-basis: 100%; order: 5; white-space: normal; }
+}

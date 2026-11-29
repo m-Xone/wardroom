@@ -15,7 +15,8 @@ export function holdText(m) {
   if (h.reason === 'waiting') return `Waiting for an answer.${detail}`;
   if (h.reason === 'paused') return `Paused:${detail || ' you stopped an agent'}. Message them to continue.`;
   if (h.reason === 'error') return `Stopped on an error.${detail}`;
-  return 'Gone quiet: no agent is active. Message the director to get it moving, or cancel the mission.';
+  // A solo order has no director: its one specialist is who to nudge.
+  return `Gone quiet: no agent is active. Message ${m.mode === 'solo' || !m.director_agent_id ? 'the agent working on it' : 'the director'} to get it moving, or cancel the mission.`;
 }
 
 /** Which holds want the user's attention (a mission waiting for an answer is working as intended). */
@@ -34,7 +35,7 @@ export function RaiseBudget({ mission: m }) {
     e.preventDefault();
     if (!valid || busy) return;
     setBusy(true);
-    const out = await attempt(() => api.setMissionBudget(m.id, { add_usd: amount }), 'Budget raised; the crew is carrying on');
+    const out = await attempt(() => api.setMissionBudget(m.id, { add_usd: amount }), m.mode === 'solo' ? 'Budget raised; the work carries on' : 'Budget raised; the crew is carrying on');
     setBusy(false);
     if (out && out.id) actions.upsertMission(out);
   };

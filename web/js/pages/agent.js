@@ -1,7 +1,7 @@
 // The agent page. In reading order: who this is and what state it is in (header, always visible); what it is
 // doing right now (the live stream, with steering docked under it); who it is talking to, what it is working on,
 // where it comes from and what it has cost (side column, which stacks under the stream on narrow screens).
-import { html, useEffect } from '../lib/preact.js';
+import { html } from '../lib/preact.js';
 import { useMediaQuery, useNow } from '../lib/hooks.js';
 import { links, setQuery } from '../router.js';
 import { Empty, Loading, cx } from '../components/ui.js';
@@ -20,12 +20,6 @@ function AgentView({ ctx, query }) {
   const traffic = useTraffic(agent.id, useTrafficSignal(agent, threadId));
   const view = STREAM_VIEWS.some((v) => v.value === query.tab) ? query.tab : 'all';
 
-  useEffect(() => {
-    // after the shell has set the generic title for this route
-    const t = setTimeout(() => { document.title = `${agent.name || 'Agent'} · Wardroom`; }, 0);
-    return () => clearTimeout(t);
-  }, [agent.name]);
-
   return html`<div class="page agp">
     <${AgentHeader} ctx=${ctx} lineage=${lineage.data} />
     <div class=${cx('agp-body', wide && 'is-wide')}>
@@ -41,8 +35,6 @@ function AgentView({ ctx, query }) {
 
 export function AgentPage({ agentId, query }) {
   const ctx = useAgentContext(agentId);
-  const known = !!ctx.agent;
-  useEffect(() => { if (!known) document.title = 'Agent · Wardroom'; }, [agentId, known]);
   if (!ctx.agent) {
     return html`<div class="page">${ctx.missing
       ? html`<${Empty} icon="agents" title=${ctx.missing.status === 404 ? 'No such agent' : 'Could not load this agent'}

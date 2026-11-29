@@ -598,6 +598,7 @@ core/wardroom/          the control plane
   lineage.py            the estate shown at birth, the legacy request, bequests, consult_ancestors
   succession.py         old age, the hand-over to an heir, what the heir is handed
   lineage_views.py      read-only family views for the API
+  attention.py          where the user is needed, worked out on request (`GET /attention`)
   events.py             event log + SSE fan-out
   llm.py, models.py     Claude provider (caching, compaction, fallbacks, negotiation); scripted mock provider
   prompts.py            lead prompt, shared crew prompt, role prompts and the roster
@@ -621,6 +622,7 @@ core/tests/           end-to-end tests on the mock provider; live-provider tests
 stoa/                 the hosting service
 web/                  the web app (no build step)
 docs/API.md           the contracts between web app, core and Stoa
+docs/UI.md            a tour of the web app for its user, and the keyboard shortcuts
 ```
 
 Runtime state lives outside the repo, in two per-user data directories: Wardroom's (database, thread workspaces,

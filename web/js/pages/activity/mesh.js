@@ -146,7 +146,7 @@ export function Mesh({ threadId, agents, missions, tasks, bus, leadId, agentsByI
     </div>`}
     <div class="mesh-body" ref=${box}>
       ${!model.nodes.length ? html`<p class="muted">${compact ? 'It has not been connected to anyone yet. Lines appear when it is given work or exchanges a message.'
-          : 'No agents to draw yet. They appear here as the lead commissions a crew.'}</p>`
+          : 'No agents to draw yet. They appear here as the lead hands out work.'}</p>`
         : table ? html`<${Connections} model=${model} agentsById=${agentsById} selected=${live} onSelect=${setSelected} now=${now} />`
         : html`<${MeshGraph} model=${model} bus=${bus} selected=${live} onSelect=${setSelected} label=${label} />
           <${Legend} model=${model} compact=${compact} />`}

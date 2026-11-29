@@ -206,6 +206,7 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `GET /threads/{id}/activity` | `{thread: Thread, agents: Agent[], missions: Mission[], tasks: Task[], bus: BusMessage[] (latest 300, ascending), sandboxes: Sandbox[], usage: Usage}` |
 | `GET /activity` | `{agents: Agent[] (status running/queued/waiting, all threads), missions: Mission[] (queued/running), threads: {id,title}[], usage_today: Usage, queue_depth: int}` |
 | `GET /threads/{id}/usage/requests?limit=500` | every model request for the thread, oldest first: `[{id, ts, agent_id, agent, role, model, input_tokens (uncached), cache_write_tokens, cache_read_tokens, prompt_tokens (the three summed), cached_pct, output_tokens, cost_usd}]` |
+| `GET /agents?living=1&limit=500` | `[{id, name, role, status, generation, thread_id, thread_title, mission_id}]` — agents of every thread that is not archived, most recently active first, in brief (what a "jump to an agent" list needs; `GET /agents/{id}` has the whole `Agent`). `living=0` includes retired agents; `limit` is 1..2000 |
 | `GET /agents/{id}` | `Agent` |
 | `GET /agents/{id}/transcript?after_seq=0&limit=200` | `{items: TranscriptItem[], last_seq: int}` ascending; use `before_seq` instead of `after_seq` to page backwards (returns the `limit` items below it) |
 | `POST /agents/{id}/message` `{content, reply_to?}` | `{ok:true}` — puts a message from the user straight into that agent's work queue. A message to a retired agent goes to whoever holds its seat now. To a lead it is an ordinary thread message; to anyone else it is also recorded on the bus with the user as sender. `reply_to` as for `POST /threads/{id}/messages` |
@@ -215,6 +216,7 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 | `GET /agents/{id}/traffic?limit=200&before=<ts>` | `{items: TrafficItem[], has_more: bool}`, newest first: what reached this agent's work queue and what it sent (below). `limit` is 1..500; `before` (an ISO timestamp, normally the `ts` of the last item received) pages backwards; a malformed one is a `400` |
 | `PATCH /agents/{id}` `{model?, effort?}` | `Agent` — changes what one agent runs on, from its next model call. `model` is a catalogue id or alias and `effort` one of `Settings.efforts` (else `400`; so is a body with neither). For a thread's lead this is the thread's settings change (same notice, same `thread.settings`); any other agent is told in an operator note at its next turn. `409` for a retired agent |
 | `GET /activity/turns` | `{turns: [{agent_id, thread_id, turn, started_at}]}` — one entry per agent whose status is `running`: when the turn it is in began. Live updates come from `agent.turn_started`, whose envelope `ts` is the same moment |
+| `GET /attention` | `{items: AttentionItem[], count: int, threads: {thread_id: int}}` — where the user is needed, across every thread that is not archived (below). Nothing is stored: it is worked out on request, and an item leaves the list by itself when it no longer applies. `threads` counts the items of each thread. No event of its own: a reader refetches when `thread.updated`, `mission.updated`, `agent.updated`, `message.updated` or `egress.event` arrives |
 | `POST /missions/{id}/cancel` | `Mission` |
 | `POST /missions/{id}/budget` `{budget_usd}` or `{add_usd}` | `Mission` — sets the spending budget (0 = none), or raises it by `add_usd` above the larger of the budget and what is spent; a mission paused at its budget resumes once the budget exceeds what it has spent |
 | `GET /missions/{id}` | `Mission` |
@@ -245,6 +247,26 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 
 A page never ends inside a millisecond: items sharing the `ts` of a page's last item all come with it, so a page can
 hold a few more than `limit`.
+
+```jsonc
+// AttentionItem (GET /attention): one thing that waits on the user, or that they should know about
+{ "id": "question:msg_…",       // unique within the list: "<kind>:<what it is about>"
+  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | daily_limit
+  "thread_id": "th_…", "thread_title": "string",   // null for daily_limit, and for a refusal the proxy could not place
+  "mission_id": null, "agent_id": null,            // set when the item is about one
+  "title": "string",            // the mission's title, the agent's name, the refused host, or a fixed phrase
+  "detail": "at most 200 characters: the question, the hold's detail, the agent's error, the refusal's reason",
+  "since": "…" }                // when it began, or null
+```
+
+| `kind` | listed while | extra fields |
+|---|---|---|
+| `question` | a question from the lead (`ask_user`) has no answer | `message_id` |
+| `budget`, `stalled`, `error` | an open mission is on hold for that reason (`Mission.hold.reason`). `waiting` and `paused` holds are not listed: the first is the mission working as intended, the second the user's own doing | |
+| `unchecked` | a crew mission is `done` with `acceptance.state` `skipped` or `unavailable` (its report was delivered without passing the independent check) and the user has not opened the thread since it finished: the thread has unread messages, and the newest one they have read is older than the mission's end | `state` |
+| `agent_error` | a lead, or an agent of an open mission, has status `error`. Not listed when its mission is already listed as `error` | |
+| `blocked` | in the last 24 hours a sandbox was refused a site for a reason a change of policy would fix (`host not on the allowlist`, `port not allowed`, `ip address not listed`), and the site is still not allowed | `host`, `port`, `count` |
+| `daily_limit` | today's spending has reached `limits.daily_budget_usd` | `spent_usd`, `cap_usd` |
 
 ### 1.4 Memory & notes
 

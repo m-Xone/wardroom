@@ -5,7 +5,7 @@ import { useAutoGrow } from '../lib/hooks.js';
 import { lsGet, lsSet } from '../lib/storage.js';
 import { Spinner, cx } from './ui.js';
 
-export function Composer({ draftKey, placeholder, sending, onSend, working, onInterrupt, interrupting, autoFocus, hint }) {
+export function Composer({ draftKey, placeholder, sending, onSend, working, onInterrupt, interrupting, autoFocus, hint, seed }) {
   const [text, setText] = useState(() => (draftKey ? lsGet('draft.' + draftKey, '') : ''));
   const ref = useAutoGrow(text, 260);
 
@@ -18,6 +18,14 @@ export function Composer({ draftKey, placeholder, sending, onSend, working, onIn
     setText(v);
     if (draftKey) lsSet('draft.' + draftKey, v);
   };
+
+  // `seed` = {text, n}: put a suggested message in the box (a new `n` each time) for the user to edit and send.
+  const seedN = seed ? seed.n : 0;
+  useEffect(() => {
+    if (!seedN) return;
+    update(seed.text);
+    if (ref.current) { ref.current.focus(); ref.current.setSelectionRange(seed.text.length, seed.text.length); }
+  }, [seedN]);
 
   const submit = async () => {
     const content = text.trim();
@@ -32,6 +40,11 @@ export function Composer({ draftKey, placeholder, sending, onSend, working, onIn
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       submit();
+    } else if (e.key === 'Escape' && !e.defaultPrevented) {
+      // Leave the box (what was typed stays): single-letter shortcuts only act while nothing is being typed.
+      e.target.blur();
+      const main = document.getElementById('main');
+      if (main) main.focus({ preventScroll: true });
     }
   };
 

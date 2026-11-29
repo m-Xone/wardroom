@@ -56,7 +56,7 @@ export function BusView({ messages, agents: agentList }) {
 
   return html`<section class="bus" aria-label="Messages between agents">
     <div class="view-bar">
-      <h3 class="section-title">${messages.length === 1 ? '1 message' : `${messages.length} messages`} between agents</h3>
+      <h2 class="section-title">${messages.length === 1 ? '1 message' : `${messages.length} messages`} between agents</h2>
       <div class="row">
         ${filter ? html`<label class="check"><input type="checkbox" checked=${onlyDirect} onChange=${(e) => setOnlyDirect(e.target.checked)} /> Direct only</label>` : null}
         <${Icon} name="filter" size=${14} class="muted" />

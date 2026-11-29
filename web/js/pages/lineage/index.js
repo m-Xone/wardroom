@@ -7,7 +7,10 @@ import { api } from '../../api.js';
 import { useStore } from '../../store.js';
 import { links } from '../../router.js';
 import { ErrorBox, Loading } from '../../components/ui.js';
+import { arrowNav } from '../../components/shortcuts.js';
 import { useAgentsSignature, useThrottled } from '../memory/live.js';
+
+const NO_ROLES = [];
 
 function sentence(f) {
   const lessons = (f.lessons.family || 0) + (f.lessons.thread || 0);
@@ -36,9 +39,12 @@ export function LineageIndex() {
     return out;
   }, [data]);
 
+  const roles = useStore((s) => (s.settings && s.settings.roles) || NO_ROLES);
+  const legacy = useMemo(() => new Set(roles.filter((r) => r.legacy).map((r) => r.id)), [roles]);
   const families = data ? data.families : [];
   const withLife = families.filter((f) => f.agents || f.lessons.family || f.lessons.thread);
-  const empty = families.filter((f) => !(f.agents || f.lessons.family || f.lessons.thread));
+  // Retired roles (planner, creator) get no new agents: a family of theirs is listed only if it ever had members.
+  const empty = families.filter((f) => !(f.agents || f.lessons.family || f.lessons.thread) && !legacy.has(f.role));
   const agents = withLife.reduce((n, f) => n + f.agents, 0);
   const living = withLife.reduce((n, f) => n + f.living, 0);
   const deepest = withLife.reduce((best, f) => (f.generations > (best ? best.generations : 0) ? f : best), null);
@@ -58,7 +64,7 @@ export function LineageIndex() {
           <p class="lin-intro">Agents of one role form a family. Each new agent descends from the most recent of its role that left lessons,
             inherits them, and is asked for its own when its work is done.${deepest && deepest.generations > 1
               ? ` The longest line so far is the ${deepest.label.toLowerCase()} family’s, ${plural(deepest.generations, 'generation')} deep.` : ''}</p>
-          ${withLife.length ? html`<ul class="lin-fams">
+          ${withLife.length ? html`<ul class="lin-fams" onKeyDown=${arrowNav('a.lin-fam')}>
             ${withLife.map((f) => {
               const m = newest[f.role];
               return html`<li key=${f.role}>

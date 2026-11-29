@@ -3,6 +3,7 @@
 import { html } from '../../lib/preact.js';
 import { plural, roleLabel, statusLabel } from '../../lib/format.js';
 import { ago } from '../../lib/time.js';
+import { acceptanceWords, checkVerdictWords, isSolo } from '../../lib/missions.js';
 import { AgentLink } from '../../components/ui.js';
 
 export const TERMINAL = ['done', 'failed', 'cancelled'];
@@ -15,6 +16,7 @@ const KINDS = {
   mission_hold: 'mission on hold', wakeup: 'scheduled wake-up', nudge: 'nudge', notice: 'notice',
   context: 'what it was told at the start', legacy: 'asked what to pass on', succession: 'asked to hand over',
   inheritance: 'handover from its predecessor', question_reminder: 'reminder of an open question',
+  review_request: 'a revision to review again', acceptance_feedback: 'sent back by the inspector',
   reply: 'reply to you', question: 'question to you',
 };
 
@@ -84,7 +86,8 @@ export function taskRef(task) {
 
 /** Every task this agent holds or held, the one it is on now first. One agent may work several in a row. */
 export function tasksOf(agent, tasks) {
-  const mine = tasks.filter((t) => t.assignee_agent_id === agent.id || t.id === agent.task_id);
+  // `assign_to` names it while a follow-up waits for it to settle what it is on: that is its work too, just not yet.
+  const mine = tasks.filter((t) => t.assignee_agent_id === agent.id || t.id === agent.task_id || (t.assign_to === agent.id && !t.assignee_agent_id));
   const rank = (t) => (t.id === agent.task_id ? 0 : TERMINAL.includes(t.status) ? 2 : 1);
   return mine.sort((a, b) => rank(a) - rank(b) || String(b.created_at || '').localeCompare(String(a.created_at || '')));
 }
@@ -95,7 +98,7 @@ export function tasksOf(agent, tasks) {
  * include reviews, so `mixed` says to call them "tasks and reviews".
  */
 export function missionProgress(mission, tasks) {
-  const work = (tasks || []).filter((t) => t.mission_id === mission.id && !t.review_of && t.kind !== 'review');
+  const work = (tasks || []).filter((t) => t.mission_id === mission.id && !t.review_of && t.kind !== 'review' && t.kind !== 'acceptance');
   if (work.length) {
     const n = (...statuses) => work.filter((t) => statuses.includes(t.status)).length;
     return { total: work.length, done: n('done'), failed: n('failed'), running: n('running', 'review'), mixed: false };
@@ -104,18 +107,8 @@ export function missionProgress(mission, tasks) {
   return { total: c.tasks || 0, done: c.done || 0, failed: c.failed || 0, running: c.running || 0, mixed: true };
 }
 
-/** A mission's acceptance check, in words; '' when the mission has none (the field is optional). */
-export function acceptanceWords(mission) {
-  const a = mission && mission.acceptance;
-  if (!a || !a.state) return '';
-  const round = a.round > 1 ? ` (round ${a.round})` : '';
-  const s = String(a.state);
-  if (/^(pending|queued|waiting)$/.test(s)) return 'waiting to be checked independently';
-  if (/^(running|checking|in_progress|review)$/.test(s)) return `being checked independently${round}`;
-  if (/^(rejected|revise|failed|sent_back|returned)$/.test(s)) return `sent back by the inspector${round}`;
-  if (/^(accepted|approved|passed|done)$/.test(s)) return `accepted by the inspector${round}`;
-  return `acceptance: ${statusLabel(s)}${round}`;
-}
+// A mission's independent check in words lives with the rest of the mission vocabulary (lib/missions.js).
+export { acceptanceWords };
 
 /**
  * The agent's state in one sentence. `c` = {task, mission, tasks, agentsById, thread, heir, now}.
@@ -127,6 +120,7 @@ export function stateSentence(agent, c) {
   const out = [];
   const role = agent.role;
   const reviewing = task && (task.kind === 'review' || task.review_of);
+  const checking = task && task.kind === 'acceptance';
   const target = reviewing ? tasks.find((t) => t.id === task.review_of) : null;
   const open = task && !TERMINAL.includes(task.status);
   const doing = agent.activity ? ` · ${agent.activity}` : '';
@@ -141,7 +135,8 @@ export function stateSentence(agent, c) {
     out.push(open ? `Stopped on an error while working on ${taskRef(task)}` : 'Stopped on an error');
   } else if (agent.status === 'running') {
     // A task that is settled is no longer what it is working on (it may be reflecting on what to pass on).
-    if (reviewing && open) out.push(`Reviewing ${target ? taskRef(target) : taskRef(task)}${doing}`);
+    if (checking && open) out.push(`Checking ${mission ? `“${mission.title}”` : 'its mission'} independently before the report is delivered${doing}`);
+    else if (reviewing && open) out.push(`Reviewing ${target ? taskRef(target) : taskRef(task)}${doing}`);
     else if (open) out.push(`Working on ${taskRef(task)}${doing}`);
     else if (role === 'director' && mission && !TERMINAL.includes(mission.status)) out.push(`Directing “${mission.title}”${doing}`);
     else out.push(`Working${doing}`);
@@ -154,6 +149,7 @@ export function stateSentence(agent, c) {
         .map((t) => (c.agentsById[t.assignee_agent_id] || {}).name || roleLabel(t.role));
       out.push(`Waiting for a review of ${taskRef(task)}${reviewers.length ? ` by ${reviewers.join(', ')}` : ''}`);
     } else if (open) out.push(`Waiting on someone, with ${taskRef(task)} still open`);
+    else if (mission && isSolo(mission) && !TERMINAL.includes(mission.status)) out.push(agent.activity ? `Waiting · ${agent.activity}` : 'Waiting, with its order still open');
     else if (role === 'director' && mission) {
       const n = missionProgress(mission, tasks);
       out.push(n.total ? `Waiting on its crew: ${n.done} of ${plural(n.total, 'task')} done` : 'Waiting on its crew');
@@ -161,7 +157,9 @@ export function stateSentence(agent, c) {
   } else if (agent.status === 'idle') {
     if (role === 'lead' && thread && thread.open_questions > 0) out.push('Idle, waiting for your answer to a question');
     else if (role === 'lead' && thread && thread.open_missions > 0) out.push(`Idle while ${plural(thread.open_missions, 'mission')} ${thread.open_missions === 1 ? 'runs' : 'run'}`);
-    else if (reviewing && TERMINAL.includes(task.status)) {
+    else if (checking && TERMINAL.includes(task.status)) {
+      out.push(`Idle. Checked ${mission ? `“${mission.title}”` : 'its mission'} independently and ${checkVerdictWords(verdictOf(task), task.status)}`);
+    } else if (reviewing && TERMINAL.includes(task.status)) {
       // a review task's own key and title are plumbing; what matters is whose work it reviewed and what it said
       const verdict = verdictWords(verdictOf(task));
       const what = target ? taskRef(target) : 'the work it was given';

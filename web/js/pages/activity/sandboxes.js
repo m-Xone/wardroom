@@ -90,6 +90,8 @@ function SandboxRow({ sandbox: sb, selected, onSelect, now, refusals, policyMode
       <span class="sb-meta sb-words" title=${[sb.runtime && `runtime ${sb.runtime}`, sb.image && `image ${sb.image}`].filter(Boolean).join(' · ') || null}>
         ${tierWords(sb.mode, sb.runtime)} · ${routeWords(sb, policyMode)}
       </span>
+      ${sb.read_only ? html`<span class="sb-meta sb-readonly"><${Icon} name="lock" size=${12} class="inline-icon" /> Read-only: reviewers and inspectors run their
+        commands here. It can read the thread’s files but not change them.</span>` : null}
       <span class="sb-foot muted truncate">
         ${creator ? `by ${creator.name} · ` : ''}${sb.last_used_at ? `used ${ago(sb.last_used_at, now)}` : `created ${ago(sb.created_at, now)}`}
       </span>
@@ -135,7 +137,7 @@ export function SandboxesView({ sandboxes }) {
   if (!sorted.length) {
     const off = sbx && (sbx.mode === 'off' || sbx.available === false);
     return html`<${Empty} icon="box" title=${off ? 'Code cannot be run on this machine' : 'No sandboxes'}>${off
-      ? html`${sbx.isolation || 'No sandbox is available.'} <a href=${links.settings()}>See Settings</a> for what to install.`
+      ? html`${sbx.isolation || 'No sandbox is available.'} <a href=${links.settings('sandbox')}>See Settings</a> for what to install.`
       : `Agents create a sandbox (${sbx ? tierWords(sbx.mode, sbx.runtime) : 'an isolated container'}) when they need to run code. Each is listed here with how it is isolated, what it can reach, and its live output.`}<//>`;
   }
   return html`<section class="sandboxes" aria-label="Sandboxes">

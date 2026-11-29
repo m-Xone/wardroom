@@ -9,7 +9,8 @@ import { useStore } from '../../store.js';
 import { links } from '../../router.js';
 import { AgentAvatar, AgentLink, RoleChip, cx } from '../../components/ui.js';
 import { holdText, holdTone } from '../../components/mission-hold.js';
-import { acceptanceWords, stateSentence } from './words.js';
+import { acceptanceOf } from '../../lib/missions.js';
+import { stateSentence } from './words.js';
 
 /** How far through its life the agent is: a thin meter and the number, only when ageing is switched on. */
 function Age({ age }) {
@@ -35,8 +36,11 @@ function alerts(ctx) {
     out.push({ tone: holdTone(m) || 'info', text: `${agent.role === 'lead' ? `“${m.title}”` : 'Its mission'} is on hold. ${holdText(m)}` });
   }
   if (agent.role !== 'lead' && open(mission)) {
-    const acceptance = acceptanceWords(mission);
-    if (acceptance) out.push({ tone: 'info', text: `Its mission is ${acceptance}.` });
+    const check = acceptanceOf(mission);
+    if (check) {
+      out.push({ tone: 'info', text: check.state === 'sent_back' ? `Its mission’s report was ${check.words}; the director is revising it.`
+        : `Its mission’s report is ${check.words}.` });
+    }
   }
   return out;
 }
@@ -82,5 +86,11 @@ export function AgentHeader({ ctx, lineage, compact, children }) {
       ${!retired && agent.pending_inbox > 0 && agent.status !== 'queued' ? html`<span class="text-warn">${plural(agent.pending_inbox, 'item')} waiting in its queue</span>` : null}
     </p>
     ${notes.map((n, i) => html`<p key=${i} class=${cx('agh-alert', `is-${n.tone}`)} role=${n.tone === 'err' ? 'alert' : 'status'}>${n.text}</p>`)}
+    ${compact || !threadId ? null : html`<nav class="agh-links" aria-label="Around this agent">
+      <a href=${links.thread(threadId)}>Conversation</a>
+      ${ctx.mission ? html`<a href=${links.threadActivity(threadId, { mission: ctx.mission.id })}>Its ${ctx.mission.mode === 'solo' ? 'order' : 'mission'}</a>` : null}
+      <a href=${links.feed(threadId, { agent: agent.id })}>Its posts in the feed</a>
+      <a href=${links.lineage(agent.role)}>The ${roleLabel(agent.role).toLowerCase()} family</a>
+    </nav>`}
   </header>`;
 }

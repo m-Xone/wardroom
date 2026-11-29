@@ -1,7 +1,10 @@
 // Settings page. A long form, so it is a list of sections, each with a heading and a sentence saying what it
-// controls, and a row of links at the top to jump to one. The sections live in pages/settings/.
-import { html } from '../lib/preact.js';
+// controls, and a row of links at the top to jump to one. Each section has an address (#/settings/<section>), so
+// the command palette and the "needs you" list can land on it. The sections live in pages/settings/.
+import { html, useEffect } from '../lib/preact.js';
+import { systemStatus } from '../lib/status.js';
 import { actions, useStore } from '../store.js';
+import { links } from '../router.js';
 import { ErrorBox, Loading } from '../components/ui.js';
 import { ApiKeySection } from './settings/access.js';
 import { AppearanceSection, DefaultsSection, ProfileSection, SystemSection } from './settings/general.js';
@@ -10,35 +13,61 @@ import { SandboxSection } from './settings/sandbox.js';
 import { NetworkSection } from './settings/network.js';
 import { BlockedSection } from './settings/blocked.js';
 
-const JUMPS = [
-  ['set-access', 'Model access'], ['set-profile', 'Profile'], ['set-models', 'Models'], ['set-limits', 'Limits'],
-  ['set-lineage', 'Lifespan and lessons'], ['set-sandbox', 'Sandbox'], ['set-network', 'Network access'], ['set-blocked', 'Blocked requests'],
-  ['set-appearance', 'Appearance'], ['set-system', 'System status'],
+/** [section, label, what you would type to find it]. The element id of a section is `set-<section>`. */
+export const SETTINGS_SECTIONS = [
+  ['access', 'Model access', 'api key oauth token sign in credentials'],
+  ['profile', 'Profile', 'verbosity tone custom instructions'],
+  ['models', 'Models', 'default model effort per role override'],
+  ['limits', 'Limits', 'budget daily limit concurrent agents review rounds independent check acceptance reminder'],
+  ['lineage', 'Lifespan and lessons', 'lifespan tokens successor heir lessons estate'],
+  ['sandbox', 'Sandbox', 'code execution isolation gvisor docker'],
+  ['network', 'Network access', 'allowlist egress sites ports proxy'],
+  ['blocked', 'Blocked requests', 'refused sites network log'],
+  ['appearance', 'Appearance', 'theme dark light'],
+  ['system', 'System status', 'version health stoa live stream'],
 ];
 
-function jump(id) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+function jump(section) {
+  const el = document.getElementById(`set-${section}`);
+  if (!el) return false;
+  // No smooth scrolling: arriving from another page (the palette, "needs you") should simply be there.
+  el.scrollIntoView({ block: 'start' });
   const heading = el.querySelector('.set-title');
   if (heading) { heading.setAttribute('tabindex', '-1'); heading.focus({ preventScroll: true }); }
+  return true;
 }
 
-export function SettingsPage() {
+export function SettingsPage({ section }) {
   const settings = useStore((s) => s.settings);
   const error = useStore((s) => s.settingsError);
   const conn = useStore((s) => s.conn);
   const hasEgress = !!(settings && settings.egress);
   const hasLineage = !!(settings && settings.limits && 'lifespan_tokens' in settings.limits);
-  const jumps = JUMPS.filter(([id]) => (settings || id === 'set-appearance')
-    && (hasEgress || (id !== 'set-network' && id !== 'set-blocked')) && (hasLineage || id !== 'set-lineage'));
+  const jumps = SETTINGS_SECTIONS.filter(([id]) => (settings || id === 'appearance')
+    && (hasEgress || (id !== 'network' && id !== 'blocked')) && (hasLineage || id !== 'lineage'));
+  const status = systemStatus(conn, settings, error);
+  const mode = settings && settings.llm ? settings.llm.mode : null;
+  // The state of the installation in one line: what a reader should know before changing anything below.
+  const notes = mode === 'mock' ? status.notes.filter((n) => n !== 'All systems normal') : status.notes;
+  const lead = !settings ? '' : [mode === 'mock' ? 'Offline mock model, no real model calls' : null, ...notes].filter(Boolean).join(' · ');
+
+  // Land on the section the address names, once the sections exist (they render only when settings have loaded).
+  useEffect(() => {
+    if (!section || !settings) return undefined;
+    const t = setTimeout(() => jump(section), 60);
+    return () => clearTimeout(t);
+  }, [section, !!settings]);
+
   return html`<div class="page">
-    <header class="page-head"><h1 class="page-title">Settings</h1></header>
+    <header class="page-head">
+      <h1 class="page-title">Settings</h1>
+      ${lead ? html`<span class=${`page-sub${status.tone === 'err' ? ' text-err' : ''}`} role="status">${lead}</span>` : null}
+    </header>
     <div class="page-body">
       <div class="page-narrow set-stack">
         ${settings ? html`<nav class="set-nav" aria-label="Sections of this page">
-          ${jumps.map(([id, label]) => html`<button type="button" key=${id} class="link-btn" onClick=${() => jump(id)}>${label}</button>`)}
+          ${jumps.map(([id, label]) => html`<a key=${id} class="link-btn" href=${links.settings(id)}
+            aria-current=${section === id ? 'true' : null} onClick=${() => { if (section === id) jump(id); }}>${label}</a>`)}
         </nav>` : null}
         ${error ? html`<${ErrorBox} error=${error} onRetry=${() => actions.loadSettings()} compact />` : null}
         ${!settings && !error ? html`<${Loading} label="Loading settings…" />` : null}

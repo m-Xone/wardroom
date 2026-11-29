@@ -4,6 +4,8 @@ import { Icon } from '../lib/icons.js';
 import { useNow, useStored } from '../lib/hooks.js';
 import { plural, statusLabel } from '../lib/format.js';
 import { plainSnippet } from '../lib/markdown.js';
+import { threadAttention, threadAttentionLine } from '../lib/attention.js';
+import { arrowNav } from './shortcuts.js';
 import { api } from '../api.js';
 import { actions, useStore } from '../store.js';
 import { links, navigate } from '../router.js';
@@ -52,19 +54,22 @@ export function threadMenuItems(thread, opts) {
   ];
 }
 
+/** What is going on in a thread, in a few words: agents at work, missions open. Empty when it is at rest. */
 function stateLine(t) {
   const parts = [];
-  if (t.open_questions > 0) parts.push(t.open_questions === 1 ? 'question for you' : `${t.open_questions} questions for you`);
-  if (t.state && t.state !== 'idle') parts.push(statusLabel(t.state));
-  if (t.active_agents > 0) parts.push(plural(t.active_agents, 'agent'));
-  if (t.open_missions > 0) parts.push(plural(t.open_missions, 'mission'));
+  if (t.active_agents > 0) parts.push(`${plural(t.active_agents, 'agent')} working`);
+  if (t.open_missions > 0) parts.push(`${plural(t.open_missions, 'mission')} open`);
   return parts.join(' · ');
 }
 
-function ThreadItem({ thread: t, active, now, onPick }) {
+function ThreadItem({ thread: t, active, now, onPick, needs, attentionKnown }) {
   const lm = t.last_message;
   const preview = lm ? (lm.role === 'user' ? 'You: ' : '') + plainSnippet(lm.preview || '', 160) : 'No messages yet';
   const line = stateLine(t);
+  // Where you are needed in this thread: the same words and the same amber dot as everywhere else (lib/attention.js).
+  // Until the list of what needs you has loaded, an open question is still known from the thread itself.
+  const need = needs.length ? threadAttentionLine(needs)
+    : !attentionKnown && t.open_questions > 0 ? (t.open_questions === 1 ? 'question for you' : `${t.open_questions} questions for you`) : '';
   return html`<li class=${cx('thread-item', active && 'is-active', t.unread > 0 && 'is-unread', t.archived && 'is-archived')}>
     <a class="thread-link" href=${links.thread(t.id)} aria-current=${active ? 'page' : null} onClick=${onPick}>
       <span class="thread-row">
@@ -73,9 +78,10 @@ function ThreadItem({ thread: t, active, now, onPick }) {
         <${Time} value=${(lm && lm.created_at) || t.updated_at} now=${now} />
       </span>
       <span class="thread-preview truncate">${preview}</span>
-      ${line || t.archived || t.unread > 0 ? html`<span class="thread-row thread-meta">
-        <span class=${cx('thread-state truncate', t.state === 'working' && 'is-working', (t.state === 'waiting' || t.open_questions > 0) && 'is-waiting')}>
-          ${line || (t.archived ? 'Archived' : '')}
+      ${need || line || t.archived || t.unread > 0 ? html`<span class="thread-row thread-meta">
+        ${need ? html`<span class="need truncate"><span class="need-dot" aria-hidden="true"></span><span class="sr-only">Needs you: </span>${need}</span>` : null}
+        <span class=${cx('thread-state truncate', t.state === 'working' && 'is-working')}>
+          ${need && line ? `· ${line}` : line || (!need && t.archived ? 'Archived' : '')}
         </span>
         ${t.unread > 0 ? html`<span class="count-badge" aria-label=${`${t.unread} unread`}>${t.unread > 99 ? '99+' : t.unread}</span>` : null}
       </span>` : null}
@@ -92,7 +98,10 @@ export function ThreadList({ activeId, onPick }) {
   const epoch = useStore((s) => s.epoch);
   const [q, setQ] = useState('');
   const [showArchived, setShowArchived] = useStored('threads.showArchived', false);
+  const attention = useStore((s) => s.attention);
   const now = useNow();
+  const item = (t) => html`<${ThreadItem} key=${t.id} thread=${t} active=${t.id === activeId} now=${now} onPick=${onPick}
+    needs=${threadAttention(attention, t.id)} attentionKnown=${!!attention} />`;
 
   useEffect(() => {
     if (showArchived) actions.loadThreads(true);
@@ -118,16 +127,13 @@ export function ThreadList({ activeId, onPick }) {
   else if (!open.length && !archived.length) {
     body = q.trim()
       ? html`<${Empty} icon="search" title="No matches">Nothing matches “${q.trim()}”.<//>`
-      : html`<${Empty} icon="threads" title="No threads yet">Start one to brief your lead agent.<//>`;
+      : html`<${Empty} icon="threads" title="No threads yet">Each piece of work gets a thread: a conversation with its own lead agent.
+          They are listed here, newest first, with what each is doing and whether it needs you.<//>`;
   } else {
     body = html`
-      <ul class="thread-items">
-        ${open.map((t) => html`<${ThreadItem} key=${t.id} thread=${t} active=${t.id === activeId} now=${now} onPick=${onPick} />`)}
-      </ul>
-      ${archived.length ? html`<div class="thread-section section-title">Archived</div>
-        <ul class="thread-items">
-          ${archived.map((t) => html`<${ThreadItem} key=${t.id} thread=${t} active=${t.id === activeId} now=${now} onPick=${onPick} />`)}
-        </ul>` : null}`;
+      <ul class="thread-items">${open.map(item)}</ul>
+      ${archived.length ? html`<h2 class="thread-section section-title">Archived</h2>
+        <ul class="thread-items">${archived.map(item)}</ul>` : null}`;
   }
 
   return html`<div class="thread-list">
@@ -144,6 +150,6 @@ export function ThreadList({ activeId, onPick }) {
       <${IconButton} icon="archive" label=${showArchived ? 'Hide archived threads' : 'Show archived threads'}
         active=${showArchived} onClick=${() => setShowArchived(!showArchived)} />
     </div>
-    <div class="thread-list-body">${body}</div>
+    <div class="thread-list-body" onKeyDown=${arrowNav('a.thread-link')}>${body}</div>
   </div>`;
 }

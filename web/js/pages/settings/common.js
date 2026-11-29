@@ -6,7 +6,7 @@ import { Button, cx } from '../../components/ui.js';
 import { toast } from '../../components/overlays.js';
 
 export function Section({ id, title, desc, children }) {
-  return html`<section class="set-section card" id=${id || null} aria-label=${title}>
+  return html`<section class="set-section" id=${id || null} aria-label=${title}>
     <header class="set-head"><h2 class="set-title">${title}</h2>${desc ? html`<p class="set-desc">${desc}</p>` : null}</header>
     <div class="set-body">${children}</div>
   </section>`;

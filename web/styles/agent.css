@@ -294,8 +294,7 @@ g.mesh-node { cursor: default; }
 
 /* ---- global activity: a sentence, then rows ---- */
 .ga { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; padding-top: 8px; }
-.ga-lead { margin: 0; font-size: var(--fs-xl); font-weight: 650; letter-spacing: -0.015em; }
-.ga-today { margin: -12px 0 0; max-width: 80ch; color: var(--text-2); line-height: 1.55; }
+.ga-today { margin: 0; max-width: 80ch; color: var(--text-2); font-size: var(--fs-md); line-height: 1.55; }
 .ga-today strong { color: var(--text); }
 .ga-today.is-over strong { color: var(--warn); }
 .ga-quiet { margin: 0; max-width: 70ch; color: var(--text-3); line-height: 1.55; }

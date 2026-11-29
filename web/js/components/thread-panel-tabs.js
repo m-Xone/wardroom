@@ -71,7 +71,7 @@ function ThreadNetwork({ thread }) {
   const idle = egress.mode === 'public';
   return html`<div class="panel-net">
     <h3 class="net-title">Sites this thread’s sandboxes may also reach <span class="net-count">${hosts.length}</span></h3>
-    <p class="panel-note">Added to <a href=${links.settings()}>your global list</a> for code run in this thread only. No agent can change it.
+    <p class="panel-note">Added to <a href=${links.settings('network')}>your global list</a> for code run in this thread only. No agent can change it.
       ${idle ? ' Not in use right now: sandboxes can reach the public internet.' : ''}</p>
     <${HostList} hosts=${hosts} label="this thread’s extra sites" emptyText="None. This thread’s sandboxes reach what the global list allows."
       addedText=${(h) => `${h} allowed for this thread`}

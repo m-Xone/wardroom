@@ -76,6 +76,7 @@ export const api = {
   // activity
   threadActivity: (id) => get(`/threads/${enc(id)}/activity`),
   activity: () => get('/activity'),
+  agentsIndex: () => get('/agents', { living: 1, limit: 1000 }),
   agent: (id) => get(`/agents/${enc(id)}`),
   transcript: (id, params) => get(`/agents/${enc(id)}/transcript`, params),
   messageAgent: (id, content) => post(`/agents/${enc(id)}/message`, { content }),
@@ -85,6 +86,7 @@ export const api = {
   agentTraffic: (id, params) => get(`/agents/${enc(id)}/traffic`, params),
   patchAgent: (id, body) => patch(`/agents/${enc(id)}`, body),
   activityTurns: () => get('/activity/turns'),
+  attention: () => get('/attention'),
   usageRequests: (id, limit) => get(`/threads/${enc(id)}/usage/requests`, { limit }),
   cancelMission: (id) => post(`/missions/${enc(id)}/cancel`),
   setMissionBudget: (id, body) => post(`/missions/${enc(id)}/budget`, body),

@@ -97,7 +97,10 @@ export function WhereFields({ form, patch, fixedThread }) {
   const withCurrent = (options, value, label) => (value && !options.some((o) => o.value === value) ? options.concat({ value, label }) : options);
   const threadChoices = withCurrent(threadOptions, form.thread_id, 'A thread that is archived or no longer exists');
   const missionOptions = withCurrent(missionList, form.mission_id, missions.data ? 'A mission that no longer exists' : 'Loading…');
-  const roleOptions = withCurrent(roles.map((r) => ({ value: r.id, label: r.label || r.id })), form.role, roleLabel(form.role));
+  // Retired roles (planner, creator) get no new agents, so a new lesson for one would never be read: they are
+  // offered only where the lesson being edited already belongs to one.
+  const roleOptions = withCurrent(roles.filter((r) => !r.legacy).map((r) => ({ value: r.id, label: r.label || r.id })), form.role,
+    (roles.find((r) => r.id === form.role) || {}).label || roleLabel(form.role));
 
   // A mission belongs to one thread: changing the thread forgets a mission chosen in another.
   const setThread = (thread_id) => patch({ thread_id: thread_id || null, mission_id: null });

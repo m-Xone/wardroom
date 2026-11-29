@@ -25,9 +25,8 @@
 .thread-preview { color: var(--text-2); font-size: var(--fs-sm); padding-left: 15px; display: block; }
 .thread-item.is-unread .thread-preview { color: var(--text); }
 .thread-meta { padding-left: 15px; height: 18px; }
-.thread-state { flex: 1; font-size: var(--fs-xs); color: var(--text-3); text-transform: capitalize; }
+.thread-state { flex: 1; font-size: var(--fs-xs); color: var(--text-3); }
 .thread-state.is-working { color: var(--accent-text); font-weight: 600; }
-.thread-state.is-waiting { color: var(--warn); font-weight: 600; }
 .thread-more { position: absolute; top: 5px; right: 5px; opacity: 0; background: var(--surface); box-shadow: var(--shadow-1); }
 .thread-item:hover .thread-more, .thread-more:focus-visible, .thread-item:focus-within .thread-more { opacity: 1; }
 .thread-item:hover .thread-row:first-child .time, .thread-item:focus-within .thread-row:first-child .time { visibility: hidden; }
@@ -169,12 +168,8 @@
 .todo-form { display: flex; flex-direction: column; gap: 6px; width: 100%; }
 .todo-closed summary { cursor: pointer; padding: 6px 4px; border-radius: 4px; }
 
-.pmem-list, .sched-list { display: flex; flex-direction: column; gap: 6px; }
-.pmem { display: flex; flex-direction: column; gap: 3px; width: 100%; text-align: left; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); }
-.pmem:hover { border-color: var(--border-strong); background: var(--surface-2); }
-.pmem-title { flex: 1; font-weight: 600; }
-.pmem-pin { color: var(--warn); }
-.pmem-snippet { color: var(--text-2); font-size: var(--fs-sm); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.sched-list { display: flex; flex-direction: column; gap: 6px; }
+
 .sched { display: flex; align-items: flex-start; gap: 8px; padding: 9px 6px 9px 10px; border: 1px solid var(--border); border-radius: var(--r); }
 .sched.is-disabled { opacity: 0.65; }
 .sched-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
@@ -184,7 +179,7 @@
 
 /* ---- memory editor (shared with Memory page) ---- */
 .mem-editor { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
-.mem-editor-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
 .mem-editor-content { display: flex; flex-direction: column; gap: 5px; min-height: 0; }
 .mem-editor-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .mem-editor-text { min-height: 220px; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }

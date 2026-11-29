@@ -3,11 +3,11 @@ import { html, useEffect, useRef, useState } from '../lib/preact.js';
 import { Icon } from '../lib/icons.js';
 import { useAsync, useNow } from '../lib/hooks.js';
 import { ago, fullTime } from '../lib/time.js';
-import { safeHref } from '../lib/format.js';
+import { plural, safeHref } from '../lib/format.js';
 import { api } from '../api.js';
 import { useStore } from '../store.js';
 import { links } from '../router.js';
-import { Badge, Button, Empty, ErrorBox, IconButton, Loading, Select, StatusPill, cx } from '../components/ui.js';
+import { Button, Empty, ErrorBox, IconButton, Loading, Select, StatusPill, cx } from '../components/ui.js';
 import { Modal, attempt, confirmDialog, openMenu } from '../components/overlays.js';
 
 function LogsModal({ app, onClose }) {
@@ -56,7 +56,7 @@ function RollbackModal({ app, onClose, onDone }) {
   <//>`;
 }
 
-function AppCard({ app, threads, now, onChanged, onLogs, onRollback }) {
+function AppRow({ app, threads, now, onChanged, onLogs, onRollback }) {
   const [busy, setBusy] = useState('');
   const manifest = app.manifest || {};
   const thread = manifest.thread_id ? threads[manifest.thread_id] : null;
@@ -79,7 +79,7 @@ function AppCard({ app, threads, now, onChanged, onLogs, onRollback }) {
     setBusy('');
     if (res) onChanged();
   };
-  // One obvious action per state on the card (open it, or start it); everything that changes the app lives in
+  // One obvious action per state on the row (open it, or start it); everything that changes the app lives in
   // the menu, where it cannot be hit by accident.
   const more = (e) => openMenu(e.currentTarget, [
     running ? { label: 'Restart', icon: 'restart', onSelect: () => act('restart') } : null,
@@ -89,36 +89,32 @@ function AppCard({ app, threads, now, onChanged, onLogs, onRollback }) {
     { label: 'Delete…', icon: 'trash', danger: true, onSelect: remove },
   ].filter(Boolean));
 
-  return html`<article class=${cx('app-card card', `is-${app.status}`)}>
-    <header class="app-head">
-      <div class="app-icon"><${Icon} name=${app.kind === 'static' ? 'file' : 'apps'} size=${18} /></div>
-      <div class="grow">
+  const releases = (app.releases || []).length;
+  const bad = app.status === 'crashed' || app.status === 'failed';
+  // What it is, in one line: the facts a reader would otherwise open something to learn.
+  const facts = [app.kind === 'static' ? 'static site' : app.kind === 'service' ? 'service' : (app.kind || 'app'),
+    app.release == null ? 'no release yet' : `release ${app.release}${releases > 1 ? ` (${releases} kept)` : ''}`,
+    manifest.port ? `port ${manifest.port} inside its container` : ''].filter(Boolean).join(' · ');
+  return html`<li class=${cx('app-row', `is-${app.status}`)}>
+    <div class="app-main">
+      <div class="app-top">
         <h2 class="app-name truncate">${app.name}</h2>
-        <a class="app-url truncate" href=${safeHref(app.url)} target="_blank" rel="noopener noreferrer">${app.url} <${Icon} name="external" size=${12} class="inline-icon" /></a>
+        ${app.status !== 'running' ? html`<${StatusPill} status=${app.status} />` : null}
+        <a class="app-url truncate" href=${safeHref(app.url)} target="_blank" rel="noopener noreferrer">${String(app.url || '').replace(/^https?:\/\//, '').replace(/\/$/, '')}</a>
       </div>
-      <${StatusPill} status=${app.status} />
-    </header>
-    ${app.status_detail ? html`<div class=${cx('app-detail', (app.status === 'crashed' || app.status === 'failed') && 'is-err')}>${app.status_detail}</div>` : null}
-    <p class="app-desc">${manifest.description || html`<span class="muted">No description.</span>`}</p>
-    <div class="row-wrap app-meta">
-      <${Badge} tone="info">${app.kind || 'app'}<//>
-      <${Badge} title=${`${(app.releases || []).length} releases stored`}>release ${app.release == null ? '—' : app.release}<//>
-      ${manifest.port ? html`<${Badge} title="Port inside the container">port ${manifest.port}<//>` : null}
-      <span class="muted" title=${fullTime(app.updated_at)}>updated ${ago(app.updated_at, now)}</span>
+      ${app.status_detail ? html`<p class=${cx('app-detail', bad && 'is-err')}>${app.status_detail}</p>` : null}
+      ${manifest.description ? html`<p class="app-desc">${manifest.description}</p>` : null}
+      <p class="app-meta">${facts} · <span title=${fullTime(app.updated_at)}>updated ${ago(app.updated_at, now)}</span>${manifest.thread_id
+        ? html` · built in <a href=${links.thread(manifest.thread_id)}>${thread ? (thread.title || 'a thread') : 'a thread'}</a>` : null}</p>
     </div>
-    <div class="app-thread truncate">
-      ${manifest.thread_id ? html`<${Icon} name="threads" size=${13} class="inline-icon" /> Built in
-        <a href=${links.thread(manifest.thread_id)}> ${thread ? (thread.title || 'thread') : 'a thread'}</a>` : html`<span class="muted">No originating thread recorded</span>`}
-    </div>
-    <footer class="app-actions">
+    <div class="app-actions">
       ${running
         ? html`<a class="btn btn-sm btn-primary" href=${safeHref(app.url)} target="_blank" rel="noopener noreferrer"><${Icon} name="external" size=${13} /><span class="btn-label">Open</span></a>`
         : html`<${Button} size="sm" variant="primary" icon="play" busy=${busy === 'start'} disabled=${!!busy} onClick=${() => act('start')}>Start<//>`}
       <${Button} size="sm" icon="logs" onClick=${onLogs}>Logs<//>
-      <span class="grow"></span>
       <${IconButton} icon="more" label=${`More actions for ${app.name}`} onClick=${more} />
-    </footer>
-  </article>`;
+    </div>
+  </li>`;
 }
 
 export function AppsPage() {
@@ -132,6 +128,13 @@ export function AppsPage() {
   const apps = ((data && data.apps) || []).slice().sort((a, b) => String(a.name).localeCompare(String(b.name)));
   const byName = (n) => apps.find((a) => a.name === n);
 
+  const up = apps.filter((a) => a.status === 'running').length;
+  const broken = apps.filter((a) => a.status === 'crashed' || a.status === 'failed').length;
+  const lead = !data ? 'Web apps your agents build and deploy'
+    : data.available === false ? 'The app host (Stoa) is not running'
+    : !apps.length ? 'Nothing deployed yet'
+    : `${plural(apps.length, 'app')}, ${up === apps.length ? 'all running' : `${up} running`}${broken ? `, ${broken} stopped on an error` : ''}`;
+
   let body;
   if (loading && !data) body = html`<${Loading} label="Loading apps…" />`;
   else if (error && !data) body = html`<${ErrorBox} error=${error} onRetry=${reload} />`;
@@ -141,18 +144,19 @@ export function AppsPage() {
       Stoa is the local service that hosts apps built by your agents${data.base_url ? html` (expected at <span class="mono">${data.base_url}</span>)` : null}.
       Start it and this page will list every deployed app. Agents cannot deploy while it is down.<//>`;
   } else if (!apps.length) {
-    body = html`<${Empty} icon="apps" title="No apps deployed yet">When an agent ships a web app it is hosted by Stoa and appears here with its URL, releases and logs.<//>`;
+    body = html`<${Empty} icon="apps" title="No apps deployed yet">When an agent ships a web app it is hosted on this machine and listed here, with
+      its address, its releases and its logs. Ask a lead to “build and deploy” something to see one.<//>`;
   } else {
-    body = html`<div class="app-grid">
-      ${apps.map((a) => html`<${AppCard} key=${a.name} app=${a} threads=${threads} now=${now} onChanged=${reload}
+    body = html`<ul class="app-rows">
+      ${apps.map((a) => html`<${AppRow} key=${a.name} app=${a} threads=${threads} now=${now} onChanged=${reload}
         onLogs=${() => setLogsFor(a.name)} onRollback=${() => setRollbackFor(a.name)} />`)}
-    </div>`;
+    </ul>`;
   }
 
   return html`<div class="page">
     <header class="page-head">
       <h1 class="page-title">Apps</h1>
-      <span class="page-sub">${data && data.available !== false ? `${apps.length} hosted by Stoa${data.base_url ? ' · ' + data.base_url : ''}` : 'Web apps built and deployed by your agents'}</span>
+      <span class="page-sub" role="status">${lead}</span>
       <div class="page-actions"><${IconButton} icon="refresh" label="Refresh" onClick=${reload} /></div>
     </header>
     <div class="page-body">

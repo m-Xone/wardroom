@@ -1,0 +1,111 @@
+"""Where the user is needed, across every thread (docs/API.md §1.3, `GET /attention`).
+
+Nothing is stored for this: the list is worked out on request from the tables that already say it. An item is on
+it while something waits on the user or happened that they should know about, and leaves it by itself when that is
+no longer so:
+
+* `question`     the lead asked something (`ask_user`) and has no answer yet
+* `budget`       an open mission is paused at its spending budget until the user raises it
+* `stalled`      an open mission has gone quiet: no agent is active and nothing is scheduled to move it
+* `error`        an open mission stopped on an error
+* `unchecked`    a crew mission's report was delivered without passing its independent check (acceptance state
+                 `skipped` or `unavailable`) and the user has not opened the thread since
+* `agent_error`  a lead, or an agent of an open mission, stopped on an error (not listed again when its mission
+                 already is, as `error`)
+* `blocked`      a sandbox asked for a site in the last day and was refused for a reason the user can change
+* `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
+
+Archived threads are left out: archiving a thread is the user saying they are done with it.
+"""
+from __future__ import annotations
+
+import json
+
+from .db import now
+
+# The hold reasons that want the user (a mission waiting for an answer, or one the user paused, is as intended).
+HOLD_KINDS = {"budget": "budget", "stalled": "stalled", "error": "error"}
+UNCHECKED = ("skipped", "unavailable")
+# The refusals a change of policy would fix; the others (a private address, an unknown caller) are not the user's to allow.
+FIXABLE = ("host not on the allowlist", "port not allowed", "ip address not listed")
+BLOCKED_WINDOW_S = 24 * 3600
+
+
+def _clip(text: str, n: int = 200) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
+
+
+def _seen_after(db, thread: dict, ts: str | None) -> bool:
+    """Whether the user has opened the thread since `ts`. A thread keeps no "last read" time, only how many of the
+    lead's messages are unread, so: the newest message they HAVE read was written at or after `ts`."""
+    if not thread["unread"]:
+        return True
+    last_read = db.val("SELECT created_at FROM messages WHERE thread_id=? AND role='agent' ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                       thread["id"], thread["unread"])
+    return bool(ts and last_read and last_read >= ts)
+
+
+def attention(core) -> dict:
+    db = core.db
+    threads = {t["id"]: t for t in db.all("SELECT id, title, unread FROM threads WHERE archived=0")}
+    items: list[dict] = []
+
+    def add(kind: str, thread_id: str, title: str, detail: str, since: str | None, *, key: str,
+            mission_id: str | None = None, agent_id: str | None = None, **extra) -> None:
+        thread = threads.get(thread_id) if thread_id else None
+        items.append({"id": f"{kind}:{key}", "kind": kind, "thread_id": thread_id if thread else None,
+                      "thread_title": thread["title"] if thread else None, "mission_id": mission_id,
+                      "agent_id": agent_id, "title": title, "detail": _clip(detail), "since": since, **extra})
+
+    for q in core.store.open_questions():
+        if q["thread_id"] in threads:
+            add("question", q["thread_id"], "A question for you", q["content"], q["created_at"], key=q["id"],
+                agent_id=q["agent_id"], message_id=q["id"])
+
+    held_on_error: set[str] = set()
+    for m in db.all("SELECT * FROM missions WHERE status IN ('queued','running') ORDER BY created_at"):
+        if m["thread_id"] not in threads:
+            continue
+        hold = json.loads(m.get("data") or "{}").get("hold") or {}
+        kind = HOLD_KINDS.get(hold.get("reason"))
+        if not kind:
+            continue
+        if kind == "error":
+            held_on_error.add(m["id"])
+        add(kind, m["thread_id"], m["title"], hold.get("detail") or "", hold.get("since"), key=m["id"], mission_id=m["id"])
+
+    for m in db.all("SELECT * FROM missions WHERE status='done' AND data LIKE '%\"acceptance\"%' ORDER BY finished_at"):
+        thread = threads.get(m["thread_id"])
+        state = (json.loads(m.get("data") or "{}").get("acceptance") or {}).get("state")
+        if thread and state in UNCHECKED and not _seen_after(db, thread, m["finished_at"]):
+            add("unchecked", m["thread_id"], m["title"], state, m["finished_at"], key=m["id"], mission_id=m["id"], state=state)
+
+    for a in db.all("SELECT a.id, a.thread_id, a.mission_id, a.name, a.role, a.error, a.last_active_at, m.status AS mission_status "
+                    "FROM agents a LEFT JOIN missions m ON m.id = a.mission_id WHERE a.status='error' ORDER BY a.last_active_at"):
+        if a["thread_id"] not in threads or a["mission_id"] in held_on_error:
+            continue
+        if a["role"] == "lead" or a["mission_status"] in ("queued", "running"):
+            add("agent_error", a["thread_id"], a["name"], a["error"] or "", a["last_active_at"], key=a["id"],
+                mission_id=a["mission_id"], agent_id=a["id"])
+
+    cutoff = now(-BLOCKED_WINDOW_S)
+    for b in core.sandboxes.egress.blocked():
+        if b["allowed"] or b["last_ts"] < cutoff or not any(b["reason"].startswith(r) for r in FIXABLE):
+            continue
+        if b["thread_id"] and b["thread_id"] not in threads:
+            continue
+        add("blocked", b["thread_id"], b["host"], b["reason"], b["last_ts"], key=b["host"], host=b["host"],
+            port=b["port"], count=b["count"])
+
+    cap = float(core.store.limits().get("daily_budget_usd") or 0)
+    spent = core.store.spent_today()
+    if cap and spent >= cap:
+        add("daily_limit", "", "The daily spending limit is reached", f"${spent:.2f} spent of ${cap:.2f}", None, key="today",
+            spent_usd=round(spent, 4), cap_usd=cap)
+
+    by_thread: dict[str, int] = {}
+    for item in items:
+        if item["thread_id"]:
+            by_thread[item["thread_id"]] = by_thread.get(item["thread_id"], 0) + 1
+    return {"items": items, "count": len(items), "threads": by_thread}
