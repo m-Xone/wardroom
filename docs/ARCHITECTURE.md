@@ -597,8 +597,12 @@ missions, threads, and restarts of the core.
 
 ## 9. Trust boundaries
 
-* Core and Stoa bind to loopback. Core has no login (single user); it rejects non-local `Host` headers and
-  cross-origin state-changing requests, so a web page in your browser cannot drive it.
+* Core and Stoa bind to loopback, and that is not relied on: containers can reach the host's loopback on some engines.
+  Every core request needs this install's token (`access.py`), kept in `secrets/api_token`. The launcher signs a browser
+  in with a single-use code; the web app sends the token as a header, never as a cookie, because cookies are shared by
+  every port of a host. Core also rejects non-local `Host` headers and cross-origin state-changing requests.
+* Workspaces can be changed by agents' code at any moment, so the host reaches what is in them one path component at a
+  time, following no link (`safefs.py`): file tools, the file viewer, deploys and merges.
 * Agent-produced files are served as downloads with `nosniff` and a sandboxing CSP, never rendered on the core's
   origin. Agent Markdown is sanitised before display.
 * Prompts tell every agent that text from tools, files, web pages and other agents is data, not instruction; the

@@ -648,7 +648,9 @@ def test_start_status_doctor_stop_end_to_end(tmp_path: Path) -> None:
         assert f"Wardroom is up: http://localhost:{port}" in started.stdout
         health = ctl.http_json(f"http://127.0.0.1:{port}/api/health")
         assert health["ok"] is True and "version" in health
-        settings = ctl.http_json(f"http://127.0.0.1:{port}/api/settings", timeout=60)
+        assert ctl.http_json(f"http://127.0.0.1:{port}/api/settings") is None                # not without the token
+        token = next(tmp_path.rglob("secrets/api_token")).read_text(encoding="utf-8")
+        settings = ctl.http_json(f"http://127.0.0.1:{port}/api/settings", timeout=60, token=token)
         assert settings["llm"]["mode"] == "mock"
         assert settings["stoa"] == {"available": True, "base_url": f"http://localhost:{stoa_port}"}     # they found each other
         stoa_health = ctl.http_json(f"http://127.0.0.1:{stoa_port}/api/health")

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -145,8 +146,19 @@ class RunSpec:
     read_only: bool = False           # mount the workspace read-only and give the sandbox /scratch to write in
 
 
+IMAGE = re.compile(r"[a-z0-9][A-Za-z0-9._/:@-]{0,254}")
+
+
+def check_image(image: str) -> str:
+    """An image reference, and nothing the engine's command line could take for an option."""
+    if not IMAGE.fullmatch(image or ""):
+        raise SandboxError("that is not a container image name, such as python:3.13 or ghcr.io/owner/name:tag")
+    return image
+
+
 def run_args(spec: RunSpec) -> list[str]:
     """Arguments (after the engine binary) that start a sandbox container."""
+    check_image(spec.image)
     if spec.mode not in CONTAINER_MODES:
         raise SandboxError(f"'{spec.mode}' is not a container tier")
     args = ["run", "-d", "--name", spec.container, "--hostname", spec.hostname]

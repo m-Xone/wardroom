@@ -10,6 +10,29 @@ export class ApiError extends Error {
 
 const BASE = 'api';
 
+// ---- access: the launcher opens #login=<code>; the code is exchanged once for a token kept in this origin's storage
+const KEY = 'wardroom.access';
+let access = { token: '', ticket: '' };
+try { access = { ...access, ...JSON.parse(localStorage.getItem(KEY) || '{}') }; } catch (e) { /* storage unavailable */ }
+
+const authHeader = () => (access.token ? { Authorization: `Bearer ${access.token}` } : {});
+
+let onSignedOut = null;
+export function whenSignedOut(fn) { onSignedOut = fn; }
+function signedOut() { if (onSignedOut) onSignedOut(); }
+
+/** Run before anything else: redeem a sign-in code in the address, if there is one, and take it out of the address. */
+export async function signIn() {
+  const m = /^#login=([A-Za-z0-9_-]+)$/.exec(location.hash);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname + '#/');
+  const res = await fetch(`${BASE}/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: m[1] }) }).catch(() => null);
+  if (!res || !res.ok) return;
+  const got = await res.json();
+  access = { token: got.token, ticket: got.ticket };
+  try { localStorage.setItem(KEY, JSON.stringify(access)); } catch (e) { /* kept for this page only */ }
+}
+
 function buildUrl(path, params) {
   let url = BASE + path;
   if (params) {
@@ -24,7 +47,7 @@ function buildUrl(path, params) {
 }
 
 async function request(method, path, { params, body, signal } = {}) {
-  const init = { method, headers: { Accept: 'application/json' }, signal };
+  const init = { method, headers: { Accept: 'application/json', ...authHeader() }, signal };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -41,6 +64,7 @@ async function request(method, path, { params, body, signal } = {}) {
   if (text) {
     try { data = JSON.parse(text); } catch (e) { data = null; }
   }
+  if (res.status === 401) signedOut();
   if (!res.ok) {
     const msg = (data && typeof data.error === 'string' && data.error) || `Request failed (${res.status})`;
     throw new ApiError(msg, res.status);
@@ -94,7 +118,7 @@ export const api = {
   mission: (id) => get(`/missions/${enc(id)}`),
   files: (id, path) => get(`/threads/${enc(id)}/files`, { path: path || '' }),
   fileContent: (id, path) => get(`/threads/${enc(id)}/files/content`, { path }),
-  fileRawUrl: (id, path) => `${BASE}/threads/${enc(id)}/files/raw?path=${enc(path)}`,
+  fileRawUrl: (id, path) => `${BASE}/threads/${enc(id)}/files/raw?path=${enc(path)}&ticket=${enc(access.ticket)}`,
   stopSandbox: (id) => post(`/sandboxes/${enc(id)}/stop`),
   destroySandbox: (id) => post(`/sandboxes/${enc(id)}/destroy`),
 
@@ -142,4 +166,4 @@ export const api = {
   health: () => get('/health'),
 };
 
-export const EVENTS_URL = BASE + '/events';
+export const eventsUrl = () => `${BASE}/events?ticket=${encodeURIComponent(access.ticket)}`;

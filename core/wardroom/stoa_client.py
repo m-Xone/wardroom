@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import stat
 import tarfile
 import tempfile
 from pathlib import Path
@@ -11,6 +13,7 @@ from pathlib import Path
 import aiohttp
 
 from .config import Config
+from .safefs import Tree
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".wardroom", ".lyceum", ".home", ".pytest_cache"}
 
@@ -90,21 +93,46 @@ class Stoa:
 
     async def deploy(self, name: str, source: Path, manifest: dict) -> dict:
         """Package a workspace directory and publish it as the app's new live release."""
-        if not source.is_dir():
+        # What an agent deploys is in a workspace its code can change while we read it: reach it without following links.
+        threads, under = self.cfg.threads_dir.resolve(), ""
+        root = source
+        if threads in source.parents:
+            root = threads / source.relative_to(threads).parts[0] / "workspace"
+            under = source.relative_to(root).as_posix() if root in source.parents else ""
+        tree = Tree(root)
+        if not (tree.is_dir(under) if under else root.is_dir()):
             raise StoaError(f"source directory does not exist: {source.name}", 400)
         tmp = tempfile.NamedTemporaryFile(prefix="wardroom-deploy-", suffix=".tar.gz", delete=False)
         tmp.close()
         path = Path(tmp.name)
 
         def pack() -> None:
-            def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
-                parts = Path(info.name).parts
-                return None if any(p in SKIP_DIRS for p in parts) else info
+            def add(tar: tarfile.TarFile, at: str, name: str) -> None:
+                for entry, st in sorted(tree.entries(at), key=lambda e: e[0]):
+                    here, there = f"{at}/{entry}" if at else entry, f"{name}/{entry}"
+                    info = tarfile.TarInfo(there)
+                    info.mtime, info.mode = int(st.st_mtime), stat.S_IMODE(st.st_mode) & 0o777
+                    if entry in SKIP_DIRS:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        info.type = tarfile.DIRTYPE
+                        tar.addfile(info)
+                        add(tar, here, there)
+                    elif stat.S_ISLNK(st.st_mode):
+                        info.type, info.linkname = tarfile.SYMTYPE, tree.link(here)      # Stoa refuses one that leads outside
+                        tar.addfile(info)
+                    elif stat.S_ISREG(st.st_mode):
+                        with tree.open(here) as f:
+                            info.size = os.fstat(f.fileno()).st_size
+                            tar.addfile(info, f)
             with tarfile.open(path, "w:gz") as tar:
-                tar.add(source, arcname=".", filter=keep)
+                add(tar, under, ".")
 
         try:
-            await asyncio.to_thread(pack)
+            try:
+                await asyncio.to_thread(pack)
+            except OSError as e:
+                raise StoaError(f"the source could not be packaged: {e.strerror or e}", 400) from e
             header = base64.urlsafe_b64encode(json.dumps(manifest).encode()).decode()
             with path.open("rb") as fh:
                 return await self._call("PUT", f"/api/apps/{name}/releases", data=fh,

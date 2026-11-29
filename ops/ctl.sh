@@ -57,6 +57,10 @@ case "${1:-}" in
     # native mode.
     [ -x "$D/venv/bin/python" ]
     ;;
+  api-token)
+    # For wardroom.ps1, which talks to this install's API from Windows.
+    cat "$D/secrets/api_token" 2>/dev/null
+    ;;
   ant-install)
     ANT="$(find_ant)" || { install_ant && ANT="$HOME/.local/bin/ant"; } || exit 1
     echo "$ANT: $("$ANT" --version 2>&1 | head -1)"

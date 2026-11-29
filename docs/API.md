@@ -11,6 +11,11 @@ Errors: non-2xx with `{"error": "human readable message"}`.
 
 ## 1. Core REST API (`http://localhost:7700/api`)
 
+Every request except `GET /health` and `POST /login` needs `Authorization: Bearer <token>`, the token being the content
+of `<home>/secrets/api_token`; without it the answer is `401`. `POST /login-code` returns `{code}`, good once and for two
+minutes; `POST /login` `{code}` returns `{token, ticket}`. `?ticket=` stands in for the header on `GET /events` and
+`GET /threads/{id}/files/raw` only.
+
 ### 1.1 Objects
 
 ```jsonc

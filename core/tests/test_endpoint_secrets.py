@@ -104,7 +104,7 @@ def test_the_variables_file_is_swapped_into_place(tmp_path, monkeypatch):
     assert json.loads(app.cfg.env_path.read_text(encoding="utf-8")) == {"E_PLAIN": "x", "E_TOKEN": "second"}
     assert req(api, "PUT", "/api/settings/api-key", {"key": "test-key-not-real"})[0] == 200
     assert app.cfg.api_key_path.read_text(encoding="utf-8") == "test-key-not-real"
-    assert sorted(p.name for p in app.cfg.env_path.parent.iterdir()) == ["anthropic_api_key", "env.json"]       # no temporary files
+    assert sorted(p.name for p in app.cfg.env_path.parent.iterdir()) == ["anthropic_api_key", "api_token", "env.json"]       # no temporary files
     # A write that fails leaves the old file and the old settings exactly as they were.
     import wardroom.endpoint as endpoint_module
 

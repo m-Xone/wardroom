@@ -5,6 +5,7 @@ import { installCopyHandler } from './lib/markdown.js';
 import { plural } from './lib/format.js';
 import { systemStatus } from './lib/status.js';
 import { useTheme } from './lib/theme.js';
+import { signIn, whenSignedOut } from './api.js';
 import { actions, connect, useStore } from './store.js';
 import { links, navigate, useRoute } from './router.js';
 import { OverlayHost } from './components/overlays.js';
@@ -180,8 +181,20 @@ function App() {
   </div>`;
 }
 
-installCopyHandler();
-connect();
 const root = document.getElementById('app');
-root.textContent = '';
-render(html`<${App} />`, root);
+
+function SignedOut() {
+  return html`<div class="boot"><div><h1>Open Wardroom from its launcher</h1>
+    <p>Run <code>./wardroom open</code> (Windows: <code>.\\wardroom.ps1 open</code>) to sign this browser in.</p></div></div>`;
+}
+
+async function boot() {
+  let out = false;
+  whenSignedOut(() => { if (!out) { out = true; render(html`<${SignedOut} />`, root); } });
+  await signIn();
+  installCopyHandler();
+  root.textContent = '';
+  render(html`<${App} />`, root);
+  connect();
+}
+boot();

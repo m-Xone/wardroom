@@ -12,7 +12,7 @@ import secrets
 import shutil
 import stat
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -69,8 +69,8 @@ class Tree:
         return path
 
     # ---- files
-    def read(self, rel: str, limit: int | None = None) -> tuple[bytes, int]:
-        """(content, permission bits) of a regular file."""
+    def open(self, rel: str) -> BinaryIO:
+        """A regular file, open for reading."""
         parts = _parts(rel)
         flags = os.O_RDONLY | NOFOLLOW | NONBLOCK | BINARY
         if HAS_DIR_FD:
@@ -84,13 +84,55 @@ class Tree:
             if path.is_symlink():
                 raise Unsafe(f"a link: {rel}")
             fd = os.open(path, flags)
-        with os.fdopen(fd, "rb") as f:
+        f = os.fdopen(fd, "rb")
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            f.close()
+            raise Unsafe(f"not a regular file: {rel}")
+        return f
+
+    def read(self, rel: str, limit: int | None = None) -> tuple[bytes, int]:
+        """(content, permission bits) of a regular file."""
+        with self.open(rel) as f:
             st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise Unsafe(f"not a regular file: {rel}")
             if limit is not None and st.st_size > limit:
                 raise Unsafe(f"too large: {rel}")
             return f.read(), stat.S_IMODE(st.st_mode)
+
+    def rewrite(self, rel: str, data: bytes) -> None:
+        """`write`, keeping the permissions of the file that is there."""
+        try:
+            with self.open(rel) as f:
+                mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+        except OSError:
+            mode = 0o644
+        self.write(rel, data, mode)
+
+    def entries(self, rel: str = "") -> list[tuple[str, os.stat_result]]:
+        """What is in one directory, as (name, stat of the entry itself)."""
+        if HAS_DIR_FD:
+            d = self._dir(_parts(rel) if rel else [], False)
+            try:
+                out = []
+                for name in os.listdir(d):
+                    try:
+                        out.append((name, os.stat(name, dir_fd=d, follow_symlinks=False)))
+                    except OSError:
+                        continue
+                return out
+            finally:
+                os.close(d)
+        return [(p.name, p.lstat()) for p in (self._plain(_parts(rel), False) if rel else self.root).iterdir()]
+
+    def link(self, rel: str) -> str:
+        """Where a symbolic link points, as written."""
+        parts = _parts(rel)
+        if HAS_DIR_FD and os.readlink in os.supports_dir_fd:
+            d = self._dir(parts[:-1], False)
+            try:
+                return os.readlink(parts[-1], dir_fd=d)
+            finally:
+                os.close(d)
+        return os.readlink(self._plain(parts[:-1], False) / parts[-1])
 
     def write(self, rel: str, data: bytes, mode: int = 0o644) -> None:
         """Replace or create a file in one step: it is never seen half written."""

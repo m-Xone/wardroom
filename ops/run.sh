@@ -60,6 +60,6 @@ trap cleanup TERM INT
 supervise stoa "$REPO/stoa" "$PY" -m stoa
 supervise core "$REPO/core" "$PY" -m wardroom
 
-echo "Wardroom is up:  http://localhost:${WARDROOM_PORT:-7700}   (apps: http://localhost:${STOA_PORT:-7800})"
+echo "Wardroom is up (open it with: ./wardroom open):  http://localhost:${WARDROOM_PORT:-7700}   (apps: http://localhost:${STOA_PORT:-7800})"
 echo "Logs: $LOG"
 wait

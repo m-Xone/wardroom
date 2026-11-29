@@ -4,18 +4,22 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import os
+import stat
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 from typing import Any
 
 from fastapi import APIRouter, Body, FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, models, prompts
 from . import agent_view
+from .access import Access
 from .app import App
 from .attention import attention
 from .config import Config
@@ -25,12 +29,14 @@ from .memory_outline import memory_outline
 from .orchestrator import OrchestrationError
 from .sandbox import SandboxError, confine
 from .secretfile import write_private
+from .safefs import Tree
 from .stoa_client import StoaError
 from .store import Conflict, NotFound, transcript_item
 from .timeline import mission_timeline
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 MAX_TEXT = 400_000
+AUTH_REQUIRED = True           # always, outside the test-suite: no setting and no variable turns it off
 
 
 def _host_only(value: str) -> str:
@@ -45,6 +51,7 @@ def _host_only(value: str) -> str:
 
 def create_app(cfg: Config) -> FastAPI:
     core = App(cfg)
+    access = Access(cfg.home / "secrets" / "api_token")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -56,6 +63,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     api = FastAPI(title="Wardroom", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     api.state.core = core
+    api.state.access = access
     feed = Feed(core)
     r = APIRouter(prefix="/api")
 
@@ -71,7 +79,22 @@ def create_app(cfg: Config) -> FastAPI:
             origin = request.headers.get("origin")
             if request.method not in ("GET", "HEAD", "OPTIONS") and origin and _host_only(origin) not in LOCAL_HOSTS:
                 return JSONResponse({"error": "cross-origin request refused"}, 403)
+            # Being on this machine is not enough: containers can reach its loopback too (access.py).
+            if AUTH_REQUIRED and not access.allows(request.method, request.url.path, request.headers.get("authorization", ""),
+                                                   request.query_params.get("ticket", "")):
+                return JSONResponse({"error": "Not signed in. Open Wardroom from its launcher."}, 401, {"WWW-Authenticate": "Bearer"})
         return await call_next(request)
+
+    @r.post("/login")
+    async def login(body: dict = Body(...)):
+        """Exchange a single-use code, made by the launcher, for what the web app sends from then on."""
+        granted = access.redeem(str(body.get("code") or ""))
+        return JSONResponse(granted or {"error": "That sign-in link has been used or has expired."}, 200 if granted else 403,
+                            {"Cache-Control": "no-store"})
+
+    @r.post("/login-code")
+    async def login_code():
+        return JSONResponse({"code": access.new_code()}, 200, {"Cache-Control": "no-store"})
 
     def fail(status: int):
         async def handler(_: Request, exc: Exception):
@@ -387,27 +410,31 @@ def create_app(cfg: Config) -> FastAPI:
     @r.get("/threads/{thread_id}/files")
     async def list_files(thread_id: str, path: str = ""):
         root = _workspace(thread_id)
+        # Agents' code can change the tree at any moment: what is checked here is reached without following links.
         target = confine(root, path)
-        if not target.is_dir():
-            raise NotFound("not a directory")
-        entries = []
-        for e in sorted(target.iterdir(), key=lambda x: (x.is_file(), x.name.lower())):
-            try:
-                st = e.stat()
-            except OSError:
-                continue
-            entries.append({"name": e.name, "path": e.relative_to(root).as_posix(), "type": "dir" if e.is_dir() else "file",
-                            "size": st.st_size if e.is_file() else 0, "modified_at": _iso(st.st_mtime)})
-        return {"path": target.relative_to(root).as_posix() if target != root else "", "entries": entries}
+        rel = target.relative_to(root).as_posix() if target != root else ""
+        try:
+            found = Tree(root).entries(rel)
+        except OSError:
+            raise NotFound("not a directory") from None
+        entries = [{"name": name, "path": f"{rel}/{name}" if rel else name, "type": "dir" if stat.S_ISDIR(st.st_mode) else "file",
+                    "size": st.st_size if stat.S_ISREG(st.st_mode) else 0, "modified_at": _iso(st.st_mtime)}
+                   for name, st in sorted(found, key=lambda e: (not stat.S_ISDIR(e[1].st_mode), e[0].lower()))]
+        return {"path": rel, "entries": entries}
+
+    def _open(root: Path, path: str):
+        target = confine(root, path)
+        try:
+            return target, Tree(root).open(target.relative_to(root).as_posix())
+        except OSError:
+            raise NotFound("not a file") from None
 
     @r.get("/threads/{thread_id}/files/content")
     async def file_content(thread_id: str, path: str):
         root = _workspace(thread_id)
-        target = confine(root, path)
-        if not target.is_file():
-            raise NotFound("not a file")
-        size = target.stat().st_size
-        with target.open("rb") as fh:
+        target, fh = _open(root, path)
+        with fh:
+            size = os.fstat(fh.fileno()).st_size
             data = fh.read(MAX_TEXT + 1)
         binary = b"\x00" in data[:8192]
         return {"path": target.relative_to(root).as_posix(), "size": size, "truncated": size > MAX_TEXT, "binary": binary,
@@ -416,15 +443,19 @@ def create_app(cfg: Config) -> FastAPI:
     @r.get("/threads/{thread_id}/files/raw")
     async def file_raw(thread_id: str, path: str):
         root = _workspace(thread_id)
-        target = confine(root, path)
-        if not target.is_file():
-            raise NotFound("not a file")
+        target, fh = _open(root, path)
+        size = os.fstat(fh.fileno()).st_size
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         inline = mime.startswith("image/") and mime != "image/svg+xml"
         # Agent-written files are untrusted: never let the browser render them as a document on this origin.
-        return FileResponse(target, media_type=mime if inline else "application/octet-stream", filename=target.name,
-                            content_disposition_type="inline" if inline else "attachment",
-                            headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"})
+        def chunks():
+            with fh:
+                while block := fh.read(256 * 1024):
+                    yield block
+        return StreamingResponse(chunks(), media_type=mime if inline else "application/octet-stream",
+                                 headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox",
+                                          "Content-Length": str(size),
+                                          "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=utf-8''{quote(target.name)}"})
 
     @r.post("/sandboxes/{sandbox_id}/stop")
     async def stop_sandbox(sandbox_id: str):
