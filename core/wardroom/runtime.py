@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 POLL_SECONDS = 0.25
 WATCHDOG_SECONDS = 20
 MAX_MODEL_CALLS_PER_TURN = 400
+LONG_TURNS_REPORT = 2          # the director hears about an agent after every this many turns at that limit
 LEGACY_TURN_CALLS = 6          # model calls in a turn woken only to reflect on a legacy; then it ends quietly
 RETIRED_TURN_CALLS = 2         # model calls an agent gets after handing its seat over, to end its turn
 MAX_RETRIES = 6
@@ -54,6 +55,11 @@ class Held(Exception):
 
 HELD_NOTE = ("Your last turn was paused before it finished because a spending limit set by the user was reached. The "
              "limit has since been lifted. Continue where you left off.")
+
+
+def shown(text: str, limit: int = 1500) -> str:
+    """A memory as a session starts with it; never cut without saying so."""
+    return text if len(text) <= limit else text[:limit] + " … [cut; memory_search has it in full]"
 
 
 def agent_state_retries(state: dict) -> bool:
@@ -272,14 +278,15 @@ class Runtime:
             lines += ["", "## The user's standing instructions", profile["instructions"]]
         memories = self.store.memory_list(kind="memory", scope="global", limit=80)
         lines += ["", "## Shared memory about the user"]
-        lines += [f"- **{m['title']}**: {m['content'][:700]}" for m in memories] or ["(nothing saved yet)"]
+        lines += [f"- **{m['title']}**: {shown(m['content'])}" for m in memories] or ["(nothing saved yet)"]
         # Project knowledge for the thread. Lessons live in the same scope but belong to one role: they are shown
         # below, to the agents of that role only, with their track record.
         local = [m for m in self.store.memory_list(scope="thread", thread_id=agent["thread_id"], limit=400)
                  if m["kind"] != "lesson"][:40]
         if local:
             lines += ["", "## Memory and notes for this thread"]
-            lines += [f"- [{m['kind']}] **{m['title']}**: {m['content'][:700]}" for m in local]
+            lines += [f"- [{m['kind']}] **{m['title']}**: {shown(m['content'])}" for m in local]
+        lines += self.app.decisions.context(agent["thread_id"])
         notes = self.store.memory_list(kind="note", scope="global", limit=60)
         if notes:
             lines += ["", "## Shared notes (titles only; read them with memory_search)"] + [f"- {n['title']}" for n in notes]
@@ -425,6 +432,8 @@ class Runtime:
                     break
                 if res.content:
                     store.append_transcript(agent_id, "assistant", res.content)
+                if any(b.get("type") == "compaction" for b in res.content):
+                    store.patch_agent_state(agent_id, compacted=True)      # it has outgrown its context, whatever its size now
                 if res.stop_reason == "pause_turn":
                     continue          # a server-side tool loop paused; re-sending resumes it
                 calls = [b for b in res.content if b.get("type") == "tool_use"]
@@ -468,9 +477,10 @@ class Runtime:
                 self._system_notes(agent)
                 if interrupted:
                     raise Interrupted()
+                self.app.lineage.mid_turn(agent_id)       # a long turn must not outgrow its context before it can hand over
             else:
-                stop = "error"
-                store.set_agent(agent_id, error=f"turn exceeded {MAX_MODEL_CALLS_PER_TURN} model calls and was stopped")
+                stop = "long"
+                self._long_turn(agent_id)
         except Interrupted:
             stop = "interrupted"
         except Held as h:
@@ -487,10 +497,25 @@ class Runtime:
 
         self._finish(agent_id, final, stop, used)
         self.app.events.emit("agent.turn_finished", {"agent_id": agent_id, "turn": turn,
-                                                     "stop": "end_turn" if stop == "capped" else stop},
+                                                     "stop": "end_turn" if stop in ("capped", "long") else stop},
                              agent["thread_id"], agent_id)
 
     # ================================================================== turn outcomes
+    def _long_turn(self, agent_id: str) -> None:
+        """A turn used up its model calls. The work is not over: the agent is woken to go on in a new turn. Whoever
+        drives the mission is told now and then, in case the agent is going round in circles."""
+        agent = self.store.agent_row(agent_id)
+        if agent["status"] == "retired":
+            return
+        n = int(self.store.agent_state(agent_id).get("long_turns") or 0) + 1
+        self.store.patch_agent_state(agent_id, long_turns=n)
+        self.store.push(agent_id, "notice", f"Your turn reached {MAX_MODEL_CALLS_PER_TURN} model calls and was ended to let the system "
+                                            "catch up. Check you are making progress and not repeating yourself, then continue.")
+        if n % LONG_TURNS_REPORT == 0 and agent["mission_id"] and agent["role"] not in ("lead", "director"):
+            m = self.store.mission_row(agent["mission_id"])
+            self.app.orch._notify_director(m, f"{agent['name']} has made {n * MAX_MODEL_CALLS_PER_TURN} model calls on its task without "
+                                              "handing it in. Check that it is getting somewhere; message it, or replace the task.")
+
     def _rest_status(self, agent: dict) -> str:
         """Status of an agent that is not running: 'waiting' while it still owns open work, else 'idle'."""
         if agent["role"] == "lead":

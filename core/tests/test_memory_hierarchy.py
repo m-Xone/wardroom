@@ -205,7 +205,9 @@ def test_the_lead_cannot_change_locked_items_or_lessons(tmp_path):
     assert not call(app, c["lead"], "memory_delete", id=plain["id"])[1]
     assert call(app, c["lead"], "memory_update", id=plain["id"], content="x") == (f"memory {plain['id']} not found", True)
     assert app.db.val("SELECT COUNT(*) FROM memory_events WHERE memory_id=?", plain["id"]) == 0
-    assert tools.REGISTRY["memory_update"].who == tools.REGISTRY["memory_delete"].who == "lead"       # and crews have neither
+    for tool, args in (("memory_update", {"content": "changed"}), ("memory_delete", {})):             # crews: only their own mission's notes
+        assert "working notes" in call(app, c["worker"], tool, id=app.store.memory_create(
+            kind="memory", scope="global", title="About the user", content="x")["id"], **args)[0]
 
 
 def test_user_edits_are_recorded_and_a_retired_lesson_can_be_restored(tmp_path):

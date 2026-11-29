@@ -314,3 +314,165 @@ def test_crew_agents_can_set_a_wake_up_within_limits(tmp_path):
     app.db.run("UPDATE schedules SET next_run_at=?", LONG_AGO)
     app.runtime._fire_schedules()                            # its work is over: the wake-up goes, and it is not woken
     assert not app.db.all("SELECT * FROM schedules") and not got(app, c["worker"], "wakeup")
+
+
+# ------------------------------------------------------------------ memory
+def context(app, aid):
+    return app.runtime._context(agent(app, aid))
+
+
+def test_the_first_decision_binds_the_last_agent_in_every_mission(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    for i in range(30):
+        assert not call(app, c["worker"], "decision_record", title=f"Choice {i}", content=f"Use option {i}.")[1]
+    for i in range(30):
+        call(app, c["worker"], "memory_save", kind="memory", scope="mission", title=f"Note {i}", content="x")
+    call(app, c["worker"], "bequeath", lessons=[{"action": "add", "scope": "mission", "title": "tip", "content": "small tip"}])
+    assert len(app.store.memory_list(scope="mission", mission_id=c["mid"])) == 31          # nothing was pushed out
+    later = crew(app, tid=c["tid"])
+    text = context(app, later["worker"])
+    assert all(f"**Choice {i}**" in text for i in range(30))
+    assert all(f"**Note {i}**" in context(app, app.store.create_agent(c["tid"], "engineer", mission_id=c["mid"])["id"]) for i in (0, 29))
+    other = crew(app)                                                                       # another thread's are its own
+    assert "Choice 0" not in context(app, other["worker"])
+
+
+def test_a_changed_decision_replaces_the_old_one_and_reaches_those_at_work(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app, workers=3)
+    a, b, other = c["workers"]
+    old = call(app, a, "decision_record", title="Orders API", content="page numbers")[0]
+    assert call(app, a, "decision_record", title="orders api", content="cursors")[1]        # not two in force at once
+    app.db.run("UPDATE inbox SET delivered_at=?", now())
+    app.db.run("UPDATE agents SET status='waiting'")
+    new = call(app, a, "decision_record", title="Orders API", content="cursors", supersedes=old["id"], affects=["w1"])[0]
+    assert agent(app, b)["status"] == "queued" and agent(app, other)["status"] == "waiting"
+    assert all("cursors" in got(app, x, "decision")[-1]["body"] and "page numbers" in got(app, x, "decision")[-1]["body"]
+               for x in (b, other, c["director"]))
+    text = context(app, b)
+    assert "cursors" in text and "page numbers" not in text
+    assert call(app, a, "decision_record", title="x", content="y", supersedes=old["id"])[1] and new["supersedes"] == old["id"]
+    found = call(app, b, "decision_search", query="api order", include_superseded=True)[0]
+    assert [d["status"] for d in found] == ["superseded", "active"]
+    judge = app.store.create_agent(c["tid"], "reviewer", mission_id=c["mid"])["id"]
+    assert call(app, judge, "decision_record", title="x", content="y")[1]
+
+
+def test_crew_notes_can_be_corrected_and_are_announced(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app, workers=2)
+    a, b = c["workers"]
+    note = call(app, a, "memory_save", kind="memory", scope="mission", title="Port", content="8080")[0]
+    assert "8080" in got(app, b, "mission_note")[0]["body"] and not got(app, a, "mission_note")
+    assert not call(app, b, "memory_update", id=note["id"], content="9090")[1]
+    assert "9090" in got(app, a, "mission_note")[0]["body"]
+    assert call(app, b, "memory_delete", id=note["id"])[1]                                  # not its author
+    assert not call(app, c["director"], "memory_delete", id=note["id"])[1]
+    other = crew(app)
+    theirs = call(app, other["worker"], "memory_save", kind="memory", scope="mission", title="x", content="y")[0]
+    assert call(app, a, "memory_update", id=theirs["id"], content="z")[1]
+    assert call(app, c["lead"], "memory_update", id=theirs["id"], content="z")[1]
+
+
+def test_later_missions_find_what_earlier_ones_noted(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    call(app, c["worker"], "memory_save", kind="memory", scope="mission", title="Login tokens", content="Auth tokens expire hourly")
+    call(app, c["worker"], "memory_save", kind="memory", scope="mission", title="Colours", content="Blue")
+    later = crew(app, tid=c["tid"])
+    for q in ("auth tokens", "token auth", "authentication expiry", "expired tokens"):
+        assert [m["title"] for m in call(app, later["worker"], "memory_search", query=q, scope="mission")[0]] == ["Login tokens"], q
+    assert call(app, crew(app)["worker"], "memory_search", query="auth tokens")[0] == "Nothing found."
+
+
+def test_evidence_can_be_found_again(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app, workers=2)
+    w, peer = c["workers"]
+    app.store.append_transcript(w, "assistant", [{"type": "tool_use", "id": "t", "name": "sandbox_exec", "input": {"command": "bench --seed 77"}}])
+    app.store.append_transcript(w, "user", [{"type": "tool_result", "tool_use_id": "t", "content": "latency p99=412ms"}])
+    assert "412ms" in call(app, w, "recall", query="p99 latency")[0][0]["text"]
+    assert call(app, peer, "recall", query="p99 latency")[0] == "Nothing found."
+    assert call(app, peer, "recall", query="p99=412ms", scope="mission")[0][0]["agent"] == agent(app, w)["name"]
+    assert call(app, crew(app)["worker"], "recall", query="p99=412ms", scope="mission")[0] == "Nothing found."
+    heir = app.lineage.succeed(agent(app, w), "x" * 200)
+    assert "seed 77" in call(app, heir["id"], "consult_ancestors", query="seed 77")[0]["ancestors"][0]["snippets"][0]["text"]
+
+
+def test_long_memories_are_never_cut_silently(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app)
+    call(app, c["lead"], "memory_save", kind="memory", scope="thread", title="long", content="x" * 4000 + "TAIL")
+    assert "memory_search has it in full" in context(app, c["worker"])
+
+
+# ------------------------------------------------------------------ outgrowing a context
+def no_ceilings(app):
+    app.apply_global_settings({"limits": {"daily_budget_usd": 0, "mission_budget_usd": 0}})
+
+
+def test_a_long_turn_is_asked_to_hand_over_before_it_outgrows_its_context(tmp_path):
+    async def scenario():
+        app = make_app(tmp_path)
+        no_ceilings(app)
+        c = crew(app)
+        asked_at = []
+
+        def reply(n):
+            if app.store.agent_state(c["worker"]).get("elder"):
+                asked_at.append(n)
+                if len(asked_at) > 2:
+                    return uses(n, "bequeath", lessons=[], testament="t" * 300)
+            return uses(n, tokens=20_000 + 3000 * n) if n < 300 else says()
+        app.provider = Provider(reply)
+        app.store.push(c["worker"], "task_assignment", "go")
+        await app.runtime._guarded_turn(c["worker"])
+        assert agent(app, c["worker"])["status"] == "retired" and app.provider.n < 50
+        heir = app.store.living_heir(c["worker"])
+        assert task(app, "w0")["assignee_agent_id"] == heir["id"] and "t" * 300 in got(app, heir["id"], "inheritance")[0]["body"]
+    asyncio.run(scenario())
+
+
+def test_a_compacted_agent_is_asked_however_small_it_now_is_and_replaced_if_it_never_answers(tmp_path):
+    async def scenario():
+        app = make_app(tmp_path)
+        no_ceilings(app)
+        c = crew(app)
+
+        def reply(n):
+            out = uses(n, tokens=20_000)
+            if n == 5:
+                out.content.insert(0, {"type": "compaction", "content": "summary"})
+            return out
+        app.provider = Provider(reply)
+        app.store.push(c["worker"], "task_assignment", "go")
+        await app.runtime._guarded_turn(c["worker"])
+        assert agent(app, c["worker"])["status"] == "retired"
+        assert any("have not yet" in r["body"] for r in got(app, c["worker"], "notice"))
+        assert app.store.living_heir(c["worker"])["status"] == "queued"
+    asyncio.run(scenario())
+
+
+def test_a_judge_is_told_to_write_its_findings_down_instead(tmp_path):
+    app = make_app(tmp_path)
+    c = crew(app, role="reviewer")
+    app.store.patch_agent_state(c["worker"], compacted=True)
+    for _ in range(5):
+        app.lineage.mid_turn(c["worker"])
+    assert len(got(app, c["worker"], "notice")) == 1 and agent(app, c["worker"])["status"] != "retired"
+
+
+def test_a_turn_that_uses_up_its_calls_goes_on_and_is_reported(tmp_path, monkeypatch):
+    async def scenario():
+        monkeypatch.setattr(rt, "MAX_MODEL_CALLS_PER_TURN", 5)
+        app = make_app(tmp_path)
+        no_ceilings(app)
+        c = crew(app)
+        app.provider = Provider(lambda n: uses(n))
+        app.store.push(c["worker"], "task_assignment", "go")
+        for _ in range(2):
+            await app.runtime._guarded_turn(c["worker"])
+            assert agent(app, c["worker"])["status"] == "queued" and not agent(app, c["worker"])["error"]
+        assert "10 model calls" in got(app, c["director"], "task_update")[0]["body"]
+    asyncio.run(scenario())

@@ -226,12 +226,10 @@ def test_lessons_added_together_do_not_displace_one_another(tmp_path):
     active = [m["title"] for m in app.store.memory_list(scope="thread", thread_id=c["tid"], role="engineer")]
     assert sorted(active) == ["New one", "New two", "Proven 3"]
 
-    for n in range(3):                                                             # the mission's notes are capped the same way
+    for n in range(3):                                                             # what a mission works by makes way for nothing
         call(app, c["director"], "memory_save", kind="memory", scope="mission", title=f"Note {n}", content="x")
-    oldest = app.store.memory_list(scope="mission", mission_id=c["mid"])[-1]
     out, _ = bequeath(app, c["worker"], {**ADD, "scope": "mission", "title": "What the crew needs"})
-    assert [d["id"] for d in out["displaced"]] == [oldest["id"]] and oldest["title"] == "Note 0"
-    assert len(app.store.memory_list(scope="mission", mission_id=c["mid"])) == 3
+    assert out["displaced"] == [] and len(app.store.memory_list(scope="mission", mission_id=c["mid"])) == 4
 
 
 def test_a_testament_from_an_agent_that_is_not_handing_over_is_ignored(tmp_path):

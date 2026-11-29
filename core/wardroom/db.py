@@ -95,6 +95,11 @@ CREATE TABLE IF NOT EXISTS schedules (
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, note TEXT NOT NULL, next_run_at TEXT NOT NULL,
   every_seconds INTEGER, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
 
+CREATE TABLE IF NOT EXISTS decisions (
+  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mission_id TEXT, kind TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
+  status TEXT NOT NULL, supersedes TEXT, superseded_by TEXT, agent_id TEXT, author TEXT, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS decisions_thread ON decisions (thread_id, status);
+
 CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, sandbox_id TEXT NOT NULL, command TEXT NOT NULL,
   pid TEXT NOT NULL, log_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL,
