@@ -45,7 +45,7 @@ function TaskRows({ task: t, agent, tasks, agentsById, threadId, current, missio
       <span class="wk-name">${review && target ? `of ${taskRef(target)}` : check ? `of ${checked ? `“${checked.title}”` : 'the mission’s report'}` : t.title}</span>
     </p>
     <p class="wk-line wk-facts">
-      <${State} status=${t.status} words=${waiting ? 'waiting for it to be free' : check && t.status === 'done' ? 'checked' : rejectedInReview(t) ? 'rejected in review' : TASK_WORDS[t.status]} />
+      <${State} status=${t.status} words=${waiting ? 'waiting for this agent to be free' : check && t.status === 'done' ? 'checked' : rejectedInReview(t) ? 'rejected in review' : TASK_WORDS[t.status]} />
       ${t.attempt > 1 ? html`<span>attempt ${t.attempt}</span>` : null}
       ${verdict ? html`<span class=${cx('verdict', `is-${verdict}`)}>${check ? checkVerdictWords(verdict, t.status) : verdictWords(verdict)}</span>` : null}
       ${!mine && t.assignee_agent_id ? html`<span>now held by <${Who} id=${t.assignee_agent_id} agentsById=${agentsById} /></span>` : null}

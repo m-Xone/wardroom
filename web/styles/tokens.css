@@ -14,7 +14,7 @@
   --border-strong: #c8c8c0;
   --text: #1b1c1f;
   --text-2: #50535a;
-  --text-3: #6c7077;
+  --text-3: #62666d;         /* muted text: 4.7:1 or better on every surface it sits on, tinted ones included */
   --accent: #3b5bdb;
   --accent-hover: #2f4cc4;
   --accent-fg: #ffffff;
@@ -22,9 +22,9 @@
   --accent-text: #2f4cc4;
   --focus: #3b5bdb;
 
-  --ok: #1a7f45;
+  --ok: #17753f;
   --ok-soft: rgba(26, 127, 69, 0.11);
-  --warn: #9a5b00;
+  --warn: #8f5400;
   --warn-soft: rgba(190, 120, 0, 0.14);
   --err: #c02d22;
   --err-soft: rgba(192, 45, 34, 0.10);
@@ -35,8 +35,8 @@
   --neutral: #5d6067;
   --neutral-soft: rgba(60, 63, 70, 0.09);
 
-  --role-s: 58%;
-  --role-l: 34%;
+  --role-s: 62%;
+  --role-l: 27%;            /* dark enough that the yellow and green hues still read as text (4.5:1) */
   --role-bg-l: 46%;
   --role-bg-a: 0.11;
 
@@ -78,7 +78,7 @@
   --border-strong: #40434a;
   --text: #e7e8ea;
   --text-2: #adb1b8;
-  --text-3: #8b9098;
+  --text-3: #969ba3;
   --accent: #7d97ff;
   --accent-hover: #93a9ff;
   --accent-fg: #0c1024;
@@ -157,7 +157,6 @@ img { max-width: 100%; }
 
 .mono { font-family: var(--mono); font-size: 0.94em; }
 .muted { color: var(--text-3); }
-.dim { color: var(--text-2); }
 .nowrap { white-space: nowrap; }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .grow { flex: 1 1 auto; min-width: 0; }

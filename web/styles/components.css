@@ -98,7 +98,6 @@
   color: var(--tone); font-size: var(--fs-xs); font-weight: 600; white-space: nowrap;
 }
 .badge.tone-neutral { color: var(--text-3); }
-.badge-outline { background: transparent; box-shadow: inset 0 0 0 1px var(--border-strong); color: var(--text-2); }
 
 .count-badge {
   display: inline-grid; place-items: center; flex: none;
@@ -185,12 +184,6 @@ button.tag:hover { border-color: var(--border-strong); color: var(--text); }
 }
 .error-box.is-compact { margin: 0; padding: 7px 10px; font-size: var(--fs-sm); }
 .error-box-msg { flex: 1; min-width: 0; color: var(--text); overflow-wrap: anywhere; }
-
-.skeleton {
-  border-radius: var(--r-sm);
-  background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 50%, var(--surface-2) 75%);
-  background-size: 200% 100%; animation: shimmer 1.4s linear infinite;
-}
 
 /* ---- misc ---- */
 .time { color: var(--text-3); font-size: var(--fs-sm); white-space: nowrap; font-variant-numeric: tabular-nums; }

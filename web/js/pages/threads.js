@@ -68,7 +68,7 @@ function NewThread({ onOpenList, narrow }) {
     </header>
     <div class=${cx('new-thread', firstRun && 'is-first')}>
       <div class="new-thread-inner">
-        <h1 class="new-thread-title">${firstRun ? 'Welcome to Wardroom' : 'What should we work on?'}</h1>
+        <h3 class="new-thread-title">${firstRun ? 'Welcome to Wardroom' : 'What should we work on?'}</h3>
         <p class="new-thread-sub">${firstRun ? html`Wardroom is a team of AI agents that works for you. You talk to one of them, a <strong>lead</strong>,
             in a thread. It answers what it can itself; for real work it sends one specialist, or commissions a crew under a director, and
             brings you the result. A crew’s report is checked by an independent inspector before you get it.`
@@ -80,7 +80,7 @@ function NewThread({ onOpenList, narrow }) {
           sending=${sending} onSend=${create} autoFocus seed=${seed} />
         ${firstRun ? html`
           <div class="first-part">
-            <h2 class="part-label">Something to try</h2>
+            <h4 class="part-label">Something to try</h4>
             <ul class="first-tries">
               ${tries(mock).map(([text, why]) => html`<li key=${text}>
                 <button type="button" class="first-try" onClick=${() => setSeed({ text, n: Date.now() })}>${text}</button>
@@ -93,7 +93,7 @@ function NewThread({ onOpenList, narrow }) {
               <a href=${links.settings('sandbox')}> See what to install</a>.</p>` : null}
           </div>
           <div class="first-part">
-            <h2 class="part-label">Where things will show up</h2>
+            <h4 class="part-label">Where things will show up</h4>
             <dl class="first-map">
               ${MAP.map(([name, href, what]) => html`<div key=${name} class="first-map-row"><dt><a href=${href}>${name}</a></dt><dd>${what}</dd></div>`)}
             </dl>
@@ -202,12 +202,18 @@ export function ThreadsPage({ threadId, isNew }) {
   const threadsError = useStore((s) => s.threadsError);
 
   useEffect(() => { setListOpen(false); setPanelOverlayOpen(false); }, [threadId, isNew]);
+  // Escape closes whichever of the two slide-over panels is open (the thread list, or the details panel when it overlays).
+  const overlayOpen = listOpen || (overlayPanel && panelOverlayOpen);
   useEffect(() => {
-    if (!listOpen) return undefined;
-    const onKey = (e) => { if (e.key === 'Escape') setListOpen(false); };
+    if (!overlayOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('[role="dialog"][aria-modal="true"], [role="menu"]')) return;
+      setListOpen(false);
+      setPanelOverlayOpen(false);
+    };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [listOpen]);
+  }, [overlayOpen]);
 
   // On a narrow screen the bare "#/" route is the thread list itself.
   const listIsPage = narrow && !threadId && !isNew;

@@ -192,12 +192,11 @@ function missionSummary(m, work, now, who) {
  * found. Shown apart from the plan because it is not work the director planned; it is what was done to the result.
  */
 function Checks({ mission: m, checks, agents }) {
-  const warning = acceptanceWarning(m);
   const state = acceptanceOf(m);
   if (!checks.length && !state) return null;
+  const warning = state && state.attention;       // said in full under the mission's title; not repeated here
   return html`<div class="mission-part">
     <h3 class="part-label">Independent check</h3>
-    ${warning ? html`<p class="mission-hold is-warn" role="status">${warning}</p>` : null}
     ${checks.length ? html`<ol class="checks">
       ${checks.map((c, i) => {
         const inspector = agents[c.assignee_agent_id];
@@ -257,6 +256,10 @@ export function MissionSection({ mission: m, tasks, agents, now, onOpenAgent, on
   const liveKey = crew.map((a) => `${a.id}:${a.status}:${a.turns}`).join('|');
   // A finished solo order is one task whose result IS the report: listing it again under the report adds nothing.
   const showWork = !(solo && !open && m.report && work.length <= 1);
+  // The report of a mission that passed its first check already ends with what the inspector found (the server
+  // writes that section). The checks get a section of their own when there is more to say than that: a check
+  // still running, one that sent the mission back, or a report that was delivered without passing.
+  const showChecks = open || checks.length > 1 || (check && check.state !== 'accepted') || (!m.report && checks.length > 0);
   return html`<section class=${cx('mission', `is-${m.status}`)} aria-label=${m.title}>
     ${head}
     ${m.status !== 'queued' ? html`<${Timeline} mission=${m} liveKey=${liveKey} onOpenAgent=${onOpenAgent} />` : null}
@@ -264,7 +267,7 @@ export function MissionSection({ mission: m, tasks, agents, now, onOpenAgent, on
       <h3 class="part-label">${m.status === 'done' ? 'Outcome' : 'Report'}</h3>
       <${Clamp} height=${260}><${Markdown} text=${m.report} /><//>
     </div>` : null}
-    ${solo ? null : html`<${Checks} mission=${m} checks=${checks} agents=${agents} />`}
+    ${solo || !showChecks ? null : html`<${Checks} mission=${m} checks=${checks} agents=${agents} />`}
     ${showWork ? html`<div class="mission-part">
       <h3 class="part-label">${solo ? 'The work' : 'Plan'}</h3>
       ${work.length ? html`<ol class="plan">

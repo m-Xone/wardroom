@@ -42,8 +42,9 @@ export function DefaultsSection({ settings }) {
   // Retired roles (planner, creator) are no longer staffed, so they are not offered; one that still carries an
   // override from before stays listed so that the override can be seen and cleared.
   const saved = (settings.defaults && settings.defaults.role_models) || {};
-  const roles = (settings.roles || []).filter((r) => !r.legacy || saved[r.id] || roleModels[r.id]);
-  for (const r of Object.keys(roleModels)) if (!roles.some((x) => x.id === r)) roles.push({ id: r, label: roleLabel(r) });
+  // The lead is not listed either: it always runs on the lead model above (a thread can change its own lead's).
+  const roles = (settings.roles || []).filter((r) => r.id !== 'lead' && (!r.legacy || saved[r.id] || roleModels[r.id]));
+  for (const r of Object.keys(roleModels)) if (r !== 'lead' && !roles.some((x) => x.id === r)) roles.push({ id: r, label: roleLabel(r) });
   const KIND_NOTE = { review: 'judges work, read-only', system: 'staffed by Wardroom' };
   const price = (id) => {
     const m = (settings.models || []).find((x) => x.id === id);

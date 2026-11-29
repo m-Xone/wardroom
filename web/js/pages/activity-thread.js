@@ -111,6 +111,8 @@ export function ActivityThreadPage({ threadId, query }) {
         <h1 class="page-title truncate">${thread ? (thread.title || 'Untitled thread') : 'Thread'}</h1>
         ${working ? html`<span class="act-working"><span class="crew-dot is-pulsing" aria-hidden="true"></span> ${plural(working, 'agent')} working</span>` : null}
         <span class="grow"></span>
+        <a class="btn btn-ghost" href=${links.feed(threadId, only ? { mission: only } : null)} aria-label="This thread in the feed"
+          title="What its agents say to each other, as a timeline"><${Icon} name="feed" size=${15} /><span class="btn-label">Feed</span></a>
         <a class="btn btn-default" href=${links.thread(threadId)} aria-label="Conversation"><${Icon} name="threads" size=${15} /><span class="btn-label">Conversation</span></a>
       </div>
       ${loaded && loaded.error ? html`<${ErrorBox} error=${loaded.error} compact onRetry=${() => actions.loadActivity(threadId)} />` : null}

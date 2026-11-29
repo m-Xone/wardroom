@@ -86,5 +86,11 @@ export function AgentHeader({ ctx, lineage, compact, children }) {
       ${!retired && agent.pending_inbox > 0 && agent.status !== 'queued' ? html`<span class="text-warn">${plural(agent.pending_inbox, 'item')} waiting in its queue</span>` : null}
     </p>
     ${notes.map((n, i) => html`<p key=${i} class=${cx('agh-alert', `is-${n.tone}`)} role=${n.tone === 'err' ? 'alert' : 'status'}>${n.text}</p>`)}
+    ${compact || !threadId ? null : html`<nav class="agh-links" aria-label="Around this agent">
+      <a href=${links.thread(threadId)}>Conversation</a>
+      ${ctx.mission ? html`<a href=${links.threadActivity(threadId, { mission: ctx.mission.id })}>Its ${ctx.mission.mode === 'solo' ? 'order' : 'mission'}</a>` : null}
+      <a href=${links.feed(threadId, { agent: agent.id })}>Its posts in the feed</a>
+      <a href=${links.lineage(agent.role)}>The ${roleLabel(agent.role).toLowerCase()} family</a>
+    </nav>`}
   </header>`;
 }

@@ -40,6 +40,11 @@ export function Composer({ draftKey, placeholder, sending, onSend, working, onIn
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       submit();
+    } else if (e.key === 'Escape' && !e.defaultPrevented) {
+      // Leave the box (what was typed stays): single-letter shortcuts only act while nothing is being typed.
+      e.target.blur();
+      const main = document.getElementById('main');
+      if (main) main.focus({ preventScroll: true });
     }
   };
 

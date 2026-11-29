@@ -7,6 +7,7 @@ import { useNow } from '../../lib/hooks.js';
 import { api } from '../../api.js';
 import { AgentLink, cx } from '../../components/ui.js';
 
+const MANY_LANES = 16;
 const STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400];
 
 function span(seconds) {
@@ -46,6 +47,7 @@ function Lane({ lane, t0, total, now, onOpen }) {
 
 export function Timeline({ mission, liveKey, onOpenAgent }) {
   const [data, setData] = useState(null);
+  const [showAll, setShowAll] = useState(false);
   const open = mission.status === 'running' || mission.status === 'queued';
   const now = useNow(open ? 1000 : 60000);
 
@@ -70,6 +72,12 @@ export function Timeline({ mission, liveKey, onOpenAgent }) {
   }, [data, open ? now : 0]);
 
   if (!data || !frame || !data.lanes.length) return null;
+  // A very large crew would push the outcome and the plan off the screen: show whoever is working and the first
+  // lanes, and let the rest be asked for.
+  const many = data.lanes.length > MANY_LANES;
+  const lanes = many && !showAll
+    ? data.lanes.filter((l) => l.status === 'running').concat(data.lanes.filter((l) => l.status !== 'running')).slice(0, MANY_LANES - 2)
+    : data.lanes;
   return html`<div class="mission-part">
     <h3 class="part-label">${mission.mode === 'solo' ? 'Timeline' : 'Crew timeline'}</h3>
     <div class="tl" style=${`--ticks:${frame.ticks.length}`}>
@@ -85,8 +93,10 @@ export function Timeline({ mission, liveKey, onOpenAgent }) {
           ${frame.ticks.map((t) => html`<i key=${t} style=${`left:${(t / frame.total) * 100}%`}></i>`)}
           ${open ? html`<i class="tl-now" style=${`left:${Math.min(100, ((now - frame.t0) / frame.total) * 100)}%`}></i>` : null}
         </span>
-        ${data.lanes.map((l) => html`<${Lane} key=${l.agent_id} lane=${l} t0=${frame.t0} total=${frame.total} now=${now} onOpen=${onOpenAgent} />`)}
+        ${lanes.map((l) => html`<${Lane} key=${l.agent_id} lane=${l} t0=${frame.t0} total=${frame.total} now=${now} onOpen=${onOpenAgent} />`)}
       </div>
+      ${many ? html`<button type="button" class="link-btn tl-more" aria-expanded=${String(showAll)} onClick=${() => setShowAll(!showAll)}>
+        ${showAll ? 'Show fewer' : `Show all ${data.lanes.length} agents`}</button>` : null}
       <p class="tl-legend"><span class="tl-key is-model"></span> thinking and writing
         <span class="tl-key is-tool"></span> running tools
         <span class="tl-legend-note">Times on the right are how long each agent was active.</span></p>

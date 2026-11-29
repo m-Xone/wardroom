@@ -40,6 +40,10 @@ function Provenance({ m, ctx, historyOpen, onHistory }) {
     parts.push(m.thread_id && !ctx.hideThread && ctx.threadTitle && ctx.threadTitle(m.thread_id)
       ? html`<a class="mm-quiet-link" href=${links.thread(m.thread_id)} title="Open the thread">${where}</a>` : where);
   }
+  // From a lesson to the family it belongs to (not where the surrounding list is that family already).
+  if (m.kind === 'lesson' && m.role && !ctx.hideRole) {
+    parts.push(html`<a class="mm-quiet-link" href=${links.lineage(m.role)} title="Everyone of this role, and what they have learned">the family</a>`);
+  }
   const a = m.author;
   if (a && a.agent_id) {
     parts.push(html`${m.kind === 'lesson' ? 'from ' : 'saved by '}<${AgentLink} id=${a.agent_id} name=${a.name || 'an agent that no longer exists'} />${a.generation

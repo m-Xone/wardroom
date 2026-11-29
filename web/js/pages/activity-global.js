@@ -96,12 +96,14 @@ export function ActivityGlobalPage() {
   const quiet = !active.length && !missions.length;
 
   return html`<div class="page">
-    <header class="page-head"><h1 class="page-title">Activity</h1></header>
+    <header class="page-head">
+      <h1 class="page-title">Activity</h1>
+      ${global ? html`<span class="page-sub" role="status">${lead}</span>` : null}
+    </header>
     <div class="page-body">
       ${error && !global ? html`<${ErrorBox} error=${error} onRetry=${load} />` : null}
       ${!global && !error ? html`<${Loading} label="Loading…" />` : null}
       ${global ? html`<div class="ga">
-        <p class="ga-lead" role="status">${lead}</p>
         <p class=${cx('ga-today', over && 'is-over')}>
           ${usage.requests ? html`Today: <strong>${fmtCost(usage.cost_usd)}</strong>${limit ? ` of a ${fmtCost(limit)} daily limit` : ' spent, with no daily limit set'},
             across ${plural(usage.requests, 'model call')}.${over ? ' The limit is reached: agents wait until tomorrow or until you raise it in Settings.' : ''}

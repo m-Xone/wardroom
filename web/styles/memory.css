@@ -109,7 +109,7 @@
 @media (max-width: 700px) {
   .mm-tools { padding: 8px 12px; }
   .mm-main { padding: 14px 12px 28px; }
-  .mm-page .page-actions .btn:not(.btn-primary) .btn-label { display: none; }
+  .mm-page .page-actions .btn:not(.btn-primary) .icon { display: none; }       /* two bare plus signs side by side say nothing: keep the words */
 }
 
 /* ---- lineage: the index of families ---- */

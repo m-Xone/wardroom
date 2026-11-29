@@ -30,8 +30,8 @@ export const SETTINGS_SECTIONS = [
 function jump(section) {
   const el = document.getElementById(`set-${section}`);
   if (!el) return false;
-  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+  // No smooth scrolling: arriving from another page (the palette, "needs you") should simply be there.
+  el.scrollIntoView({ block: 'start' });
   const heading = el.querySelector('.set-title');
   if (heading) { heading.setAttribute('tabindex', '-1'); heading.focus({ preventScroll: true }); }
   return true;

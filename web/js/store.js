@@ -262,7 +262,10 @@ function mattersToAttention(slice, next) {
     return prev.status !== next.status || ((prev.hold || {}).reason !== (next.hold || {}).reason)
       || ((prev.acceptance || {}).state !== (next.acceptance || {}).state);
   }
-  return prev.status !== next.status;
+  // An agent: only stopping on an error (or recovering), and starting or ending a wait (how a spending limit shows).
+  // Ordinary running/idle flips happen every turn and change nothing about what needs the user.
+  const flag = (a) => `${a.status === 'error'}:${a.status === 'waiting'}`;
+  return flag(prev) !== flag(next);
 }
 
 function upsertWatched(slice, obj) {

@@ -7,7 +7,6 @@
 a.need:hover { text-decoration: underline; }
 .thread-meta .need { font-size: var(--fs-xs); flex: 0 1 auto; }
 .thread-meta .need + .thread-state { flex: 1 1 0; }
-.thread-meta .need .need-dot { margin-left: -13px; margin-right: 0; }      /* the dot sits in the column of the status dot above it */
 
 .rail-jump { width: calc(100% - 12px); margin-bottom: 2px; }
 .rail-needs {
@@ -84,8 +83,11 @@ a.need:hover { text-decoration: underline; }
 .mission-state a { color: inherit; }
 
 /* ---- small truths ---- */
+@media (hover: none) { .thread-preview { padding-right: 30px; } }     /* room for the always-visible row menu */
+.tl-more { align-self: flex-start; font-size: var(--fs-sm); padding-left: calc(var(--tl-name) + 12px); }
+.agh-links { display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: var(--fs-sm); }
 .sb-readonly { color: var(--text-2); }
-.role-row-kind { font-size: var(--fs-xs); }
+.role-row-kind { font-size: var(--fs-xs); white-space: nowrap; flex: none; }
 .set-nav a[aria-current="true"] { color: var(--text); font-weight: 600; }
 .page-head .page-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -98,4 +100,6 @@ a.need:hover { text-decoration: underline; }
   .palette { max-height: 80vh; }
   .palette-foot span:not(.palette-count) { display: none; }
   .first-map-row { grid-template-columns: 1fr; gap: 0; }
+  /* the sentence of state moves under the title instead of disappearing */
+  .page-head .page-sub { flex-basis: 100%; order: 5; white-space: normal; }
 }

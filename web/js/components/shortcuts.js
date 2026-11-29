@@ -9,6 +9,7 @@ const MOD = /Mac|iPhone|iPad/.test((typeof navigator !== 'undefined' && navigato
 
 const GO = { t: links.home(), a: links.activity(), f: links.feed(), m: links.memory(), l: links.lineage(), p: links.apps(), s: links.settings() };
 
+// Each row is [keys, what it does, 'or' when the keys are alternatives rather than a chord or a sequence].
 export const SHORTCUTS = [
   ['Anywhere', [
     [[MOD, 'K'], 'Jump to a thread, an agent, a page or a setting'],
@@ -25,22 +26,23 @@ export const SHORTCUTS = [
     [['M'], 'Mission control, and back to the conversation'],
     [['J'], 'Next thread in the list'], [['K'], 'Previous thread'],
     [['Enter'], 'Send the message'], [['Shift', 'Enter'], 'A new line in the message'],
+    [['Esc'], 'Leave the message box, so that single keys act as shortcuts again'],
   ]],
   ['In lists, menus and tabs', [
-    [['↑', '↓'], 'Move through a list of threads, families or results, and through a menu'],
-    [['←', '→'], 'Move between tabs'],
-    [['Home', 'End'], 'First and last'],
+    [['↑', '↓'], 'Move through a list of threads, families or results, and through a menu', 'or'],
+    [['←', '→'], 'Move between tabs', 'or'],
+    [['Home', 'End'], 'First and last', 'or'],
   ]],
 ];
 
 export function ShortcutsHelp({ onClose }) {
-  return html`<${Modal} title="Keyboard shortcuts" size="md" onClose=${onClose}>
+  return html`<${Modal} title="Keyboard shortcuts" size="lg" onClose=${onClose}>
     <div class="keys">
       ${SHORTCUTS.map(([group, rows]) => html`<section key=${group} class="keys-group" aria-label=${group}>
         <h3 class="part-label">${group}</h3>
         <dl class="keys-list">
-          ${rows.map(([keys, what], i) => html`<div class="keys-row" key=${i}>
-            <dt>${keys.map((k, n) => html`${n ? html`<span class="keys-then" aria-hidden="true">${keys.length === 2 && keys[0] === 'G' ? 'then' : '+'}</span>` : null}<kbd class="kbd">${k}</kbd>`)}</dt>
+          ${rows.map(([keys, what, how], i) => html`<div class="keys-row" key=${i}>
+            <dt>${keys.map((k, n) => html`${n && how !== 'or' ? html`<span class="keys-then" aria-hidden="true">${keys[0] === 'G' ? 'then' : '+'}</span>` : null}<kbd class="kbd">${k}</kbd>`)}</dt>
             <dd>${what}</dd>
           </div>`)}
         </dl>
