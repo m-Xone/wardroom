@@ -69,7 +69,8 @@ export function ApiKeySection({ settings }) {
 
     <div class="set-keyform">
       <h3 class="set-title">Sign in with OAuth</h3>
-      <p class="muted set-keystate">Recommended, and needs no API key. In PowerShell, from the Wardroom folder, run <code>.\\wardroom.ps1 login</code>${' '}and approve in the browser tab it points you to. The sign-in is stored inside WSL next to the service and renews itself;
+      <p class="muted set-keystate">Recommended, and needs no API key. From the Wardroom folder run the launcher's login command (<code>.\\wardroom.ps1 login</code>${' '}on Windows,
+        <code>./wardroom login</code>${' '}on macOS and Linux) and approve in the browser tab it points you to. The sign-in is stored next to the service, on the machine or WSL distro it runs in, and renews itself;
         Wardroom picks it up on its own (use Re-check if agents were already waiting).</p>
     </div>
 

@@ -31,7 +31,8 @@ from .config import Config
 DeltaFn = Callable[[int, str, str, "str | None"], None]   # (block index, kind, text, tool name)
 
 SILENT = "[[silent]]"
-SIGN_IN_HINT = ("To fix: run `.\\wardroom.ps1 login` to sign in with OAuth (no API key needed), "
+LOGIN_COMMAND = "the launcher's login command (`.\\wardroom.ps1 login` on Windows, `./wardroom login` on macOS and Linux)"
+SIGN_IN_HINT = (f"To fix: run {LOGIN_COMMAND} to sign in with OAuth (no API key needed), "
                 "or save a token or API key in Settings.")
 
 
@@ -119,7 +120,7 @@ class LiveProvider:
             return {"present": True, "source": "file", "kind": "api_key", "detail": "API key saved in Wardroom"}
         if self._read(self.cfg.auth_token_path):
             return {"present": True, "source": "token", "kind": "oauth",
-                    "detail": "OAuth token saved in Wardroom. It is not refreshed: when it expires, sign in with `wardroom.ps1 login` instead."}
+                    "detail": f"OAuth token saved in Wardroom. It is not refreshed: when it expires, sign in with {LOGIN_COMMAND} instead."}
         if os.environ.get("ANTHROPIC_API_KEY"):
             return {"present": True, "source": "env", "kind": "api_key", "detail": "ANTHROPIC_API_KEY in the service environment"}
         try:
@@ -127,10 +128,10 @@ class LiveProvider:
             found = default_credentials()
         except Exception as e:       # a profile exists but is broken: say so rather than pretending nothing is there
             return {"present": False, "source": "profile", "kind": "oauth",
-                    "detail": f"An OAuth sign-in was found but cannot be used ({e}). Run `wardroom.ps1 login` again."}
+                    "detail": f"An OAuth sign-in was found but cannot be used ({e}). Run {LOGIN_COMMAND} again."}
         if found is None:
             return {"present": False, "source": "none", "kind": "none",
-                    "detail": "Not signed in. Run `wardroom.ps1 login` (OAuth), or save a token or API key here."}
+                    "detail": f"Not signed in. Run {LOGIN_COMMAND} (OAuth), or save a token or API key here."}
         if isinstance(found.provider, StaticToken):
             return {"present": True, "source": "env", "kind": "oauth", "detail": "ANTHROPIC_AUTH_TOKEN in the service environment"}
         if isinstance(found.provider, CredentialsFile):
