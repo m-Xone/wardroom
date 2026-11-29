@@ -137,6 +137,18 @@ def test_install_commands(tmp_path: Path) -> None:
         "/usr/bin/docker", "build", "-t", "wardroom-sandbox:latest", "--build-arg", "AGENT_UID=1001", sandbox]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="virtual environments link to their Python only on POSIX")
+def test_an_environment_whose_python_was_removed_is_rebuilt(tmp_path: Path) -> None:
+    ctx = context(tmp_path)
+    (ctx.venv_dir / "bin").mkdir(parents=True)
+    for name in ("python", "python3", f"python3.{sys.version_info[1]}"):
+        (ctx.venv_dir / "bin" / name).symlink_to(tmp_path / "gone" / name)
+    command = ctl.venv_commands(ctx)[0]
+    assert "--clear" in command
+    assert subprocess.run(command, capture_output=True, timeout=120).returncode == 0
+    assert ctx.python.is_file()
+
+
 def test_environment_build_tolerates_a_failed_pip_but_not_a_failed_venv(tmp_path: Path, capsys) -> None:
     ctx = context(tmp_path, "linux")
     ran: list[str] = []

@@ -52,7 +52,9 @@ which, and what would improve it). If a WSL install exists too, add `-Mode nativ
 ./wardroom start
 ```
 
-Needs Python 3.11+. Docker Desktop, OrbStack, Colima and Podman all give the `container` tier; with none of them
+Needs Python 3.11+, from anywhere: PATH is searched first, then Homebrew, MacPorts, python.org, pyenv, asdf, mise,
+conda, Nix and uv. To choose the one the environment is built on, put it first for the install:
+`PATH="/path/to/python/bin:$PATH" ./wardroom install`. Docker Desktop, OrbStack, Colima and Podman all give the `container` tier; with none of them
 there is no sandbox. `./wardroom doctor` reports what it found.
 
 ### Debian and Ubuntu

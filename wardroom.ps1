@@ -62,8 +62,30 @@ function Find-Python {
   # The first Windows Python that is 3.11 or newer, as a command line (program, then arguments).
   # Nothing is returned when there is none.
   $ErrorActionPreference = 'Continue'    # a candidate that complains on stderr is skipped, not fatal
-  foreach ($candidate in 'python', 'py -3', 'python3') {
-    $parts = @($candidate -split ' ')
+  # PATH and the py launcher first, then where installers and version managers keep Pythons that are not on PATH.
+  # Each candidate is an array, so that paths with spaces stay whole.
+  $candidates = New-Object System.Collections.ArrayList
+  if ($env:WARDROOM_PYTHON) { [void]$candidates.Add(@($env:WARDROOM_PYTHON)) }
+  foreach ($name in 'python', 'python3') { [void]$candidates.Add(@($name)) }
+  [void]$candidates.Add(@('py', '-3'))
+  foreach ($version in '3.13', '3.12', '3.14', '3.11') { [void]$candidates.Add(@('py', "-$version")) }
+  $patterns = @()
+  if ($env:LOCALAPPDATA) { $patterns += "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe" }
+  if ($env:ProgramFiles) { $patterns += "$env:ProgramFiles\Python3*\python.exe" }
+  $patterns += 'C:\Python3*\python.exe'
+  if ($env:USERPROFILE) {
+    $patterns += "$env:USERPROFILE\.pyenv\pyenv-win\versions\*\python.exe"
+    $patterns += "$env:USERPROFILE\scoop\apps\python*\current\python.exe"
+    foreach ($name in 'miniconda3', 'miniforge3', 'anaconda3') { $patterns += "$env:USERPROFILE\$name\python.exe" }
+  }
+  if ($env:ProgramData) { foreach ($name in 'miniconda3', 'anaconda3') { $patterns += "$env:ProgramData\$name\python.exe" } }
+  if ($env:UV_PYTHON_INSTALL_DIR) { $patterns += "$env:UV_PYTHON_INSTALL_DIR\*\python.exe" }
+  if ($env:APPDATA) { $patterns += "$env:APPDATA\uv\python\*\python.exe" }
+  foreach ($pattern in $patterns) {
+    foreach ($file in @(Get-Item -Path $pattern -ErrorAction SilentlyContinue)) { [void]$candidates.Add(@($file.FullName)) }
+  }
+  foreach ($candidate in $candidates) {
+    $parts = @($candidate)
     $program = Get-Command $parts[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $program) { continue }
     $rest = @($parts | Select-Object -Skip 1)
@@ -122,7 +144,8 @@ if ($Resolved -eq 'native') {
   if ($Command -eq 'logs') { $ctlArgs += '60' }
   $python = @(Find-Python)
   if ($python.Count -eq 0) {
-    Write-Host 'Wardroom needs Python 3.11 or newer on Windows, and none was found (tried: python, py -3, python3).'
+    Write-Host 'Wardroom needs Python 3.11 or newer on Windows, and none was found (looked on PATH, through'
+    Write-Host 'the py launcher, and where python.org, pyenv, Scoop, conda and uv put it).'
     Write-Host 'Install it from https://www.python.org/downloads/windows/ with "Add python.exe to PATH" ticked,'
     Write-Host 'open a new PowerShell window, and run this again.'
     exit 1

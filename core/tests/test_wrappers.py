@@ -190,6 +190,45 @@ def test_posix_wrapper_finds_python_and_hands_over(tmp_path: Path) -> None:
     assert result.returncode == 3
 
 
+def fake_python(path: Path, *, code: int) -> Path:
+    """A stand-in that answers the finder's question with an exit status: 0 complete, 10 partial, 1 too old."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\nexit {code}\n", encoding="ascii")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the finder's fixed locations are POSIX ones")
+@pytest.mark.parametrize("place", [".pyenv/versions/3.12.1/bin/python3", ".asdf/installs/python/3.12.1/bin/python3",
+                                   ".local/share/mise/installs/python/3.12/bin/python3", "miniconda3/bin/python3",
+                                   ".local/share/uv/python/cpython-3.12-x/bin/python3", ".local/bin/python3.12"])
+def test_finder_looks_beyond_path(tmp_path: Path, place: str) -> None:
+    home = tmp_path / "a home"                  # spaces must survive
+    expected = fake_python(home / place, code=0)
+    for old in ("python3", "python", "python3.11", "python3.12", "python3.13", "python3.14", "python3.15", "python3.16", "uv"):
+        fake_python(tmp_path / "bin" / old, code=1)
+    # Fixed system directories are pointed at nothing, so that this machine's own Pythons do not answer first.
+    script = (REPO / "ops" / "find-python.sh").read_text(encoding="utf-8")
+    for real in ("/opt/", "/usr/local/", "/home/linuxbrew/", "/usr/bin;", "/Library/", "/run/current-system/"):
+        script = script.replace(f" {real}", f" /nonexistent{real}")
+    (tmp_path / "find.sh").write_text(script, encoding="utf-8")
+    result = subprocess.run(["/bin/sh", "-euc", '. "$1"; find_python || PY=none; echo "$PY"', "sh", str(tmp_path / "find.sh")],
+                            env={"HOME": str(home), "PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin"},
+                            capture_output=True, text=True, timeout=60)
+    assert result.stdout.strip() == str(expected), result.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX shell scripts as stand-ins")
+def test_finder_prefers_a_complete_python_over_a_partial_one(tmp_path: Path) -> None:
+    fake_python(tmp_path / "python3", code=10)
+    fake_python(tmp_path / "python", code=1)
+    fake_python(tmp_path / "python3.13", code=0)
+    result = subprocess.run(["/bin/sh", "-euc", '. "$1"; find_python; echo "$PY $PY_PARTIAL"', "sh", str(REPO / "ops" / "find-python.sh")],
+                            env={"HOME": str(tmp_path), "PATH": f"{tmp_path}:/usr/bin:/bin"},
+                            capture_output=True, text=True, timeout=60)
+    assert result.stdout.strip() == "python3.13 python3", result.stderr
+
+
 def test_shell_files_have_unix_line_endings_and_the_wrapper_is_executable() -> None:
     for path in [REPO / "wardroom", *sorted((REPO / "ops").glob("*.sh"))]:
         data = path.read_bytes()

@@ -855,7 +855,9 @@ def make_directories(ctx: Context) -> None:
 def venv_commands(ctx: Context) -> list[list[str]]:
     """What `install` runs to build the services' Python environment, in order."""
     python = str(ctx.python)
-    create = [] if ctx.python.is_file() else [[sys.executable, "-m", "venv", str(ctx.venv_dir)]]
+    # An environment whose base Python was removed has dangling links, which venv only replaces with --clear.
+    stale = ["--clear"] if ctx.venv_dir.is_dir() else []
+    create = [] if ctx.python.is_file() else [[sys.executable, "-m", "venv", *stale, str(ctx.venv_dir)]]
     return [*create,
             [python, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--upgrade", "pip"],
             [python, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", str(REPO / "ops" / "requirements.txt")]]

@@ -9,18 +9,26 @@ case "$0" in
 esac
 here=$(CDPATH= cd -- "$here" && pwd) || exit 1
 
-for candidate in python3 python python3.13 python3.12 python3.11; do
-  if command -v "$candidate" >/dev/null 2>&1 \
-     && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
-    WARDROOM_CLI=${WARDROOM_CLI:-./wardroom}
-    export WARDROOM_CLI
-    exec "$candidate" "$here/ops/wardroomctl.py" ${1+"$@"}
-  fi
-done
+. "$here/ops/find-python.sh" || exit 1
+
+# WARDROOM_PYTHON, when set, is what the services run on as it is, so it is the first choice here too.
+PY=''
+if [ -n "${WARDROOM_PYTHON:-}" ] && "$WARDROOM_PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
+  PY=$WARDROOM_PYTHON
+else
+  # A partial one (say, Debian without python3-venv) still runs everything but `install`, which says what is missing.
+  find_python || PY=$PY_PARTIAL
+fi
+if [ -n "$PY" ]; then
+  WARDROOM_CLI=${WARDROOM_CLI:-./wardroom}
+  export WARDROOM_CLI
+  exec "$PY" "$here/ops/wardroomctl.py" ${1+"$@"}
+fi
 
 {
-  echo "Wardroom needs Python 3.11 or newer, and none was found on PATH"
-  echo "(looked for: python3, python, python3.13, python3.12, python3.11)."
+  echo "Wardroom needs Python 3.11 or newer, and none was found"
+  echo "(looked on PATH and where Homebrew, MacPorts, python.org, pyenv, asdf, mise, conda, Nix and uv put it)."
+  if command -v uv >/dev/null 2>&1; then echo "You have uv, so this is enough:  uv python install 3.13"; fi
   case "$(uname -s 2>/dev/null)" in
     Darwin)
       echo "On macOS, install it from https://www.python.org/downloads/ or, with Homebrew, run: brew install python"
