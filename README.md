@@ -177,3 +177,11 @@ loopback ports), `STOA_DOCKER` (`docker`, or `podman` when only that is installe
 launcher run the services with this interpreter instead of the virtualenv it would create). The rest of Stoa's
 variables are in [stoa/README.md](stoa/README.md). Everything else (models per role, effort, concurrency limits,
 how agents address you) is in the Settings page.
+
+To send model calls through a gateway or to another deployment, use **Settings → Model endpoint and environment**
+rather than the service's start-up environment: a base URL, the name each model goes by there, and named variables
+for the service (`ANTHROPIC_AUTH_TOKEN`, `HTTPS_PROXY`, `ANTHROPIC_CUSTOM_HEADERS`, …), all in force from the next
+model call with no restart. If Claude Code is already set up that way on this machine, the same section can use the
+`env` of its `~/.claude/settings.json` in place: it shows what it found and asks first. (Inside WSL, Claude Code's
+settings are usually on the Windows side; the section lists the files it finds under `/mnt` for you to pick.) The
+variables are kept in `secrets/env.json` in the data directory, with the saved credentials.

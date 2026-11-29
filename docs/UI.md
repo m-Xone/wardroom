@@ -108,6 +108,12 @@ Each section has its own address (`#/settings/limits`, …), and the links at th
 most likely to want:
 
 * **Model access**: how Wardroom signs in to the model.
+* **Model endpoint and environment**: for sending model calls through a gateway or to another deployment. The first
+  line says where calls go now. Below it: Claude Code's own settings, which Wardroom can use in place (it tells you
+  what it found and asks before anything changes; *Re-read* picks up an edit to the file); the base URL; the name
+  each model is sent under; and named variables for the Wardroom service (a credential, a proxy, extra request
+  headers). Each field and row saves on its own and takes effect on the next model call. A secret is shown only as
+  "set", and can be replaced or removed. None of it reaches sandboxes or hosted apps, and no agent can see it.
 * **Limits**: how much runs at once, the budget of a mission, the daily limit, and whether a crew's report is
   checked independently before it is delivered.
 * **Lifespan and lessons**: when an agent hands over to a successor, and how many lessons a family keeps.

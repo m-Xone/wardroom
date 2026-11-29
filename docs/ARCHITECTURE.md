@@ -360,6 +360,25 @@ made with the launcher's `login` command (`ant auth login`, run where the servic
 mode). That last one is the intended way to run: the SDK renews it by itself, and no key is created or stored. Wardroom reports which source is in use but never reads,
 copies or logs a token.
 
+**A custom endpoint and environment** can be set in Settings, with no restart (`endpoint.py`; API §1.6): a base URL
+for the model API (a gateway, another deployment), the name each catalogue model is sent under, and named
+environment variables for the wardroom-core process (a credential variable, a proxy, a CA bundle, extra request
+headers). For every name there are three layers, highest first: what is set in Settings; the `env` of Claude Code's
+own settings file, if the user has turned that on (it is off by default, read in place, never copied, and not opened
+at all until the user turns it on or asks to see what is in it); what the process was started with. The winning
+value of each variable is put into the process's own environment, where the SDK reads it, and the value the process
+had before is remembered in memory and put back when the override goes. A change is validated in full before
+anything is stored and undone if it cannot be put in force; then the provider rebuilds its client (it watches a
+version counter, never a value) and agents that had stopped on an error are given another go.
+
+* The credential goes where the base URL points, so the credential's description in Settings names that host, and
+  plain `http://` is accepted only for this machine and private addresses.
+* A renamed model is renamed on the wire only. Feature negotiation, the prompt cache, prices, what agents and threads
+  store and what the UI shows keep the catalogue id; a reply that names a model the catalogue has no price for (the
+  override, or whatever a gateway reports) is priced and recorded under the model that was asked for.
+* Base URL and model names live in the settings table. Variables live in one `0600` file, `secrets/env.json`, and
+  nowhere else; a secret's value is never returned by the API.
+
 Defaults: Claude Opus 5.5 everywhere (lead at `medium` effort, crew at `high`), configurable per role in Settings
 and per thread in conversation ("switch to Fable", "use Sonnet for researchers").
 
@@ -579,6 +598,15 @@ missions, threads, and restarts of the core.
 * Credentials: the OAuth sign-in stays in the SDK's own store, on the machine (or inside the WSL distro) where the
   service runs; a pasted token or API key is kept in a `0600` file under the data directory. None of them is ever
   in the repo, the database, an event, or a log.
+* The model endpoint and the service's environment variables (§6) are the user's, like the spending ceilings and the
+  egress policy: no agent tool reads or changes them, and nothing Wardroom shows an agent mentions them (its own
+  part of a model error says that a custom endpoint is in use, not which). They stop at the wardroom-core process.
+  Every program core starts (the container engine's command line, and through it sandboxes, the egress proxy and
+  previews) is given the environment the service was started with, so a credential or a proxy set in Settings
+  cannot reach a container; the process tier's environment is a fixed four variables as before. Reserved names
+  (`PATH`, the loader and interpreter variables, `HOME`, the service's own `WARDROOM_*` and `STOA_*`) cannot be set
+  from Settings, from Claude Code's file, or by editing the stored file by hand: what is stored is checked again
+  when it is loaded. Claude Code's settings file is read for its `env` and nothing else; nothing in it is run.
 
 ## 10. Layout
 
@@ -601,6 +629,10 @@ core/wardroom/          the control plane
   attention.py          where the user is needed, worked out on request (`GET /attention`)
   events.py             event log + SSE fan-out
   llm.py, models.py     Claude provider (caching, compaction, fallbacks, negotiation); scripted mock provider
+  endpoint.py           the user's custom model endpoint and environment: layers, storage, putting it in force
+  endpoint_rules.py     its rules: base URL, model names, variable names and values, headers, Claude Code's file
+  procenv.py            the one place that changes the process environment, and what child programs are given
+  secretfile.py         writing a 0600 file in one step (saved credentials, the stored variables)
   prompts.py            lead prompt, shared crew prompt, role prompts and the roster
   tools.py              every tool agents can call, and the table of which role may use which
   orchestrator.py       missions, planning, staffing (fresh agents and ones that carry on), hand-offs, bus routing

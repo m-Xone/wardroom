@@ -46,6 +46,7 @@ class App:
         self._runner: asyncio.Task | None = None
 
     async def start(self) -> None:
+        self.endpoint.ensure()             # the user's variables are in the process before the first model call
         await self.sandboxes.start()       # know the sandbox tier before the first agent is told about it
         self._runner = asyncio.create_task(self.runtime.run())
 

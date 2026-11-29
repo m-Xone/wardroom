@@ -338,12 +338,13 @@ hold a few more than `limit`.
 | Method & path | Body | Returns |
 |---|---|---|
 | `GET /settings` | | `Settings` |
-| `PATCH /settings` | partial `Settings` (only `profile`, `defaults`, `limits` and `egress` are writable; `egress` as in §1.7) | `Settings` |
+| `PATCH /settings` | partial `Settings` (only `profile`, `defaults`, `limits`, `egress` and `endpoint` are writable; `egress` as in §1.7, `endpoint` as below) | `Settings` |
 | `PUT /settings/api-key` | `{key}` | `Settings` |
 | `DELETE /settings/api-key` | | `Settings` |
 | `PUT /settings/auth-token` | `{token}` | `Settings` (saves an OAuth bearer token; used when no API key is saved) |
 | `DELETE /settings/auth-token` | | `Settings` |
 | `POST /settings/credentials/recheck` | | `Settings` (call after signing in outside Wardroom with `ant auth login`; wakes agents that stopped for lack of credentials) |
+| `POST /settings/endpoint/reload` | | `Settings` (reads Claude Code's settings file again; see "Model endpoint and environment" below) |
 | `GET /health` | | `{ok:true, version, uptime_s}` |
 
 ```jsonc
@@ -353,8 +354,11 @@ hold a few more than `limit`.
            // token, then the environment (env vars, then the `ant auth login` OAuth profile, which self-renews).
            "api_key": { "present": true, "source": "profile",    // file | token | env | profile | federation | none | mock
                         "kind": "oauth",                         // api_key | oauth | none
-                        "detail": "human-readable description of the credential in use, or how to sign in" },
+                        // a description of the credential in use, or how to sign in. When model calls do not go to
+                        // Anthropic's own address it ends "This credential and every conversation are sent to <host>."
+                        "detail": "human-readable" },
            "stored": { "api_key": false, "auth_token": false } },   // which secrets are saved in Wardroom itself
+  "endpoint": { "…": "where model calls go and the service's variables: see Model endpoint and environment, below" },
   "models": [ { "id": "claude-opus-5-5", "label": "Claude Opus 5.5", "input_per_mtok": 4.0, "output_per_mtok": 20.0 } ],
   "efforts": ["low","medium","high","xhigh","max"],
   "roles":   [ { "id": "researcher", "label": "Researcher", "description": "…",
@@ -420,6 +424,100 @@ rights. Per-role models (`defaults.role_models`) can be set for every role liste
 `python -m wardroom.sandbox_probe` (run from `core/`, or with `core/` on `PYTHONPATH`) prints the `sandbox` object
 above as JSON and exits 0 whatever it finds. It starts nothing and writes nothing, so a launcher can call it
 before the service is up.
+
+#### Model endpoint and environment (`Settings.endpoint`)
+
+Where Wardroom's own model calls go, what each catalogue model is called there, and named environment variables for
+the wardroom-core process (ARCHITECTURE §6). It is the user's: these endpoints are the only way to change it, no
+agent tool reads or writes any of it, and none of it is passed to a sandbox, the egress proxy, Stoa or a hosted app.
+A change takes effect on the next model call, with no restart.
+
+```jsonc
+"endpoint": {
+  "base_url": "",                           // what the user set; "" = none
+  "effective_base_url": "https://api.anthropic.com",    // where calls go, after the layers below
+  "base_url_source": "default",             // settings | claude | environment | default
+                                            //   (environment = ANTHROPIC_BASE_URL as the service was started)
+  "fallback_base_url": "https://api.anthropic.com",     // where calls would go with `base_url` empty,
+  "fallback_base_url_source": "default",    //   and why: claude | environment | default
+  "default_base_url": "https://api.anthropic.com",
+  "model_names": { "claude-opus-5-5": "", "claude-sonnet-5-5": "" },    // what the user set per catalogue model; "" = none
+  "effective_model_names": { "claude-opus-5-5": "claude-opus-5-5" },    // the `model` string actually sent
+  "model_name_sources": { "claude-opus-5-5": "catalogue" },             // settings | variable | catalogue
+  "model_name_variables": { "claude-opus-5-5": "ANTHROPIC_DEFAULT_OPUS_MODEL" },   // the fallback variable of each model
+  "env": [ { "name": "HTTPS_PROXY", "secret": false, "value": "http://127.0.0.1:8080", "source": "settings",
+             "overrides_process": false,    // the service was started with a value for this name, now overridden
+             "overrides_claude": false },   // set in Wardroom AND present in Claude Code's file (Wardroom's wins)
+           { "name": "ANTHROPIC_AUTH_TOKEN", "secret": true, "value": null, "source": "claude",
+             "overrides_process": true, "overrides_claude": false } ],
+  "reserved": ["ANTHROPIC_BASE_URL", "PATH", "…"], "reserved_prefixes": ["WARDROOM_", "STOA_"],   // for checking before sending
+  "names_ignore_case": false,               // true on a Windows host: names are kept in upper case and compared without case
+  "max_variables": 50,
+  "claude_settings": {                      // Claude Code's own settings file, as a source (see below)
+    "enabled": false,
+    "path": "/home/you/.claude/settings.json",   // the effective path
+    "path_shown": "~/.claude/settings.json", "path_is_default": true,
+    "exists": true,                         // looked at, not opened
+    "read_at": null,                        // when the file was last opened; null = never (the next four are then empty)
+    "error": null,                          // why the last read gave nothing: not found, not JSON, …
+    "base_url_host": null,                  // host of its ANTHROPIC_BASE_URL, if it has a usable one
+    "names": [],                            // names it gives (or would give) Wardroom, ANTHROPIC_BASE_URL included
+    "overridden": [],                       // those of `names` that are also set in Wardroom, which wins
+    "skipped": [ { "name": "PATH", "reason": "PATH is reserved: …" } ],     // names in it that are not used, and why
+    "candidates": []                        // inside WSL, when `path` does not exist: files found on the Windows side
+  },
+  "custom": false                           // anything here differs from the defaults
+}
+```
+
+`env` has one entry per variable Wardroom sets in the process, whichever layer it comes from (`source`). A **secret**
+never has its value returned (`value: null`), logged, put in an event or stored in the database: a variable is a
+secret when its name contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `AUTH`, `CREDENTIAL`, `COOKIE` or `HEADER`
+(any case), or when its value carries credentials inside a URL (`http://user:password@proxy`).
+
+`PATCH /settings` with `{"endpoint": {base_url?, model_names?, env?, claude_settings?}}`. `model_names` and `env` are
+partial merges. Everything in the request (the other slices of Settings too) is validated before anything is stored;
+if any part is invalid the answer is `400`, with a message that names the field and the rule
+(`endpoint.env.PATH: PATH is reserved: …`), and nothing has changed. No message repeats a value.
+
+| Key | Accepts |
+|---|---|
+| `base_url` | `""` (or `null`) for the SDK's default, or an `http://` / `https://` URL with a host, at most 2,000 characters, with no user name or password, no query and no fragment; a trailing slash is removed and the host lower-cased; a path is kept (`https://gateway.example.com/anthropic`). Plain `http://` is accepted only for this machine and private hosts (`localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`, loopback, private and link-local addresses); for any other host it is refused, because the credential and every conversation would cross the network unencrypted |
+| `model_names` | `{catalogue id: name}`. `""` clears one. A name matches `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$`. A key that is not a catalogue id (an alias included) is a `400`. The name changes only the `model` string on the wire: feature negotiation, prices, what agents and threads store and what every other endpoint returns keep the catalogue id |
+| `env` | `{NAME: value}`; `null` removes a variable. Name: `^[A-Za-z_][A-Za-z0-9_]{0,127}$`. Value: a string of at most 8,192 characters on a single line, not empty. At most 50 variables. Refused, with the reason: `PATH`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `HOME`, `USERPROFILE`, anything starting `WARDROOM_` or `STOA_`, `ANTHROPIC_BASE_URL` (it has its own field), and names Wardroom cannot honour (`CLAUDE_CODE_USE_BEDROCK` / `_VERTEX` / `_FOUNDRY` and their companions: reach those through a gateway base URL; `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`: Wardroom picks a model per role) |
+| `claude_settings` | `{enabled?: bool, path?: string}`. `path`: `""` for the default place, or an absolute path (a leading `~` is expanded) ending in `.json`, at most 1,000 characters |
+
+Two variable names mean something to Wardroom itself. `ANTHROPIC_CUSTOM_HEADERS` is extra request headers for the model
+API, one `Name: Value` per line (the one variable that may span lines): at most 20, names `^[A-Za-z0-9-]{1,64}$`, values
+plain ASCII, and not `Authorization`, `x-api-key`, `anthropic-version`, `anthropic-beta`, `Host`, `Content-Length`,
+`Content-Type`, `Transfer-Encoding` or `Connection`, which the SDK owns. `ANTHROPIC_DEFAULT_<FAMILY>_MODEL` (`OPUS`,
+`SONNET`, `HAIKU`, `FABLE`) is a fallback model name for that family: the `model_names` field wins, then this variable
+(set here, in Claude Code's file, or already in the service's environment), then the catalogue id. Every other
+variable is simply set in the service's process environment, where the Anthropic SDK and its HTTP stack read the ones
+they know (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, …). Removing a
+variable puts back the value the process had before, "not set" included.
+
+**Layers.** For every name there are three, highest first: what is set here; Claude Code's settings file, when
+`claude_settings.enabled`; what the service process was started with. Turning the file off, or a name leaving it,
+restores the layer below, exactly as removing a variable does.
+
+**Claude Code's settings file** (`$CLAUDE_CONFIG_DIR/settings.json` if the service was started with that variable,
+else `~/.claude/settings.json`, unless `path` says otherwise). Only its top-level `env` object is used, and only
+string values; nothing in the file is ever run. `ANTHROPIC_BASE_URL` in it is the base URL (same rules);
+`ANTHROPIC_DEFAULT_<FAMILY>_MODEL` and `ANTHROPIC_CUSTOM_HEADERS` mean what they mean above; every other name is
+applied to the process under the same rules as `env`, except that a name or value that breaks one is skipped and
+listed in `skipped`, not an error. Its values are read in place and never stored. The file is opened only
+
+* when `enabled` is true: at start-up, when `claude_settings` changes, and on `POST /settings/endpoint/reload`;
+* when `enabled` is false: on `POST /settings/endpoint/reload` alone. That read fills `read_at`, `names`,
+  `base_url_host` and `skipped`, so the user can see what turning it on would do; it applies nothing and keeps no value.
+
+A file that is missing, unreadable or not valid JSON is reported in `error` and stops nothing: the other layers
+carry on. `enabled` is `false` until the user sets it: turning it on can send every model call and the credential
+to another address.
+
+After a change that affects model calls, agents that had stopped on an error are given another go (as after
+`POST /settings/credentials/recheck`), and `settings.changed` is emitted.
 
 ### 1.7 Sandbox network policy (egress)
 
@@ -623,7 +721,7 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `lineage.changed` | `{role, thread_id}` | an agent of that role left a bequest, or a seat changed hands; refetch `/lineage` and the family. A succession also sends `agent.created` (the heir), `agent.updated` (the retired agent), `thread.updated`, and `mission.updated` / `task.updated` / `schedule.changed` for what was re-pointed, plus a `message.created` notice |
 | `schedule.changed` | `{thread_id}` | refetch schedules |
 | `app.changed` | `{name}` | refetch apps |
-| `settings.changed` | `{}` | refetch settings (also sent when the egress policy or a thread's `egress_allow` changes) |
+| `settings.changed` | `{}` | refetch settings (also sent when the egress policy, a thread's `egress_allow` or the model endpoint and environment change; the payload is always empty) |
 | `egress.event` | `{thread_id, sandbox_id, host, port, action: "deny", reason, ts}` | the egress proxy refused a request from a sandbox (§1.7). Sent for denials only, at most once per distinct host, port and reason in each second or so of log; `thread_id` is null when the caller was not recognised |
 
 ---

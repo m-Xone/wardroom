@@ -295,7 +295,7 @@ class LiveProvider:
         creds = self._credential()
         if not creds["present"]:
             raise LLMError("auth", f"No usable Claude credentials. {creds['detail']}")
-        custom = (" Model calls are going to a custom endpoint: check the base URL, model names and variables under "
+        custom = (". Model calls are going to a custom endpoint: check the base URL, model names and variables under "
                   "Settings, Model endpoint and environment.") if self.endpoint and self.endpoint.sent_to() else ""
         feats = self._features(req.model)
         json_retries = 0
@@ -314,9 +314,9 @@ class LiveProvider:
                                                         culprit, req.model, str(e)[:300])
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
                 raise LLMError("auth", f"The Claude API refused the credential in use ({creds['detail']}): {e}. "
-                                       f"{SIGN_IN_HINT}{custom}") from e
+                                       f"{SIGN_IN_HINT.rstrip('.') if custom else SIGN_IN_HINT}{custom}") from e
             except anthropic.NotFoundError as e:
-                raise LLMError("bad_request", f"Unknown model or endpoint ({req.model}): {e}.{custom}") from e
+                raise LLMError("bad_request", f"Unknown model or endpoint ({req.model}): {e}{custom}") from e
             except anthropic.RateLimitError as e:
                 retry_after = None
                 try:
@@ -329,7 +329,7 @@ class LiveProvider:
                     raise LLMError("overloaded", f"Claude API error {e.status_code}: {e}", retryable=True) from e
                 raise LLMError("other", f"Claude API error {e.status_code}: {e}") from e
             except anthropic.APIConnectionError as e:
-                raise LLMError("connection", f"Could not reach the Claude API: {e}.{custom}", retryable=True) from e
+                raise LLMError("connection", f"Could not reach the Claude API: {e}{custom}", retryable=True) from e
             except anthropic.AnthropicError as e:
                 # Includes the SDK's CredentialsError: an expired or revoked OAuth sign-in fails here, at refresh.
                 text = str(e).lower()

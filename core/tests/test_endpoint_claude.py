@@ -109,6 +109,10 @@ def test_looking_before_turning_it_on_applies_nothing_and_keeps_no_value(tmp_pat
     assert app.endpoint._claude["env"] == {} and app.endpoint._claude["base_url"] is None and app.endpoint.version == before
     for value in (FAKE_FILE_TOKEN, FAKE_HEADER, "file-value", "opus-of-the-file", "gateway.example.com/claude"):
         assert value not in json.dumps(out) and value not in repr(vars(app.endpoint))
+    # A second lock on the same door: even with values in hand, nothing is put in force while it is off.
+    app.endpoint._claude = {**app.endpoint._claude, "env": {"E_FROM_FILE": "x"}, "base_url": "https://gateway.example.com"}
+    app.endpoint._apply()
+    assert "E_FROM_FILE" not in os.environ and app.endpoint.base_url()[1] == "default" and app.endpoint.client_options() == {}
 
 
 def test_three_layers_for_a_variable_the_base_url_a_model_name_and_the_headers(tmp_path, monkeypatch):

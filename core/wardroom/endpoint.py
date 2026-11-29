@@ -247,6 +247,10 @@ class Endpoint:
         s = self._settings
         return bool(s["base_url"] or s["model_names"] or self._env or s["claude_settings"]["enabled"])
 
+    def ensure(self) -> None:
+        """The service is starting: what is stored is in force (it already is, unless `close()` came in between)."""
+        self._apply()
+
     def close(self) -> None:
         """The service is stopping: nothing is overridden any more."""
         procenv.restore_all()
