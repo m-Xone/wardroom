@@ -126,7 +126,8 @@ class ReviewsMixin:
             return self._inspection_verdict(agent, rt, verdict, findings)
         data = {**task_data(rt), "verdict": verdict}
         row = self.store.set_task(rt["id"], status="done", result=f"**Verdict: {verdict}**\n\n{findings}", data=dumps(data))
-        self.app.lineage.ask_legacy(agent["id"], f"your review {rt['key']} is recorded", subject=rt["id"])
+        # A verdict is not the end of a reviewer's work: it may be shown the revision. It is asked for its legacy
+        # when the task it judged is finally settled (`_ask_reviewers`).
         if verdict == "reject":
             self._rejected(row, agent)
         else:
@@ -202,6 +203,21 @@ class ReviewsMixin:
                                         f"to accept, re-plan, or caveat it in the report.{gap}\n\n{summary}\n\nLatest result:\n{excerpt(target['result'], 2500)}")
             self._settled(done)
         self.schedule(target["mission_id"])
+
+    def _ask_reviewers(self, target: dict) -> None:
+        """A work task has finally settled, as done or failed: ask everyone who judged it what to pass on. Each is
+        asked once for the task, however many rounds it reviewed and whatever its verdicts were, and not before:
+        until now any of them might have been shown a revision. What counts is a verdict delivered, in any round, so
+        a reviewer whose later review was cancelled or could not be completed is still asked, and one that never
+        delivered a verdict is not. Called for every settlement of a work task (`Orchestrator._work_settled`); a task
+        that is cancelled earns no request, here as for its author, and if it is reopened and settles later, everyone
+        who judged it on the way is asked then."""
+        outcome = "done" if target["status"] == "done" else "closed as failed"
+        for holder in dict.fromkeys(r["assignee_agent_id"] for r in self.db.all(
+                "SELECT assignee_agent_id FROM tasks WHERE review_of=? AND kind='review' AND status='done' "
+                "AND assignee_agent_id IS NOT NULL ORDER BY created_at, rowid", target["id"])):
+            self.app.lineage.ask_legacy(holder, f"task {target['key']} \"{target['title']}\", which you reviewed, is {outcome}",
+                                        subject=f"review:{target['id']}")
 
     def _settled(self, task: dict, why: str | None = None) -> None:
         """A reviewed task has reached its end: its author's work is finally settled, so ask it for its legacy."""

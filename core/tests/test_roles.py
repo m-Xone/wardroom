@@ -3,6 +3,7 @@ hold them, and what the settings API says about each."""
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wardroom import config, prompts, tools  # noqa: E402
 from wardroom.api import create_app  # noqa: E402
 from wardroom.app import App  # noqa: E402
+from wardroom.llm import MockProvider  # noqa: E402
 from wardroom.orch_common import OrchestrationError  # noqa: E402
 
 from helpers_lineage import http, lesson, settled  # noqa: E402
@@ -70,6 +72,26 @@ def test_the_prompts_say_what_each_role_owes_and_what_changed():
     assert "planners" not in prompts.LEAD_SYSTEM and "creators" not in prompts.LEAD_SYSTEM
     for expected in ("`review_request`", "`acceptance_feedback`", "read and run but cannot change the workspace", "with no director"):
         assert expected in prompts.CREW_COMMON, expected
+
+
+def test_the_scripted_lead_says_what_its_order_actually_set_in_motion(tmp_path):
+    app = make_app(tmp_path)
+    lead = app.store.create_thread("Orders")["lead_agent_id"]
+
+    def said(**order) -> str:
+        """File an order through the real tool, then let the scripted lead speak on its result."""
+        text, is_error = asyncio.run(tools.execute(app, agent(app, lead), "submit_work_order", {"title": "T", "brief": "B", **order}))
+        reply, calls = MockProvider(delay=0)._lead({"tool_results": [{"name": "submit_work_order", "content": text, "is_error": is_error}], "inbox": []})
+        assert calls == []
+        return reply
+
+    crew_reply, solo_reply = said(), said(mode="solo", role="engineer")
+    assert crew_reply == "That's real work, so I've put it on the work queue as a mission. A director will staff a crew; I'll report back when it lands."
+    assert "solo order" in solo_reply and "one specialist" in solo_reply and "no director" in solo_reply and "reports straight back to me" in solo_reply
+    assert "staff a crew" not in solo_reply and "work queue" in solo_reply
+    refused = said(mode="solo", role="planner")                    # nothing was filed, and it does not say otherwise
+    assert refused.startswith("I could not put that on the work queue") and "`architect`" in refused
+    assert [m["mode"] for m in app.db.all("SELECT data FROM missions ORDER BY created_at") for m in [json.loads(m["data"])]] == ["crew", "solo"]
 
 
 def test_plans_refuse_the_retired_and_reserved_roles_and_name_the_replacement(tmp_path):

@@ -64,12 +64,19 @@ def test_a_crew_mission_with_a_send_back_a_follow_up_and_converging_reviews(tmp_
         assert tasks["report.r1.reviewer"]["assignee_agent_id"] == tasks["report.r2.reviewer"]["assignee_agent_id"] == by_role("reviewer")[0]["id"]
         assert tool_calls(app, by_role("reviewer")[0]["id"]).count("submit_review") == 2
         assert len(items(app, by_role("reviewer")[0]["id"], "review_request")) == 1
+        # Those who judged are asked for their legacy once: the reviewer after both its rounds, when the task was
+        # settled; each inspector when the mission was delivered, the one that had sent it back included.
+        for judge in (*by_role("reviewer"), *by_role("fact_checker"), *by_role("inspector")):
+            assert len(items(app, judge["id"], "legacy")) == 1 and tool_calls(app, judge["id"]).count("bequeath") == 1, judge["name"]
+        delivered = app.db.val("SELECT finished_at FROM missions WHERE id=?", m["id"])
+        assert all(i["created_at"] >= delivered for a in by_role("inspector") for i in items(app, a["id"], "legacy"))
 
         # Nothing is left running, open or half-said.
         assert app.orch.open_task_count(m["id"]) == 0
         assert not [t["key"] for t in tasks.values() if t["status"] not in ("done",)]
         assert [n["kind"] for n in notices(app, tid)] == ["mission_started", "mission_finished"]
         assert "Independent check" in agent_messages(app, tid)[-1] and "mission finished" in agent_messages(app, tid)[-1].lower()
+        assert "A director will staff a crew" in agent_messages(app, tid)[0]              # for a crew order, that is true
         for a in app.db.all("SELECT id, name, status FROM agents WHERE thread_id=?", tid):
             assert a["status"] == "idle", a
             assert_valid_transcript(app, a["id"])
@@ -99,6 +106,9 @@ def test_a_solo_order_from_the_users_request_to_the_leads_reply(tmp_path):
         assert len(report) == 1 and report[0]["sender"] == "Engineer 1" and "Solo order" in report[0]["body"]
         replies = agent_messages(app, tid)
         assert len(replies) == 2 and "work queue" in replies[0] and "Solo order" in replies[1] and m["report"][:60] in replies[1]
+        # What the lead told the user is what it did: one specialist, no director, no crew.
+        assert "solo order" in replies[0] and "one specialist" in replies[0] and "reports straight back" in replies[0]
+        assert "director will staff" not in replies[0] and "crew" not in replies[0]
         assert [n["kind"] for n in notices(app, tid)] == ["mission_started", "mission_finished"]
         assert json.loads(app.db.one("SELECT meta FROM messages WHERE thread_id=? AND role='notice' ORDER BY seq", tid)["meta"])["mode"] == "solo"
         for a in app.db.all("SELECT id, status FROM agents WHERE thread_id=?", tid):

@@ -433,7 +433,8 @@ resolves to, an address sandboxes may never reach); `unknown client`, `invalid h
 Agents of one role form a family across all threads. A newborn's parent is the most recent agent of its role that left a
 bequest (same thread preferred); it is shown the role's lessons in its first message, and when its work has settled it is
 asked for its own (the `bequeath` tool): once for each task it settles, and not while more work is already queued for it.
-Each request allows it three additions to the estate. An agent past `limits.lifespan_tokens` that still has work ahead (a lead, the
+A reviewer is asked once per task it reviewed, when that task is done or failed (not after each verdict); an inspector
+once, when its mission is delivered or fails. Each request allows an agent three additions to the estate. An agent past `limits.lifespan_tokens` that still has work ahead (a lead, the
 director of a running mission, a specialist whose task is running or in review) becomes an **elder** and hands its seat
 to an **heir** with a testament; `POST /agents/{id}/retire` asks for the same at once. See ARCHITECTURE §4.
 

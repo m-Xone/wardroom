@@ -53,7 +53,8 @@ def test_the_reviewers_who_objected_look_again_themselves_and_approvals_stand(tm
     for role in ("reviewer", "fact_checker"):
         again = task(app, c["mid"], f"doc.r2.{role}")
         assert again["assignee_agent_id"] == first[role]["id"] and agent(app, first[role]["id"])["task_id"] == again["id"]
-        assert not [i for i in items(app, first[role]["id"], "task_assignment") if i["id"] > last(app, first[role]["id"], "legacy")["id"]]
+        assert len(items(app, first[role]["id"], "task_assignment")) == 1       # the round-1 brief; round 2 is a review_request
+    assert not [i for a in first.values() for i in items(app, a["id"], "legacy")]       # nobody's reviewing is over yet
     request = last(app, first["reviewer"]["id"], "review_request")
     for expected in ("# Review again (doc.r2.reviewer): task doc \"Task doc\", attempt 2", "## Your earlier findings (attempt 1)",
                      "REVIEWER-SAYS: tighten the conclusion.", "## The revised result\nSECOND-DRAFT",
@@ -68,7 +69,8 @@ def test_the_reviewers_who_objected_look_again_themselves_and_approvals_stand(tm
     assert task(app, c["mid"], "doc")["status"] == "done" and len(items(app, writer, "legacy")) == 1
     told = last(app, c["director"], "task_update")["body"]
     assert "is done and passed review (attempt 2)" in told and "SECOND-DRAFT" in told
-    assert len(items(app, first["reviewer"]["id"], "legacy")) == 2 and len(items(app, first["challenger"]["id"], "legacy")) == 1
+    # Each reviewer is asked for its legacy once, now that the task is settled: two rounds or one, objector or not.
+    assert [len(items(app, a["id"], "legacy")) for a in first.values()] == [1, 1, 1]
 
 
 def test_reject_fails_the_task_and_hands_it_back_to_the_director(tmp_path):

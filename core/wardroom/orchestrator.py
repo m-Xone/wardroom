@@ -126,6 +126,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
         self._report_to_lead(m, f"Mission \"{m['title']}\" failed: {reason}", "failed")
         if m["director_agent_id"]:
             self.app.lineage.ask_legacy(m["director_agent_id"], f"the mission \"{m['title']}\" failed", subject=f"mission:{m['id']}")
+        self._ask_inspectors(m, "failed")
 
     def cancel_mission(self, mission_id: str, by: str) -> dict:
         m = self.store.mission_row(mission_id)
@@ -169,7 +170,9 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WatchdogMixin):
 
     def _work_settled(self, m: dict, task: dict, body: str) -> None:
         """A work task has reached done or failed. In a crew its director is told and decides what follows; in a
-        solo order the task is the whole mission, so the mission ends with it."""
+        solo order the task is the whole mission, so the mission ends with it. Either way its reviewers' work is
+        over too, and this is the one place every settlement passes through, so they are asked for their legacy here."""
+        self._ask_reviewers(task)
         if self.is_solo(m):
             self._solo_settled(m, task)
         else:
