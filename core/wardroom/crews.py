@@ -142,17 +142,19 @@ class CrewsMixin:
         row = {"id": new_id("rq"), "namespace_id": thread["namespace_id"], "from_thread_id": thread["id"], "from_agent_id": agent["id"],
                "from_mission_id": agent["mission_id"], "to_thread_id": there["id"], "title": title.strip()[:200], "brief": brief.strip(),
                "done_when": done_when.strip(), "status": "open", "created_at": now()}
-        lead = self.store.agent_row(there["lead_agent_id"])
         with self.db.tx():
             self.db.insert("requests", row)
-            self._tell_outside(agent, thread, lead, there, "work_request",
-                               f"# Work request {row['id']}: {row['title']}\n\n{row['brief']}\n\n## Done when\n{row['done_when']}\n\n"
-                               "Decide whether this thread should take it on, and answer with `answer_request`. Accepting starts a mission here, paid "
-                               "for by this thread's owner within your mission budget. If it does not fit what this thread is for, decline and say why.",
-                               shown=f"**Work request: {row['title']}**\n\n{row['brief']}", data={"request_id": row["id"]})
+            self._ask(agent, thread, there, row)
         self._request_changed(row["id"])
         return {"request_id": row["id"], "asked": f"the lead of \"{there['title']}\"",
                 "note": "You will be woken with the answer, and again with the result. Go on with what does not depend on it, or end your turn."}
+
+    def _ask(self, agent: dict, thread: dict, there: dict, row: dict) -> None:
+        self._tell_outside(agent, thread, self.store.agent_row(there["lead_agent_id"]), there, "work_request",
+                           f"# Work request {row['id']}: {row['title']}\n\n{row['brief']}\n\n## Done when\n{row['done_when']}\n\n"
+                           "Decide whether this thread should take it on, and answer with `answer_request`. Accepting starts a mission here, paid "
+                           "for by this thread's owner within your mission budget. If it does not fit what this thread is for, decline and say why.",
+                           shown=f"**Work request: {row['title']}**\n\n{excerpt(row['brief'], 1500)}", data={"request_id": row["id"]})
 
     def answer_request(self, agent: dict, request_id: str, accept: bool, note: str | None = None, mode: str | None = None, role: str | None = None) -> dict:
         r = self._request((request_id or "").strip())
@@ -205,6 +207,11 @@ class CrewsMixin:
             self.db.update("requests", r["id"], status=status, finished_at=now())
             return
         self.db.update("requests", r["id"], status=status, finished_at=now())
+        if r["part_id"] and status == "done":
+            self.db.update("goal_parts", r["part_id"], result=report[:RESULT_MAX])
+        if r["from_thread_id"] == r["to_thread_id"]:           # a part of a goal done in its coordinating thread, whose lead has the report
+            self._request_changed(r["id"])
+            return
         here, there = self.store.thread_row(r["to_thread_id"]), self.store.thread_row(r["from_thread_id"])
         words = {"done": "is finished", "failed": "failed", "cancelled": "was called off"}[status]
         files = f"\n\nTo use files it names, copy them here with `fs_import` (thread: \"{here['id']}\")." if status == "done" else ""
@@ -240,12 +247,15 @@ class CrewsMixin:
             self.withdraw_request(r["id"])
         for r in self.db.all("SELECT * FROM requests WHERE to_thread_id=? AND status IN ('open','accepted')", thread_id):
             self.db.update("requests", r["id"], status="failed", finished_at=now())
+            if r["from_thread_id"] == thread_id:
+                continue
             self.store.push(self._asker(r)["id"], "request_answer", f"Your work request {r['id']} \"{r['title']}\" will not be done: the thread it "
                                                                     "was put to has been deleted.", data={"request_id": r["id"]})
             self._request_changed(r["id"])
 
     def _request_changed(self, request_id: str) -> None:
         r = self._request(request_id)
+        self._part_moved(r)
         self.app.events.emit("request.changed", {"request": request_obj(self.db, r)}, to=r["namespace_id"])
 
 

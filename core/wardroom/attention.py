@@ -13,6 +13,8 @@ no longer so:
 * `agent_error`  a lead, or an agent of an open mission, stopped on an error (not listed again when its mission
                  already is, as `error`)
 * `blocked`      a sandbox asked for a site in the last day and was refused for a reason the user can change
+* `goal_plan`    the plan of a goal waits for the user to start it
+* `goal_stuck`   nothing is happening on a goal, and prompting its coordinating lead changed nothing
 * `ownerless`    a thread's owner has left its namespace: its agents wait until a member takes the thread over
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
 
@@ -23,6 +25,8 @@ from __future__ import annotations
 import json
 
 from .db import now
+from .goals import stuck
+from .orch_common import MAX_NUDGES
 
 # The hold reasons that want the user (a mission waiting for an answer, or one the user paused, is as intended).
 HOLD_KINDS = {"budget": "budget", "stalled": "stalled", "error": "error"}
@@ -97,6 +101,15 @@ def attention(core) -> dict:
             continue
         add("blocked", b["thread_id"], b["host"], b["reason"], b["last_ts"], key=b["host"], host=b["host"],
             port=b["port"], count=b["count"])
+
+    for g in db.all("SELECT * FROM goals WHERE status IN ('planning','active')"):
+        if g["thread_id"] not in threads:
+            continue
+        parts = db.val("SELECT COUNT(*) FROM goal_parts WHERE goal_id=?", g["id"])
+        if g["status"] == "planning" and g["show_plan"] and parts:
+            add("goal_plan", g["thread_id"], g["title"], f"{parts} parts", g["created_at"], key=g["id"], goal_id=g["id"])
+        elif g["nudges"] >= MAX_NUDGES and stuck(db, g):
+            add("goal_stuck", g["thread_id"], g["title"], "nobody is working on it", None, key=g["id"], goal_id=g["id"])
 
     for t in threads.values():
         if core.store.ownerless(t["id"]):

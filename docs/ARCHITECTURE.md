@@ -240,6 +240,18 @@ Limits (`Settings`): concurrent agents overall, agents per mission, concurrent m
 missions are independently accepted, the default mission budget, the daily spending limit, the question reminder,
 and the three lineage limits of §4 (lifespan, estate size, legacy reflection).
 
+### Goals: several crews at once
+
+A goal (`goals.py`) is for what one crew cannot carry. One thread coordinates it. Its lead divides it into parts with
+`goal_plan`, each a mission with a crew of its own, and says which parts need which. A part starts by itself when everything
+it needs is done, and its crew is given those results and the whole goal's brief. It runs in a thread opened for it, in the
+coordinating thread, or in an existing thread whose lead accepts it, so the threads of several people can work on one goal.
+
+Parts run on work requests (§10, Crews work together), so nothing is spent outside the usual budgets and limits. A part that
+is declined, fails or is called off is blocked until the coordinating lead gives it another try or drops it. When every part
+is done, that lead checks that they fit together before it closes the goal. The user can ask to see the plan before anything
+starts, and can call a goal off. A goal has at most 24 parts, and a thread doing a part cannot start a goal of its own.
+
 ### Work that takes days
 
 * **Outages** (runtime.py). Failing to reach the model never fails a task. After a few failures with no success
@@ -685,6 +697,7 @@ core/wardroom/          the control plane
   api.py                REST + SSE + static web app
   routes.py             who may call each route: public, any user, members of the record's namespace, its stewards, administrators
   namespaces.py         who works together: members, managers, taking over a thread whose owner has left
+  goals.py              a goal divided into parts that several threads do, and what starts when
   crews.py              finding, messaging and asking for work across the threads of a namespace
   viewer.py             what one user can read: a read-only connection on which every table holds only what is in their namespaces
 core/tests/           end-to-end tests on the mock provider; live-provider tests against a fake Messages API;

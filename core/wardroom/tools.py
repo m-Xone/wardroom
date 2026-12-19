@@ -1342,3 +1342,51 @@ async def fs_import(ctx: Ctx, a: dict):
         p = ctx.at(f"{to}/{rel}" if rel else to)
         ctx.save(p, data, ctx.rel(p))
     return f"Copied {len(files)} file{'' if len(files) == 1 else 's'} from \"{there['title']}\" to {to}"
+
+
+# ====================================================================== shared goals (goals.py)
+
+@tool("goal_start", "lead", """Make this thread the coordinator of a goal: something too big for one crew, which several threads work on at
+      once. Use it when the user asks for something of that size, and tell them that you did; for anything one crew can carry,
+      use submit_work_order. Then divide it with `goal_plan`.""",
+      {"title": s("Short title."), "brief": s("What is to be achieved and why, constraints, what is already known. Every part's crew is given this."),
+       "done_when": s("What done looks like for the whole, as statements somebody can check."),
+       "show_plan": {"type": "boolean", "description": "True when the user wants to see the plan before any work starts."}}, ["title", "brief", "done_when"])
+async def goal_start(ctx: Ctx, a: dict):
+    by = ctx.app.store.owner_of(ctx.thread_id)
+    g = ctx.app.orch.open_goal(ctx.thread_id, a["title"], a["brief"], a["done_when"], by, bool(a.get("show_plan")))
+    return {"goal_id": g["id"], "next": "Look with `find_agents` whether another thread already has part of this, then call `goal_plan`."}
+
+
+@tool("goal_plan", "lead", """Add parts to the goal this thread coordinates. Each part is a mission with a crew of its own, so make parts large
+      and independent, and let them wait for each other only where one truly needs what another makes. A part starts by itself
+      once everything it depends on is done, and its crew is given those results. By default a thread is opened for a part; name
+      an existing thread when its crew already knows the subject (its lead may decline), or 'here' to do it in this one.""",
+      {"parts": {"type": "array", "description": "Parts to add.", "items": {"type": "object", "properties": {
+          "key": s("Short unique name, e.g. billing-api."), "title": S, "brief": s("What this crew has to do. It gets the goal's brief too, and nothing of this conversation. Say which "
+                                                                                   "interfaces and formats it shares with other parts."),
+          "done_when": s("What done looks like, as statements somebody can check."),
+          "depends_on": {"type": "array", "items": S, "description": "Keys of parts whose results it needs."},
+          "thread": s("Optional: the id of an existing thread, or 'here'.")}, "required": ["key", "title", "brief", "done_when"]}}}, ["parts"])
+async def goal_plan(ctx: Ctx, a: dict):
+    return ctx.app.orch.plan_goal(ctx.agent, a["parts"])
+
+
+@tool("goal_board", "both", "Show the goal this thread coordinates or is doing a part of: every part, who has it, how it stands, and what is blocked.")
+async def goal_board(ctx: Ctx, a: dict):
+    return ctx.app.orch.goal_board(ctx.thread_id) or "This thread is not part of a goal."
+
+
+@tool("goal_update", "lead", """Decide about one part of the goal this thread coordinates: 'retry' starts a blocked or finished part again, in another
+      thread or with a better brief if you give one; 'drop' gives it up, and what waited for it no longer does.""",
+      {"key": s("The part's key."), "action": s("retry | drop", enum=["retry", "drop"]),
+       "thread": s("With retry: another thread's id, 'here', or 'new' for a fresh one."), "brief": s("With retry: a new brief."), "done_when": S}, ["key", "action"])
+async def goal_update(ctx: Ctx, a: dict):
+    return ctx.app.orch.update_part(ctx.agent, a["key"], a["action"], a.get("thread"), a.get("brief"), a.get("done_when"))
+
+
+@tool("goal_finish", "lead", """The goal is reached: close it with the report for the user. Every part has to be done or dropped, and you have checked
+      that together they do what the goal asked for.""",
+      {"report": s("What was achieved, where it is, how it was checked, and what is open. Markdown.")}, ["report"])
+async def goal_finish(ctx: Ctx, a: dict):
+    return ctx.app.orch.finish_goal(ctx.agent, a["report"])

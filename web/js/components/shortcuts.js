@@ -7,7 +7,7 @@ import { Modal } from './overlays.js';
 
 const MOD = /Mac|iPhone|iPad/.test((typeof navigator !== 'undefined' && navigator.platform) || '') ? '⌘' : 'Ctrl';
 
-const GO = { t: links.home(), a: links.activity(), f: links.feed(), h: links.allHands(), m: links.memory(), l: links.lineage(), p: links.apps(), s: links.settings() };
+const GO = { t: links.home(), g: links.goals(), a: links.activity(), f: links.feed(), h: links.allHands(), m: links.memory(), l: links.lineage(), p: links.apps(), s: links.settings() };
 
 // Each row is [keys, what it does, 'or' when the keys are alternatives rather than a chord or a sequence].
 export const SHORTCUTS = [
@@ -19,7 +19,7 @@ export const SHORTCUTS = [
     [['Esc'], 'Close the open dialog, menu or drawer'],
   ]],
   ['Go to', [
-    [['G', 'T'], 'Threads'], [['G', 'A'], 'Activity'], [['G', 'F'], 'Feed'], [['G', 'M'], 'Memory'],
+    [['G', 'T'], 'Threads'], [['G', 'G'], 'Goals'], [['G', 'A'], 'Activity'], [['G', 'F'], 'Feed'], [['G', 'M'], 'Memory'],
     [['G', 'L'], 'Lineage'], [['G', 'P'], 'Apps'], [['G', 'S'], 'Settings'], [['G', 'H'], 'All Hands'],
   ]],
   ['In a thread', [

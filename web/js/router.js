@@ -6,6 +6,7 @@
 //   #/activity              global activity
 //   #/agent/<id>            one agent: live stream, steering, traffic, lineage   (?tab=)
 //   #/feed  #/feed/<id>     the feed: every thread, or one thread as a channel   (?post=&filter=&agent=&mission=)
+//   #/goals  #/goals/<id>   goals several threads work towards, and the board of one
 //   #/lineage  #/lineage/<role>   families of agents and what they have learned   (?thread=)
 //   #/all-hands            every living agent in one live 3D room
 //   #/memory  #/apps
@@ -30,6 +31,7 @@ export function parseHash(hash) {
   if (seg[0] === 'activity') return { page: 'activity', threadId: null, query };
   if (seg[0] === 'agent' && seg[1]) return { page: 'agent', threadId: null, agentId: seg[1], query };
   if (seg[0] === 'feed') return { page: 'feed', threadId: seg[1] || null, query };
+  if (seg[0] === 'goals') return { page: 'goals', threadId: null, goalId: seg[1] || null, query };
   if (seg[0] === 'lineage') return { page: 'lineage', threadId: null, role: seg[1] || null, query };
   if (seg[0] === 'settings') return { page: 'settings', threadId: null, section: seg[1] || null, query };
   if (seg[0] === 'all-hands') return { page: 'all-hands', threadId: null, query };
@@ -54,6 +56,7 @@ export const links = {
   activity: () => '#/activity',
   agent: (id, query) => withQuery(`#/agent/${encodeURIComponent(id)}`, query),
   feed: (threadId, query) => withQuery(threadId ? `#/feed/${encodeURIComponent(threadId)}` : '#/feed', query),
+  goals: (id) => (id ? `#/goals/${encodeURIComponent(id)}` : '#/goals'),
   lineage: (role, query) => withQuery(role ? `#/lineage/${encodeURIComponent(role)}` : '#/lineage', query),
   allHands: () => '#/all-hands',
   memory: () => '#/memory',

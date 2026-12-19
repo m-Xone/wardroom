@@ -18,6 +18,7 @@ const PAGES = [
   ['Feed', links.feed(), 'feed', 'posts channels timeline'],
   ['All Hands', links.allHands(), 'orbit', '3d room live agents messages'],
   ['Memory', links.memory(), 'memory', 'notes lessons about you'],
+  ['Goals', links.goals(), 'goal', 'projects ambitious parts plan board'],
   ['Lineage', links.lineage(), 'lineage', 'families generations heirs'],
   ['Apps', links.apps(), 'apps', 'deployed web apps stoa'],
   ['Settings', links.settings(), 'settings', 'preferences configuration'],

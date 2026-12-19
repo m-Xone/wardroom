@@ -740,6 +740,32 @@ those in the namespaces they are in. `403` also means: this is for the thread's 
 
 ---
 
+### 1.11 Goals
+
+Something several threads work towards. One thread coordinates it; its lead divides it into parts, and each part is a mission
+in a thread: a new one, an existing one whose lead accepts it, or the coordinating thread itself.
+
+| Method & path | Body | Returns |
+|---|---|---|
+| `GET /goals` | | `[Goal]`, open ones first |
+| `POST /goals` | `{title, brief, done_when?, namespace_id?, show_plan?}` | `Goal`. Opens the coordinating thread, whose lead plans it at once. With `show_plan` nothing starts until the next call |
+| `GET /goals/{id}` | | `Goal` |
+| `POST /goals/{id}/start` | | `Goal`. Starts a plan that was waiting to be seen. For the thread's owner or a manager |
+| `POST /goals/{id}/close` | | `Goal`. Calls it off: missions in threads opened for it stop, those that another thread had accepted go on. For the same |
+
+```jsonc
+// Goal
+{ "id": "go_…", "namespace_id": "…", "thread_id": "the coordinating thread", "title": "…", "brief": "…", "done_when": "…",
+  "status": "active",               // planning | active | done | closed
+  "show_plan": false, "report": null, "spent_usd": 1.2, "created_at": "…", "finished_at": null,
+  "parts": [ { "id": "gp_…", "key": "checkout", "title": "…", "brief": "…", "done_when": "…", "depends_on": ["shop"],
+               "status": "waiting", // waiting | asked | working | blocked | done | dropped
+               "note": "why it is blocked, or null", "thread_id": "th_… or null", "thread_title": "…", "owner": { "id": "…", "name": "…" },
+               "mission_id": null, "spent_usd": 0, "updated_at": "…", "finished_at": null } ] }
+```
+
+---
+
 ## 2. Core live stream (`GET /api/events`, Server-Sent Events)
 
 A stream carries the caller's own events, and those meant for everyone.
@@ -776,6 +802,7 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `memory.changed` | `{op: "created"\|"updated"\|"deleted", memory?: Memory, id}` | `updated` also covers a change of `stats` or `status` (kept, dropped, retired, displaced, restored). The envelope's `thread_id` is null for global and family items, so every stream receives those |
 | `lineage.changed` | `{role, thread_id}` | an agent of that role left a bequest, or a seat changed hands; refetch `/lineage` and the family. A succession also sends `agent.created` (the heir), `agent.updated` (the retired agent), `thread.updated`, and `mission.updated` / `task.updated` / `schedule.changed` for what was re-pointed, plus a `message.created` notice |
 | `request.changed` | `{request: Request}` | work asked of another thread was answered, finished or withdrawn (§1.10) |
+| `goal.changed` / `goal.deleted` | `{goal: Goal}` / `{id}` | a goal or one of its parts moved on (§1.11); the latter when its coordinating thread was deleted |
 | `namespaces.changed` | `{id}` | a namespace was created or renamed, or its members changed; refetch `/namespaces` and `/threads` |
 | `schedule.changed` | `{thread_id}` | refetch schedules |
 | `app.changed` | `{name}` | refetch apps |

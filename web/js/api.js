@@ -130,6 +130,11 @@ export const api = {
   removeMember: (id, userId) => del(`/namespaces/${enc(id)}/members/${enc(userId)}`),
   leaveNamespace: (id) => post(`/namespaces/${enc(id)}/leave`),
   users: () => get('/users'),
+  goals: () => get('/goals'),
+  goal: (id) => get(`/goals/${enc(id)}`),
+  createGoal: (body) => post('/goals', body),
+  startGoal: (id) => post(`/goals/${enc(id)}/start`),
+  closeGoal: (id) => post(`/goals/${enc(id)}/close`),
   takeThread: (id) => post(`/threads/${enc(id)}/take`),
   withdrawRequest: (id) => post(`/requests/${enc(id)}/withdraw`),
 

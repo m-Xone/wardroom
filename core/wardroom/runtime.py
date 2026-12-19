@@ -314,6 +314,9 @@ class Runtime:
             lines += ["", "## Memory and notes for this thread"]
             lines += [f"- [{m['kind']}] **{m['title']}**: {shown(m['content'])}" for m in local]
         lines += self.app.decisions.context(agent["thread_id"])
+        board = self.app.orch.goal_board(agent["thread_id"]) if agent["role"] == "lead" else None
+        if board:
+            lines += ["", "## The goal this thread is part of", board]
         notes = self.store.memory_list(namespace, kind="note", scope="global", limit=60)
         if notes:
             lines += ["", "## Shared notes (titles only; read them with memory_search)"] + [f"- {n['title']}" for n in notes]

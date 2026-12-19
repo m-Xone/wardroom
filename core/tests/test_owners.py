@@ -55,7 +55,10 @@ def records(app, user: str) -> dict:
                              "action": "deny", "reason": f"host not on the allowlist {word}"})
     db.insert("requests", {"id": f"rq_{user}", "namespace_id": user, "from_thread_id": tid, "from_agent_id": c["lead"], "to_thread_id": tid, "title": word,
                            "brief": word, "done_when": word, "status": "open", "created_at": now()})
-    ids.update(namespace_id=user, request_id=f"rq_{user}")
+    db.insert("goals", {"id": f"go_{user}", "namespace_id": user, "thread_id": tid, "title": word, "brief": word, "done_when": word, "status": "active", "created_at": now()})
+    db.insert("goal_parts", {"id": f"gp_{user}", "goal_id": f"go_{user}", "namespace_id": user, "key": word, "title": word, "brief": word, "done_when": word,
+                             "status": "blocked", "created_at": now(), "updated_at": now()})
+    ids.update(namespace_id=user, request_id=f"rq_{user}", goal_id=f"go_{user}")
     db.insert("decisions", {"id": f"de_{user}", "thread_id": tid, "kind": "decision", "title": word, "content": word, "status": "active",
                             "created_at": now()})
     db.insert("workspace_versions", {"id": f"wv_{user}", "thread_id": tid, "label": word, "manifest": "{}", "created_at": now()})
@@ -401,4 +404,4 @@ def test_the_sole_user_of_an_install_without_sign_in_has_everything(tmp_path):
     async def go():
         return [(await http(api, "GET", p))[0] for p in (f"/api/threads/{c['tid']}", f"/api/agents/{c['worker']}", "/api/apps", "/api/settings")]
     assert asyncio.run(go()) == [200] * 4
-    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id"}
+    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id", "goal_id"}

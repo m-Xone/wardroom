@@ -32,6 +32,7 @@ from . import models, prompts
 from .acceptance import AcceptanceMixin
 from .crews import CrewsMixin
 from .db import dumps, new_id, now
+from .goals import GoalsMixin
 from .orch_common import (BUDGET_WARNING, JUDGING_KINDS, MAX_INSPECTIONS, MAX_NUDGES, OPEN_TASK,  # noqa: F401
                           STALL_SECONDS, WAIT_REMINDER_SECONDS, OrchestrationError, excerpt, quoted, task_data)
 from .reviews import ReviewsMixin
@@ -47,7 +48,7 @@ BOARD_FULL = 40                # tasks listed one by one in every notice to a di
 RESERVED_KEY = re.compile(r"^(accept\.\d+|solo)$")      # task keys the system uses itself
 
 
-class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, WatchdogMixin, CrewsMixin):
+class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, WatchdogMixin, CrewsMixin, GoalsMixin):
     def __init__(self, app: "App"):
         self.app = app
         self.db = app.db

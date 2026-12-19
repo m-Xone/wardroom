@@ -447,8 +447,10 @@ class MockProvider:
         if done:
             if "submit_work_order" in done:
                 return self._order_filed(h), []
-            if "answer_request" in done:
+            if "answer_request" in done or "goal_plan" in done:
                 return SILENT, []
+            if "goal_finish" in done:
+                return "The goal is reached. Every part is done.", []
             if "find_agents" in done:           # "ask another crew: ...", second step: put it to the first thread found
                 try:
                     found = json.loads(next(r["content"] for r in h["tool_results"] if r["name"] == "find_agents"))
@@ -467,9 +469,17 @@ class MockProvider:
             if "ask_user" in done:
                 return SILENT, []
             return "Done.", []
+        if any(i["kind"] == "goal" for i in h.get("inbox", [])):
+            return "", [("goal_plan", {"parts": [
+                {"key": "api", "title": "Build the service", "brief": "Build and test the service.", "done_when": "It answers requests."},
+                {"key": "web", "title": "Build the web page", "brief": "Build and test the page.", "done_when": "The page loads."},
+                {"key": "launch", "title": "Put them together", "brief": "Connect the page to the service and test it.", "done_when": "It works end to end.",
+                 "depends_on": ["api", "web"], "thread": "here"}]})]
         for item in h.get("inbox", []):
             kind, body = item["kind"], item.get("body", "")
             low = body.lower()
+            if kind == "goal_ready":
+                return "", [("goal_finish", {"report": "All parts were built and fit together."})]
             if kind == "mission_report":
                 return "The mission finished. Summary:\n\n" + body[:2000], []
             if kind == "work_request":

@@ -39,7 +39,7 @@ RULES: dict[str, str] = {
                               "decisions", "workspace_versions", "jobs", "usage_log")},
     "bus": f"EXISTS (SELECT 1 FROM {THREAD} WHERE o.id IN ({{table}}.thread_id, {{table}}.other_thread_id))",
     "transcript": f"EXISTS (SELECT 1 FROM main.agents a JOIN {THREAD} WHERE o.id=a.thread_id AND a.id={{table}}.agent_id)",
-    "memory": IN_NAMESPACE, "memory_log": IN_NAMESPACE, "requests": IN_NAMESPACE, "members": IN_NAMESPACE,
+    "memory": IN_NAMESPACE, "memory_log": IN_NAMESPACE, "requests": IN_NAMESPACE, "goals": IN_NAMESPACE, "goal_parts": IN_NAMESPACE, "members": IN_NAMESPACE,
     "memory_events": "EXISTS (SELECT 1 FROM main.memory o JOIN main.members n ON n.user_id='{me}' AND n.namespace_id=o.namespace_id WHERE o.id={table}.memory_id)",
     "namespaces": "EXISTS (SELECT 1 FROM main.members n WHERE n.user_id='{me}' AND n.namespace_id={table}.id)",
     "events": "(owner_id IN ({audiences}) OR EXISTS (SELECT 1 FROM main.members n WHERE n.user_id='{me}' AND n.namespace_id={table}.owner_id))",
