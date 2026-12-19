@@ -21,7 +21,7 @@ import time
 from typing import TYPE_CHECKING
 
 from .db import NotFound, dumps, new_id, now, parse_ts
-from .orch_common import MAX_NUDGES, STALL_SECONDS, OrchestrationError, excerpt
+from .orch_common import BUDGET_WARNING, MAX_NUDGES, STALL_SECONDS, OrchestrationError, excerpt
 
 if TYPE_CHECKING:
     from .app import App
@@ -63,6 +63,9 @@ class GoalsMixin:
         if not g:
             return None
         lines = [f"# Goal: {g['title']}", g["brief"], f"\nDone when: {g['done_when']}", ""]
+        if g["budget_usd"]:
+            lines.append(f"Spent ${g['spent_usd']:.2f} of the ${g['budget_usd']:.2f} the user allows for all of its missions together."
+                         + (" It is PAUSED at that budget; only the user can raise it." if g["paused"] else "") + "\n")
         if g["thread_id"] != thread_id:
             lead = self.store.thread_row(g["thread_id"])["lead_agent_id"]
             lines.append(f"Coordinated by the lead {lead}, whom `send_message` reaches.\n")
@@ -75,7 +78,8 @@ class GoalsMixin:
         return "\n".join(lines)
 
     # ================================================================== starting and planning
-    def open_goal(self, thread_id: str, title: str, brief: str, done_when: str, created_by: str | None, show_plan: bool = False) -> dict:
+    def open_goal(self, thread_id: str, title: str, brief: str, done_when: str, created_by: str | None, show_plan: bool = False,
+                  budget_usd: float | None = None) -> dict:
         thread = self.store.thread_row(thread_id)
         if not (title or "").strip() or not (brief or "").strip():
             raise OrchestrationError("a goal needs a title and a brief")
@@ -86,15 +90,16 @@ class GoalsMixin:
                                      "the goal's coordinating lead")
         row = {"id": new_id("go"), "namespace_id": thread["namespace_id"], "thread_id": thread_id, "title": title.strip()[:200], "brief": brief.strip(),
                "done_when": (done_when or "").strip() or "The brief is met.", "status": "planning", "show_plan": 1 if show_plan else 0,
+               "budget_usd": self._money(self.store.limits(thread["owner_id"])["goal_budget_usd"] if budget_usd is None else budget_usd),
                "created_by": created_by, "created_at": now()}
         self.db.insert("goals", row)
         self._goal_changed(row["id"])
         return row
 
-    def new_goal(self, user_id: str, title: str, brief: str, done_when: str, namespace_id: str | None, show_plan: bool) -> str:
+    def new_goal(self, user_id: str, title: str, brief: str, done_when: str, namespace_id: str | None, show_plan: bool, budget_usd: float | None = None) -> str:
         """A goal the user gives directly: the thread that coordinates it is opened, and its lead woken to plan it."""
         thread = self.store.create_thread(title, user_id, namespace_id)
-        g = self.open_goal(thread["id"], title, brief, done_when, user_id, show_plan)
+        g = self.open_goal(thread["id"], title, brief, done_when, user_id, show_plan, budget_usd)
         self.store.push(thread["lead_agent_id"], "goal", f"This thread coordinates a goal: {title}\n\nThe user's message has the brief. Done when: {g['done_when']}\n\n"
                         "Divide it into parts with `goal_plan`" + (". The user wants to see the plan before any work starts." if show_plan else "."),
                         sender="mission control", data={"goal_id": g["id"]}, wake=False)
@@ -166,7 +171,7 @@ class GoalsMixin:
     def _advance(self, goal_id: str) -> None:
         """Start every part whose needs are met, and tell the coordinating lead when nothing is left to do."""
         g = self._goal(goal_id)
-        if g["status"] != "active":
+        if g["status"] != "active" or g["paused"]:
             return
         parts = {p["key"]: p for p in self._parts(goal_id)}
         for p in parts.values():
@@ -227,6 +232,7 @@ class GoalsMixin:
             if opened or there["id"] == home["id"] or p["opened"]:        # nobody to ask: the thread is there for this
                 m = self.submit(there["id"], p["title"], brief, lead["id"] if there["id"] == home["id"] else there["lead_agent_id"], done_when=p["done_when"])
                 self.store.patch_mission_data(m["id"], request=row["id"])
+                self.db.update("missions", m["id"], goal_id=g["id"])
                 self.db.update("requests", row["id"], status="accepted", mission_id=m["id"], answered_at=now())
             else:
                 self._ask(lead, home, there, row)
@@ -291,6 +297,57 @@ class GoalsMixin:
             self.cancel_mission(r["mission_id"], by="goal")
             self._request_changed(r["id"])
 
+    # ================================================================== the budget
+    @staticmethod
+    def _money(value: float) -> float:
+        return round(max(0.0, min(float(value or 0), 100_000.0)), 2)
+
+    def goal_paused(self, mission_id: str) -> bool:
+        return bool(self.db.val("SELECT g.paused FROM missions m JOIN goals g ON g.id=m.goal_id WHERE m.id=? AND g.status='active'", mission_id))
+
+    def _account_goal(self, mission_id: str) -> None:
+        """After every model call of a mission that is part of a goal. What the missions of the goal have cost together is
+        kept on the goal (Store.add_usage). At its budget all of them pause, whoever's threads they are in."""
+        g = self.db.one("SELECT g.* FROM missions m JOIN goals g ON g.id=m.goal_id WHERE m.id=?", mission_id)
+        if not g or g["status"] != "active" or not g["budget_usd"] or g["paused"]:
+            return
+        lead = self.store.thread_row(g["thread_id"])["lead_agent_id"]
+        spent, budget = g["spent_usd"], g["budget_usd"]
+        if spent >= budget:
+            self.db.update("goals", g["id"], paused=1)
+            for a in self.db.all("SELECT a.id FROM agents a JOIN missions m ON m.id=a.mission_id WHERE m.goal_id=? AND a.status='queued'", g["id"]):
+                self.store.set_agent(a["id"], status="waiting", activity="paused at the goal's budget")
+            self.store.add_message(g["thread_id"], "notice", f"Goal paused at its budget: ${spent:.2f} spent of ${budget:.2f}. Nothing was cancelled.",
+                                   meta={"kind": "goal_hold", "goal_id": g["id"], "budget_usd": budget})
+            self.store.push(lead, "mission_hold", f"The goal \"{g['title']}\" is paused: its missions have spent ${spent:.2f} of its ${budget:.2f} budget together "
+                            f"(estimated at list prices). Nothing was cancelled.\n\n{self.goal_board(g['thread_id'])}\n\nOnly the user can raise the budget, on the "
+                            "goal's page; you cannot. Tell them what is done, what is left and what you think that will cost.", sender="mission control", data={"goal_id": g["id"]})
+            self._goal_changed(g["id"])
+        elif spent >= BUDGET_WARNING * budget and not g["warned"]:
+            self.db.update("goals", g["id"], warned=1)
+            self.store.push(lead, "notice", f"The goal \"{g['title']}\" has used {int(BUDGET_WARNING * 100)}% of its budget: ${spent:.2f} of ${budget:.2f}. At 100% every crew "
+                            "on it pauses. Look at what is still to come, and drop or shrink what is not needed.", sender="mission control", data={"goal_id": g["id"]}, wake=False)
+
+    def set_goal_budget(self, goal_id: str, budget_usd: float) -> dict:
+        """The user's control, like a mission's budget: no agent tool reaches it. 0 removes it."""
+        g = self._goal(goal_id)
+        if g["status"] not in OPEN_GOAL:
+            raise OrchestrationError(f"this goal is {g['status']}")
+        budget = self._money(budget_usd)
+        resumed = bool(g["paused"]) and (not budget or g["spent_usd"] < budget)
+        self.db.update("goals", goal_id, budget_usd=budget, warned=0, paused=0 if resumed else g["paused"])
+        if resumed:
+            limit = f"a budget of ${budget:.2f}" if budget else "no budget limit"
+            self.store.add_message(g["thread_id"], "notice", f"Goal resumed with {limit}.", meta={"kind": "goal_resumed", "goal_id": goal_id})
+            self.store.push(self.store.thread_row(g["thread_id"])["lead_agent_id"], "notice", f"The user raised the goal's budget: it now has {limit} "
+                            f"(${g['spent_usd']:.2f} spent so far). Its crews carry on by themselves.", sender="mission control", wake=False)
+            for m in self.db.all("SELECT id FROM missions WHERE goal_id=? AND status='running'", goal_id):
+                self.schedule(m["id"])
+            self._advance(goal_id)
+            self.app.runtime.poke()
+        self._goal_changed(goal_id)
+        return goal_obj(self.db, self._goal(goal_id))
+
     # ================================================================== the end
     def finish_goal(self, agent: dict, report: str) -> dict:
         g = self._coordinated_by(agent)
@@ -331,7 +388,7 @@ class GoalsMixin:
 
     # ================================================================== keeping it moving
     def _quiet_goals(self) -> None:
-        """A goal on which nothing is happening, with a lead that is not doing anything about it: prompt the lead, twice at most.
+        """A goal on which nothing is happening, with a lead that is not doing anything about it: prompt the lead, MAX_NUDGES times at most.
         After that it is on the list of what needs the user (attention.py)."""
         for g in self.db.all("SELECT * FROM goals WHERE status='active' OR (status='planning' AND show_plan=0)"):
             if g["nudges"] >= MAX_NUDGES or self.daily_hold(g["thread_id"]) or self.store.ownerless(g["thread_id"]) or not stuck(self.db, g):
@@ -353,11 +410,11 @@ class GoalsMixin:
 def stuck(db, g: dict) -> bool:
     """Nobody is on any part, and no part is going to start by itself."""
     states = [r["status"] for r in db.all("SELECT status FROM goal_parts WHERE goal_id=?", g["id"])]
-    return g["status"] in OPEN_GOAL and not any(s in ("asked", "working") for s in states)
+    return g["status"] in OPEN_GOAL and not g["paused"] and not any(s in ("asked", "working") for s in states)
 
 
 def goal_obj(db, g: dict) -> dict:
-    parts, spent = [], 0.0
+    parts = []
     for p in db.all("SELECT * FROM goal_parts WHERE goal_id=? ORDER BY created_at, rowid", g["id"]):
         r = db.one("SELECT mission_id FROM requests WHERE id=?", p["request_id"]) if p["request_id"] else None
         t = db.one("SELECT t.title, t.owner_id, u.name FROM threads t LEFT JOIN users u ON u.id=t.owner_id WHERE t.id=?", p["thread_id"]) if p["thread_id"] else None
@@ -368,11 +425,10 @@ def goal_obj(db, g: dict) -> dict:
                 ids += [x["id"] for x in db.all("SELECT id FROM missions WHERE parent_mission_id=?", ids[i])]
                 i += 1
             cost = sum(json.loads(a["usage"] or "{}").get("cost_usd", 0) for a in db.all(f"SELECT usage FROM agents WHERE mission_id IN ({','.join('?' * len(ids))})", *ids))
-        spent += cost
         parts.append({"id": p["id"], "key": p["key"], "title": p["title"], "brief": p["brief"], "done_when": p["done_when"], "status": p["status"],
                       "depends_on": json.loads(p["depends_on"]), "note": p["note"], "thread_id": p["thread_id"], "thread_title": t["title"] if t else None,
                       "owner": {"id": t["owner_id"], "name": t["name"]} if t else None, "mission_id": r["mission_id"] if r else None,
                       "spent_usd": round(cost, 4), "updated_at": p["updated_at"], "finished_at": p["finished_at"]})
     return {"id": g["id"], "namespace_id": g["namespace_id"], "thread_id": g["thread_id"], "title": g["title"], "brief": g["brief"], "done_when": g["done_when"],
             "status": g["status"], "show_plan": bool(g["show_plan"]), "report": g["report"], "created_at": g["created_at"], "finished_at": g["finished_at"],
-            "spent_usd": round(spent, 4), "parts": parts}
+            "budget_usd": g["budget_usd"], "spent_usd": round(g["spent_usd"], 4), "paused": bool(g["paused"]), "parts": parts}

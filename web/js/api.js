@@ -134,6 +134,7 @@ export const api = {
   goal: (id) => get(`/goals/${enc(id)}`),
   createGoal: (body) => post('/goals', body),
   startGoal: (id) => post(`/goals/${enc(id)}/start`),
+  setGoalBudget: (id, body) => post(`/goals/${enc(id)}/budget`, body),
   closeGoal: (id) => post(`/goals/${enc(id)}/close`),
   takeThread: (id) => post(`/threads/${enc(id)}/take`),
   withdrawRequest: (id) => post(`/requests/${enc(id)}/withdraw`),

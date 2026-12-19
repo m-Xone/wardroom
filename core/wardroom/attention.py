@@ -14,6 +14,7 @@ no longer so:
                  already is, as `error`)
 * `blocked`      a sandbox asked for a site in the last day and was refused for a reason the user can change
 * `goal_plan`    the plan of a goal waits for the user to start it
+* `goal_budget`  a goal is paused at its budget until somebody raises it
 * `goal_stuck`   nothing is happening on a goal, and prompting its coordinating lead changed nothing
 * `ownerless`    a thread's owner has left its namespace: its agents wait until a member takes the thread over
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
@@ -108,6 +109,8 @@ def attention(core) -> dict:
         parts = db.val("SELECT COUNT(*) FROM goal_parts WHERE goal_id=?", g["id"])
         if g["status"] == "planning" and g["show_plan"] and parts:
             add("goal_plan", g["thread_id"], g["title"], f"{parts} parts", g["created_at"], key=g["id"], goal_id=g["id"])
+        elif g["paused"]:
+            add("goal_budget", g["thread_id"], g["title"], f"${g['spent_usd']:.2f} spent of ${g['budget_usd']:.2f}", None, key=g["id"], goal_id=g["id"])
         elif g["nudges"] >= MAX_NUDGES and stuck(db, g):
             add("goal_stuck", g["thread_id"], g["title"], "nobody is working on it", None, key=g["id"], goal_id=g["id"])
 

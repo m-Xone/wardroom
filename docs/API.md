@@ -392,6 +392,7 @@ hold a few more than `limit`.
                 "max_inspections": 2,          // 1..10; independent checks of one report (a long mission gets two more)
                 "question_defaults": 1,        // 0 | 1; a question's stated default applies when its time has passed
                 "long_mission_budget_usd": 0,  // 0 = the same as mission_budget_usd
+                "goal_budget_usd": 100,        // of a new goal: what all its missions may cost together; 0 = no limit
                 // only once the install has more than one user, and shared by all of them; 0 = none:
                 "max_agents_per_user": 0, "daily_budget_per_user_usd": 0,
                 "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
@@ -748,16 +749,17 @@ in a thread: a new one, an existing one whose lead accepts it, or the coordinati
 | Method & path | Body | Returns |
 |---|---|---|
 | `GET /goals` | | `[Goal]`, open ones first |
-| `POST /goals` | `{title, brief, done_when?, namespace_id?, show_plan?}` | `Goal`. Opens the coordinating thread, whose lead plans it at once. With `show_plan` nothing starts until the next call |
+| `POST /goals` | `{title, brief, done_when?, namespace_id?, show_plan?, budget_usd?}` | `Goal`. Opens the coordinating thread, whose lead plans it at once. With `show_plan` nothing starts until the next call |
 | `GET /goals/{id}` | | `Goal` |
 | `POST /goals/{id}/start` | | `Goal`. Starts a plan that was waiting to be seen. For the thread's owner or a manager |
+| `POST /goals/{id}/budget` | `{budget_usd}` or `{add_usd}` | `Goal`. What its missions may cost together, 0 for no limit. At its budget the goal is `paused`: none of its crews calls the model until it is raised. For the same |
 | `POST /goals/{id}/close` | | `Goal`. Calls it off: missions in threads opened for it stop, those that another thread had accepted go on. For the same |
 
 ```jsonc
 // Goal
 { "id": "go_…", "namespace_id": "…", "thread_id": "the coordinating thread", "title": "…", "brief": "…", "done_when": "…",
   "status": "active",               // planning | active | done | closed
-  "show_plan": false, "report": null, "spent_usd": 1.2, "created_at": "…", "finished_at": null,
+  "show_plan": false, "report": null, "budget_usd": 100, "spent_usd": 1.2, "paused": false, "created_at": "…", "finished_at": null,
   "parts": [ { "id": "gp_…", "key": "checkout", "title": "…", "brief": "…", "done_when": "…", "depends_on": ["shop"],
                "status": "waiting", // waiting | asked | working | blocked | done | dropped
                "note": "why it is blocked, or null", "thread_id": "th_… or null", "thread_title": "…", "owner": { "id": "…", "name": "…" },

@@ -36,6 +36,8 @@ export function attentionWords(item) {
         href: links.settings('blocked') };
     case 'goal_plan':
       return { label: 'plan to look at', text: `The plan for ${mission} is ready (${item.detail}). Start it when you agree.`, href: links.goals(item.goal_id) };
+    case 'goal_budget':
+      return { label: 'goal paused at its budget', text: `The goal ${mission} is paused at its budget (${item.detail}). Raise it to continue.`, href: links.goals(item.goal_id) };
     case 'goal_stuck':
       return { label: 'goal is stuck', text: `Nothing is happening on the goal ${mission}. Its lead needs your help.`, href: links.goals(item.goal_id) };
     case 'ownerless':

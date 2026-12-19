@@ -85,7 +85,7 @@ class WorkstreamsMixin:
         with self.db.tx():
             row = {"id": new_id("mi"), "thread_id": m["thread_id"], "title": t["title"], "brief": brief, "status": "queued",
                    "created_by": t["created_by"], "created_at": now(), "data": dumps(data)}
-            self.db.insert("missions", row)
+            self.db.insert("missions", {**row, "goal_id": m["goal_id"]})
             child = self.store.mission_row(row["id"])
             self._start(child)
             director = self.store.mission_row(row["id"])["director_agent_id"]

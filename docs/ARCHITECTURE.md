@@ -247,8 +247,10 @@ A goal (`goals.py`) is for what one crew cannot carry. One thread coordinates it
 it needs is done, and its crew is given those results and the whole goal's brief. It runs in a thread opened for it, in the
 coordinating thread, or in an existing thread whose lead accepts it, so the threads of several people can work on one goal.
 
-Parts run on work requests (§10, Crews work together), so nothing is spent outside the usual budgets and limits. A part that
-is declined, fails or is called off is blocked until the coordinating lead gives it another try or drops it. When every part
+Parts run on work requests (§10, Crews work together), so nothing is spent outside the usual budgets and limits. On top of
+those a goal has a budget of its own for all of its missions together. It is counted on the goal at every model call, so that
+neither a retry nor a deleted thread gives any of it back; at the budget every crew on the goal pauses, and only the user can
+raise it. A part that is declined, fails or is called off is blocked until the coordinating lead gives it another try or drops it. When every part
 is done, that lead checks that they fit together before it closes the goal. The user can ask to see the plan before anything
 starts, and can call a goal off. A goal has at most 24 parts, and a thread doing a part cannot start a goal of its own.
 

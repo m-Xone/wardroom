@@ -15,12 +15,13 @@ const LIMITS = [
   ['max_review_rounds', 'Review rounds', 'Maximum number of reviews per task'],
   ['mission_budget_usd', 'Mission budget ($)', 'A mission that has spent this much pauses until you raise its budget. 0 for no limit'],
   ['long_mission_budget_usd', 'Long mission budget ($)', 'For missions the lead marks as taking days. 0 to use the mission budget'],
+  ['goal_budget_usd', 'Goal budget ($)', 'What all the missions of one new goal may cost together. 0 for no limit'],
   ['daily_budget_usd', 'Daily limit ($)', 'Once this much is spent, your agents pause until tomorrow. 0 for no limit'],
   ['max_inspections', 'Independent checks', 'How many times one report can be checked. Long missions get two more'],
   ['question_reminder_minutes', 'Question reminder (minutes)', 'How long before the lead reminds you, once, of an unanswered question. 0 for never'],
 ];
 // Spending ceilings are dollar amounts (estimated at list prices) and may be 0; the rest are counts of at least 1.
-const MONEY = ['mission_budget_usd', 'long_mission_budget_usd', 'daily_budget_usd', 'daily_budget_per_user_usd'];
+const MONEY = ['mission_budget_usd', 'long_mission_budget_usd', 'goal_budget_usd', 'daily_budget_usd', 'daily_budget_per_user_usd'];
 const ZERO_OK = [...MONEY, 'question_reminder_minutes', 'max_agents_per_user'];
 // These three have a section of their own (below).
 const LINEAGE = ['lifespan_tokens', 'estate_size', 'legacy_reflection'];
