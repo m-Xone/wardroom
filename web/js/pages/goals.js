@@ -23,6 +23,7 @@ function standing(g) {
   if (g.status === 'closed') return 'Called off';
   if (!parts.length) return 'The lead is planning it';
   if (g.status === 'planning') return `A plan of ${plural(parts.length, 'part')} is ready for you to look at`;
+  if (g.paused) return `Paused at its budget: ${fmtCost(g.spent_usd)} spent of ${fmtCost(g.budget_usd)}`;
   const bits = [`${n('done')} of ${parts.length} parts done`];
   if (n('working')) bits.push(`${n('working')} being worked on`);
   if (n('asked')) bits.push(`${n('asked')} asked for`);
@@ -65,6 +66,27 @@ function Part({ part: p, goal, byKey, now }) {
   </li>`;
 }
 
+/** Add to a goal's budget. While it is paused this is what gets it going again; before that it is a quiet line. */
+function GoalBudget({ goal: g }) {
+  const [amount, setAmount] = useState(() => Math.max(5, Math.round((g.budget_usd || 50) / 2)));
+  const [busy, setBusy] = useState(false);
+  const valid = Number.isFinite(amount) && amount > 0;
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!valid || busy) return;
+    setBusy(true);
+    const out = await attempt(() => api.setGoalBudget(g.id, { add_usd: amount }), g.paused ? 'Budget raised; the crews carry on' : 'Budget raised');
+    setBusy(false);
+    if (out && out.id) actions.upsertGoal(out);
+  };
+  return html`<form class=${cx('raise-budget', 'goal-budget', g.paused && 'is-paused')} onSubmit=${submit}>
+    ${g.paused ? html`<span class="text-warn">Every crew on this goal is paused. Nothing was cancelled.</span>` : null}
+    <label class="raise-budget-amount">Add $ <input class="input" type="number" min="0.01" step="any" inputmode="decimal" value=${Number.isFinite(amount) ? amount : ''}
+      aria-label="Dollars to add to this goal's budget" onInput=${(e) => setAmount(e.target.value === '' ? NaN : Number(e.target.value))} /></label>
+    <button type="submit" class=${cx('btn btn-sm', g.paused ? 'btn-primary' : 'btn-default')} disabled=${!valid || busy}>${g.paused ? 'Raise budget and continue' : 'Raise budget'}</button>
+  </form>`;
+}
+
 function GoalBoard({ goal: g }) {
   const now = useNow(15000);
   const ns = useSharedNamespace(g.namespace_id);
@@ -81,7 +103,7 @@ function GoalBoard({ goal: g }) {
   return html`<div class="page">
     <header class="page-head">
       <h1 class="page-title">${g.title}</h1>
-      <span class="page-sub" role="status">${standing(g)}${ns ? ` · ${ns.name}` : ''}${g.spent_usd ? ` · ${fmtCost(g.spent_usd)} spent` : ''}</span>
+      <span class="page-sub" role="status">${standing(g)}${ns ? ` · ${ns.name}` : ''}${g.paused ? '' : g.budget_usd ? ` · ${fmtCost(g.spent_usd)} of a ${fmtCost(g.budget_usd)} budget` : g.spent_usd ? ` · ${fmtCost(g.spent_usd)} spent` : ''}</span>
       <span class="grow"></span>
       ${g.status === 'planning' && g.parts.length ? html`<${Button} variant="primary" busy=${busy} onClick=${() => run(() => api.startGoal(g.id), 'Work has started')}>Start this plan<//>` : null}
       <a class="btn btn-default" href=${links.thread(g.thread_id)}>Talk to its lead</a>
@@ -89,6 +111,7 @@ function GoalBoard({ goal: g }) {
     </header>
     <div class="page-body"><div class="goal">
       ${live.length ? html`<${Progress} value=${live.filter((p) => p.status === 'done').length} max=${live.length} label="Parts done" />` : null}
+      ${isOpen(g) && g.budget_usd ? html`<${GoalBudget} goal=${g} />` : null}
       ${g.report ? html`<section class="goal-report"><h2 class="part-label">Result</h2><${Markdown} text=${g.report} /></section>` : null}
       ${g.parts.length ? html`<ol class="goal-stages" aria-label="Parts, in the order they can be done">
         ${cols.map((col, i) => html`<li key=${i} class="goal-stage"><h2 class="part-label">${i ? 'Then' : 'First'}</h2>
@@ -101,16 +124,18 @@ function GoalBoard({ goal: g }) {
 
 function NewGoal() {
   const shared = useStore(sharedNamespaces);
-  const [f, setF] = useState({ title: '', brief: '', done_when: '', namespace_id: '', show_plan: true });
+  const [f, setF] = useState({ title: '', brief: '', done_when: '', namespace_id: '', show_plan: true, budget: null });
+  const standard = useStore((s) => (s.settings && s.settings.limits ? s.settings.limits.goal_budget_usd : 100));
+  const budget = f.budget == null ? standard : f.budget;
   const [busy, setBusy] = useState(false);
   const patch = (p) => setF((x) => ({ ...x, ...p }));
-  const ready = f.title.trim() && f.brief.trim();
+  const ready = f.title.trim() && f.brief.trim() && Number.isFinite(budget) && budget >= 0;
   const create = async (e) => {
     e.preventDefault();
     if (!ready || busy) return;
     setBusy(true);
     try {
-      const g = await api.createGoal({ ...f, title: f.title.trim(), brief: f.brief.trim(), namespace_id: f.namespace_id || undefined });
+      const g = await api.createGoal({ title: f.title.trim(), brief: f.brief.trim(), done_when: f.done_when, show_plan: f.show_plan, budget_usd: budget, namespace_id: f.namespace_id || undefined });
       actions.upsertGoal(g);
       navigate(links.goals(g.id));
     } catch (err) { toast(err.message, 'error'); } finally { setBusy(false); }
@@ -123,6 +148,8 @@ function NewGoal() {
     <${Field} label="How will you know it is done? (optional)"><input class="input" value=${f.done_when} placeholder="Somebody can order a mug and pay for it" onInput=${(e) => patch({ done_when: e.target.value })} /><//>
     ${shared.length ? html`<${Field} label="Namespace"><${Select} value=${f.namespace_id} onChange=${(namespace_id) => patch({ namespace_id })}
       options=${[{ value: '', label: 'Private, only you' }, ...shared.map((n) => ({ value: n.id, label: n.name }))]} /><//>` : null}
+    <${Field} label="Budget ($)" hint="What all its crews may cost together, at list prices. At this point they pause and you decide. 0 for no limit"><input class="input" type="number" min="0" step="any" inputmode="decimal"
+      value=${Number.isFinite(budget) ? budget : ''} onInput=${(e) => patch({ budget: e.target.value === '' ? NaN : Number(e.target.value) })} /><//>
     <label class="check"><input type="checkbox" checked=${f.show_plan} onChange=${(e) => patch({ show_plan: e.target.checked })} /> Show me the plan before work starts</label>
     <div class="row"><${Button} type="submit" variant="primary" busy=${busy} disabled=${!ready}>Create goal<//></div>
   </form>`;

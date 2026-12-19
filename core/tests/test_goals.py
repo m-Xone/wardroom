@@ -16,6 +16,7 @@ from wardroom.viewer import LOCAL_USER, Viewer  # noqa: E402
 
 from helpers_lineage import call, close_mission, crew, http, settled  # noqa: E402
 from test_crews import CAT, queue, team  # noqa: E402,F401
+from test_holds import spend  # noqa: E402
 from test_long_mission import LONG_AGO, agent, make_app  # noqa: E402
 from test_owners import ANN, BOB, world  # noqa: E402,F401
 from test_pipeline import make_app as live_app, until  # noqa: E402
@@ -184,6 +185,118 @@ def test_a_goal_that_has_gone_quiet_is_prompted_and_then_shown_to_the_user(tmp_p
     assert [i["kind"] for i in attention(Viewer(app, LOCAL_USER))["items"]] == ["goal_stuck"]
     call(app, lead, "goal_plan", parts=[part("a")])
     assert not attention(Viewer(app, LOCAL_USER))["items"] and quiet() == 0
+
+
+# ------------------------------------------------------------------ the budget
+def crew_of(app, key):
+    """The director of the mission a part has become, started."""
+    app.orch.tick()
+    mid = app.db.val("SELECT mission_id FROM requests WHERE id=?", parts(app)[key]["request_id"])
+    return app.store.mission_row(mid)["director_agent_id"]
+
+
+def g_row(app):
+    return app.db.one("SELECT * FROM goals")
+
+
+def test_a_goal_pauses_at_its_budget_with_every_crew_on_it_and_goes_on_when_it_is_raised(tmp_path):
+    app, t = goal(tmp_path, budget_usd=10)
+    lead = t["lead_agent_id"]
+    call(app, lead, "goal_plan", parts=[part("a"), part("b"), part("c", "a")])
+    a, b = crew_of(app, "a"), crew_of(app, "b")
+    other = crew(app, title="Not of the goal")
+    spend(app, a, 5)
+    assert not queue(app, lead, "notice")
+    spend(app, b, 3.5)
+    assert "80%" in queue(app, lead, "notice")[-1]["body"] and not app.orch.spending_hold(agent(app, a))
+    spend(app, b, 2)
+    assert g_row(app)["paused"] == 1 and [app.orch.spending_hold(agent(app, x)) for x in (a, b, other["director"], lead)] == ["budget", "budget", None, None]
+    assert len(queue(app, lead, "mission_hold")) == 1 and "PAUSED" in app.orch.goal_board(t["id"])
+    assert [i["kind"] for i in attention(Viewer(app, LOCAL_USER))["items"]] == ["goal_budget"]
+    spend(app, b, 1)                                                      # a call that was in flight: said once, not again
+    assert len(queue(app, lead, "mission_hold")) == 1
+    finish(app, "a")                                                      # one that was just being handed in
+    assert parts(app)["a"]["status"] == "done" and parts(app)["c"]["status"] == "waiting"
+    gid = g_row(app)["id"]
+    assert app.orch.set_goal_budget(gid, 11)["paused"] and app.orch.spending_hold(agent(app, b)) == "budget"          # not enough
+    assert not app.orch.set_goal_budget(gid, 40)["paused"] and app.orch.spending_hold(agent(app, b)) is None
+    assert parts(app)["c"]["status"] == "working"
+
+
+def test_what_a_goal_has_spent_is_never_given_back(tmp_path):
+    app, t = goal(tmp_path, budget_usd=100)
+    lead = t["lead_agent_id"]
+    call(app, lead, "goal_plan", parts=[part("a"), part("b"), part("d")])
+    spend(app, crew_of(app, "a"), 4)
+    app.orch.fail_mission(app.db.val("SELECT mission_id FROM requests WHERE id=?", parts(app)["a"]["request_id"]), "no")
+    call(app, lead, "goal_update", key="a", action="retry", thread="new")
+    spend(app, crew_of(app, "a"), 1)
+    spend(app, crew_of(app, "b"), 2)
+    call(app, lead, "goal_update", key="b", action="drop")
+    spend(app, crew_of(app, "d"), 3)
+    asyncio.run(app.delete_thread(parts(app)["d"]["thread_id"]))
+    assert round(g_row(app)["spent_usd"]) == 10
+
+
+def test_a_workstream_and_a_thread_that_accepted_count_too(team):
+    app = team.app
+    app.apply_global_settings({"limits": {"max_concurrent_missions": 20}})
+    g = json.loads(team.ask(ANN, "POST", "/api/goals", {"title": "Big", "brief": "b", "namespace_id": team.ns, "budget_usd": 8})[1])
+    lead = app.store.thread_row(g["thread_id"])["lead_agent_id"]
+    call(app, lead, "goal_plan", parts=[part("his", thread=team.b["tid"]), part("own")])
+    rid = queue(app, team.b["lead"], "work_request")[-1]["data"]["request_id"]
+    call(app, team.b["lead"], "answer_request", request_id=rid, accept=True)
+    his, own = crew_of(app, "his"), crew_of(app, "own")
+    app.orch.open_workstream(agent(app, own), "ws", "W", "b", "d", None, None, None)
+    child = app.db.one("SELECT * FROM missions WHERE parent_mission_id IS NOT NULL")
+    assert child["goal_id"] == g["id"]
+    spend(app, child["director_agent_id"], 3)
+    spend(app, his, 6)
+    assert all(app.orch.spending_hold(agent(app, x)) == "budget" for x in (his, own, child["director_agent_id"])) and not app.orch.spending_hold(agent(app, team.b["director"]))
+    assert team.ask(BOB, "POST", f"/api/goals/{g['id']}/budget", {"add_usd": 5})[0] == 403
+    status, now_ = team.ask(ANN, "POST", f"/api/goals/{g['id']}/budget", {"add_usd": 5})
+    assert status == 200 and json.loads(now_)["paused"] is False and json.loads(now_)["budget_usd"] == pytest.approx(14, abs=0.1)
+
+
+def test_the_budget_is_the_users_and_a_paused_goal_is_not_prompted(tmp_path):
+    app, t = goal(tmp_path)
+    assert g_row(app)["budget_usd"] == 100                                # the standard one, from Settings
+    from wardroom import tools
+    assert not [n for n, x in tools.REGISTRY.items() if n.startswith("goal") and "budget_usd" in x.properties]
+    app.db.run("UPDATE goals SET paused=1, status='active'")
+    app.db.run("UPDATE agents SET last_active_at=?", LONG_AGO)
+    app.orch.watchdog()
+    assert not queue(app, t["lead_agent_id"], "nudge")
+    app.db.run("UPDATE goals SET paused=0")
+    call(app, t["lead_agent_id"], "goal_plan", parts=[part("a")])
+    director = crew_of(app, "a")
+    app.db.run("UPDATE goals SET paused=1")
+    for paused in (1, 0):                                                  # its crew is left alone, until it is raised
+        app.db.run("UPDATE goals SET paused=?", paused)
+        app.db.run("DELETE FROM inbox")
+        app.db.run("UPDATE agents SET last_active_at=?, status='idle'", LONG_AGO)
+        app.orch.watchdog()
+        assert bool(queue(app, director, "nudge")) != bool(paused)
+    app.apply_global_settings({"limits": {"goal_budget_usd": 0}})
+    u = app.store.create_thread("No limit")
+    app.orch.open_goal(u["id"], "x", "y", "z", "local")
+    assert app.db.val("SELECT budget_usd FROM goals WHERE thread_id=?", u["id"]) == 0
+
+
+def test_the_goals_of_an_older_install_are_added_up(tmp_path):
+    import sqlite3
+
+    from wardroom.db import DB
+    app, t = goal(tmp_path)
+    call(app, t["lead_agent_id"], "goal_plan", parts=[part("a")])
+    spend(app, crew_of(app, "a"), 4)
+    app.db.conn.close()
+    conn = sqlite3.connect(app.cfg.db_path, isolation_level=None)
+    for sql in ("ALTER TABLE missions DROP COLUMN goal_id", *(f"ALTER TABLE goals DROP COLUMN {c}" for c in ("budget_usd", "spent_usd", "paused", "warned")), "PRAGMA user_version=5"):
+        conn.execute(sql)
+    conn.close()
+    g = DB(app.cfg.db_path).one("SELECT * FROM goals")
+    assert round(g["spent_usd"]) == 4 and (g["budget_usd"], g["paused"]) == (0, 0)          # no limit it was not given
 
 
 def test_deleting_the_threads_of_a_goal(tmp_path):

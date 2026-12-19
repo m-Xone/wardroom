@@ -610,10 +610,11 @@ def create_app(cfg: Config) -> FastAPI:
 
     @routes.post("/goals", USER)
     async def create_goal(body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
-        """`{title, brief, done_when?, namespace_id?, show_plan?}`. Opens the thread that coordinates it, whose lead plans it at once."""
+        """`{title, brief, done_when?, namespace_id?, show_plan?, budget_usd?}`. Opens the thread that coordinates it, whose lead plans it at once."""
         title, brief = str(need(body, "title")).strip(), str(need(body, "brief")).strip()
         known(v, "namespace_id", body.get("namespace_id"))
-        goal_id = core.orch.new_goal(v.id, title, brief, str(body.get("done_when") or "").strip(), body.get("namespace_id"), bool(body.get("show_plan")))
+        goal_id = core.orch.new_goal(v.id, title, brief, str(body.get("done_when") or "").strip(), body.get("namespace_id"), bool(body.get("show_plan")),
+                                     None if body.get("budget_usd") is None else float(body["budget_usd"]))
         return goal_obj(v.db, v.db.one("SELECT * FROM goals WHERE id=?", goal_id))
 
     @routes.get("/goals/{goal_id}", MEMBER)
@@ -624,6 +625,15 @@ def create_app(cfg: Config) -> FastAPI:
     async def start_goal(goal_id: str):
         """Start the plan of a goal whose user asked to see it first."""
         return core.orch.start_goal(goal_id)
+
+    @routes.post("/goals/{goal_id}/budget", STEWARD)
+    async def goal_budget(goal_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        """Set what all the missions of a goal may cost together (`budget_usd`, 0 for no limit) or raise it (`add_usd`).
+        Raising it above what has been spent resumes a goal paused at its budget."""
+        if body.get("add_usd") is not None:
+            g = v.db.one("SELECT budget_usd, spent_usd FROM goals WHERE id=?", goal_id)
+            return core.orch.set_goal_budget(goal_id, max(g["budget_usd"], g["spent_usd"]) + float(body["add_usd"]))
+        return core.orch.set_goal_budget(goal_id, float(need(body, "budget_usd")))
 
     @routes.post("/goals/{goal_id}/close", STEWARD)
     async def close_goal(goal_id: str):

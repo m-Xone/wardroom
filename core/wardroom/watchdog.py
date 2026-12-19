@@ -70,6 +70,8 @@ class WatchdogMixin:
             return "ownerless"            # whoever pays for this thread has left; somebody has to take it over
         if self.daily_hold(agent["thread_id"]):
             return "daily"
+        if agent["mission_id"] and self.goal_paused(agent["mission_id"]):
+            return "budget"
         if agent["mission_id"] and any(self._hold_reason(m) == "budget" for m in self.lineage_of(agent["mission_id"])):
             return "budget"            # its own mission's, or that of a mission it is a workstream of
         return None
@@ -97,6 +99,8 @@ class WatchdogMixin:
         order) as the budget runs down, and pause the mission when it is spent."""
         for m in self.lineage_of(agent["mission_id"]) if agent["mission_id"] else []:
             self._account(m)
+        if agent["mission_id"]:
+            self._account_goal(agent["mission_id"])
 
     def _account(self, m: dict) -> None:
         data = json.loads(m["data"] or "{}")
@@ -270,7 +274,7 @@ class WatchdogMixin:
         for m in self.db.all("SELECT * FROM missions WHERE status='running'"):
             data = json.loads(m["data"] or "{}")
             hold = data.get("hold") or {}
-            if hold.get("reason") == "budget" or self.daily_hold(m["thread_id"]) or self.store.ownerless(m["thread_id"]):
+            if hold.get("reason") == "budget" or self.daily_hold(m["thread_id"]) or self.store.ownerless(m["thread_id"]) or self.goal_paused(m["id"]):
                 continue
             agents = self.db.all("SELECT * FROM agents WHERE mission_id=?", m["id"])
             if not agents:

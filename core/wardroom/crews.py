@@ -177,6 +177,8 @@ class CrewsMixin:
                 m = self.submit(agent["thread_id"], r["title"], brief, agent["id"], done_when=r["done_when"], mode=mode or "crew", role=role)
                 self.store.patch_mission_data(m["id"], request=r["id"])
                 self.db.update("requests", r["id"], status="accepted", mission_id=m["id"], answer=note or None, answered_at=now())
+                if r["part_id"]:
+                    self.db.update("missions", m["id"], goal_id=self.db.val("SELECT goal_id FROM goal_parts WHERE id=?", r["part_id"]))
                 out["mission_id"] = m["id"]
             else:
                 self.db.update("requests", r["id"], status="declined", answer=note, answered_at=now(), finished_at=now())

@@ -31,6 +31,8 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   "max_inspections": 2, "question_defaults": 1,
                   # the budget of a mission commissioned as long; 0 = the same as any other
                   "long_mission_budget_usd": 0.0,
+                  # what all the missions of one goal may cost together
+                  "goal_budget_usd": 100.0,
                   # Fair use on an install that several people share: how many agents one user may have running at a
                   # time, and what one user's agents may cost in a day. Set for everyone alike; 0 = no such limit.
                   "max_agents_per_user": 0, "daily_budget_per_user_usd": 0.0}
@@ -571,6 +573,8 @@ class Store(MemoryMixin):
         owner = self.owner_of(agent["thread_id"])
         if owner:
             self.db.add_usage(owner, model, delta)
+        if agent["mission_id"]:            # kept on the goal, so that neither a retry nor a deleted thread gives any of it back
+            self.db.run("UPDATE goals SET spent_usd = spent_usd + ? WHERE id=(SELECT goal_id FROM missions WHERE id=?)", cost, agent["mission_id"])
         self.db.insert("usage_log", {"ts": now(), "thread_id": agent["thread_id"], "agent_id": agent_id, "model": model,
                                      "input_tokens": delta["input_tokens"], "output_tokens": delta["output_tokens"],
                                      "cache_read_tokens": delta["cache_read_tokens"],

@@ -251,6 +251,8 @@ class DB:
             self._make_settings_personal()
         if found < 4:
             self._give_everyone_a_namespace()
+        if found == 5:
+            self._add_up_goals()
 
     def _fill_state_columns(self) -> None:
         """State that so far was only in the JSON of rows already there (state_columns.py)."""
@@ -273,6 +275,15 @@ class DB:
         for u in self.all("SELECT id FROM users"):
             self.private_namespace(u["id"])
         self.run("UPDATE threads SET namespace_id=owner_id WHERE namespace_id IS NULL")
+
+    def _add_up_goals(self) -> None:
+        """What the goals there already are have cost, from the missions their parts became."""
+        self.run("UPDATE missions SET goal_id=(SELECT p.goal_id FROM requests r JOIN goal_parts p ON p.id=r.part_id WHERE r.mission_id=missions.id)")
+        for _ in range(3):                 # workstreams, which are nested no deeper
+            self.run("UPDATE missions SET goal_id=(SELECT m.goal_id FROM missions m WHERE m.id=missions.parent_mission_id) WHERE goal_id IS NULL")
+        for g in self.all("SELECT id FROM goals"):
+            rows = self.all("SELECT a.usage FROM agents a JOIN missions m ON m.id=a.mission_id WHERE m.goal_id=?", g["id"])
+            self.update("goals", g["id"], spent_usd=round(sum(json.loads(r["usage"] or "{}").get("cost_usd", 0) for r in rows), 6))
 
     def private_namespace(self, user_id: str) -> None:
         self.run("INSERT OR IGNORE INTO namespaces (id, name, kind, created_by, created_at) VALUES (?, 'Private', 'private', ?, ?)", user_id, user_id, now())
@@ -325,6 +336,9 @@ class DB:
                 self.conn.execute(f"ALTER TABLE {table} RENAME COLUMN owner_id TO namespace_id")
         for table, names in OWNED.items():
             added[table] = added.get(table, []) + [(name, "TEXT") for name in names]
+        added["missions"] = added.get("missions", []) + [("goal_id", "TEXT")]       # the goal it is a part of (goals.py), workstreams included
+        added["goals"] = [("budget_usd", "REAL NOT NULL DEFAULT 0"), ("spent_usd", "REAL NOT NULL DEFAULT 0"),
+                          ("paused", "INTEGER NOT NULL DEFAULT 0"), ("warned", "INTEGER NOT NULL DEFAULT 0")]
         added["requests"] = [("part_id", "TEXT")]           # the part of a goal it is for
         added["bus"] = added.get("bus", []) + [("other_thread_id", "TEXT")]        # a message to an agent of another thread
         for table, cols in state_columns.DECLARED.items():

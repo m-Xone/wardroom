@@ -289,7 +289,7 @@ class App:
             for key, (lo, hi) in bounds.items():
                 if patch["limits"].get(key) is not None:
                     limits[key] = max(lo, min(int(patch["limits"][key]), hi))
-            for key in ("mission_budget_usd", "long_mission_budget_usd", "daily_budget_usd", "daily_budget_per_user_usd"):      # dollars at list prices; 0 = no ceiling
+            for key in ("mission_budget_usd", "long_mission_budget_usd", "goal_budget_usd", "daily_budget_usd", "daily_budget_per_user_usd"):      # dollars at list prices; 0 = no ceiling
                 if patch["limits"].get(key) is not None:
                     limits[key] = round(max(0.0, min(float(patch["limits"][key]), 100_000.0)), 2)
             self.db.set_user_setting(user_id, "limits", {k: v for k, v in limits.items() if k not in SHARED_LIMITS})
