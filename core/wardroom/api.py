@@ -36,6 +36,7 @@ from .safefs import Tree
 from .stoa_client import StoaError
 from .store import Conflict, NotFound, transcript_item
 from .timeline import mission_timeline
+from .usage import fleet
 from .viewer import LOCAL_USER, Viewer, Viewers, audiences
 
 # The web app is files of its own and nothing else. Styles are also set on elements, by its own code.
@@ -643,6 +644,11 @@ def create_app(cfg: Config) -> FastAPI:
     async def users():
         """Everybody on this install, so that they can be added to a namespace: `[{id, name, email}]`."""
         return core.store.directory()
+
+    @routes.get("/usage/fleet", ADMIN)
+    async def fleet_usage(days: int = 30):
+        """What everybody's agents used in the last `days` days (usage.py)."""
+        return fleet(core, days)
 
     @routes.get("/people", ADMIN)
     async def people():

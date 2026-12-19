@@ -710,6 +710,7 @@ core/wardroom/          the control plane
   crypto/               keys, the format of encrypted values, the key store, the key file and Vault
   sealing.py            which columns are encrypted and under whose key; turning it on and off
   history.py            the files of workspace versions, readable or encrypted
+  usage.py              what the whole install uses, for administrators: tokens, cache and cost, never content
   search.py             `fs_search`, in a process of its own that can be ended
   namespaces.py         who works together: members, managers, taking over a thread whose owner has left
   goals.py              a goal divided into parts that several threads do, and what starts when
