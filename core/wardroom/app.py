@@ -9,6 +9,7 @@ import time
 
 from . import models
 from .config import Config
+from .crypto import CryptoError
 from .db import DB, EVERYONE, LOCAL, SHARED_LIMITS, NotFound, dumps, now
 from .endpoint import Endpoint
 from .events import Events
@@ -371,16 +372,24 @@ class App:
 
     # ------------------------------------------------------------------ deletion
     async def delete_thread(self, thread_id: str) -> None:
-        namespace = self.store.thread_row(thread_id)["namespace_id"]
-        agent_ids = [a["id"] for a in self.db.all("SELECT id FROM agents WHERE thread_id=?", thread_id)]
+        # From the tables themselves: a thread that cannot be read can still be deleted, which may be what cures its namespace.
+        namespace = self.db.val("SELECT namespace_id FROM main.threads WHERE id=?", thread_id)
+        if not self.db.val("SELECT 1 FROM main.threads WHERE id=?", thread_id):
+            raise NotFound(f"thread {thread_id} not found")
+        if self.db.seal and self.db.seal.wake(namespace):
+            self.db.shadow()
+        agent_ids = [a["id"] for a in self.db.all("SELECT id FROM main.agents WHERE thread_id=?", thread_id)]
         running = [self.runtime.turns[aid] for aid in agent_ids if aid in self.runtime.turns]
         for task in running:
             task.cancel()
         if running:      # let every turn unwind completely before its rows disappear
             await asyncio.gather(*running, return_exceptions=True)
         await self.sandboxes.destroy_thread(thread_id)
-        self.orch._goals_of_deleted(thread_id)
-        self.orch._requests_of_deleted(thread_id)
+        for tell in (self.orch._goals_of_deleted, self.orch._requests_of_deleted):
+            try:
+                tell(thread_id)
+            except CryptoError as e:
+                self.log.error("deleting %s, whoever waited for it could not be told: %s", thread_id, e)
         with self.db.tx():
             if agent_ids:
                 marks = ",".join("?" * len(agent_ids))
@@ -392,8 +401,11 @@ class App:
             doomed = "scope IN ('thread','mission') AND thread_id=?"
             self.db.run(f"DELETE FROM memory_events WHERE memory_id IN (SELECT id FROM memory WHERE {doomed})", thread_id)
             self.db.run(f"DELETE FROM memory WHERE {doomed}", thread_id)
+            self.db.run("DELETE FROM goal_parts WHERE goal_id IN (SELECT id FROM main.goals WHERE thread_id=?)", thread_id)
+            self.db.run("DELETE FROM goals WHERE thread_id=?", thread_id)
             self.db.run("DELETE FROM threads WHERE id=?", thread_id)
-        await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
-        if self.db.seal:
+        if self.db.seal:                 # at once: whatever is still said about it belongs to nobody, and is under no key of its own
             self.db.seal.forget_thread(namespace, thread_id)
+            self.db.run("DELETE FROM events WHERE thread_id=?", thread_id)
+        await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
         self.events.emit("thread.deleted", {"thread_id": thread_id}, to=namespace)

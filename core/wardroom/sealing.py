@@ -5,6 +5,7 @@
     WARDROOM_KEY_FILE           file: the organization key (default <home>/keys/organization.json)
     WARDROOM_VAULT_URL, WARDROOM_VAULT_KEY, WARDROOM_VAULT_TOKEN_FILE            vault: a Transit key (crypto/vault.py)
     WARDROOM_VAULT_MOUNT, WARDROOM_VAULT_NAMESPACE, WARDROOM_VAULT_CA_FILE       ... and what they need, if anything
+    WARDROOM_KEYS_ARE_LOST      1: go on although keys are missing (see `_has_its_keys`)
 
 Whose keys: every namespace has one. Under it is a key for each of its threads, and one for what belongs to the namespace
 itself (`crypto` calls that the personal part). A private namespace has the id of its user, so their settings are in it.
@@ -13,8 +14,9 @@ Writing goes through `DB.insert` and `DB.update`, which hand the row to `Seal.cl
 on every connection each table with encrypted columns is shadowed by a temporary view that decrypts them, so conditions,
 sorting and searching see text. Nothing in the engine or the API handles a ciphertext.
 
-What the engine cannot read must not stop it for everybody. A thread with a damaged value, or a namespace whose key is
-refused, is left out of the engine's views and logged: its agents rest, and its people see the error when they look.
+What the engine cannot read must not stop it for everybody. The namespace it is in is left out of the engine's views as a
+whole, so that nothing in there seems to be gone to the rest of it: its agents rest, and its people are told. Settings and
+namespaces are never left out. Code that found none would take the defaults for them, and might store those.
 """
 from __future__ import annotations
 
@@ -22,10 +24,11 @@ import json
 import logging
 import secrets
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 
 from .crypto import (CryptoError, DecryptError, KeysDestroyed, KeyStore, Keyring, KMSRefused, KMSUnavailable, LocalKeyFile, Mode, PlaintextError,
                      VaultTransit, values)
@@ -35,6 +38,9 @@ from .upgrade import DatabaseError
 log = logging.getLogger("wardroom")
 INSTALL = "@install"           # whose keys what belongs to no namespace is under: events for everybody or for administrators
 MARK = "encryption"            # the setting that says how much of the database is encrypted
+NEVER_LEFT_OUT = ("user_settings", "namespaces")
+ONE_ROW = ("memory", "memory_events", "memory_log")        # nothing else depends on one of these, so only the row is left out
+RETRY_SECONDS = 60             # before the engine looks again at what it left out
 EMPTY = ("", "{}", "[]")       # stored as they are: there is nothing in them to hide
 BATCH = 500
 
@@ -45,7 +51,7 @@ COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "messages": (("content", "meta"), ID, "thread_id"),
     "agents": (("activity", "error", "testament", "state"), ID, "thread_id"),
     "transcript": (("content", "meta"), ("agent_id", "seq"), "agent_id"),
-    "inbox": (("body", "data"), UID, "thread_id"),
+    "inbox": (("sender", "body", "data"), UID, "thread_id"),
     "missions": (("title", "brief", "report", "data"), ID, "thread_id"),
     "tasks": (("key", "title", "description", "result", "data"), ID, "thread_id"),
     "bus": (("body",), ID, "thread_id"),
@@ -57,7 +63,7 @@ COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "requests": (("title", "brief", "done_when", "answer"), ID, "namespace_id"),
     "goals": (("title", "brief", "done_when", "report"), ID, "namespace_id"),
     "goal_parts": (("key", "title", "brief", "done_when", "depends_on", "note", "result"), ID, "namespace_id"),
-    "memory": (("title", "content", "tags", "retired_reason"), ID, "namespace_id"),
+    "memory": (("title", "content", "tags", "retired_reason", "source_ref"), ID, "namespace_id"),
     "memory_events": (("note", "before"), UID, "memory_id"),
     "memory_log": (("title",), UID, "namespace_id"),
     "namespaces": (("name",), ID, "id"),
@@ -76,6 +82,7 @@ class Encryption:
     vault_mount: str = "transit"
     vault_namespace: str = ""
     vault_ca_file: Path | None = None
+    keys_are_lost: bool = False
 
     def kms(self, home: Path):
         if self.kind == "file":
@@ -102,7 +109,7 @@ def from_environment(env: Mapping[str, str], shared: bool) -> Encryption | None:
             raise ValueError("A shared install keeps what people write encrypted. Set WARDROOM_ENCRYPTION to vault, or to file to try it out.")
         return None
     made = Encryption(kind, path("KEY_STORE"), path("KEY_FILE"), text("VAULT_URL"), text("VAULT_KEY"), path("VAULT_TOKEN_FILE"),
-                      text("VAULT_MOUNT") or "transit", text("VAULT_NAMESPACE"), path("VAULT_CA_FILE"))
+                      text("VAULT_MOUNT") or "transit", text("VAULT_NAMESPACE"), path("VAULT_CA_FILE"), text("KEYS_ARE_LOST") == "1")
     if kind == "vault":
         missing = [f"WARDROOM_{n}" for n in ("VAULT_URL", "VAULT_KEY", "VAULT_TOKEN_FILE") if not text(n)]
         if missing:
@@ -118,10 +125,11 @@ class Seal:
         self.conn, self.ring = conn, ring
         self._namespaces: dict[str, str] = {}       # thread -> its namespace, which never changes
         self._threads: dict[str, str] = {}          # agent -> its thread, likewise
-        self.failure: CryptoError | None = None     # why a value could not be read: SQLite only says that a function failed
-        self.broken: dict[str, set[str]] = {}       # what the engine leaves out: 'thread', 'namespace' or a table -> ids
+        self._said = threading.local()              # why a value could not be read: SQLite only says that a function failed
+        self.broken: dict[str, set[str]] = {}       # what the engine leaves out: 'namespace' or a table -> ids
         self.broken_changed = False
-        self._refused_at = 0.0
+        self._looked = 0.0
+        self._logged: set[str] = set()
 
     # ------------------------------------------------------------------ whose key
     def scope_of(self, table: str, row: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -186,10 +194,12 @@ class Seal:
         if bound == UID and fields is None:
             out["uid"] = secrets.token_hex(8)
             row = out
+        if table == "inbox" and fields is None:
+            out.setdefault("sender", "system")          # the table's own default would go in as it is
         if table == "namespaces" and fields is None:
             self.new_namespace(row["id"])
         if any(out.get(c) not in (None, *EMPTY) for c in columns) or (table == "threads" and fields is None):
-            scope = self._open(self.scope_of(table, row), create=(table == "threads" and fields is None) or table == "user_settings")
+            scope = self._open(self.scope_of(table, row), create=table == "threads" and fields is None)
             for c in columns:
                 if out.get(c) not in (None, *EMPTY):
                     out[c] = scope.encrypt(table, _bound(row, bound), c, out[c])
@@ -216,78 +226,81 @@ class Seal:
             return values.decrypt(key_id, self.ring.key(key_id).aead, table, bound if len(bound) > 1 else bound[0], column, stored)
         except CryptoError as e:
             e.place = (table, bound)               # type: ignore[attr-defined]
-            self.failure = e
+            self._said.failure = e
             raise
         except Exception as e:                     # a row id that is NULL, for one
-            self.failure = DecryptError(f"a value of {table}.{column} cannot be read ({type(e).__name__})")
-            self.failure.place = (table, bound)    # type: ignore[attr-defined]
+            self._said.failure = DecryptError(f"a value of {table}.{column} cannot be read ({type(e).__name__})")
+            self._said.failure.place = (table, bound)    # type: ignore[attr-defined]
             raise
 
     def explain(self, e: sqlite3.Error) -> Exception:
         """What to raise for an error of SQLite's: ours, if that is where it came from."""
-        failure, self.failure = self.failure, None
+        failure, self._said.failure = getattr(self._said, "failure", None), None
         return failure if failure is not None and "user-defined function" in str(e) else e
 
-    def columns(self, table: str, have: list[str]) -> str:
-        """The columns of a view on `table`, the encrypted ones decrypted."""
+    def columns(self, table: str, have: list[str], rule: str) -> str:
+        """The columns of a view on `table`, the encrypted ones decrypted. `rule` says which rows the view has. It is asked
+        here as well: SQLite may work a column out before it looks at the rule, and would then have us decrypt what the
+        reader is not to see, or cannot."""
         sealed, bound, _ = COLUMNS.get(table, ((), (), ""))
         # The hidden number is spelled out because a view has none of its own, and readers order by it.
-        return ", ".join(["rowid AS rowid", *(f"wr_open('{table}', '{c}', {c}, {', '.join(bound)}) AS {c}" if c in sealed else c for c in have)])
+        return ", ".join(["rowid AS rowid", *(f"CASE WHEN {rule} THEN wr_open('{table}', '{c}', {c}, {', '.join(bound)}) END AS {c}" if c in sealed else c for c in have)])
 
     # ------------------------------------------------------------------ what the engine cannot read
     def set_aside(self, e: Exception) -> bool:
         """After an error while the engine was reading: leave out what cannot be read, so that the rest goes on. False if
-        the error is not about one thread or namespace; then trying again later is all there is."""
-        if not isinstance(e, CryptoError) or isinstance(e, KMSUnavailable):
-            return False
+        the error is not about one namespace; then trying again later is all there is."""
         table, bound = getattr(e, "place", ("", ()))
-        if table not in COLUMNS or not bound:
+        if not isinstance(e, CryptoError) or isinstance(e, KMSUnavailable) or table not in COLUMNS or None in bound:
             return False
-        row = {}
-        columns = COLUMNS[table][1]
-        where = " AND ".join(f"{c}=?" for c in columns)
-        if None not in bound:
-            found = self.conn.execute(f"SELECT * FROM main.{table} WHERE {where}", bound).fetchone()
-            row = dict(found) if found else {}
-        kind, which = "", ""
-        if row:
-            namespace, scope, scope_id = self.scope_of(table, row)
-            if isinstance(e, (KMSRefused, KeysDestroyed)):
-                kind, which, self._refused_at = "namespace", namespace, time.monotonic()
-            elif scope == THREAD:
-                kind, which = "thread", scope_id
-            else:
-                kind, which = table, str(bound[0])
-        if not which or which in self.broken.get(kind, ()):
+        where = " AND ".join(f"{c}=?" for c in COLUMNS[table][1])
+        found = self.conn.execute(f"SELECT * FROM main.{table} WHERE {where}", bound).fetchone()
+        if not found:
+            return False
+        kind, which = "namespace", self.scope_of(table, dict(found))[0]
+        if table in ONE_ROW and not isinstance(e, (KMSRefused, KeysDestroyed)):
+            kind, which = table, str(bound[0])
+        if which in self.broken.get(kind, ()) or which == INSTALL:
             return False
         self.broken.setdefault(kind, set()).add(which)
-        self.broken_changed = True
-        log.error("%s %s is left out from now on, because it cannot be read: %s", kind, which, e)
+        self.broken_changed, self._looked = True, time.monotonic()
+        if f"{kind} {which}" not in self._logged:
+            self._logged.add(f"{kind} {which}")
+            log.error("the engine goes on without %s %s, because something in it cannot be read: %s", kind, which, e)
         return True
 
-    def try_refused_again(self, every: float = 600.0) -> None:
-        """Somebody may have given the permission back."""
-        if self.broken.get("namespace") and time.monotonic() - self._refused_at > every:
-            del self.broken["namespace"]
-            self.broken_changed = True
+    def look_again(self) -> None:
+        """What was left out may have been put right, or deleted. If not, it is left out again."""
+        if self.broken and time.monotonic() - self._looked > RETRY_SECONDS:
+            self.broken, self.broken_changed = {}, True
+
+    def wake(self, namespace_id: str | None) -> bool:
+        """Stop leaving a namespace out; whether it was."""
+        there = self.broken.get("namespace", set())
+        if namespace_id not in there:
+            return False
+        there.discard(namespace_id)
+        return True
+
+    def resting_of(self, db: Any) -> list[str]:
+        """The namespaces of whoever reads through `db` that are left out."""
+        broken = self.broken.get("namespace")
+        return [r["id"] for r in db.all("SELECT id FROM namespaces") if r["id"] in broken] if broken else []
 
     def left_out(self, table: str) -> str:
         """The condition for the engine's view of `table`."""
         def ids(kind: str) -> str:
             return ",".join("'" + i.replace("'", "''") + "'" for i in sorted(self.broken.get(kind, ())))
-        columns, bound, where = COLUMNS[table]
-        said = []
-        gone = [c for c in ((f"id IN ({ids('thread')})" if ids("thread") else ""), (f"namespace_id IN ({ids('namespace')})" if ids("namespace") else "")) if c]
-        if gone:
-            threads = f"SELECT id FROM main.threads WHERE {' OR '.join(gone)}"
-            if table == "threads":
-                said.append(f"id NOT IN ({threads})")
-            elif where == "thread_id":
-                said.append(f"thread_id NOT IN ({threads})")
-            elif table == "transcript":
-                said.append(f"agent_id NOT IN (SELECT id FROM main.agents WHERE thread_id IN ({threads}))")
-        if ids("namespace") and where in ("namespace_id", "user_id"):
-            said.append(f"{where} NOT IN ({ids('namespace')})")
+        _, bound, where = COLUMNS[table]
+        said, resting = [], ids("namespace")
+        if resting and table not in NEVER_LEFT_OUT:
+            # Also the threads somebody owns elsewhere: a private namespace has the id of its user, and holds the settings
+            # that decide what may be spent on those.
+            threads = f"SELECT id FROM main.threads WHERE namespace_id IN ({resting}) OR owner_id IN ({resting})"
+            said.append({"threads": f"id NOT IN ({threads})", "transcript": f"agent_id NOT IN (SELECT id FROM main.agents WHERE thread_id IN ({threads}))",
+                         "events": f"COALESCE(owner_id,'') NOT IN ({resting})",
+                         "memory_events": f"memory_id NOT IN (SELECT id FROM main.memory WHERE namespace_id IN ({resting}))"}.get(table)
+                        or (f"thread_id NOT IN ({threads})" if where == "thread_id" else f"COALESCE({where},'') NOT IN ({resting})"))
         if ids(table):
             said.append(f"{bound[0]} NOT IN ({ids(table)})")
         return " AND ".join(said) or "1"
@@ -339,9 +352,13 @@ def open_seal(conn: sqlite3.Connection, home: Path, wanted: Encryption | None) -
     if state.get("state") == "decrypting":
         raise DatabaseError("Decrypting the database was cut off. Run `python -m wardroom.sealing decrypt` again to finish it.")
     seal = Seal(conn, _keyring(home, wanted, create=not state))
-    if state.get("state") != "on":
-        from .history import convert_history
-        _convert(conn, seal, home, state, "encrypting", convert_history)
+    if state.get("state") == "on":
+        _has_its_keys(conn, seal, wanted)
+        state["done"] = {}
+    todo = {t: tuple(c for c in cols if state.get("state") != "on" or c not in state["columns"].get(t, ())) for t, (cols, _, _) in COLUMNS.items()}
+    todo = {t: cols for t, cols in todo.items() if cols}
+    if todo:                     # everything, or the columns that a newer Wardroom encrypts and the last one did not
+        _convert(conn, seal, home, state if state.get("state") != "on" else {}, "encrypting", todo)
     return seal
 
 
@@ -354,22 +371,49 @@ def _keyring(home: Path, wanted: Encryption, create: bool) -> Keyring:
     return ring
 
 
-def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, going: str, history: Callable) -> None:
-    """Every value, in batches: each is one transaction with the note of how far it got, so this can be cut off at any
-    point. Nothing in a value has to tell the two forms apart, which text that looks like a ciphertext could upset."""
-    if not state or state.get("state") != going:
-        state = {"state": going, "done": {}}
+def _has_its_keys(conn: sqlite3.Connection, seal: Seal, wanted: Encryption) -> None:
+    """An older key store, put back, lacks the keys of what is newer. Going on would make new ones beside those that are
+    still in the right store somewhere, and what is written under them would be lost when that one returns."""
+    have = seal.ring.scopes()
+    threads = [i for (i,) in conn.execute("SELECT id FROM main.threads").fetchall() if (THREAD, i) not in have]
+    spaces = [i for (i,) in conn.execute("SELECT id FROM main.namespaces").fetchall() if (PERSONAL, i) not in have]
+    if not threads and not spaces:
+        return
+    said = f"the key store has no keys for {len(threads)} threads and {len(spaces)} namespaces that are in the database"
+    if not wanted.keys_are_lost:
+        raise DatabaseError(f"The database cannot be opened: {said}. It is probably an older copy of the key store; put the newest one back. If there is "
+                            "no better one, start with WARDROOM_KEYS_ARE_LOST=1: what those keys open cannot be read again, and the rest can be used.")
+    log.warning("%s. They get new ones, and what is there cannot be read", said)
+    for namespace in spaces:
+        seal.new_namespace(namespace)
+
+
+def _rows(conn: sqlite3.Connection, table: str, after: int):
+    return conn.execute(f"SELECT rowid AS rid, * FROM main.{table} WHERE rowid > ? ORDER BY rowid LIMIT {BATCH}", (after,)).fetchall()
+
+
+def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, going: str, todo: dict[str, tuple[str, ...]],
+             skip: frozenset = frozenset()) -> None:
+    """The columns in `todo`, in batches: each is one transaction with the note of how far it got, so this can be cut off
+    at any point. Nothing in a value has to tell the two forms apart, which text that looks like a ciphertext could upset.
+    `skip` are values, as (table, row, column), and files that stay as they are."""
+    from .history import convert_history
+    if state.get("state") != going:
+        # Which columns are done already, should this be cut off and continued by another version.
+        state = {"state": going, "done": {}, "columns": {t: [c for c in cols if c not in todo.get(t, ())] for t, (cols, _, _) in COLUMNS.items()}}
+        _set_state(conn, state)
+    todo = {t: tuple(c for c in cols if going != "encrypting" or c not in state["columns"].get(t, ())) for t, cols in todo.items()}
     began, count, on = time.monotonic(), 0, going == "encrypting"
     log.info("%s what is in the database. This is done once, and starting again continues it", going)
     if on:
-        for (namespace,) in conn.execute("SELECT id FROM main.namespaces UNION SELECT namespace_id FROM main.threads WHERE namespace_id IS NOT NULL "
-                                         "UNION SELECT namespace_id FROM main.memory WHERE namespace_id IS NOT NULL").fetchall():
+        for namespace in _namespaces(conn):
             seal.new_namespace(namespace)
         for (thread, namespace) in conn.execute("SELECT id, namespace_id FROM main.threads").fetchall():
             seal._open((namespace or INSTALL, THREAD, thread), create=True)
-    for table, (columns, bound, where) in COLUMNS.items():
-        while True:
-            rows = conn.execute(f"SELECT rowid AS rid, * FROM main.{table} WHERE rowid > ? ORDER BY rowid LIMIT {BATCH}", (state["done"].get(table, -1),)).fetchall()
+    for table, columns in todo.items():
+        bound = COLUMNS[table][1]
+        while columns:
+            rows = _rows(conn, table, state["done"].get(table, -1))
             if not rows:
                 break
             conn.execute("BEGIN IMMEDIATE")
@@ -378,11 +422,12 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
                     row = dict(raw)
                     rid = row.pop("rid")
                     if on:
-                        changed = seal.close(table, row, {c: row[c] for c in columns} if bound != UID else None)
-                        changed = {c: changed[c] for c in (*columns, *(UID if bound == UID else ()))}
+                        if bound == UID and not row["uid"]:
+                            row["uid"] = secrets.token_hex(8)
+                        changed = {**seal.close(table, row, {c: row[c] for c in columns}), **({"uid": row["uid"]} if bound == UID else {})}
                     else:
-                        changed = {c: seal.read(table, c, row[c], *(row[b] for b in bound)) for c in columns}
-                    changed = {c: v for c, v in changed.items() if v != row.get(c)}
+                        changed = {c: seal.read(table, c, row[c], *(row[b] for b in bound)) for c in columns if (table, rid, c) not in skip}
+                    changed = {c: v for c, v in changed.items() if v != raw[c]}
                     if changed:
                         conn.execute(f"UPDATE main.{table} SET {', '.join(f'{c}=?' for c in changed)} WHERE rowid=?", (*changed.values(), rid))
                 state["done"][table] = rows[-1]["rid"]
@@ -392,15 +437,16 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
                 conn.execute("ROLLBACK")
                 raise
             count += len(rows)
-    history(conn, seal, home, on)
-    # What was there is still in pages that are free now, and in the log beside the file.
     try:
+        convert_history(conn, seal, home, on, skip)
+        # What was there is still in pages that are free now, and in the log beside the file.
         conn.execute("VACUUM")
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-    except sqlite3.Error as e:
-        raise DatabaseError(f"The database is converted, but could not be rebuilt without what was in it before: {e}. Make room for a second copy of "
-                            "it and start again.") from e
-    _set_state(conn, {"state": "on"} if on else None)
+        if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            raise sqlite3.OperationalError("another program has it open")
+    except (sqlite3.Error, OSError) as e:
+        raise DatabaseError(f"The database is converted, but what was in it before could not be cleared away: {e}. Close whatever else uses it, make room "
+                            "for a second copy of it, and start again.") from e
+    _set_state(conn, {"state": "on", "columns": {t: list(cols) for t, (cols, _, _) in COLUMNS.items()}} if on else None)
     log.info("%d rows done in %.1f s", count, time.monotonic() - began)
     copies = list((home / "backups").glob("wardroom-v*.db")) if on else []
     if copies:
@@ -408,14 +454,44 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
                     "if you do not need them", len(copies), home / "backups")
 
 
+def _namespaces(conn: sqlite3.Connection) -> set[str]:
+    """Every one that any row names, whether or not there is a record of it."""
+    found = {i for (i,) in conn.execute("SELECT id FROM main.namespaces UNION SELECT namespace_id FROM main.threads "
+                                        "UNION SELECT owner_id FROM main.events WHERE thread_id IS NULL OR thread_id NOT IN (SELECT id FROM main.threads)").fetchall()}
+    for table, (_, _, where) in COLUMNS.items():
+        if where in ("namespace_id", "user_id"):
+            found |= {i for (i,) in conn.execute(f"SELECT DISTINCT {where} FROM main.{table}").fetchall()}
+    return {i for i in found if i and i[0] not in "*@"}
+
+
+def _damaged(conn: sqlite3.Connection, seal: Seal, home: Path, done: dict) -> tuple[frozenset, list[str]]:
+    """What does not open, for `_convert` to skip and for people to read. Looked for before anything is changed."""
+    from .history import damaged_history
+    skip, said = [], []
+    for table, (columns, bound, _) in COLUMNS.items():
+        after = done.get(table, -1)
+        while rows := _rows(conn, table, after):
+            after = rows[-1]["rid"]
+            for r in rows:
+                for c in columns:
+                    try:
+                        seal.read(table, c, r[c], *(r[b] for b in bound))
+                    except KMSUnavailable:
+                        raise
+                    except CryptoError as e:
+                        skip.append((table, r["rid"], c))
+                        said.append(f"{table}.{c} {'/'.join(str(r[b]) for b in bound)}: {e}")
+    files = damaged_history(conn, seal, home)
+    return frozenset([*skip, *files]), [*said, *files]
+
+
 def main(argv: list[str]) -> int:
     """`python -m wardroom.sealing decrypt`, with the service stopped."""
     from . import config
     from .db import DB
-    from .history import convert_history
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if argv != ["decrypt"]:
-        print("usage: python -m wardroom.sealing decrypt")
+    if argv not in (["decrypt"], ["decrypt", "--leave-damaged"]):
+        print("usage: python -m wardroom.sealing decrypt [--leave-damaged]")
         return 2
     try:
         cfg = config.load()
@@ -432,7 +508,12 @@ def main(argv: list[str]) -> int:
             state = state_of(db.conn)
             if state.get("state") not in ("on", "decrypting"):
                 raise DatabaseError("The database is not encrypted, or encrypting it was not finished. Start Wardroom to finish that.")
-            _convert(db.conn, Seal(db.conn, _keyring(cfg.home, cfg.encryption, create=False)), cfg.home, state, "decrypting", convert_history)
+            seal = Seal(db.conn, _keyring(cfg.home, cfg.encryption, create=False))
+            skip, said = _damaged(db.conn, seal, cfg.home, state["done"] if state["state"] == "decrypting" else {})
+            if said and "--leave-damaged" not in argv:
+                raise DatabaseError("Nothing was changed, because some of it cannot be read:\n  " + "\n  ".join(said[:20]) + (f"\n  ... and {len(said) - 20} more" if len(said) > 20 else "")
+                                    + "\nRun it again with --leave-damaged to decrypt the rest and leave these as they are, unreadable for good.")
+            _convert(db.conn, seal, cfg.home, state, "decrypting", {t: cols for t, (cols, _, _) in COLUMNS.items()}, skip)
         finally:
             db.conn.close()
     except (DatabaseError, CryptoError, ValueError) as e:

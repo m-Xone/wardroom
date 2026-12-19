@@ -30,6 +30,7 @@ class CountingKMS:
         self.mark, self.key = f"fake-{name}:", AESGCM(os.urandom(32))
         self.wraps = self.unwraps = 0
         self.away = self.refuse = False
+        self.refuse_context = ""
         self.gate: asyncio.Event | None = None
         self.away_after: int | None = None
 
@@ -56,6 +57,8 @@ class CountingKMS:
 
     async def unwrap(self, wrapped, context):
         self.unwraps += 1
+        if context == self.refuse_context:
+            raise KMSRefused("no")
         await self._answer()
         raw = base64.b64decode(wrapped[len(self.mark):])
         try:

@@ -258,7 +258,8 @@ class DB:
         for table in COLUMNS:
             have = [r["name"] for r in self.conn.execute(f"PRAGMA main.table_info({table})").fetchall()]
             self.conn.execute(f"DROP VIEW IF EXISTS temp.{table}")
-            self.conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {self.seal.columns(table, have)} FROM main.{table} WHERE {self.seal.left_out(table)}")
+            rule = self.seal.left_out(table)
+            self.conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {self.seal.columns(table, have, rule)} FROM main.{table} WHERE {rule}")
         self.conn.execute("RELEASE shadow")
         self.seal.broken_changed = False
 

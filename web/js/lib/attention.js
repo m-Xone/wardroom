@@ -43,6 +43,8 @@ export function attentionWords(item) {
     case 'ownerless':
       return { label: 'has no owner', text: `“${clip(item.thread_title || 'A thread', 70)}” is paused: whoever started it has left. Open it to take it over.`,
         href: links.thread(item.thread_id) };
+    case 'unreadable':
+      return { label: 'cannot be read', text: item.detail, href: links.home() };
     case 'daily_limit':
       return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };

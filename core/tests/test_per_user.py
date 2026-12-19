@@ -165,6 +165,7 @@ def test_two_users_at_work_at_once_never_meet(tmp_path):
 
 # ------------------------------------------------------------------ settings
 def test_each_user_has_settings_and_only_administrators_change_what_is_shared(world):
+    world.app.db.private_namespace("root")                  # as everybody who signs in has
     def patch(user, body):
         status, answer = world.ask(user, "PATCH", "/api/settings", body)
         return status, json.loads(answer)
@@ -195,6 +196,7 @@ def test_the_only_user_sees_no_rules_between_users(tmp_path):
 
 
 def test_a_change_of_settings_is_news_to_whom_it_concerns(world):
+    world.app.db.private_namespace("root")                  # as everybody who signs in has
     from wardroom.viewer import audiences
     subs = {u["id"]: world.app.events.subscribe(None, audiences(u)) for u in (ANN, BOB)}
     world.app.apply_global_settings({"profile": {"tone": "x"}}, "ann")

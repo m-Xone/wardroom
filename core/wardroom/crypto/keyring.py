@@ -26,7 +26,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Coroutine, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as TookTooLong
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -41,8 +41,8 @@ from .values import RowId, pack
 
 IDLE_SECONDS, MAX_AGE_SECONDS = 15 * 60, 60 * 60
 ATTEMPTS = 8                    # at reading a consistent state while other processes change keys
-NOW_SECONDS = 4.0               # how long `open_now` may keep everything else waiting
-AWAY_SECONDS = 5.0              # after the KMS failed to answer it, before it asks again
+NOW_SECONDS = 2.0               # how long `open_now` may keep everything else waiting
+AWAY_SECONDS = 5.0              # after the KMS failed to answer it, between looks at whether it is back
 RETRY_SECONDS = 60              # between attempts to renew keys that are still good, while the KMS is away
 CHECK = "check:key-store"       # the context of the store's own test value; users' contexts start with "user:"
 THREAD, PERSONAL = "thread", "personal"
@@ -200,12 +200,16 @@ class Keyring:
         self._loading: dict[str, asyncio.Task] = {}
         self._found: dict[str, tuple[_Loaded, _DataKeys]] = {}         # by key id, for `key`
         self.lock = threading.RLock()              # held while keys are looked at or changed, never while the KMS is asked
-        self._away: tuple[float, KMSUnavailable] | None = None
+        self._away: KMSUnavailable | None = None        # since a caller that cannot wait found the KMS away
+        self._asker: asyncio.AbstractEventLoop | None = None         # the loop on which such callers have it asked
         self._checked = False
         self._timer: asyncio.TimerHandle | None = None
 
     def __repr__(self) -> str:
         return f"Keyring({self.mode.value}, {self._store!r}, {self._kms!r}, {len(self._users)} users loaded)"
+
+    def scopes(self) -> set[tuple[str, str]]:
+        return self._store.scopes() if self._store else set()
 
     # -- opening -----------------------------------------------------------------------------------------------------
     async def open_thread(self, user_id: str, thread_id: str, *, create: bool = False) -> Scope:
@@ -224,14 +228,13 @@ class Keyring:
             if scope is not None:
                 return scope
             try:
-                if self._away and self._clock() < self._away[0]:
-                    raise self._away[1]
+                if self._away:
+                    raise KMSUnavailable(str(self._away))
                 try:
                     found = self._blocking(self._obtain(user_id, create))
                 except KMSUnavailable as e:
-                    self._away = (self._clock() + AWAY_SECONDS, e)
+                    self._look_for_it(e)
                     raise
-                self._away = None
                 if found:
                     self._install(user_id, *found)
             except KMSUnavailable:
@@ -247,13 +250,38 @@ class Keyring:
             asking.close()
             raise RuntimeError("a KMS that says it is immediate waited for something")
 
-        async def in_time():
-            try:
-                return await asyncio.wait_for(asking, NOW_SECONDS)
-            except asyncio.TimeoutError:
-                raise KMSUnavailable(f"the KMS did not answer within {NOW_SECONDS:.0f} seconds") from None
-        with ThreadPoolExecutor(1) as pool:      # a loop of its own: the one of this thread, if any, is waiting right here
-            return pool.submit(asyncio.run, in_time()).result()
+        # On a loop of its own, since the one of this thread, if any, is waiting right here. It is not waited for beyond the
+        # time either: looking up a name can hang for much longer, and cannot be cancelled.
+        answer = asyncio.run_coroutine_threadsafe(asking, self._asking_loop())
+        try:
+            return answer.result(NOW_SECONDS)
+        except TookTooLong:
+            answer.cancel()
+            raise KMSUnavailable(f"the KMS did not answer within {NOW_SECONDS:.0f} seconds") from None
+
+    def _asking_loop(self) -> asyncio.AbstractEventLoop:
+        with self.lock:
+            if self._asker is None:
+                self._asker = asyncio.new_event_loop()
+                threading.Thread(target=self._asker.run_forever, name="wardroom-keys", daemon=True).start()
+            return self._asker
+
+    def _look_for_it(self, e: KMSUnavailable) -> None:
+        """Until it is back, nobody else is kept waiting to find out that it is not: one task looks, in the background."""
+        async def look() -> None:
+            while self._away:
+                await asyncio.sleep(AWAY_SECONDS)
+                try:
+                    await self._unwrap(self._store.fact("check") or "", CHECK)
+                except KMSUnavailable:
+                    continue
+                except KMSError:
+                    pass                     # it answers, at least; what it says is for the callers to hear
+                self._away = None
+        with self.lock:
+            if self._away is None and not all(getattr(k, "immediate", False) for k in (self._kms, *self._previous)):
+                self._away = e
+                asyncio.run_coroutine_threadsafe(look(), self._asking_loop())
 
     def key(self, key_id: str) -> _DataKey:
         """The data key with this id, whoever's it is. The id is in every encrypted value, so a reader need not know which
@@ -384,9 +412,20 @@ class Keyring:
             return None
         try:
             return row, await self._unwrap_user_key(row)
-        except KMSRefused:
+        except KMSRefused as e:
+            await self._refused_altogether(e)
             self.evict(user_id)              # also what is still in memory: the KMS no longer allows it
             raise
+
+    async def _refused_altogether(self, e: KMSRefused) -> None:
+        """If the KMS refuses the store's own test value as well, this is not about one user: an expired token, say, or a
+        policy that was changed. That is put right without anybody's keys having to be forgotten meanwhile."""
+        kept = self._store.fact("check")
+        if kept is not None:
+            try:
+                await self._unwrap(kept, CHECK)
+            except KMSError:
+                raise KMSUnavailable(f"the KMS refuses everything it is asked: {e}") from None
 
     def _install(self, user_id: str, row: sqlite3.Row, raw: bytes) -> None:
         with self.lock:
@@ -409,6 +448,10 @@ class Keyring:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+        self._away = None
+        if self._asker is not None:
+            self._asker.call_soon_threadsafe(self._asker.stop)
+            self._asker = None
 
     def sweep(self) -> None:
         """Forget what has run out. Runs by itself while anything is loaded; without it an unused key would only be
@@ -473,7 +516,7 @@ class Keyring:
             return
         kept = self._store.fact("check")
         if kept is None:
-            if self._store.users():
+            if self._store.users() and self._store.fact("check") is None:       # asked again: another process may just have made both
                 raise KMSRefused("the key store has users but not the value that its organization key is checked with; it was changed")
             self._store.set_fact("check", await self._kms.wrap(os.urandom(32), CHECK), instead_of=None)
             kept = self._store.fact("check")         # another process may have been first

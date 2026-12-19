@@ -142,7 +142,7 @@ class Runtime:
 
     # ------------------------------------------------------------------ when content cannot be decrypted (sealing.py)
     def _cannot_read(self, e: Exception) -> None:
-        if self.app.db.seal.set_aside(e):       # one thread or namespace: the others go on without it
+        if self.app.db.seal.set_aside(e):       # one namespace: the others go on without it
             self.app.db.shadow()
             self.poke()
         elif not self.locked:
@@ -155,7 +155,7 @@ class Runtime:
             self.locked = None
         seal = self.app.db.seal
         if seal:
-            seal.try_refused_again()
+            seal.look_again()
             if seal.broken_changed:
                 self.app.db.shadow()
 

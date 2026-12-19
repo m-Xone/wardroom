@@ -39,13 +39,13 @@ READABLE = {
     "user_settings": "user_id key", "usage_daily": "user_id day model", "threads": "id created_at updated_at lead_agent_id agent_seq owner_id namespace_id",
     "messages": "id thread_id role agent_id created_at reply_to kind question_status answered_via question_id mission_id",
     "agents": "id thread_id mission_id task_id role name model effort status created_at last_active_at usage parent_id heir_id retired_at bequeathed_at legacy_deferred",
-    "transcript": "agent_id role created_at", "inbox": "agent_id thread_id kind sender created_at available_at delivered_at uid",
+    "transcript": "agent_id role created_at", "inbox": "agent_id thread_id kind created_at available_at delivered_at uid",
     "missions": "id thread_id status director_agent_id created_by created_at started_at finished_at goal_id parent_mission_id parent_task_id hold_reason acceptance_state",
     "tasks": "id thread_id mission_id kind role status assignee_agent_id depends_on review_of reviewers created_by created_at updated_at assign_to",
     "bus": "id thread_id mission_id from_agent_id from_name to_addr to_name created_at reply_to other_thread_id",
     "sandboxes": "id thread_id name image runtime network status container created_by created_at last_used_at previews mode egress ip",
     "egress_log": "ts thread_id sandbox_id host action reason",
-    "memory": "id kind scope thread_id source created_at updated_at role mission_id agent_id status stats source_ref namespace_id",
+    "memory": "id kind scope thread_id source created_at updated_at role mission_id agent_id status stats namespace_id",
     "memory_events": "memory_id ts op agent_id agent_name uid", "memory_log": "ts op memory_id kind scope thread_id actor namespace_id uid",
     "schedules": "id thread_id agent_id next_run_at created_at", "decisions": "id thread_id mission_id kind status supersedes superseded_by agent_id author created_at",
     "workspace_versions": "id thread_id task_id manifest created_at",
@@ -101,7 +101,10 @@ def test_every_text_column_is_encrypted_or_known_to_hold_nothing(tmp_path):
 
 def test_nothing_that_was_written_is_in_the_database(tmp_path):
     app = App(cfg_at(tmp_path))
-    records(app, "ann")                # one of everything, with the word in every text of it
+    ids = records(app, "ann")          # one of everything, with the word in every text of it
+    app.store.memory_create(kind="note", scope="global", title="t", content="c", namespace_id="ann", source_ref=WORD)
+    other = crew(app, tid=app.store.create_thread(f"{WORD} other", "ann")["id"])
+    call(app, other["lead"], "send_message", to=app.store.thread_row(ids["thread_id"])["lead_agent_id"], body=WORD)
     call(app, app.db.val("SELECT id FROM agents WHERE role='engineer' LIMIT 1"), "fs_write", path="g.txt", content=WORD)
     close(app)
     found = {(t, c) for t, rows in raw(app.cfg.db_path).items() for r in rows for c, v in r.items() if WORD in str(v)}
@@ -221,7 +224,7 @@ def test_turning_it_on_can_be_cut_off_anywhere(tmp_path, monkeypatch, stop_at):
         set_state = sealing._set_state
 
         def stopping(conn, state):
-            if len(done) == stop_at or (stop_at == "vacuum" and state == {"state": "on"}):
+            if len(done) == stop_at or (stop_at == "vacuum" and (state or {}).get("state") == "on"):
                 raise KeyboardInterrupt
             done.append(1)
             set_state(conn, state)
@@ -282,7 +285,10 @@ def test_a_value_that_was_moved_or_replaced_is_refused_and_says_so(two):
 
 
 def test_what_cannot_be_read_does_not_stop_the_others(two, caplog):
-    _, app, a, b = two
+    """What it is in rests as a whole, so that nothing in there seems to be gone to the rest of it."""
+    api, app, a, _ = two
+    app.store.add_user("ann", "Ann")
+    b = crew(app, tid=app.store.create_thread("b", "ann")["id"])
     for c in (a, b):
         app.store.push(c["worker"], "notice", "go")
     app.db.conn.execute("UPDATE main.agents SET state='planted' WHERE id=?", (a["worker"],))
@@ -292,7 +298,8 @@ def test_what_cannot_be_read_does_not_stop_the_others(two, caplog):
         await until(lambda: app.db.val("SELECT turns FROM agents WHERE id=?", b["worker"]), timeout=20, what="the other thread's agent to work")
         await app.runtime.shutdown()
     asyncio.run(run())
-    assert app.db.val("SELECT 1 FROM threads WHERE id=?", a["tid"]) is None and "left out" in caplog.text
+    assert app.db.val("SELECT COUNT(*) FROM threads") == 1 and caplog.text.count("cannot be read") == 1
+    assert "unreadable" in {i["kind"] for i in asyncio.run(http(api, "GET", "/api/attention"))[1]["items"]}
     row = app.db.conn.execute("SELECT turns, state FROM main.agents WHERE id=?", (a["worker"],)).fetchone()
     assert tuple(row) == (0, "planted")                                # and it was not written over
 
@@ -380,7 +387,7 @@ def test_one_namespace_whose_key_is_refused_does_not_stop_the_others(remote):
         await until(lambda: app.db.val("SELECT turns FROM agents WHERE id=?", b["worker"]), timeout=20, what="the other namespace to work")
         assert app.db.val("SELECT COUNT(*) FROM threads WHERE namespace_id='ann'") == 0
         kms.unwrap = unwrap
-        app.db.seal._refused_at -= 1000
+        app.db.seal._looked -= 1000
         await until(lambda: app.db.val("SELECT COUNT(*) FROM threads WHERE namespace_id='ann'"), timeout=20, what="it to be tried again")
         await app.runtime.shutdown()
         await app.stoa.close()
@@ -395,6 +402,225 @@ def test_the_key_service_is_seldom_asked(remote):
         assert asyncio.run(http(api, "GET", f"/api/threads/{c['tid']}/activity"))[0] == 200
     assert kms.unwraps - asked <= 1
     asyncio.run(app.stoa.close())
+
+
+# ------------------------------------------------------------------ what an independent review found
+def test_settings_that_cannot_be_read_are_not_replaced(two):
+    api, app, a, _ = two
+    app.db.set_user_setting("local", "profile", {"instructions": "keep me"})
+    app.db.set_user_setting("local", "defaults", {"lead_effort": "low"})
+    app.db.conn.execute("UPDATE main.user_settings SET value='planted' WHERE key='defaults'")
+    with pytest.raises(PlaintextError) as e:
+        app.store.defaults("local")
+    assert app.db.seal.set_aside(e.value)
+    app.db.shadow()
+    assert app.db.val("SELECT COUNT(*) FROM threads") == 0
+    assert asyncio.run(http(api, "PATCH", "/api/settings", {"profile": {"verbosity": "terse"}, "defaults": {"lead_effort": "high"}}))[0] == 500
+    assert app.db.conn.execute("SELECT value FROM main.user_settings WHERE key='defaults'").fetchone()[0] == "planted"
+    assert app.store.profile("local")["instructions"] == "keep me"
+
+
+def test_threads_elsewhere_rest_too_when_their_owners_settings_cannot_be_read(tmp_path):
+    """Their limits decide what those may spend."""
+    app = App(cfg_at(tmp_path))
+    for user in ("ann", "bob"):
+        app.store.add_user(user, user)
+    space = app.namespaces.create("ann", "Team")["id"]
+    app.namespaces.set_member(space, "bob")
+    hers, his = (app.store.create_thread("t", user, space)["id"] for user in ("ann", "bob"))
+    app.db.set_user_setting("ann", "limits", {"daily_budget_usd": 1})
+    app.db.conn.execute("UPDATE main.user_settings SET value='planted'")
+    with pytest.raises(PlaintextError) as e:
+        app.store.limits("ann")
+    app.db.seal.set_aside(e.value)
+    app.db.shadow()
+    assert [t["id"] for t in app.db.all("SELECT id FROM threads")] == [his] != [hers]
+    close(app)
+
+
+def test_settings_survive_a_key_that_is_refused_for_a_while(remote):
+    api, app, kms = remote
+    app.db.set_user_setting("local", "profile", {"instructions": "keep me"})
+    app.db.seal.broken = {"namespace": {"local"}}                       # as after a refusal that is over by now
+    app.db.shadow()
+    assert asyncio.run(http(api, "PATCH", "/api/settings", {"profile": {"verbosity": "terse"}}))[0] == 200
+    assert app.store.profile("local")["instructions"] == "keep me"
+    asyncio.run(app.stoa.close())
+
+
+def test_nothing_of_others_is_decrypted_on_the_way_to_ones_own(tmp_path, monkeypatch):
+    app = App(cfg_at(tmp_path))
+    for user in ("ann", "bob"):
+        records(app, user)
+    seen, read = set(), app.db.seal.read
+
+    def noting(table, column, stored, *bound):
+        seen.add((table, bound))
+        return read(table, column, stored, *bound)
+    monkeypatch.setattr(app.db.seal, "read", noting)
+    from wardroom.viewer import ReadDB
+    db = ReadDB(app.cfg.db_path, {"id": "bob", "role": "member"}, app.db.seal)
+    for table, (columns, bound, _) in sealing.COLUMNS.items():
+        mine = {(table, tuple(r[b] for b in bound)) for r in db.all(f"SELECT * FROM {table}")}
+        for sql in (f"SELECT * FROM {table} t WHERE {' OR '.join(f't.{c} LIKE ?' for c in columns)}", f"SELECT COUNT(*) FROM {table} WHERE {' OR '.join(f'{c} LIKE ?' for c in columns)}"):
+            db.all(sql, *["%a%"] * len(columns))
+        assert mine and {s for s in seen if s[0] == table} <= mine, table
+    close(app)
+
+
+def test_one_damaged_value_does_not_lock_the_install(tmp_path, monkeypatch, caplog):
+    app = lived_in(tmp_path)
+    before = told(app)
+    close(app)
+    app = App(cfg_at(tmp_path))
+    app.db.conn.execute("UPDATE main.messages SET content='wr-enc:1:0011223344556677:AAAA' WHERE seq=1")
+    blob = next((tmp_path / "home" / "threads").glob("*/history/sealed/blobs/*/*"))
+    blob.write_bytes(b"wr-blob:1:0011223344556677:x")
+    close(app)
+    there = cfg_at(tmp_path)
+    monkeypatch.setattr(config, "load", lambda: there)
+    assert sealing.main(["decrypt"]) == 1 and "messages.content" in caplog.text and str(blob) in caplog.text and "Nothing was changed" in caplog.text
+    monkeypatch.undo()
+    close(App(cfg_at(tmp_path)))                                       # so it still starts
+    monkeypatch.setattr(config, "load", lambda: there)
+    assert sealing.main(["decrypt", "--leave-damaged"]) == 0
+    monkeypatch.undo()
+    app = App(cfg_at(tmp_path, None))
+    after = told(app)
+    assert after["messages"][0]["content"].startswith("wr-enc:") and after["messages"][1:] == before["messages"][1:] and after["memory"] == before["memory"]
+    close(app)
+
+
+@pytest.mark.parametrize("cut", ["unlink", "rmtree"])
+def test_history_survives_being_cut_off_while_the_old_one_is_deleted(tmp_path, monkeypatch, cut):
+    app = lived_in(tmp_path)
+    files = files_of(app)
+    close(app)
+    from wardroom import history
+
+    def die(*args, **kwargs):
+        raise KeyboardInterrupt
+    if cut == "rmtree":
+        monkeypatch.setattr(history.shutil, "rmtree", die)             # the bases are gone, the blobs are still there
+    else:
+        monkeypatch.setattr(Path, "unlink", die)
+    with pytest.raises(KeyboardInterrupt):
+        App(cfg_at(tmp_path))
+    monkeypatch.undo()
+    app = App(cfg_at(tmp_path))
+    assert files_of(app) == files
+    close(app)
+    assert not list((tmp_path / "home" / "threads").glob("*/history/blobs")) and not list((tmp_path / "home" / "threads").glob("*/history/base-*"))
+
+
+def test_the_old_text_is_not_left_behind_when_somebody_else_has_the_file_open(tmp_path):
+    close(lived_in(tmp_path))
+    other = sqlite3.connect(cfg_at(tmp_path).db_path, isolation_level=None)
+    other.execute("BEGIN")
+    other.execute("SELECT COUNT(*) FROM messages").fetchall()
+    with pytest.raises(DatabaseError, match="could not be cleared"):
+        App(cfg_at(tmp_path))
+    other.close()
+    close(App(cfg_at(tmp_path)))
+    assert holds(tmp_path, "zebrafinch says") == []
+
+
+def test_a_row_of_a_namespace_that_is_nowhere_else(tmp_path):
+    app = lived_in(tmp_path)
+    app.db.insert("memory_log", {"ts": now(), "op": "created", "memory_id": "me_x", "kind": "note", "scope": "global", "title": "t", "actor": "user", "namespace_id": "gone"})
+    before = told(app)
+    close(app)
+    app = App(cfg_at(tmp_path))
+    assert told(app) == before
+    close(app)
+
+
+def test_columns_that_are_encrypted_since_a_newer_version(tmp_path, monkeypatch):
+    app = lived_in(tmp_path)
+    before = told(app)
+    close(app)
+    columns, bound, where = sealing.COLUMNS["messages"]
+    monkeypatch.setitem(sealing.COLUMNS, "messages", (("meta",), bound, where))
+    app = App(cfg_at(tmp_path))
+    assert told(app) == before and app.db.conn.execute("SELECT content FROM main.messages").fetchone()[0].startswith("zebrafinch")
+    close(app)
+    monkeypatch.undo()
+    app = App(cfg_at(tmp_path))
+    assert told(app) == before
+    close(app)
+    assert holds(tmp_path, "zebrafinch says") == []
+
+
+def test_an_older_key_store_is_noticed(tmp_path):
+    app = App(cfg_at(tmp_path))
+    crew(app)
+    close(app)
+    keys = tmp_path / "home" / "keys" / "keys.db"
+    shutil.copy(keys, tmp_path / "older.db")
+    app = App(cfg_at(tmp_path))
+    app.store.add_user("ann", "Ann")
+    newer = app.store.create_thread("newer", "ann")["id"]
+    close(app)
+    shutil.copy(keys, tmp_path / "newest.db")
+    shutil.copy(tmp_path / "older.db", keys)
+    with pytest.raises(DatabaseError, match="1 threads and 1 namespaces"):
+        App(cfg_at(tmp_path))
+    shutil.copy(tmp_path / "newest.db", keys)
+    app = App(cfg_at(tmp_path))
+    assert app.store.thread_row(newer)["title"] == "newer"
+    close(app)
+    shutil.copy(tmp_path / "older.db", keys)
+    app = App(cfg_at(tmp_path, replace(FILE, keys_are_lost=True)))
+    app.db.set_user_setting("ann", "profile", {"tone": "x"})
+    assert app.store.profile("ann")["tone"] == "x"
+    with pytest.raises(UnknownKey):
+        app.store.thread_row(newer)
+    close(app)
+
+
+def test_a_namespace_that_rests_loses_nothing_meanwhile(two):
+    _, app, a, b = two
+
+    async def step():
+        app.runtime.step()
+        await app.runtime.shutdown()
+    sandbox = {"id": "sb_1", "thread_id": a["tid"], "name": "main", "image": "i", "runtime": "docker", "network": "none", "status": "running", "container": "c",
+               "created_at": now(-90_000), "last_used_at": now(-90_000)}
+    app.db.insert("sandboxes", sandbox)
+    app.db.insert("jobs", {"id": "jo_1", "thread_id": a["tid"], "agent_id": a["worker"], "sandbox_id": "sb_1", "command": "train", "pid": "1", "log_path": "l",
+                           "status": "running", "started_at": now(), "keep_until": now(3600)})
+    app.db.insert("goals", {"id": "go_1", "namespace_id": "local", "thread_id": a["tid"], "title": "g", "brief": "b", "done_when": "d", "status": "active", "created_at": now()})
+    app.db.conn.execute("UPDATE main.agents SET state='planted' WHERE id=?", (a["worker"],))
+    with pytest.raises(PlaintextError) as e:
+        app.store.agent_row(a["worker"])
+    assert app.db.seal.set_aside(e.value)
+    app.db.shadow()
+    assert app.jobs.keeps_alive("sb_1") and not app.store.is_shared(a["tid"])
+    asyncio.run(step())                                                # nothing in the engine trips over what is not there
+    asyncio.run(app.delete_thread(a["tid"]))                           # and the thread can be deleted, which cures the rest
+    assert app.db.val("SELECT COUNT(*) FROM threads") == 1 and app.db.val("SELECT COUNT(*) FROM goals") == 0
+    assert app.store.thread_row(b["tid"]) and (("thread", a["tid"]) not in app.db.seal.ring.scopes())
+    asyncio.run(step())
+
+
+def test_nobodys_profile_goes_into_a_thread_whose_namespace_cannot_be_read(two):
+    _, app, _, _ = two
+    space = app.namespaces.create("local", "Team")["id"]
+    thread = app.store.create_thread("t", "local", space)["id"]
+    app.db.conn.execute("UPDATE main.namespaces SET name='planted' WHERE id=?", (space,))
+    with pytest.raises(PlaintextError) as e:
+        app.db.one("SELECT * FROM namespaces WHERE id=?", space)
+    app.db.seal.set_aside(e.value)
+    app.db.shadow()
+    assert app.store.is_shared(thread) and app.store.is_shared("th_unknown")
+
+
+def test_an_event_that_comes_late_does_not_get_in_the_way(two):
+    api, app, a, b = two
+    app.db.seal.scope_of("events", {"thread_id": a["tid"]})            # its namespace is remembered
+    asyncio.run(app.delete_thread(a["tid"]))
+    app.db.insert("events", {"ts": now(), "thread_id": a["tid"], "type": "x", "data": '{"x":1}', "owner_id": "local"})
+    assert app.db.all("SELECT data FROM events")[-1]["data"] == '{"x":1}'
 
 
 # ------------------------------------------------------------------ settings

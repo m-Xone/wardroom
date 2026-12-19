@@ -39,7 +39,7 @@ class Jobs:
         return self.db.all("SELECT * FROM jobs WHERE sandbox_id=? AND status='running'", sandbox_id)
 
     def keeps_alive(self, sandbox_id: str) -> bool:
-        return bool(self.db.val("SELECT COUNT(*) FROM jobs WHERE sandbox_id=? AND status='running' AND keep_until > ?", sandbox_id, now()))
+        return bool(self.db.val("SELECT COUNT(*) FROM main.jobs WHERE sandbox_id=? AND status='running' AND keep_until > ?", sandbox_id, now()))
 
     def awaited_by(self, agent_id: str) -> bool:
         """The agent has a job running that it said would take this long, so it is waiting, not stuck. A server it

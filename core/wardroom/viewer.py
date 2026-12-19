@@ -76,8 +76,8 @@ class ReadDB:
                 continue
             # `rowid` is spelled out because a view has none of its own, and readers order by it.
             have = [r["name"] for r in self.conn.execute(f"PRAGMA main.table_info({table})").fetchall()] if seal else []
-            self.conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {seal.columns(table, have) if seal else 'rowid AS rowid, *'} FROM main.{table} "
-                              f"WHERE {RULES.get(table, '0').format(table=table, **words)}")
+            rule = RULES.get(table, "0").format(table=table, **words)
+            self.conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {seal.columns(table, have, rule) if seal else 'rowid AS rowid, *'} FROM main.{table} WHERE {rule}")
         self.conn.execute("PRAGMA query_only=ON")
 
     @staticmethod
@@ -127,6 +127,7 @@ class Viewer:
         self.sandboxes = SimpleNamespace(egress=SimpleNamespace(
             blocked=lambda thread_id=None: egress.blocked(thread_id, db=self.db),
             log_rows=lambda *args: egress.log_rows(*args, db=self.db)))
+        self.resting = lambda: core.db.seal.resting_of(self.db) if core.db.seal else []
         self.lineage = Lineage(self)
         self.feed = Feed(self)
 

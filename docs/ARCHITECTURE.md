@@ -749,12 +749,15 @@ Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shar
   to: its table, row and column, so that a value copied elsewhere does not open. `DB.run` is for everything else.
 * **Reading needs nothing.** On the engine's connection, too, each table with encrypted columns is a temporary view that decrypts them.
   Conditions, sorting and `LIKE` work as before; an index on an encrypted column would not.
-* **A new text column** has to be listed in `sealing.COLUMNS`, or in `test_sealing.py` with the ones that hold nothing anybody wrote.
+* **A new text column** has to be listed in `sealing.COLUMNS`, or in `test_sealing.py` with the ones that hold nothing anybody wrote. Databases that are encrypted already convert it at the next start.
+* **Whose row it is comes first.** The views ask that inside each decrypted column as well, because SQLite may otherwise work out a column of
+  somebody else's row before it drops the row.
 * **Keys** are loaded when needed, 15 minutes at a time and an hour at most. Whoever can wait loads them first (`Viewers.ready`, the start of a
   turn); the rest stops for the moment it takes. Both follow from the namespace: it has a key, each of its threads has one, and its memory,
   goals and settings share one.
-* **What cannot be read** is an error to whoever asks, never an empty value, and is not written over. The engine leaves that thread or
-  namespace out and goes on with the others. When the key service is away the engine pauses, and nothing fails.
+* **What cannot be read** is an error to whoever asks, never an empty value, and is not written over. The engine leaves the
+  whole namespace out, so that nothing in it seems to be gone to the rest of it, and goes on with the others. People's settings are never left
+  out, because code that found none would store the defaults over them. When the key service is away the engine pauses, and nothing fails.
 * **Converting** (`_convert`) runs before anything else has the database, in batches that can be cut off at any point. No reader ever has to
   guess which form a value is in.
 * The history of a workspace (`history.py`) is encrypted as well, under names that do not give away which files are in it.

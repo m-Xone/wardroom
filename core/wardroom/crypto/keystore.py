@@ -159,6 +159,10 @@ class KeyStore:
     def data_key(self, key_id: str) -> sqlite3.Row | None:
         return next(iter(self._rows("SELECT * FROM data_keys WHERE key_id=?", key_id)), None)
 
+    def scopes(self) -> set[tuple[str, str]]:
+        """(kind, id) of everything that has a key."""
+        return {(r["kind"], r["scope_id"]) for r in self._rows("SELECT DISTINCT kind, scope_id FROM data_keys")}
+
     def add_data_key(self, user_id: str, kind: str, scope_id: str, user_key_id: str, key_id: str, wrapped: str, *, replacing: bool) -> bool:
         """Make a key current. False when the user key it is wrapped with has been replaced or destroyed meanwhile, or
         when a first key was to be added and there is one: read again. A thread has one owner; a second is an error."""

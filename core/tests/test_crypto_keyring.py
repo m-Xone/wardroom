@@ -17,7 +17,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from wardroom.crypto import (DecryptError, KeysDestroyed, KeysNotLoaded, KeyStore, KeyStoreError, Keyring, KMSRefused,  # noqa: E402
+from wardroom.crypto import (DecryptError, KeysDestroyed, KeysNotLoaded, KeyStore, KeyStoreError, Keyring, KMSError, KMSRefused,  # noqa: E402
                              KMSUnavailable, LocalKeyFile, Mode, NoKeys, UnknownKey, recovery, values)
 
 from helpers_crypto import Clock, CountingKMS  # noqa: E402
@@ -109,13 +109,13 @@ def test_renewal_while_the_kms_is_away_or_refuses(rig):
         await check(ring, kept)
         assert rig.kms.unwraps == count                  # and the KMS is not asked at every open
         rig.clock.now += 61
-        rig.kms.away, rig.kms.refuse = False, True
+        rig.kms.away, rig.kms.refuse_context = False, "user:u1"
         scope = Keyring._newest(ring, "u1", rig.store.user("u1")["key_id"])
         assert scope is not None
         with pytest.raises(KMSRefused):
             await check(ring, kept)
         assert scope.dead and not ring._users
-        rig.kms.refuse, rig.kms.away = False, True
+        rig.kms.refuse_context, rig.kms.away = "", True
         with pytest.raises(KMSUnavailable):
             await check(ring, kept)
         rig.kms.away = False
@@ -408,7 +408,7 @@ def test_moving_to_another_kms(rig):
         only = rig.ring(kms=other)
         await check(only, kept)
         await only.open_thread("u4", "u4-a", create=True)
-        with pytest.raises(KMSRefused):
+        with pytest.raises(KMSError):
             await check(rig.ring(), kept)                # the old one is of no more use
     asyncio.run(go())
 
@@ -706,12 +706,33 @@ def test_a_key_that_ran_out_is_asked_for_again(rig):
     ring.key(key_id)
     assert rig.kms.unwraps == asked + 1
     rig.clock.now += 15 * 60
-    rig.kms.refuse = True
+    rig.kms.refuse_context = "user:u1"
     with pytest.raises(KMSRefused):
         ring.key(key_id)
 
 
-def test_a_kms_that_is_away_is_not_asked_by_every_caller(rig):
+def test_a_kms_that_refuses_everything_makes_nobody_forget_anything(rig):
+    """An expired token, or a policy that was changed: not about this user, and put right without anybody's doing here."""
+    ring = rig.ring()
+    key_id = values.key_id_of(ring.open_now("u1", "thread", "a", create=True).encrypt(*PLACE, "x"))
+    rig.clock.now += 14 * 60
+    ring.key(key_id)
+    rig.clock.now += 14 * 60
+    ring.key(key_id)
+    rig.clock.now += 14 * 60
+    ring.key(key_id)
+    rig.clock.now += 14 * 60                     # time to renew, while what is in memory is still good
+    rig.kms.refuse = True
+    assert ring.open_now("u1", "thread", "a") and ring.key(key_id)
+    rig.clock.now += 14 * 60
+    with pytest.raises(KMSUnavailable, match="refuses everything"):
+        ring.key(key_id)
+    ring.close()
+
+
+def test_a_kms_that_is_away_is_not_asked_by_every_caller(rig, monkeypatch):
+    from wardroom.crypto import keyring
+    monkeypatch.setattr(keyring, "AWAY_SECONDS", 0.3)
     ring = rig.ring()
     key_id = values.key_id_of(ring.open_now("u1", "thread", "a", create=True).encrypt(*PLACE, "x"))
     rig.clock.now += 3600
@@ -721,8 +742,11 @@ def test_a_kms_that_is_away_is_not_asked_by_every_caller(rig):
             ring.key(key_id)
     assert rig.kms.unwraps == asked + 1
     rig.kms.away = False
-    rig.clock.now += 6
+    until = time.monotonic() + 5
+    while ring._away and time.monotonic() < until:
+        time.sleep(0.02)
     assert ring.key(key_id).id == key_id
+    ring.close()
 
 
 def test_a_kms_that_does_not_answer_holds_nobody_up_for_long(rig, monkeypatch):
@@ -765,3 +789,55 @@ def test_used_from_many_threads_at_once(rig):
     for t in threads:
         t.join()
     assert wrong == []
+
+
+def test_a_name_that_takes_forever_to_look_up_holds_nobody_up(rig, monkeypatch):
+    """Which cannot be cancelled: it goes on in a thread of its own."""
+    from wardroom.crypto import keyring
+    monkeypatch.setattr(keyring, "NOW_SECONDS", 0.2)
+    ring = rig.ring()
+    ring.open_now("u1", "thread", "a", create=True)
+    rig.clock.now += 3600
+
+    async def looking_up(wrapped, context):
+        await asyncio.get_running_loop().run_in_executor(None, time.sleep, 3)
+    rig.kms.unwrap = looking_up
+    began = time.monotonic()
+    for _ in range(20):
+        with pytest.raises(KMSUnavailable):
+            ring.open_now("u1", "thread", "a")
+    assert time.monotonic() - began < 1.5
+
+
+def test_two_that_begin_with_one_empty_store_at_once(rig, tmp_path):
+    for n in range(12):
+        store, wrong = KeyStore(tmp_path / f"new{n}.db"), []
+        rings, ready = [rig.ring(store=store) for _ in range(4)], threading.Barrier(4)
+
+        def begin(k):
+            ready.wait()
+            try:
+                rings[k].open_now(f"u{k}", "thread", f"t{k}", create=True)
+            except Exception as e:
+                wrong.append(e)
+        threads = [threading.Thread(target=begin, args=(k,)) for k in range(4)]
+        [t.start() for t in threads], [t.join() for t in threads]
+        assert wrong == []
+
+
+def test_a_store_that_another_process_has_just_begun_is_not_a_changed_one(rig):
+    """It looks for the test value, finds none, and by the time it looks for users there are some."""
+    first, second, fact = rig.ring(), rig.ring(), rig.store.fact
+    asked = []
+
+    def late(name):
+        asked.append(name)
+        if len(asked) == 1:
+            found = fact(name)
+            rig.store.fact = fact
+            first.open_now("u1", "thread", "a", create=True)
+            rig.store.fact = late
+            return found
+        return fact(name)
+    rig.store.fact = late
+    assert second.open_now("u2", "thread", "b", create=True)

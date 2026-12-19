@@ -62,14 +62,19 @@ opens the namespaces', stays in HashiCorp Vault.
 * **Back up the key store, separately from the database.** Neither is of use without the other. Keep its copies for a short time only: they
   are what would bring back a thread that was deleted.
 * **The people who run Vault should not be Wardroom administrators.** Somebody who is both can read everything.
+* **If a stored value is damaged**, whoever opens it is told, and the agents of that namespace rest until it is put right or the thread is
+  deleted. Everybody else goes on.
+* **If you put back an older key store**, Wardroom notices that keys are missing and does not start. Put the newest one back. If it is lost,
+  `WARDROOM_KEYS_ARE_LOST=1` goes on without what those keys open.
 * **If Vault is away**, people can work for up to an hour with what is open. Then pages say so and agents pause, and both go on by
   themselves when it is back.
 * **Not encrypted:** who is in which namespace, times, states, models, costs, which sites sandboxes contacted, sandbox names, people's names
-  and addresses, and the files in live workspaces, which sandboxes have to read. Put the data directory on an encrypted disk.
+  and addresses, the install's own settings such as the network policy and the model endpoint, and the files in live workspaces, which sandboxes have to read. Put the data directory on an encrypted disk.
 * **The model provider** gets the content of every request, as before.
 
 A local install can use the same settings. Turning encryption on converts what is there at the next start; copies from before remain in
 `backups` for 30 days. To go back, stop Wardroom and run `python -m wardroom.sealing decrypt` in `core/`, then remove the settings.
+If something is damaged, it says what before changing anything.
 
 ## What to expect
 

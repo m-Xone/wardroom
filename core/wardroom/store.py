@@ -112,7 +112,8 @@ class Store(MemoryMixin):
         return found
 
     def is_shared(self, thread_id: str) -> bool:
-        return self.db.val("SELECT kind FROM namespaces WHERE id=?", self.namespace_of(thread_id)) == "shared"
+        """Nobody's own profile goes into a shared thread, so a namespace that is not known to be private counts as shared."""
+        return self.db.val("SELECT kind FROM namespaces WHERE id=?", self.namespace_of(thread_id)) != "private"
 
     def add_user(self, user_id: str, name: str, role: str = "member", email: str | None = None) -> None:
         with self.db.tx():
