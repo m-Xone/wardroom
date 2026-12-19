@@ -365,7 +365,7 @@ def test_an_install_from_before_has_everything_in_the_private_namespace(tmp_path
     conn = sqlite3.connect(path, isolation_level=None)
     for sql in ("DROP INDEX threads_namespace", "DROP INDEX bus_other", "ALTER TABLE threads DROP COLUMN namespace_id", "ALTER TABLE bus DROP COLUMN other_thread_id",
                 "ALTER TABLE memory RENAME COLUMN namespace_id TO owner_id", "ALTER TABLE memory_log RENAME COLUMN namespace_id TO owner_id",
-                "DROP TABLE namespaces", "DROP TABLE members", "DROP TABLE requests", "PRAGMA user_version=3"):
+                "DROP TABLE namespaces", "DROP TABLE members", "DROP TABLE requests", "DROP TABLE goals", "DROP TABLE goal_parts", "PRAGMA user_version=3"):
         conn.execute(sql)
     conn.close()
     db = DB(path)

@@ -34,6 +34,10 @@ export function attentionWords(item) {
     case 'blocked':
       return { label: 'site blocked', text: `A sandbox was refused ${item.host || item.title}${item.count > 1 ? ` ${item.count} times` : ''}. Allow it if the work needs it.`,
         href: links.settings('blocked') };
+    case 'goal_plan':
+      return { label: 'plan to look at', text: `The plan for ${mission} is ready (${item.detail}). Start it when you agree.`, href: links.goals(item.goal_id) };
+    case 'goal_stuck':
+      return { label: 'goal is stuck', text: `Nothing is happening on the goal ${mission}. Its lead needs your help.`, href: links.goals(item.goal_id) };
     case 'ownerless':
       return { label: 'has no owner', text: `“${clip(item.thread_title || 'A thread', 70)}” is paused: whoever started it has left. Open it to take it over.`,
         href: links.thread(item.thread_id) };

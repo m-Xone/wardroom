@@ -22,6 +22,7 @@ from .access import Access
 from .app import App
 from .attention import attention
 from .crews import request_list
+from .goals import goal_obj
 from .config import Config
 from .db import ADMINS, EVERYONE, SHARED_LIMITS, day_start, dumps
 from .memory_outline import memory_outline
@@ -601,6 +602,32 @@ def create_app(cfg: Config) -> FastAPI:
     async def take_thread(thread_id: str, v: Viewer = Depends(routes.viewer)):
         """Become the owner of a thread whose owner has left the namespace."""
         return core.namespaces.take_over(thread_id, v.id)
+
+    @routes.get("/goals", USER)
+    async def goals(v: Viewer = Depends(routes.viewer)):
+        """Goals several threads work towards, open ones first (docs/API.md §1.11)."""
+        return [goal_obj(v.db, g) for g in v.db.all("SELECT * FROM goals ORDER BY (status IN ('planning','active')) DESC, created_at DESC LIMIT 200")]
+
+    @routes.post("/goals", USER)
+    async def create_goal(body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        """`{title, brief, done_when?, namespace_id?, show_plan?}`. Opens the thread that coordinates it, whose lead plans it at once."""
+        title, brief = str(need(body, "title")).strip(), str(need(body, "brief")).strip()
+        known(v, "namespace_id", body.get("namespace_id"))
+        goal_id = core.orch.new_goal(v.id, title, brief, str(body.get("done_when") or "").strip(), body.get("namespace_id"), bool(body.get("show_plan")))
+        return goal_obj(v.db, v.db.one("SELECT * FROM goals WHERE id=?", goal_id))
+
+    @routes.get("/goals/{goal_id}", MEMBER)
+    async def get_goal(goal_id: str, v: Viewer = Depends(routes.viewer)):
+        return goal_obj(v.db, v.db.one("SELECT * FROM goals WHERE id=?", goal_id))
+
+    @routes.post("/goals/{goal_id}/start", STEWARD)
+    async def start_goal(goal_id: str):
+        """Start the plan of a goal whose user asked to see it first."""
+        return core.orch.start_goal(goal_id)
+
+    @routes.post("/goals/{goal_id}/close", STEWARD)
+    async def close_goal(goal_id: str):
+        return core.orch.close_goal(goal_id)
 
     @routes.get("/requests", USER)
     async def requests(thread_id: str | None = None, open: int = 0, v: Viewer = Depends(routes.viewer)):

@@ -317,6 +317,7 @@ class App:
         if running:      # let every turn unwind completely before its rows disappear
             await asyncio.gather(*running, return_exceptions=True)
         await self.sandboxes.destroy_thread(thread_id)
+        self.orch._goals_of_deleted(thread_id)
         self.orch._requests_of_deleted(thread_id)
         with self.db.tx():
             if agent_ids:

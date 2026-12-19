@@ -67,7 +67,7 @@ def test_the_prompts_say_what_each_role_owes_and_what_changed():
     assert "You took no part in the work" in text["inspector"] and "\"Done when\"" in text["inspector"] and "`reject`" not in text["inspector"]
     for expected in ("`assign_to`", "A tester is worth it when", "`abandon_open_tasks`", "`acceptance_feedback`", "After two inspections"):
         assert expected in text["director"], expected
-    for expected in ("three ways", "Do it yourself", "`mode: \"solo\"`", "`mode: \"crew\"`", "`done_when`", "It is expected for a crew mission",
+    for expected in ("four ways", "Do it yourself", "`mode: \"solo\"`", "`mode: \"crew\"`", "`done_when`", "It is expected for a crew mission",
                      "anything tool-heavy that would otherwise fill your own context", "several specialists, parallel effort or independent review"):
         assert expected in prompts.LEAD_SYSTEM, expected
     assert "planners" not in prompts.LEAD_SYSTEM and "creators" not in prompts.LEAD_SYSTEM

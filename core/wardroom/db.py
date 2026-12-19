@@ -39,6 +39,18 @@ CREATE TABLE IF NOT EXISTS requests (
 CREATE INDEX IF NOT EXISTS requests_to ON requests (to_thread_id, status);
 CREATE INDEX IF NOT EXISTS requests_from ON requests (from_thread_id, status);
 
+-- Something several threads work towards, and its parts (goals.py)
+CREATE TABLE IF NOT EXISTS goals (
+  id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, thread_id TEXT NOT NULL, title TEXT NOT NULL, brief TEXT NOT NULL, done_when TEXT NOT NULL,
+  status TEXT NOT NULL, show_plan INTEGER NOT NULL DEFAULT 0, ready_told INTEGER NOT NULL DEFAULT 0, nudges INTEGER NOT NULL DEFAULT 0,
+  report TEXT, created_by TEXT, created_at TEXT NOT NULL, finished_at TEXT);
+CREATE INDEX IF NOT EXISTS goals_thread ON goals (thread_id);
+CREATE TABLE IF NOT EXISTS goal_parts (
+  id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, namespace_id TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, brief TEXT NOT NULL,
+  done_when TEXT NOT NULL, depends_on TEXT NOT NULL DEFAULT '[]', thread_id TEXT, opened INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+  request_id TEXT, note TEXT, result TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT, UNIQUE (goal_id, key));
+CREATE INDEX IF NOT EXISTS goal_parts_thread ON goal_parts (thread_id);
+
 CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, key));
 
 -- What each user's agents have used on each (local) day. Kept apart from usage_log, whose rows go with their thread:
@@ -313,6 +325,7 @@ class DB:
                 self.conn.execute(f"ALTER TABLE {table} RENAME COLUMN owner_id TO namespace_id")
         for table, names in OWNED.items():
             added[table] = added.get(table, []) + [(name, "TEXT") for name in names]
+        added["requests"] = [("part_id", "TEXT")]           # the part of a goal it is for
         added["bus"] = added.get("bus", []) + [("other_thread_id", "TEXT")]        # a message to an agent of another thread
         for table, cols in state_columns.DECLARED.items():
             added[table] = added.get(table, []) + cols

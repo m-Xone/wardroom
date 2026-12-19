@@ -266,6 +266,7 @@ class WatchdogMixin:
             return
         self._question_reminders()
         self._question_defaults()
+        self._quiet_goals()
         for m in self.db.all("SELECT * FROM missions WHERE status='running'"):
             data = json.loads(m["data"] or "{}")
             hold = data.get("hold") or {}

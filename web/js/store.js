@@ -24,6 +24,7 @@ export const state = {
   tasks: {},                      // id → Task
   bus: {},                        // threadId → BusMessage[]
   requests: {},                   // id → work one thread asked of another
+  goals: null,                    // id → Goal; null until loaded
   namespaces: null,               // the namespaces you are in, the private one first; null until loaded
   sandboxes: {},                  // id → Sandbox
   sbOutput: {},                   // sandboxId → [{exec_id, agent_id, command, text, done, exit_code}]
@@ -297,6 +298,8 @@ const handlers = {
   'task.deleted': (d) => removeKey('tasks', d.task_id),
   'bus.message': (d) => addBus(d.message),
   'request.changed': (d) => upsert('requests', d.request),
+  'goal.changed': (d) => { if (state.goals) upsert('goals', d.goal); touchAttention(); },
+  'goal.deleted': (d) => { if (state.goals) removeKey('goals', d.id); },
   // Somebody joined or left: what you can see may have changed with it.
   'namespaces.changed': () => { actions.loadNamespaces(); actions.loadThreads(state.archivedLoaded); touchAttention(); },
   'sandbox.updated': (d) => upsert('sandboxes', d.sandbox),
@@ -389,6 +392,13 @@ export const actions = {
   },
 
   setSettings(s) { if (s) set({ settings: s }); },
+
+  async loadGoals() {
+    const list = await api.goals();
+    set({ goals: Object.fromEntries((list || []).map((g) => [g.id, g])) });
+  },
+
+  upsertGoal(g) { if (g && g.id) set({ goals: { ...(state.goals || {}), [g.id]: g } }); },
 
   async loadNamespaces() {
     try {

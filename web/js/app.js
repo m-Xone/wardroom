@@ -17,6 +17,7 @@ import { AllHandsPage } from './pages/all-hands.js';
 import { ActivityThreadPage } from './pages/activity-thread.js';
 import { ActivityGlobalPage } from './pages/activity-global.js';
 import { AgentPage } from './pages/agent.js';
+import { GoalsPage } from './pages/goals.js';
 import { FeedPage } from './pages/feed.js';
 import { LineagePage } from './pages/lineage.js';
 import { MemoryPage } from './pages/memory.js';
@@ -25,6 +26,7 @@ import { SettingsPage } from './pages/settings.js';
 
 const NAV = [
   { id: 'threads', label: 'Threads', icon: 'threads', href: links.home() },
+  { id: 'goals', label: 'Goals', icon: 'goal', href: links.goals() },
   { id: 'activity', label: 'Activity', icon: 'activity', href: links.activity() },
   { id: 'feed', label: 'Feed', icon: 'feed', href: links.feed() },
   { id: 'memory', label: 'Memory', icon: 'memory', href: links.memory() },
@@ -32,7 +34,7 @@ const NAV = [
   { id: 'apps', label: 'Apps', icon: 'apps', href: links.apps() },
   { id: 'settings', label: 'Settings', icon: 'settings', href: links.settings() },
 ];
-const PAGE_NAMES = { threads: 'Threads', activity: 'Activity', agent: 'Agent', feed: 'Feed', 'all-hands': 'All Hands', memory: 'Memory', lineage: 'Lineage',
+const PAGE_NAMES = { threads: 'Threads', goals: 'Goals', activity: 'Activity', agent: 'Agent', feed: 'Feed', 'all-hands': 'All Hands', memory: 'Memory', lineage: 'Lineage',
   apps: 'Apps', settings: 'Settings' };
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘' : 'Ctrl+';
 
@@ -122,6 +124,7 @@ function Page({ route, onExitRoom }) {
         ? html`<${ActivityThreadPage} key=${route.threadId} threadId=${route.threadId} query=${route.query} />`
         : html`<${ActivityGlobalPage} />`;
     case 'agent': return html`<${AgentPage} key=${route.agentId} agentId=${route.agentId} query=${route.query} />`;
+    case 'goals': return html`<${GoalsPage} goalId=${route.goalId} />`;
     case 'feed': return html`<${FeedPage} threadId=${route.threadId} query=${route.query} />`;
     case 'lineage': return html`<${LineagePage} role=${route.role} query=${route.query} />`;
     case 'memory': return html`<${MemoryPage} query=${route.query} />`;
@@ -154,6 +157,7 @@ function App() {
   useEffect(() => {
     actions.loadSettings();
     actions.loadNamespaces();
+    actions.loadGoals().catch(() => {});      // the Goals page says so if they cannot be loaded
     actions.loadThreads(false);
     actions.loadAttention();
   }, [epoch]);

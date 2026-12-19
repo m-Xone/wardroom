@@ -28,6 +28,7 @@ const tries = (mock) => [
 
 const MAP = [
   ['Threads', links.home(), 'Your conversations, and which ones need you.'],
+  ['Goals', links.goals(), 'Things too big for one crew, and who is doing which part.'],
   ['Activity', links.activity(), 'Who is working, on what, and today’s cost.'],
   ['Feed', links.feed(), 'What agents say to each other. You can reply.'],
   ['Memory', links.memory(), 'Facts about you, project notes and lessons.'],
@@ -117,6 +118,7 @@ function ThreadView({ threadId, narrow, onOpenList, panelOpen, setPanelOpen, ove
   const [missing, setMissing] = useState(null);
   const ns = useSharedNamespace(thread ? thread.namespace_id : null);
   const me = useMe();
+  const goal = useStore((s) => Object.values(s.goals || {}).find((g) => g.thread_id === threadId || g.parts.some((p) => p.thread_id === threadId)) || null);
 
   const load = () => {
     setLoadError(null);
@@ -180,6 +182,7 @@ function ThreadView({ threadId, narrow, onOpenList, panelOpen, setPanelOpen, ove
             })}
             ${thread.state === 'working' ? html`<${StatusPill} status=${thread.state} />` : null}
             ${thread.archived ? html`<span class="conv-meta">Archived</span>` : null}
+            ${goal ? html`<a class="conv-meta truncate" href=${links.goals(goal.id)}>${goal.thread_id === threadId ? 'Coordinates a goal' : `Part of the goal “${goal.title}”`}</a>` : null}
             ${meta.length ? html`<span class="conv-meta truncate">${meta.join(' · ')}</span>` : null}
           </div>
         </div>

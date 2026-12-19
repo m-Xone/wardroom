@@ -74,3 +74,21 @@
 .rq-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
 .rq-sub, .rq-answer { font-size: 13px; padding-left: 14px; }
 .rq-answer { overflow-wrap: anywhere; }
+
+/* goals */
+.goal { display: grid; gap: 24px; max-width: 1100px; }
+.goal-stages { list-style: none; margin: 0; padding: 0; display: flex; gap: 20px; overflow-x: auto; align-items: flex-start; }
+.goal-stage { flex: 1 0 230px; max-width: 340px; }
+.goal-stage ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 10px; }
+.gp { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--surface, transparent); }
+.gp.is-blocked { border-color: color-mix(in srgb, var(--err) 50%, var(--border)); }
+.gp.is-dropped, .gp.is-waiting { background: transparent; }
+.gp.is-dropped { opacity: 0.6; }
+.gp p { margin: 4px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+.gp-main { display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.gp-state, .gp-where { color: var(--text-2); }
+.gp-more { margin-top: 8px; font-size: 13px; }
+.goal-rows { list-style: none; margin: 0 0 32px; padding: 0; }
+.goal-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; padding: 12px 4px; border-bottom: 1px solid var(--border); color: inherit; text-decoration: none; }
+.goal-row:hover strong { text-decoration: underline; }
+.goal-new { display: grid; gap: 14px; max-width: 640px; }
