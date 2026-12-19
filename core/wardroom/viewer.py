@@ -46,7 +46,7 @@ RULES: dict[str, str] = {
     # oneself, and whoever one shares a namespace with
     "users": "(id='{me}' OR EXISTS (SELECT 1 FROM main.members n JOIN main.members k ON k.namespace_id=n.namespace_id "
              "WHERE n.user_id='{me}' AND k.user_id={table}.id))",
-    "user_settings": "user_id='{me}'", "usage_daily": "user_id='{me}'",
+    "user_settings": "user_id='{me}'", "sessions": "user_id='{me}'", "usage_daily": "user_id='{me}'",
     # The install's settings, which reading code needs (limits, for one). What of them a user is shown is up to the route.
     "settings": "1"}
 
@@ -111,6 +111,7 @@ class Viewer:
         self.id = user["id"]
         self.db = ReadDB(core.cfg.db_path, user)
         self.store = Store(self.db, None)
+        self.store.shared = core.store.shared
         egress = core.sandboxes.egress
         self.sandboxes = SimpleNamespace(egress=SimpleNamespace(
             blocked=lambda thread_id=None: egress.blocked(thread_id, db=self.db),

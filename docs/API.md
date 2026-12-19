@@ -16,6 +16,12 @@ of `<home>/secrets/api_token`; without it the answer is `401`. `POST /login-code
 minutes; `POST /login` `{code}` returns `{token, ticket}`. `?ticket=` stands in for the header on `GET /events` and
 `GET /threads/{id}/files/raw` only.
 
+On a shared install ([SHARED.md](SHARED.md)) none of that applies: `/login` and `/login-code` answer `404`, and the session cookie from
+signing in is what counts. The `Host` has to be the public address, and anything but a `GET` has to carry its `Origin`; otherwise the
+answer is `403`. A `GET` keeps a session going only with `X-Wardroom-Active: 1`, which the web app sends while somebody is using it.
+Beside the API there are `GET /auth/sign-in?to=<path>`, `GET /auth/callback`, `POST /auth/sign-out` (returns `{location}`, where to go
+next) and `GET /auth/signed-out`.
+
 Lists hold the caller's own records. A record of somebody else's is answered with `404`, exactly like one that does not
 exist. `403` means that only an administrator may do this: everything under `/apps`, the credentials and the endpoint under
 `/settings`, the parts of `PATCH /settings` that everyone shares, and `POST /login-code`. An install without sign-in has a single user, who is an administrator.
@@ -356,12 +362,15 @@ hold a few more than `limit`.
 | `DELETE /settings/auth-token` | | `Settings` |
 | `POST /settings/credentials/recheck` | | `Settings` (call after signing in outside Wardroom with `ant auth login`; wakes agents that stopped for lack of credentials) |
 | `POST /settings/endpoint/reload` | | `Settings` (reads Claude Code's settings file again; see "Model endpoint and environment" below) |
-| `GET /health` | | `{ok:true, version, uptime_s}` |
+| `GET /people` | | administrators only: everybody who has signed in, `[{id, name, email, email_verified, role, status, created_at, last_seen_at, running_agents, spent_today_usd}]` |
+| `PATCH /people/{id}` | `{status: "active" \| "disabled"}` | administrators only, and not for yourself: that person. Disabling ends their sessions and live pages and pauses their agents |
+| `GET /health` | | `{ok:true, version, uptime_s, sign_in}`; `sign_in` is where to sign in, or null on a local install |
 
 ```jsonc
 // Settings. `profile`, `defaults` and `limits` are the caller's own, apart from `shared_limits`; the rest is the install's.
 // Without the administrator role, `endpoint`, `llm.stored` and `llm.api_key.detail` are left out.
-{ "user": { "id": "local", "role": "admin" },  // who is asking: admin | member
+{ "user": { "id": "local", "role": "admin" },  // who is asking: admin | member; with `name` and `email` where people sign in
+  "sign_in": false,                            // true on a shared install
   "shared_limits": ["max_concurrent_agents", "max_concurrent_missions"],     // the limits that hold for everyone alike
   "llm": { "mode": "live",                    // live | mock (mock = scripted offline provider for testing)
            // the credential in use (named api_key for history). Resolution order: saved API key, saved OAuth
@@ -770,7 +779,8 @@ in a thread: a new one, an existing one whose lead accepts it, or the coordinati
 
 ## 2. Core live stream (`GET /api/events`, Server-Sent Events)
 
-A stream carries the caller's own events, and those meant for everyone.
+A stream carries the caller's own events, and those meant for everyone. On a shared install it ends within seconds of the caller signing
+out, being disabled or getting another role.
 
 Query: `thread_id` (optional — omit for every thread of yours), `after` (optional last seen event id).
 Each SSE message has `event: <type>` and `data: <json envelope>`:

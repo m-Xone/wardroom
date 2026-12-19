@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING
 from . import models, prompts
 from .acceptance import AcceptanceMixin
 from .crews import CrewsMixin
-from .db import dumps, new_id, now
+from .db import NotFound, dumps, new_id, now
 from .goals import GoalsMixin
 from .orch_common import (BUDGET_WARNING, JUDGING_KINDS, MAX_INSPECTIONS, MAX_NUDGES, OPEN_TASK,  # noqa: F401
                           STALL_SECONDS, WAIT_REMINDER_SECONDS, OrchestrationError, excerpt, quoted, task_data)
@@ -816,6 +816,8 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         outside = self._elsewhere(thread, (to or "").strip())
         if outside:
             return self._send_outside(sender, thread, outside, body)
+        if mission_id and not self.db.val("SELECT 1 FROM missions WHERE id=? AND thread_id=?", mission_id, thread["id"]):
+            raise NotFound(f"mission {mission_id} not found")
         mid = mission_id or sender["mission_id"]
         if not mid:   # the lead: default to its most recent mission
             mid = self.db.val("SELECT id FROM missions WHERE thread_id=? AND parent_mission_id IS NULL "

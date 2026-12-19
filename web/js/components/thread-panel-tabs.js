@@ -65,6 +65,7 @@ export function PanelMemory({ threadId }) {
 /** The extra sites this thread's sandboxes may reach, on top of the global list (Settings). One request per change. */
 function ThreadNetwork({ thread }) {
   const egress = useStore((s) => (s.settings ? s.settings.egress : null));
+  const mine = useStore((s) => !s.settings || !s.settings.user || s.settings.user.role === 'admin');
   if (!egress) return null;
   const hosts = (thread.settings && thread.settings.egress_allow) || [];
   const idle = egress.mode === 'public';
@@ -72,9 +73,9 @@ function ThreadNetwork({ thread }) {
     <h3 class="net-title">Sites this thread’s sandboxes may also reach <span class="net-count">${hosts.length}</span></h3>
     <p class="panel-note">Added to <a href=${links.settings('network')}>your global list</a> for code run in this thread only. No agent can change it.
       ${idle ? ' Not in use right now: sandboxes can reach the public internet.' : ''}</p>
-    <${HostList} hosts=${hosts} label="this thread’s extra sites" emptyText="None. This thread’s sandboxes reach what the global list allows."
+    ${!mine ? html`<p class="panel-note">${hosts.length ? hosts.join(', ') : 'None.'} An administrator changes this.</p>` : html`<${HostList} hosts=${hosts} label="this thread’s extra sites" emptyText="None. This thread’s sandboxes reach what the global list allows."
       addedText=${(h) => `${h} allowed for this thread`}
-      onAdd=${(h) => allowHostForThread(thread.id, h)} onRemove=${(h) => removeHostForThread(thread.id, h)} />
+      onAdd=${(h) => allowHostForThread(thread.id, h)} onRemove=${(h) => removeHostForThread(thread.id, h)} />`}
   </div>`;
 }
 

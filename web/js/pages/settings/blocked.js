@@ -45,6 +45,7 @@ function usePolicySignature() {
 export function BlockedRows({ rows, now, showThread = true, onChanged }) {
   const threads = useStore((s) => s.threads);
   const ports = useStore((s) => (s.settings && s.settings.egress && s.settings.egress.ports) || []);
+  const admin = useStore((s) => !s.settings || !s.settings.user || s.settings.user.role === 'admin');
   const [busy, setBusy] = useState('');
   const run = async (key, fn, ok) => {
     if (busy) return;
@@ -80,6 +81,7 @@ export function BlockedRows({ rows, now, showThread = true, onChanged }) {
             : ''}${done ? '.' : `: ${x.why}.`}</span>
         </div>
         ${done ? html`<span class="blk-done">${x.fix === 'port' ? 'Port open now' : 'Allowed now'}</span>`
+          : !admin && x.fix ? html`<span class="blk-done">An administrator can allow it</span>`
           : usable ? html`<${Button} size="sm" busy=${busy === key} disabled=${!!busy && busy !== key} onClick=${everywhere}
               aria-label=${`Allow ${r.host} for every thread`}>Allow<//>
             <${IconButton} icon="more" label=${`More ways to allow ${r.host}`} disabled=${!!busy}

@@ -65,9 +65,11 @@ class WatchdogMixin:
         return bool(cap) and self.store.spent_today(owner) >= cap
 
     def spending_hold(self, agent: dict) -> str | None:
-        """Why this agent may not call the model right now: 'ownerless', 'daily', 'budget', or None."""
+        """Why this agent may not call the model right now: 'ownerless', 'away', 'daily', 'budget', or None."""
         if self.store.ownerless(agent["thread_id"]):
             return "ownerless"            # whoever pays for this thread has left; somebody has to take it over
+        if self.store.owner_away(agent["thread_id"]):
+            return "away"                 # it goes on when they next sign in
         if self.daily_hold(agent["thread_id"]):
             return "daily"
         if agent["mission_id"] and self.goal_paused(agent["mission_id"]):
@@ -274,7 +276,7 @@ class WatchdogMixin:
         for m in self.db.all("SELECT * FROM missions WHERE status='running'"):
             data = json.loads(m["data"] or "{}")
             hold = data.get("hold") or {}
-            if hold.get("reason") == "budget" or self.daily_hold(m["thread_id"]) or self.store.ownerless(m["thread_id"]) or self.goal_paused(m["id"]):
+            if hold.get("reason") == "budget" or self.daily_hold(m["thread_id"]) or self.store.ownerless(m["thread_id"]) or self.store.owner_away(m["thread_id"]) or self.goal_paused(m["id"]):
                 continue
             agents = self.db.all("SELECT * FROM agents WHERE mission_id=?", m["id"])
             if not agents:

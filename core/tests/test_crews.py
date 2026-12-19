@@ -196,6 +196,19 @@ def test_nobody_outside_the_namespace_can_be_reached(team):
     assert app.db.val("SELECT COUNT(*) FROM inbox WHERE thread_id=?", outside["thread_id"]) == before
 
 
+def test_a_mission_of_another_thread_is_like_none_at_all(team):
+    """Neither its crew can be spoken to as if by its own lead, nor does the answer say that it exists."""
+    app, outside = team.app, team.ids["bob"]["mission_id"]
+    before = app.db.val("SELECT COUNT(*) FROM inbox"), app.db.val("SELECT COUNT(*) FROM bus")
+    for theirs in (outside, team.b["mid"]):
+        for name, args in [("send_message", {"to": to, "body": "x"}) for to in ("director", "all", "role:engineer", "lead")] + \
+                          [("get_mission", {}), ("cancel_mission", {}), ("ask_user", {"question": "q"})]:
+            found = call(app, team.a["lead"], name, mission_id=theirs, **args)
+            nobodys = call(app, team.a["lead"], name, mission_id="mi_0", **args)
+            assert found[1] and found[0].replace(theirs, "mi_0") == nobodys[0], (name, args)
+    assert (app.db.val("SELECT COUNT(*) FROM inbox"), app.db.val("SELECT COUNT(*) FROM bus")) == before
+
+
 def test_messages_from_outside_wake_a_thread_only_so_often(pair, monkeypatch):
     monkeypatch.setattr(crews, "OUTSIDE_WAKES", 3)
     app, a, b = pair

@@ -37,8 +37,12 @@ from .store import Conflict, NotFound, transcript_item
 from .timeline import mission_timeline
 from .viewer import LOCAL_USER, Viewer, Viewers, audiences
 
+# The web app is files of its own and nothing else. Styles are also set on elements, by its own code.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; "
+       "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 MAX_TEXT = 400_000
+STREAM_CHECK = 5               # seconds between looks at whether a live stream's reader is still signed in
 AUTH_REQUIRED = True           # always, outside the test-suite: no setting and no variable turns it off
 
 
@@ -54,6 +58,8 @@ def _host_only(value: str) -> str:
 
 def identify(request: Request, access: Access) -> dict | None:
     """The signed-in user this request comes from. An install without sign-in has one, whoever holds its token."""
+    if hasattr(access, "sign_in"):               # a shared install: the session cookie and nothing else (shared.py)
+        return access.user(request)
     allowed = not AUTH_REQUIRED or access.allows(request.method, request.url.path, request.headers.get("authorization", ""),
                                                  request.query_params.get("ticket", ""))
     return LOCAL_USER if allowed else None
@@ -61,7 +67,13 @@ def identify(request: Request, access: Access) -> dict | None:
 
 def create_app(cfg: Config) -> FastAPI:
     core = App(cfg)
-    access = Access(cfg.home / "secrets" / "api_token")
+    if cfg.oidc:
+        from . import shared
+        from .sessions import SessionStore
+        from .signin import SignIn
+        access: Any = shared.SharedAccess(cfg.public_url, SignIn(cfg.oidc, SessionStore(core.db.conn, joined=core.db.private_namespace)))
+    else:
+        access = Access(cfg.home / "secrets" / "api_token")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -86,7 +98,16 @@ def create_app(cfg: Config) -> FastAPI:
         # The service is bound to loopback. Two cheap checks keep other web
         # pages in the user's browser from driving it: the Host must be local (DNS rebinding), and a
         # state-changing request that carries an Origin must come from a local origin (cross-site requests).
-        if request.url.path.startswith("/api"):
+        ours = request.url.path.startswith(("/api", "/auth/"))
+        if cfg.oidc and ours:
+            refused = access.refusal(request)
+            if refused:
+                return JSONResponse({"error": refused}, 403)
+            if request.url.path.startswith("/api"):
+                request.state.user = identify(request, access)
+                if not request.state.user and (request.method, request.url.path) not in access.OPEN:
+                    return JSONResponse({"error": "Not signed in."}, 401)
+        elif ours:
             if _host_only(request.headers.get("host", "")) not in LOCAL_HOSTS:
                 return JSONResponse({"error": "forbidden host"}, 403)
             origin = request.headers.get("origin")
@@ -96,17 +117,29 @@ def create_app(cfg: Config) -> FastAPI:
             request.state.user = identify(request, access)
             if not request.state.user and (request.method, request.url.path) not in Access.OPEN:
                 return JSONResponse({"error": "Not signed in. Open Wardroom from its launcher."}, 401, {"WWW-Authenticate": "Bearer"})
-        return await call_next(request)
+        response = await call_next(request)
+        response.headers.setdefault("Content-Security-Policy", CSP)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
+
+    if cfg.oidc:
+        shared.mount(api, core, access)
 
     @routes.post("/login", PUBLIC)
     async def login(body: dict = Body(...)):
         """Exchange a single-use code, made by the launcher, for what the web app sends from then on."""
+        if cfg.oidc:
+            raise NotFound("this install has its own sign-in")
         granted = access.redeem(str(body.get("code") or ""))
         return JSONResponse(granted or {"error": "That sign-in link has been used or has expired."}, 200 if granted else 403,
                             {"Cache-Control": "no-store"})
 
     @routes.post("/login-code", ADMIN)
     async def login_code():
+        if cfg.oidc:
+            raise NotFound("this install has its own sign-in")
         return JSONResponse({"code": access.new_code()}, 200, {"Cache-Control": "no-store"})
 
     def fail(status: int):
@@ -156,6 +189,8 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.patch("/threads/{thread_id}", MEMBER)
     async def patch_thread(thread_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         v.store.thread_row(thread_id)
+        if core.store.shared and v.user["role"] != "admin" and isinstance(body.get("settings"), dict) and body["settings"].get("egress_allow") is not None:
+            raise HTTPException(403, "Only an administrator can change which sites sandboxes may reach.")
         fields: dict = {}
         if body.get("title") is not None:
             fields["title"] = str(body["title"]).strip()[:200] or "Untitled"
@@ -598,6 +633,21 @@ def create_app(cfg: Config) -> FastAPI:
         """Everybody on this install, so that they can be added to a namespace: `[{id, name, email}]`."""
         return core.store.directory()
 
+    @routes.get("/people", ADMIN)
+    async def people():
+        """Everybody who has signed in: `[{id, name, email, email_verified, role, status, created_at, last_seen_at, running_agents, spent_today_usd}]`."""
+        return core.people()
+
+    @routes.patch("/people/{user_id}", ADMIN)
+    async def set_person(user_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        """`{status: active | disabled}`. Disabling ends the person's sessions and pauses their agents."""
+        if user_id == v.id:
+            raise ValueError("you cannot disable yourself")
+        core.set_user_status(user_id, str(need(body, "status")))
+        if body["status"] == "disabled":
+            await core.stop_sandboxes_of(user_id)
+        return next(p for p in core.people() if p["id"] == user_id)
+
     @routes.post("/threads/{thread_id}/take", MEMBER)
     async def take_thread(thread_id: str, v: Viewer = Depends(routes.viewer)):
         """Become the owner of a thread whose owner has left the namespace."""
@@ -688,7 +738,8 @@ def create_app(cfg: Config) -> FastAPI:
         if not shared:             # rules between users mean nothing to the only one
             limits = {k: v for k, v in limits.items() if k not in ("max_agents_per_user", "daily_budget_per_user_usd")}
         out = {
-            "user": {"id": user["id"], "role": user["role"]},
+            "user": {"id": user["id"], "role": user["role"], **(core.store.identity(user["id"]) if cfg.oidc else {})},
+            "sign_in": bool(cfg.oidc),          # people sign in here, and can sign out
             # what of `limits` is the same for everyone and only an administrator changes
             "shared_limits": [k for k in SHARED_LIMITS if k in limits],
             # `api_key` describes the credential in use (the name predates OAuth support): present, source
@@ -772,7 +823,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     @routes.get("/health", PUBLIC)
     async def health():
-        return {"ok": True, "version": __version__, "uptime_s": int(time.time() - core.started)}
+        return {"ok": True, "version": __version__, "uptime_s": int(time.time() - core.started), "sign_in": "/auth/sign-in" if cfg.oidc else None}
 
     # ---------------------------------------------------------------- live stream
     def _sse(event: dict) -> str:
@@ -786,7 +837,7 @@ def create_app(cfg: Config) -> FastAPI:
         missed = core.events.replay(v.db, int(last), thread_id or None) if last else []
 
         async def stream():
-            seen = 0
+            seen, checked, spoke = 0, time.monotonic(), time.monotonic()
             try:
                 yield ": connected\n\n"
                 for event in missed:
@@ -794,9 +845,17 @@ def create_app(cfg: Config) -> FastAPI:
                     yield _sse(event)
                 while True:
                     try:
-                        event = await asyncio.wait_for(sub.queue.get(), 15)
+                        event = await asyncio.wait_for(sub.queue.get(), STREAM_CHECK)
                     except asyncio.TimeoutError:
-                        yield ": ping\n\n"
+                        event = {}
+                    if time.monotonic() - checked >= STREAM_CHECK:       # signed out, or another role, since it was opened
+                        checked = time.monotonic()
+                        if identify(request, access) != v.user:
+                            break
+                    if event == {}:
+                        if time.monotonic() - spoke >= 15:
+                            spoke = time.monotonic()
+                            yield ": ping\n\n"
                         continue
                     if event is None:
                         break

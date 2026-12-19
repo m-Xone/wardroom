@@ -615,6 +615,11 @@ missions, threads, and restarts of the core.
   Every core request needs this install's token (`access.py`), kept in `secrets/api_token`. The launcher signs a browser
   in with a single-use code; the web app sends the token as a header, never as a cookie, because cookies are shared by
   every port of a host. Core also rejects non-local `Host` headers and cross-origin state-changing requests.
+* A shared install (`shared.py`, [SHARED.md](SHARED.md)) replaces that token by the organization's sign-in (`oidc.py`, `signin.py`). A session is
+  a random id in a `__Host-` cookie; the database has only its hash, and every request reads the session and the user again, so ending
+  one or disabling the other works at once. Who is an administrator is what the provider said at the last sign-in. Only the
+  public address is answered, and changes need its `Origin`.
+* Pages run only the app's own script files, on every install: `script-src 'self'`, and no page may be framed.
 * Every record belongs to a user, and the API reads only through the caller's own view of the database (§10, Namespaces and owners).
   An install without sign-in has one user, `local`, who is its administrator.
 * Workspaces can be changed by agents' code at any moment, so the host reaches what is in them one path component at a
@@ -698,6 +703,11 @@ core/wardroom/          the control plane
   stoa_client.py        client for Stoa
   api.py                REST + SSE + static web app
   routes.py             who may call each route: public, any user, members of the record's namespace, its stewards, administrators
+  shared.py             an install with sign-in: its settings, its rules for requests, the sign-in pages
+  oidc.py               the organization's provider: discovery, exchanging the code, checking the ID token
+  signin.py             signing in and out, from the browser leaving to a session
+  sessions.py           users who signed in, and their sessions
+  search.py             `fs_search`, in a process of its own that can be ended
   namespaces.py         who works together: members, managers, taking over a thread whose owner has left
   goals.py              a goal divided into parts that several threads do, and what starts when
   crews.py              finding, messaging and asking for work across the threads of a namespace
@@ -755,8 +765,8 @@ without a namespace is seen by nobody.
   fewest missions. An administrator can also cap the agents and the daily cost of each user (`SHARED_LIMITS` in `db.py`).
   `usage_daily` adds up requests, tokens and cost by user, day and model; it is what the daily limit counts, and it stays
   when a thread is deleted.
-* **Not separated yet: hosted apps.** Every agent can list, read the logs of and redeploy every app on Stoa. Until apps have
-  owners too, nothing may create a second user.
+* **Not separated yet: hosted apps.** Apps on Stoa have no owners, so on a shared install agents cannot deploy or look at any, nor
+  open previews.
 
 ## 11. Platforms
 

@@ -10,7 +10,7 @@
 //   #/lineage  #/lineage/<role>   families of agents and what they have learned   (?thread=)
 //   #/all-hands            every living agent in one live 3D room
 //   #/memory  #/apps
-//   #/settings  #/settings/<section>   settings, scrolled to one section (access, endpoint, profile, namespaces, models, limits,
+//   #/settings  #/settings/<section>   settings, scrolled to one section (account, people, access, endpoint, profile, namespaces, models, limits,
 //                                      lineage, sandbox, network, blocked, appearance, system)
 import { useEffect, useState } from './lib/preact.js';
 

@@ -1,7 +1,7 @@
 // Client-side state: one mutable root object whose top-level slices are replaced
 // immutably, a batched notifier, and a single EventSource feeding it.
 import { useEffect, useReducer, useRef } from './lib/preact.js';
-import { api, eventsUrl } from './api.js';
+import { api, signedInAs, eventsUrl } from './api.js';
 
 const LIVE_BLOCK_MAX = 24000;     // chars kept per streaming block
 const BUS_MAX = 600;              // bus messages kept per thread
@@ -385,7 +385,9 @@ function replaceThreadScoped(slice, threadId, list, keep) {
 export const actions = {
   async loadSettings() {
     try {
-      set({ settings: await api.settings(), settingsError: null });
+      const settings = await api.settings();
+      if (settings.user) signedInAs(settings.user.id);
+      set({ settings, settingsError: null });
     } catch (e) {
       set({ settingsError: e.message });
     }
