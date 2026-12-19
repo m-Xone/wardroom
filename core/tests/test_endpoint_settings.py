@@ -15,6 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import endpoint_rules as rules, models  # noqa: E402
+from wardroom.db import LOCAL  # noqa: E402
 
 from helpers_endpoint import FAKE_HEADER, FAKE_TOKEN, FABLE, GATEWAY, HAIKU, OPUS, SONNET, endpoint_of, make_api, patch, req  # noqa: E402
 
@@ -233,7 +234,7 @@ def test_an_invalid_patch_changes_nothing(tmp_path, monkeypatch):
     api, app = make_api(tmp_path, monkeypatch)
     assert patch(api, {"base_url": GATEWAY, "model_names": {OPUS: "my-opus"}, "env": {"E_PLAIN": "plain-value", "E_TOKEN": FAKE_TOKEN}})[0] == 200
     before, stored = endpoint_of(api), app.cfg.env_path.read_bytes()
-    row, version, rounds = app.db.get_setting("endpoint"), app.endpoint.version, app.store.limits()["max_review_rounds"]
+    row, version, rounds = app.db.get_setting("endpoint"), app.endpoint.version, app.store.limits(LOCAL)["max_review_rounds"]
     good = {"base_url": "https://other.example.com", "model_names": {SONNET: "other-sonnet"}, "env": {"E_OTHER": "other"},
             "claude_settings": {"enabled": True}}
     for field, bad in BAD_PATCHES:
@@ -246,7 +247,7 @@ def test_an_invalid_patch_changes_nothing(tmp_path, monkeypatch):
         assert out["error"].startswith(field + ":"), (field, out["error"])            # names the field, then the rule
         assert FAKE_HEADER not in out["error"] and FAKE_TOKEN not in out["error"]
         assert endpoint_of(api) == before and app.cfg.env_path.read_bytes() == stored and app.db.get_setting("endpoint") == row
-        assert app.endpoint.version == version and app.store.limits()["max_review_rounds"] == rounds
+        assert app.endpoint.version == version and app.store.limits(LOCAL)["max_review_rounds"] == rounds
         assert os.environ.get("E_PLAIN") == "plain-value" and "E_OTHER" not in os.environ
     # An invalid part elsewhere in the same request leaves the endpoint alone too.
     status, _ = req(api, "PATCH", "/api/settings", {"endpoint": good, "profile": {"verbosity": "shouting"}})

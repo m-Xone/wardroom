@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import config  # noqa: E402
 from wardroom.api import create_app  # noqa: E402
-from wardroom.db import now  # noqa: E402
+from wardroom.db import LOCAL, now  # noqa: E402
 
 from helpers_lineage import crew, http  # noqa: E402
 
@@ -158,7 +158,6 @@ def test_the_daily_limit_is_listed_when_reached(tmp_path):
     thread = app.store.create_thread("Spend")
     asyncio.run(http(api, "PATCH", "/api/settings", {"limits": {"daily_budget_usd": 1}}))
     assert attention(api)["items"] == []
-    app.db.insert("usage_log", {"ts": now(), "thread_id": thread["id"], "agent_id": thread["lead_agent_id"], "model": "m",
-                                "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.5})
+    app.db.add_usage(LOCAL, "m", {"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.5})
     out = attention(api)
     assert kinds(out) == ["daily_limit"] and out["items"][0]["thread_id"] is None and out["threads"] == {}

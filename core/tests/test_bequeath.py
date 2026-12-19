@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom.app import App  # noqa: E402
 from wardroom.llm import LLMResult  # noqa: E402
+from wardroom.db import LOCAL  # noqa: E402
 
 from helpers_lineage import call, crew, history, items, lesson, memory, settled, state  # noqa: E402
 from test_pipeline import assert_valid_transcript, make_app, run  # noqa: E402
@@ -61,7 +62,7 @@ def test_a_malformed_or_oversized_bequest_applies_nothing(tmp_path, lessons, pro
     text, err = bequeath(app, c["worker"], {"action": "keep", "id": kept["id"]}, *[swap(e) for e in lessons])
     assert err and problem in text
     assert stats(app, kept["id"]) == {} and history(app, kept["id"]) == ["created"]
-    assert len(app.store.memory_list(status="all")) == 1 and "bequeathed_at" not in state(app, c["worker"])
+    assert len(app.store.memory_list(LOCAL, status="all")) == 1 and "bequeathed_at" not in state(app, c["worker"])
 
 
 def test_the_limits_are_inclusive_and_an_empty_bequest_counts(tmp_path):
@@ -105,7 +106,7 @@ def test_keep_revise_and_drop_build_the_track_record(tmp_path):
     gone = memory(app, dropped["id"])
     assert (gone["status"], gone["retired_reason"], gone["stats"]) == ("retired", "dropped by successors", {"kept": 1, "revised": 0, "dropped": 2})
     assert history(app, dropped["id"]) == ["created", "dropped", "dropped", "retired"]
-    assert dropped["id"] not in [m["id"] for m in app.store.memory_list(role="engineer")]
+    assert dropped["id"] not in [m["id"] for m in app.store.memory_list(LOCAL, role="engineer")]
 
 
 def test_entries_that_cannot_apply_are_refused_one_by_one(tmp_path):
@@ -199,7 +200,7 @@ def test_a_full_estate_makes_room_by_retiring_its_weakest_lesson(tmp_path):
     assert (gone["status"], gone["retired_reason"]) == ("retired", "displaced by a newer lesson")
     event = app.store.memory_history(weak["id"])[-1]
     assert (event["op"], event["agent_name"]) == ("displaced", "Engineer 1") and new in event["note"]
-    active = {m["id"] for m in app.store.memory_list(scope="family", role="engineer")}
+    active = {m["id"] for m in app.store.memory_list(LOCAL, scope="family", role="engineer")}
     assert active == {strong["id"], weakest_but_locked["id"], new}                    # still three: the cap holds
     assert all(memory(app, m["id"])["status"] == "active" for m in elsewhere)         # other buckets are not touched
 
@@ -213,7 +214,7 @@ def test_a_full_estate_makes_room_by_retiring_its_weakest_lesson(tmp_path):
     app.store.memory_update(out["recorded"][0]["id"], locked=True)
     out, _ = bequeath(app, c["worker"], {**ADD, "title": "Third"})
     assert out["recorded"] == [] and out["displaced"] == [] and "nothing in it can make room" in out["refused"][0]["reason"]
-    assert len(app.store.memory_list(scope="family", role="engineer")) == 3
+    assert len(app.store.memory_list(LOCAL, scope="family", role="engineer")) == 3
 
 
 def test_lessons_added_together_do_not_displace_one_another(tmp_path):
@@ -223,13 +224,13 @@ def test_lessons_added_together_do_not_displace_one_another(tmp_path):
     first, second, third = (lesson(app, "engineer", f"Proven {n}", scope="thread", thread_id=c["tid"], kept=n) for n in (3, 2, 1))
     out, err = bequeath(app, c["worker"], {**ADD, "scope": "thread", "title": "New one"}, {**ADD, "scope": "thread", "title": "New two"})
     assert not err and [d["id"] for d in out["displaced"]] == [third["id"], second["id"]]
-    active = [m["title"] for m in app.store.memory_list(scope="thread", thread_id=c["tid"], role="engineer")]
+    active = [m["title"] for m in app.store.memory_list(LOCAL, scope="thread", thread_id=c["tid"], role="engineer")]
     assert sorted(active) == ["New one", "New two", "Proven 3"]
 
     for n in range(3):                                                             # what a mission works by makes way for nothing
         call(app, c["director"], "memory_save", kind="memory", scope="mission", title=f"Note {n}", content="x")
     out, _ = bequeath(app, c["worker"], {**ADD, "scope": "mission", "title": "What the crew needs"})
-    assert out["displaced"] == [] and len(app.store.memory_list(scope="mission", mission_id=c["mid"])) == 4
+    assert out["displaced"] == [] and len(app.store.memory_list(LOCAL, scope="mission", mission_id=c["mid"])) == 4
 
 
 def test_a_testament_from_an_agent_that_is_not_handing_over_is_ignored(tmp_path):

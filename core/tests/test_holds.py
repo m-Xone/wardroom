@@ -247,7 +247,6 @@ def test_daily_ceiling_pauses_everyone_and_says_so_once(tmp_path):
         assert app.db.val("SELECT COUNT(*) FROM messages WHERE thread_id=? AND role='agent'", tid) == 1      # no model call was made
         assert app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL", lead) == 1    # the message is kept
         app.apply_global_settings({"limits": {"daily_budget_usd": 0}})
-        app.orch._daily = None
         await until(lambda: app.db.val("SELECT COUNT(*) FROM messages WHERE thread_id=? AND role='agent'", tid) == 2, what="reply after the limit is lifted")
     run(tmp_path, scenario)
 

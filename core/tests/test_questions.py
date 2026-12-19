@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import tools  # noqa: E402
 from wardroom.app import App  # noqa: E402
+from wardroom.db import LOCAL  # noqa: E402
 
 from test_holds import LONG_AGO, hold, inbox, patrol, quiet_mission, settle  # noqa: E402
 from test_pipeline import agent_messages, assert_valid_transcript, make_app, run, until  # noqa: E402
@@ -132,7 +133,7 @@ def test_the_reminder_fires_once_and_only_if_asked_for(tmp_path):
     assert not inbox(app, lead["id"], "question_reminder")                   # off by default
 
     app.apply_global_settings({"limits": {"question_reminder_minutes": 45}})
-    assert app.store.limits()["question_reminder_minutes"] == 45
+    assert app.store.limits(LOCAL)["question_reminder_minutes"] == 45
     for _ in range(3):
         app.orch.watchdog()
     reminders = inbox(app, lead["id"], "question_reminder")

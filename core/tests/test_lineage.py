@@ -14,7 +14,7 @@ from wardroom.app import App  # noqa: E402
 from wardroom.db import dumps  # noqa: E402
 from wardroom.llm import LLMError  # noqa: E402
 
-from helpers_lineage import call, crew, items, lesson, state  # noqa: E402
+from helpers_lineage import families, call, crew, items, lesson, state  # noqa: E402
 from test_pipeline import make_app  # noqa: E402
 
 
@@ -71,12 +71,12 @@ def test_a_parent_that_no_longer_exists_is_tolerated_everywhere(tmp_path):
 
     assert lineage_of(app, child) == (a["worker"], 2)                           # the id stays, pointing at nothing
     assert app.lineage.ancestors(child) == []
-    view = app.lineage.agent_lineage(child)
+    view = families(app).agent_lineage(child)
     assert view["ancestors"] == [] and view["agent"]["parent_id"] == a["worker"]
     assert call(app, child, "consult_ancestors", query="anything") == ("You have no predecessors on record.", False)
-    family = app.lineage.family("engineer")
+    family = families(app).family("engineer")
     assert [x["id"] for x in family["agents"]] == [child] and family["agents"][0]["parent_id"] == a["worker"]
-    assert next(f for f in app.lineage.families()["families"] if f["role"] == "engineer")["generations"] == 2
+    assert next(f for f in families(app).families()["families"] if f["role"] == "engineer")["generations"] == 2
     bequeath_nothing(app, child)
     grandchild = born(app, keep["id"])["id"]
     assert lineage_of(app, grandchild) == (child, 3)

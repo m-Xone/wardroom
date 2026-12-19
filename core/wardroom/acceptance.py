@@ -50,13 +50,13 @@ FROZEN = ("an independent check of the report you handed in is in progress, and 
 class AcceptanceMixin:
     app: "App"
 
-    def _acceptance_on(self) -> bool:
-        return bool(int(self.store.limits().get("acceptance", 1) or 0))
+    def _acceptance_on(self, m: dict) -> bool:
+        return bool(int(self.store.limits(self.store.owner_of(m["thread_id"])).get("acceptance", 1) or 0))
 
     def max_inspections(self, m: dict) -> int:
         """How many independent checks a mission's report may get. A long mission, whose report covers more, gets more."""
         extra = 2 if json.loads(m["data"] or "{}").get("profile") == "long" and not self.parent_of(m) else 0
-        return max(1, int(self.store.limits().get("max_inspections") or MAX_INSPECTIONS)) + extra
+        return max(1, int(self.store.limits(self.store.owner_of(m["thread_id"])).get("max_inspections") or MAX_INSPECTIONS)) + extra
 
     def _check(self, mission_id: str) -> dict:
         """The acceptance record of a mission, {} when there is none."""
@@ -101,7 +101,7 @@ class AcceptanceMixin:
         for t in still_open:
             self._cancel_child(self.store.task_row(t["id"]))
         started = int(check.get("round") or 0)
-        if not self._acceptance_on() or self.is_solo(m) or started >= self.max_inspections(m):
+        if not self._acceptance_on(m) or self.is_solo(m) or started >= self.max_inspections(m):
             return self._deliver(m, report)
         return self._start_inspection(m, report, started + 1)
 

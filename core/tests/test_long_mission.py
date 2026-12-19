@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import config, runtime as rt  # noqa: E402
 from wardroom.app import App  # noqa: E402
-from wardroom.db import now  # noqa: E402
+from wardroom.db import LOCAL, now  # noqa: E402
 from wardroom.llm import LLMError, LLMResult  # noqa: E402
 from wardroom.orchestrator import OrchestrationError  # noqa: E402
 
@@ -124,7 +124,7 @@ def test_one_agent_whose_own_request_is_the_trouble_still_gives_up(tmp_path):
 def test_a_full_crew_does_not_lock_the_user_or_its_director_out(tmp_path):
     async def scenario():
         app = make_app(tmp_path)
-        c = crew(app, workers=app.store.limits()["max_concurrent_agents"] + 3)
+        c = crew(app, workers=app.store.limits(LOCAL)["max_concurrent_agents"] + 3)
 
         async def hang(aid):
             await asyncio.sleep(60)
@@ -132,7 +132,7 @@ def test_a_full_crew_does_not_lock_the_user_or_its_director_out(tmp_path):
         for w in c["workers"]:
             app.store.push(w, "task_assignment", "x")
         app.runtime.step()
-        assert len(app.runtime.turns) == app.store.limits()["max_concurrent_agents"]
+        assert len(app.runtime.turns) == app.store.limits(LOCAL)["max_concurrent_agents"]
         t = app.store.create_thread("other")
         app.post_user_message(t["id"], "hello?")
         app.store.push(c["director"], "task_update", "x")
@@ -146,7 +146,7 @@ def test_a_full_crew_does_not_lock_the_user_or_its_director_out(tmp_path):
 # ------------------------------------------------------------------ the plan
 def disputed(app, c):
     plan(app, c, {"key": "base", "reviewers": ["reviewer"]}, {"key": "top", "depends_on": ["base"]})
-    for _ in range(app.store.limits()["max_review_rounds"]):
+    for _ in range(app.store.limits(LOCAL)["max_review_rounds"]):
         app.orch.complete_task(agent(app, task(app, "base")["assignee_agent_id"]), "r")
         rv = app.db.one("SELECT * FROM tasks WHERE review_of=? AND status='running'", task(app, "base")["id"])
         app.orch.submit_review(agent(app, rv["assignee_agent_id"]), "revise", "FUNDAMENTALLY BROKEN")
@@ -330,7 +330,7 @@ def test_the_first_decision_binds_the_last_agent_in_every_mission(tmp_path):
     for i in range(30):
         call(app, c["worker"], "memory_save", kind="memory", scope="mission", title=f"Note {i}", content="x")
     call(app, c["worker"], "bequeath", lessons=[{"action": "add", "scope": "mission", "title": "tip", "content": "small tip"}])
-    assert len(app.store.memory_list(scope="mission", mission_id=c["mid"])) == 31          # nothing was pushed out
+    assert len(app.store.memory_list(LOCAL, scope="mission", mission_id=c["mid"])) == 31          # nothing was pushed out
     later = crew(app, tid=c["tid"])
     text = context(app, later["worker"])
     assert all(f"**Choice {i}**" in text for i in range(30))

@@ -784,7 +784,7 @@ async def memory_search(ctx: Ctx, a: dict):
     items: list[dict] = []
 
     def found_in(scope_: str, **where) -> list[dict]:
-        rows = store.memory_list(kind=kind, scope=scope_, limit=2000, **where)
+        rows = store.memory_list(store.owner_of(ctx.thread_id), kind=kind, scope=scope_, limit=2000, **where)
         if not (q or "").strip():
             return rows
         scored = [(matches(q, m["title"], f"{m['content']} {' '.join(m['tags'])}"), m) for m in rows]
@@ -879,6 +879,8 @@ def _editable(ctx: Ctx, memory_id: str, deleting: bool = False) -> dict:
     it wrote (its director: any of them). Nobody may change what the user has locked, and not lessons, which change only through the
     verdicts of the agents they were written for (`bequeath`) or by the user."""
     row = ctx.app.store.memory_row(memory_id)
+    if row["owner_id"] != ctx.app.store.owner_of(ctx.thread_id):
+        raise NotFound(f"memory {memory_id} not found")          # as for an id that does not exist
     if row["locked"]:
         raise ToolError("The user has locked this item: it cannot be changed or deleted. If it is wrong, tell the user.")
     if ctx.agent["role"] != "lead":

@@ -17,6 +17,7 @@ from wardroom import egress as egress_module, sandbox as sandbox_module, sandbox
 from wardroom.api import create_app  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.egress import DEFAULT_ALLOW, Egress, host_listed, validate_domains, validate_ports  # noqa: E402
+from wardroom.db import LOCAL  # noqa: E402
 
 from test_sandbox_tiers import DESKTOP, GVISOR, FakeEngine, make_app, make_cfg, policy_file  # noqa: E402
 
@@ -99,7 +100,7 @@ def test_a_bad_policy_patch_changes_nothing(tmp_path, monkeypatch):
             egress.apply(bad)
         with pytest.raises(ValueError):
             app.apply_global_settings({"egress": bad, "limits": {"max_review_rounds": 9}})
-        assert egress.settings() == before and app.store.limits()["max_review_rounds"] != 9
+        assert egress.settings() == before and app.store.limits(LOCAL)["max_review_rounds"] != 9
     egress.apply({"something_else": True})          # unknown keys are ignored, like the rest of PATCH /settings
     assert egress.settings() == before
 

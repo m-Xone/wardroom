@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import tools  # noqa: E402
 from wardroom.app import App  # noqa: E402
-from wardroom.db import DB  # noqa: E402
+from wardroom.db import LOCAL, DB  # noqa: E402
 from wardroom.events import Events  # noqa: E402
 from wardroom.store import Store  # noqa: E402
 
@@ -69,7 +69,7 @@ def test_scope_and_kind_matrix(tmp_path, scope, kind):
     if (scope, kind) not in ALLOWED:
         with pytest.raises(ValueError, match=f"a {kind} cannot have scope '{scope}'"):
             app.store.memory_create(**args)
-        assert app.store.memory_list(status="all") == []
+        assert app.store.memory_list(LOCAL, status="all") == []
         return
     m = app.store.memory_create(**args)
     assert (m["kind"], m["scope"], m["status"], m["locked"], m["source"]) == (kind, scope, "active", False, "user")
@@ -96,7 +96,7 @@ def test_invalid_items_are_refused_with_a_reason(tmp_path, args, problem):
     app = make_app(tmp_path)
     with pytest.raises(ValueError, match=problem):
         app.store.memory_create(title="T", **args)
-    assert app.store.memory_list(status="all") == []
+    assert app.store.memory_list(LOCAL, status="all") == []
 
 
 def test_an_edit_must_leave_a_valid_item(tmp_path):
@@ -136,13 +136,13 @@ def test_a_database_from_the_previous_schema_is_migrated(tmp_path):
         a = store.agent_obj("ag_old")
         assert (a["generation"], a["parent_id"], a["heir_id"], a["retired_at"], a["elder"]) == (1, None, None, None, False)
         assert a["age"] == {"tokens": 0, "lifespan": 120000, "pct": 0.0}
-        assert store.memory_list() == [m] and store.memory_history("me_old") == []
+        assert store.memory_list(LOCAL) == [m] and store.memory_history("me_old") == []
         db.conn.close()
 
     db = DB(path)                                                     # and the new levels work on the migrated tables
     store = Store(db, Events(db))
     new = store.memory_create(kind="lesson", scope="family", role="engineer", title="New", content="c", locked=True)
-    assert new["locked"] and store.memory_list(scope="family", role="engineer") == [new]
+    assert new["locked"] and store.memory_list(LOCAL, scope="family", role="engineer") == [new]
     assert store.memory_create(kind="note", scope="mission", mission_id="mi_old", title="N")["thread_id"] == "th_old"
     assert store.create_agent("th_old", "engineer")["generation"] == 1
     db.conn.close()
@@ -159,14 +159,14 @@ def test_crew_agents_save_only_for_their_own_mission(tmp_path):
     assert m["author"] == {"agent_id": c["worker"], "name": "Engineer 1", "generation": 1}
     assert not call(app, c["director"], "memory_save", kind="note", scope="mission", title="Plan", content="...")[1]
 
-    before = len(app.store.memory_list(status="all"))
+    before = len(app.store.memory_list(LOCAL, status="all"))
     for args in (dict(kind="memory", scope="global"), dict(kind="memory", scope="thread"), dict(kind="lesson", scope="family"),
                  dict(kind="lesson", scope="mission"), dict(kind="memory", scope="family")):
         text, err = call(app, c["worker"], "memory_save", title="T", content="c", **args)
         assert err and "`bequeath`" in text and "the lead" in text, args
     text, err = call(app, c["worker"], "memory_save", kind="memory", scope="mission", title="T", content="c", mission_id=other["mid"])
     assert err and "own mission" in text
-    assert len(app.store.memory_list(status="all")) == before
+    assert len(app.store.memory_list(LOCAL, status="all")) == before
     assert not memory(app, call(app, c["worker"], "memory_save", kind="memory", scope="mission", title="Pinned?", content="c",
                                 pinned=True)[0]["id"])["pinned"]                      # pinning is not a crew's to do
 
@@ -185,7 +185,7 @@ def test_the_lead_saves_globally_for_its_thread_and_for_its_own_missions(tmp_pat
     for args in (dict(kind="lesson", scope="thread"), dict(kind="lesson", scope="family"), dict(kind="memory", scope="family")):
         text, err = call(app, c["lead"], "memory_save", title="T", content="c", **args)      # a lesson is never saved, only bequeathed
         assert err and "`bequeath`" in text
-    assert not [m for m in app.store.memory_list(status="all") if m["kind"] == "lesson" or m["scope"] == "family"]
+    assert not [m for m in app.store.memory_list(LOCAL, status="all") if m["kind"] == "lesson" or m["scope"] == "family"]
 
 
 def test_the_lead_cannot_change_locked_items_or_lessons(tmp_path):
@@ -222,13 +222,13 @@ def test_user_edits_are_recorded_and_a_retired_lesson_can_be_restored(tmp_path):
 
     retired = app.store.memory_update(m["id"], status="retired")
     assert (retired["status"], retired["retired_reason"]) == ("retired", "retired by the user")
-    assert app.store.memory_list(role="engineer") == [] and app.store.memory_list(role="engineer", status="retired") == [retired]
+    assert app.store.memory_list(LOCAL, role="engineer") == [] and app.store.memory_list(LOCAL, role="engineer", status="retired") == [retired]
     restored = app.store.memory_update(m["id"], status="active")
     assert (restored["status"], restored["retired_reason"]) == ("active", None)
     assert history(app, m["id"]) == ["created", "edited", "retired", "restored"]
-    assert app.store.memory_list(role="engineer", status="all") == [restored]
+    assert app.store.memory_list(LOCAL, role="engineer", status="all") == [restored]
     with pytest.raises(ValueError, match="status must be"):
-        app.store.memory_list(status="deleted")
+        app.store.memory_list(LOCAL, status="deleted")
 
 
 def test_search_shows_each_agent_its_own_levels(tmp_path):
@@ -287,7 +287,7 @@ def test_deleting_a_thread_takes_its_thread_and_mission_memory_with_it(tmp_path)
     stays.append(memory(app, out["recorded"][0]["id"]))
     goes.append(memory(app, out["recorded"][1]["id"]))
     asyncio.run(app.delete_thread(c["tid"]))
-    assert {m["title"] for m in app.store.memory_list(status="all")} == {m["title"] for m in stays}
+    assert {m["title"] for m in app.store.memory_list(LOCAL, status="all")} == {m["title"] for m in stays}
     # A family lesson outlives the thread its author worked in, and still says who wrote it.
     assert memory(app, stays[-1]["id"])["author"] == {"agent_id": c["worker"], "name": "Engineer 1", "generation": 1}
     assert app.db.val("SELECT COUNT(*) FROM agents WHERE id=?", c["worker"]) == 0

@@ -722,8 +722,16 @@ owner is seen by nobody.
   route that names a record, the record is looked up in the caller's view before anything else happens. Somebody else's
   is answered exactly like one that does not exist.
 * **Events.** An event of a thread goes to the thread's owner. Any other has to say who it is for, or `emit` raises.
-* **The engine** still sees everything, since it runs everybody's agents. Lessons, global memory and the profile are not
-  yet kept apart between users inside it, so nothing may create a second user until they are.
+* **The engine** sees everything, since it runs everybody's agents, and works for each thread as its owner
+  (`Store.owner_of`). Profile, default models, limits and memory are always asked for with a user's id, which has no
+  default. An agent is shown its user's memory and lessons, descends only from that user's agents, and gets the answer for
+  an id that does not exist when it names anything of somebody else's.
+* **Fair use.** A free place goes to the user with the fewest agents running, and a queued mission to the one with the
+  fewest missions. An administrator can also cap the agents and the daily cost of each user (`SHARED_LIMITS` in `db.py`).
+  `usage_daily` adds up requests, tokens and cost by user, day and model; it is what the daily limit counts, and it stays
+  when a thread is deleted.
+* **Not separated yet: hosted apps.** Every agent can list, read the logs of and redeploy every app on Stoa. Until apps have
+  owners too, nothing may create a second user.
 
 ## 11. Platforms
 

@@ -17,8 +17,9 @@ from wardroom.api import create_app  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.llm import MockProvider  # noqa: E402
 from wardroom.orch_common import OrchestrationError  # noqa: E402
+from wardroom.db import LOCAL  # noqa: E402
 
-from helpers_lineage import http, lesson, settled  # noqa: E402
+from helpers_lineage import families, http, lesson, settled  # noqa: E402
 from helpers_roles import agent, assignee, briefed_crew, call, plan, spec, task  # noqa: E402
 from test_pipeline import assert_valid_transcript, make_app, run  # noqa: E402
 
@@ -141,13 +142,13 @@ def test_an_agent_that_already_holds_a_retired_role_keeps_working(tmp_path):
         assert is_error and "`deploy_app` is not for your role" in text and "The Planner role may not deploy apps" in text
         assert tools.refusal("creator", "deploy_app") is None and tools.refusal("planner", "sandbox_create") is not None
         # Its family is still readable, with its lessons, and a newborn would still be shown them.
-        family = app.lineage.family("planner")
+        family = families(app).family("planner")
         assert (family["label"], [a["name"] for a in family["agents"]]) == ("Planner", ["Planner 1"])
         assert "Plans rot" in [m["title"] for m in family["lessons"]]
-        listed = {f["role"]: f for f in app.lineage.families()["families"]}
+        listed = {f["role"]: f for f in families(app).families()["families"]}
         assert listed["planner"]["agents"] == 1 and listed["creator"]["agents"] == 1 and listed["tester"]["agents"] == 0
         assert app.store.memory_create(kind="lesson", scope="family", role="creator", title="Still valid", content="x")["role"] == "creator"
-        assert app.store.agent_obj(olds["creator"]["id"])["role"] == "creator" and app.store.model_for_role("planner")[0]
+        assert app.store.agent_obj(olds["creator"]["id"])["role"] == "creator" and app.store.model_for_role("planner", LOCAL)[0]
         # It can still be reached by name, and wakes like any agent.
         turns = agent(app, olds["planner"]["id"])["turns"]
         assert app.orch.send(agent(app, c["director"]), "Planner 1", "One question about your plan.")["delivered_to"] == ["Planner 1"]

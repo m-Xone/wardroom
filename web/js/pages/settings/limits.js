@@ -10,16 +10,18 @@ const LIMITS = [
   ['max_concurrent_agents', 'Concurrent agents', 'Agents running at the same time, across all threads'],
   ['max_agents_per_mission', 'Agents per mission', 'Agents working at once on one mission; further tasks wait their turn'],
   ['max_concurrent_missions', 'Concurrent missions', 'Missions running at once; the rest wait in the queue'],
+  ['max_agents_per_user', 'Agents per person', 'Agents one person can have running at once. 0 for no limit'],
+  ['daily_budget_per_user_usd', 'Daily limit per person ($)', 'What one person’s agents may cost in a day, whatever limit they set themselves. 0 for no limit'],
   ['max_review_rounds', 'Review rounds', 'Maximum number of reviews per task'],
   ['mission_budget_usd', 'Mission budget ($)', 'A mission that has spent this much pauses until you raise its budget. 0 for no limit'],
   ['long_mission_budget_usd', 'Long mission budget ($)', 'For missions the lead marks as taking days. 0 to use the mission budget'],
-  ['daily_budget_usd', 'Daily limit ($)', 'Once this much is spent, every agent pauses until tomorrow. 0 for no limit'],
+  ['daily_budget_usd', 'Daily limit ($)', 'Once this much is spent, your agents pause until tomorrow. 0 for no limit'],
   ['max_inspections', 'Independent checks', 'How many times one report can be checked. Long missions get two more'],
   ['question_reminder_minutes', 'Question reminder (minutes)', 'How long before the lead reminds you, once, of an unanswered question. 0 for never'],
 ];
 // Spending ceilings are dollar amounts (estimated at list prices) and may be 0; the rest are counts of at least 1.
-const MONEY = ['mission_budget_usd', 'long_mission_budget_usd', 'daily_budget_usd'];
-const ZERO_OK = [...MONEY, 'question_reminder_minutes'];
+const MONEY = ['mission_budget_usd', 'long_mission_budget_usd', 'daily_budget_usd', 'daily_budget_per_user_usd'];
+const ZERO_OK = [...MONEY, 'question_reminder_minutes', 'max_agents_per_user'];
 // These three have a section of their own (below).
 const LINEAGE = ['lifespan_tokens', 'estate_size', 'legacy_reflection'];
 // 0 | 1 limits are switches, not number fields.
@@ -30,7 +32,10 @@ const isNumber = (v) => typeof v === 'number' && Number.isFinite(v);
 
 export function LimitsSection({ settings }) {
   const known = LIMITS.map((l) => l[0]);
-  const limits = settings.limits || {};
+  // What is the same for everyone is an administrator's to change; other people's forms leave it out.
+  const admin = !settings.user || settings.user.role === 'admin';
+  const locked = admin ? [] : settings.shared_limits || [];
+  const limits = Object.fromEntries(Object.entries(settings.limits || {}).filter(([k]) => !locked.includes(k)));
   // Any other numeric limit the server has (a newer backend) gets a plain field, so it is never hidden.
   const extraKeys = Object.keys(limits).filter((k) => !known.includes(k) && !LINEAGE.includes(k) && !SWITCHES.includes(k) && typeof limits[k] === 'number');
   const switches = SWITCHES.filter((k) => k in limits);

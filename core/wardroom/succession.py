@@ -50,8 +50,8 @@ class SuccessionMixin:
     app: "App"
 
     # ================================================================== age and prospects
-    def lifespan(self) -> int:
-        return max(0, int(self.store.limits().get("lifespan_tokens") or 0))
+    def lifespan(self, agent: dict) -> int:
+        return max(0, int(self.store.limits(self.store.owner_of(agent["thread_id"])).get("lifespan_tokens") or 0))
 
     def has_future(self, agent: dict) -> bool:
         """Whether this agent still holds a seat with work ahead of it: a thread's lead; the director of a running
@@ -89,7 +89,7 @@ class SuccessionMixin:
                 else:
                     self.store.patch_agent_state(agent_id, elder_turns=further)
             return
-        lifespan = self.lifespan()
+        lifespan = self.lifespan(agent)
         if not lifespan or prompts.is_review_role(agent["role"]) or not self.has_future(agent):
             return
         if self._past_lifespan(agent_id, state, lifespan):
@@ -112,7 +112,7 @@ class SuccessionMixin:
         agent = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
         if not agent or agent["status"] == "retired":
             return
-        state, lifespan = self.store.agent_state(agent_id), self.lifespan()
+        state, lifespan = self.store.agent_state(agent_id), self.lifespan(agent)
         if state.get("elder"):
             if not self.has_future(agent):
                 return
@@ -147,7 +147,7 @@ class SuccessionMixin:
             why = "The user has asked you to hand this seat over to a successor."
         else:
             why = (f"This session has grown to about {self.store.age_tokens(agent['id']):,} tokens of context, past the "
-                   f"{self.lifespan():,} at which an agent hands its seat to a successor who starts fresh.")
+                   f"{self.lifespan(agent):,} at which an agent hands its seat to a successor who starts fresh.")
         body = (f"{why} You are not being stopped mid-thought: finish what you are in the middle of if it is nearly "
                 "done, then hand over. Your successor takes this seat (same role, same work, same queue) and starts "
                 "with no transcript, only what you leave it.\n\n"

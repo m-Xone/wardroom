@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom.app import App  # noqa: E402
 from wardroom.llm import LLMError  # noqa: E402
+from wardroom.db import LOCAL  # noqa: E402
 
 from helpers_lineage import lesson, state  # noqa: E402
 from helpers_roles import BRIEF, agent, assignee, briefed_crew, call, hand_in, items, last, plan, spec, task  # noqa: E402
@@ -85,7 +86,7 @@ def test_additions_to_the_estate_are_budgeted_per_request(tmp_path):
     worker = c["worker"]
     kept = lesson(app, "engineer", "Inherited")
     add = lambda n: {"action": "add", "scope": "family", "title": f"Lesson {n}", "content": "What a successor would get wrong."}
-    mine = lambda: sorted(m["title"] for m in app.store.memory_list(scope="family", role="engineer") if m["author"])
+    mine = lambda: sorted(m["title"] for m in app.store.memory_list(LOCAL, scope="family", role="engineer") if m["author"])
 
     # Never asked: three additions in all, however many calls they are spread over.
     out, err = call(app, worker, "bequeath", lessons=[add(1), add(2)])
@@ -112,7 +113,7 @@ def test_additions_to_the_estate_are_budgeted_per_request(tmp_path):
     out, _ = call(app, worker, "bequeath", lessons=[add(8)])
     assert out["recorded"] == [] and "allowance is 6" in out["refused"][0]["reason"] and "(2 so far)" in out["refused"][0]["reason"]
     assert mine() == [f"Lesson {n}" for n in (1, 2, 3, 5, 6, 7)] and state(app, worker)["bequest"]["added"] == 6
-    assert "Inherited" in [m["title"] for m in app.store.memory_list(scope="family", role="engineer")]     # nothing was pushed out
+    assert "Inherited" in [m["title"] for m in app.store.memory_list(LOCAL, scope="family", role="engineer")]     # nothing was pushed out
 
     # A request to hand a seat over counts as a request too.
     director = c["director"]

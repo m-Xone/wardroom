@@ -19,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from .db import ADMINS, EVERYONE, LOCAL
+from .db import ADMINS, EVERYONE, LOCAL, user_setting
 
 if TYPE_CHECKING:
     from .app import App
@@ -40,7 +40,7 @@ RULES: dict[str, str] = {
     "memory": "owner_id='{me}'", "memory_log": "owner_id='{me}'",
     "memory_events": "EXISTS (SELECT 1 FROM main.memory o WHERE o.id={table}.memory_id AND o.owner_id='{me}')",
     "events": "owner_id IN ({audiences})",
-    "users": "id='{me}'",
+    "users": "id='{me}'", "user_settings": "user_id='{me}'", "usage_daily": "user_id='{me}'",
     # The install's settings, which reading code needs (limits, for one). What of them a user is shown is up to the route.
     "settings": "1"}
 
@@ -89,6 +89,9 @@ class ReadDB:
     def get_setting(self, key: str, default: Any = None) -> Any:
         raw = self.val("SELECT value FROM settings WHERE key=?", key)
         return json.loads(raw) if raw is not None else default
+
+    def get_user_setting(self, user_id: str | None, key: str, default: Any = None) -> Any:
+        return user_setting(self, user_id, key, default)
 
 
 class Viewer:

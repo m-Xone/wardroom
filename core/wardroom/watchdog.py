@@ -19,10 +19,10 @@ import json
 import time
 from typing import TYPE_CHECKING
 
-from .db import dumps, now, parse_ts
+from .db import day_start, dumps, now, parse_ts
 from .orch_common import (BUDGET_WARNING, MAX_NUDGES, STALL_SECONDS, TASK_QUIET_SECONDS, WAIT_REMINDER_SECONDS,
                           excerpt, finish_tool, task_data)
-from .store import OPEN_MISSION, day_start
+from .store import OPEN_MISSION
 
 if TYPE_CHECKING:
     from .app import App
@@ -58,19 +58,15 @@ class WatchdogMixin:
         return "\n".join(f"- {r['key']} {r['title']}: {r['status']}" for r in rows) or "(no tasks planned yet)"
 
     # ================================================================== spending ceilings
-    def daily_hold(self) -> bool:
-        """True while today's spending is at or over the daily ceiling. Checked before every model call, so the
-        answer is cached for a few seconds and dropped whenever usage is recorded."""
-        if self._daily and time.monotonic() - self._daily[0] < 5:
-            return self._daily[1]
-        cap = float(self.store.limits().get("daily_budget_usd") or 0)
-        over = bool(cap) and self.store.spent_today() >= cap
-        self._daily = (time.monotonic(), over)
-        return over
+    def daily_hold(self, thread_id: str) -> bool:
+        """True while the spending of this thread's user today is at or over their daily ceiling."""
+        owner = self.store.owner_of(thread_id)
+        cap, _ = self.store.daily_cap(owner)
+        return bool(cap) and self.store.spent_today(owner) >= cap
 
     def spending_hold(self, agent: dict) -> str | None:
         """Why this agent may not call the model right now: 'daily', 'budget', or None."""
-        if self.daily_hold():
+        if self.daily_hold(agent["thread_id"]):
             return "daily"
         if agent["mission_id"] and any(self._hold_reason(m) == "budget" for m in self.lineage_of(agent["mission_id"])):
             return "budget"            # its own mission's, or that of a mission it is a workstream of
@@ -78,7 +74,8 @@ class WatchdogMixin:
 
     def announce_daily_hold(self, thread_id: str) -> None:
         """Say once per thread, per day, per ceiling that agents are paused, where the user will look for a reply."""
-        cap = float(self.store.limits().get("daily_budget_usd") or 0)
+        owner = self.store.owner_of(thread_id)
+        cap, shared = self.store.daily_cap(owner)
         day = day_start()
         key = (thread_id, day, cap)
         if key in self._daily_announced:
@@ -89,13 +86,13 @@ class WatchdogMixin:
                        thread_id, day, dumps(meta)):
             return
         self.store.add_message(thread_id, "notice",
-                               f"Daily spending limit reached: ${self.store.spent_today():.2f} of ${cap:.2f} today (estimated at "
-                               "list prices). Agents are paused until midnight, or until you raise the limit in Settings.", meta=meta)
+                               f"Daily spending limit reached: ${self.store.spent_today(owner):.2f} of ${cap:.2f} today (estimated at "
+                               "list prices). Your agents are paused until midnight, or until "
+                               f"{'an administrator raises the limit for everyone' if shared else 'you raise the limit in Settings'}.", meta=meta)
 
     def account(self, agent: dict) -> None:
         """Called after every model call: warn whoever drives the mission (its director; the specialist of a solo
         order) as the budget runs down, and pause the mission when it is spent."""
-        self._daily = None
         for m in self.lineage_of(agent["mission_id"]) if agent["mission_id"] else []:
             self._account(m)
 
@@ -210,10 +207,10 @@ class WatchdogMixin:
     def _question_reminders(self) -> None:
         """If the user asked for it in Settings: once a question has sat unanswered for that long, have the lead
         remind them, once. The question itself stays open in the thread with its options."""
-        minutes = int(self.store.limits().get("question_reminder_minutes") or 0)
-        if not minutes:
-            return
         for q in self.store.open_questions():
+            minutes = int(self.store.limits(self.store.owner_of(q["thread_id"])).get("question_reminder_minutes") or 0)
+            if not minutes or self.daily_hold(q["thread_id"]):
+                continue
             age = time.time() - parse_ts(q["created_at"]).timestamp()
             if q["meta"].get("reminded_at") or age < minutes * 60:
                 continue
@@ -233,11 +230,11 @@ class WatchdogMixin:
 
     def _question_defaults(self) -> None:
         """A question may say what the lead will assume if it is not answered by a certain time. That time has come."""
-        if not int(self.store.limits().get("question_defaults", 1) or 0):
-            return
         for q in self.store.open_questions():
             default = q["meta"].get("default") or {}
             if not default.get("at") or default["at"] > now():
+                continue
+            if not int(self.store.limits(self.store.owner_of(q["thread_id"])).get("question_defaults", 1) or 0) or self.daily_hold(q["thread_id"]):
                 continue
             self.app._close_question(q, default["option"], "default", default["option"])
             self.store.add_message(q["thread_id"], "notice", f"No answer by the time given, so the lead goes on with: {default['option']}. "
@@ -263,14 +260,14 @@ class WatchdogMixin:
         one reminder to the lead), or stuck (its assignees, then its director, are prompted; if that changes nothing
         it is parked and the lead is told). Nothing here cancels work: a held mission carries on the moment any of
         its agents is woken."""
-        if self.daily_hold() or self.app.runtime.outage:
+        if self.app.runtime.outage:
             return
         self._question_reminders()
         self._question_defaults()
         for m in self.db.all("SELECT * FROM missions WHERE status='running'"):
             data = json.loads(m["data"] or "{}")
             hold = data.get("hold") or {}
-            if hold.get("reason") == "budget":
+            if hold.get("reason") == "budget" or self.daily_hold(m["thread_id"]):
                 continue
             agents = self.db.all("SELECT * FROM agents WHERE mission_id=?", m["id"])
             if not agents:

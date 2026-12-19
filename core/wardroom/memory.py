@@ -113,12 +113,14 @@ class MemoryMixin:
         """Raw rows (with `author_name`) for callers that rank or filter on columns the API object does not carry."""
         return self.db.all(f"{_SELECT} WHERE {where}", *params)
 
-    def memory_list(self, kind: str | None = None, scope: str | None = None, thread_id: str | None = None,
+    def memory_list(self, owner_id: str, kind: str | None = None, scope: str | None = None, thread_id: str | None = None,
                     q: str | None = None, limit: int = 500, role: str | None = None, mission_id: str | None = None,
                     status: str = "active") -> list[dict]:
+        """`owner_id` is whose memory to list. It comes first and has no default, because global and family items
+        belong to no thread: nothing else about them says that they are somebody else's."""
         if status not in ("active", "retired", "all"):
             raise ValueError("status must be 'active', 'retired' or 'all'")
-        sql, params = _SELECT + " WHERE 1=1", []
+        sql, params = _SELECT + " WHERE m.owner_id=?", [owner_id]
         for column, value in (("kind", kind), ("scope", scope), ("thread_id", thread_id), ("role", role),
                               ("mission_id", mission_id)):
             if value:
@@ -297,7 +299,7 @@ class MemoryMixin:
         self.events.emit("memory.changed", {"op": "deleted", "id": memory_id}, row["thread_id"], to=row["owner_id"])
 
     def memory_changes_since(self, log_id: int, thread_id: str, exclude_actor: str) -> tuple[int, list[dict]]:
-        rows = self.db.all("SELECT * FROM memory_log WHERE id > ? AND actor != ? AND (scope='global' OR thread_id=?) "
-                           "ORDER BY id", log_id, exclude_actor, thread_id)
+        rows = self.db.all("SELECT * FROM memory_log WHERE id > ? AND actor != ? AND ((scope='global' AND owner_id=?) OR thread_id=?) "
+                           "ORDER BY id", log_id, exclude_actor, self.owner_of(thread_id), thread_id)
         top = self.db.val("SELECT COALESCE(MAX(id), 0) FROM memory_log")
         return top, rows

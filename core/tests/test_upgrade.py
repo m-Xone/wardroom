@@ -35,7 +35,8 @@ def make_old(path: Path) -> None:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     for table in dbmod.OWNED:
         conn.execute(f"ALTER TABLE {table} DROP COLUMN owner_id")
-    conn.execute("DROP TABLE users")
+    for table in ("users", "user_settings", "usage_daily"):
+        conn.execute(f"DROP TABLE {table}")
     conn.execute("PRAGMA user_version=0")
     conn.close()
 
