@@ -17,12 +17,41 @@ try { access = { ...access, ...JSON.parse(localStorage.getItem(KEY) || '{}') }; 
 
 const authHeader = () => (access.token ? { Authorization: `Bearer ${access.token}` } : {});
 
+// ---- on a shared install people sign in with their organization, and the browser sends a cookie by itself. Requests say
+// whether a person has been doing anything, because pages ask for things all day and only people keep a session going.
+let signInAt = null;             // where to sign in, or null on a local install
+let lastActive = Date.now();
+for (const e of ['pointerdown', 'keydown', 'wheel', 'touchstart']) window.addEventListener(e, () => { lastActive = Date.now(); }, { passive: true, capture: true });
+const activeHeader = () => (signInAt && Date.now() - lastActive < 120000 ? { 'X-Wardroom-Active': '1' } : {});
+
+/** Go and sign in, and come back to this very place. False when that was just tried: then going again would never end. */
+function goSignIn() {
+  const KEY_TRIED = 'wardroom.signin';
+  let tried = 0;
+  try { tried = Number(sessionStorage.getItem(KEY_TRIED)) || 0; sessionStorage.setItem(KEY_TRIED, String(Date.now())); } catch (e) { /* storage unavailable */ }
+  if (Date.now() - tried < 15000) return false;
+  location.assign(`${signInAt}?to=${encodeURIComponent(location.pathname + location.hash)}`);
+  return true;
+}
+
+/** End the session here, then go wherever the organization's provider ends its own. */
+export async function signOut() {
+  const res = await fetch('auth/sign-out', { method: 'POST' });
+  const { location: next } = await res.json();
+  location.assign(next);
+}
+
 let onSignedOut = null;
 export function whenSignedOut(fn) { onSignedOut = fn; }
-function signedOut() { if (onSignedOut) onSignedOut(); }
+function signedOut() {
+  if (signInAt && goSignIn()) return;
+  if (onSignedOut) onSignedOut(!!signInAt);
+}
 
 /** Run before anything else: redeem a sign-in code in the address, if there is one, and take it out of the address. */
 export async function signIn() {
+  const health = await fetch(`${BASE}/health`).then((r) => r.json()).catch(() => null);
+  signInAt = (health && health.sign_in) || null;
   const m = /^#login=([A-Za-z0-9_-]+)$/.exec(location.hash);
   if (!m) return;
   history.replaceState(null, '', location.pathname + '#/');
@@ -47,7 +76,7 @@ function buildUrl(path, params) {
 }
 
 async function request(method, path, { params, body, signal } = {}) {
-  const init = { method, headers: { Accept: 'application/json', ...authHeader() }, signal };
+  const init = { method, headers: { Accept: 'application/json', ...authHeader(), ...activeHeader() }, signal };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -130,6 +159,8 @@ export const api = {
   removeMember: (id, userId) => del(`/namespaces/${enc(id)}/members/${enc(userId)}`),
   leaveNamespace: (id) => post(`/namespaces/${enc(id)}/leave`),
   users: () => get('/users'),
+  people: () => get('/people'),
+  setPerson: (id, status) => patch(`/people/${enc(id)}`, { status }),
   goals: () => get('/goals'),
   goal: (id) => get(`/goals/${enc(id)}`),
   createGoal: (body) => post('/goals', body),

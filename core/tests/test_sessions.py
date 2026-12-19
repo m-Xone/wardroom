@@ -11,7 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom.db import DB  # noqa: E402
-from wardroom.sessions import (ABSOLUTE_SECONDS, IDLE_SECONDS, SESSIONS_SCHEMA, TOUCH_SECONDS, USERS_SCHEMA, Disabled,  # noqa: E402
+from wardroom.sessions import (ABSOLUTE_SECONDS, IDLE_SECONDS, TOUCH_SECONDS, Disabled,  # noqa: E402
                                SessionStore)
 
 from helpers_oidc import Clock, database  # noqa: E402
@@ -109,7 +109,7 @@ def test_a_disabled_user(store):
     store.set_status(user.id, "disabled")
     store.set_status(user.id, "active")
     assert store.check(sid) is None and sessions(store) == 0
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(ValueError):
         store.set_status(user.id, "Disabled")
 
 
@@ -131,15 +131,8 @@ def test_ended_sessions_are_cleared_away_at_the_next_sign_in(store):
 
 
 def test_in_the_main_database_and_inside_its_transactions(tmp_path):
-    """The statements go through db.py's own splitting, rows come as sqlite3.Row, and a caller's rollback takes all of it back."""
+    """Rows come as sqlite3.Row, and a caller's rollback takes all of it back."""
     db = DB(tmp_path / "w.db")
-    statement = ""
-    for line in (USERS_SCHEMA + SESSIONS_SCHEMA).splitlines(keepends=True):
-        statement += line
-        if sqlite3.complete_statement(statement):
-            db.conn.execute(statement)
-            statement = ""
-    assert not statement.strip()
     store = SessionStore(db.conn, Clock())
     with pytest.raises(KeyError):
         with db.tx():
@@ -149,7 +142,7 @@ def test_in_the_main_database_and_inside_its_transactions(tmp_path):
             with pytest.raises(Disabled):
                 store.sign_in(ISSUER, "a")
             raise KeyError
-    assert db.val("SELECT COUNT(*) FROM users") == 0 and not db.conn.in_transaction
+    assert db.val("SELECT COUNT(*) FROM users") == 1 and not db.conn.in_transaction
     user, sid = store.sign_in(ISSUER, "a")
     assert store.check(sid) == user
     db.conn.close()

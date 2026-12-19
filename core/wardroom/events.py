@@ -86,6 +86,14 @@ class Events:
         self.subs.add(sub)
         return sub
 
+    def cut(self, user_id: str) -> None:
+        """End every live stream of one user."""
+        for sub in [s for s in self.subs if s.audiences[0] == user_id]:
+            self.subs.discard(sub)
+            while sub.queue.full():
+                sub.queue.get_nowait()
+            sub.queue.put_nowait(None)
+
     def unsubscribe(self, sub: Subscription) -> None:
         self.subs.discard(sub)
 

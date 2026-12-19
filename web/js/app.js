@@ -70,7 +70,7 @@ function Rail({ route, onJump }) {
       <span class="rail-label">Jump</span>
     </button>
     <ul class="rail-nav">
-      ${NAV.map((n) => html`<li key=${n.id}>
+      ${NAV.filter((n) => n.id !== 'apps' || !(settings && settings.sign_in)).map((n) => html`<li key=${n.id}>
         <a class=${cx('rail-link', current === n.id && 'is-active')} href=${n.href}
           aria-current=${current === n.id ? 'page' : null} title=${n.label}>
           <span class="rail-icon">
@@ -188,14 +188,18 @@ function App() {
 
 const root = document.getElementById('app');
 
-function SignedOut() {
+function SignedOut({ shared }) {
+  if (shared) {
+    return html`<div class="boot"><div><h1>You are signed out</h1>
+      <p>Your browser came back from signing in without a session. It may be refusing cookies for this address. <a href="auth/sign-in">Try again</a></p></div></div>`;
+  }
   return html`<div class="boot"><div><h1>Open Wardroom from its launcher</h1>
     <p>Run <code>./wardroom open</code> (Windows: <code>.\\wardroom.ps1 open</code>) to sign this browser in.</p></div></div>`;
 }
 
 async function boot() {
   let out = false;
-  whenSignedOut(() => { if (!out) { out = true; render(html`<${SignedOut} />`, root); } });
+  whenSignedOut((shared) => { if (!out) { out = true; render(html`<${SignedOut} shared=${shared} />`, root); } });
   await signIn();
   installCopyHandler();
   root.textContent = '';

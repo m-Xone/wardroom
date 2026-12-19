@@ -92,3 +92,6 @@
 .goal-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; padding: 12px 4px; border-bottom: 1px solid var(--border); color: inherit; text-decoration: none; }
 .goal-row:hover strong { text-decoration: underline; }
 .goal-new { display: grid; gap: 14px; max-width: 640px; }
+
+/* people */
+.people-row { align-items: flex-start; }

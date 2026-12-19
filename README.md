@@ -172,6 +172,11 @@ stop both services for real on throwaway ports, and need no container engine.
 `python ops/dev-mock.py` runs a throwaway core for UI work: scripted model, no sandboxes, no Stoa, an empty data
 folder under the system temp directory, on port 7711.
 
+## Sharing one install
+
+An organization can run one Wardroom for everybody, with its own sign-in: [docs/SHARED.md](docs/SHARED.md). It is not ready
+for real use yet; that page says what is missing.
+
 ## Configuration
 
 Environment variables read at start-up (defaults in parentheses): `WARDROOM_HOME` and `STOA_HOME` (see

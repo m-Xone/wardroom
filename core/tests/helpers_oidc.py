@@ -6,6 +6,7 @@ import base64
 import functools
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
@@ -16,7 +17,8 @@ from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 from wardroom.oidc import OidcConfig, Provider
-from wardroom.sessions import SESSIONS_SCHEMA, USERS_SCHEMA, SessionStore
+from wardroom.db import SCHEMA
+from wardroom.sessions import SessionStore
 from wardroom.signin import SignIn
 
 START = 1_800_000_000.0
@@ -151,19 +153,18 @@ def accept(browser, cookies):
 
 def database():
     conn = sqlite3.connect(":memory:", isolation_level=None)
-    conn.executescript(USERS_SCHEMA + SESSIONS_SCHEMA)
+    for table in ("users", "sessions"):
+        conn.execute(re.search(rf"CREATE TABLE IF NOT EXISTS {table} .*?;", SCHEMA, re.S)[0])
     return conn
 
 
 @asynccontextmanager
-async def world(tmp_path, *, public=False, timeout=5.0, **config):
-    clock = Clock()
+async def provider(tmp_path, clock, *, public=False, **config):
+    """A provider that is up, and the settings of a Wardroom that trusts it."""
     fake = FakeProvider(clock)
-    server = web.Server(fake.serve)
-    runner = web.ServerRunner(server, shutdown_timeout=0.1)      # some handlers never finish
+    runner = web.ServerRunner(web.Server(fake.serve), shutdown_timeout=0.1)      # some handlers never finish
     await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
     fake.issuer = f"http://127.0.0.1:{runner.addresses[0][1]}"
     fake.stop = runner.cleanup
     secret = None
@@ -172,14 +173,22 @@ async def world(tmp_path, *, public=False, timeout=5.0, **config):
     else:
         secret = tmp_path / "client_secret"
         secret.write_text(SECRET + "\n", encoding="utf-8")
-    settings = OidcConfig(**{"issuer": fake.issuer, "client_id": CLIENT, "redirect_uri": CALLBACK, "client_secret_file": secret,
-                             "admin_group": "wardroom-admins", **config})
-    conn = database()
     try:
-        yield World(clock, fake, SignIn(settings, SessionStore(conn, clock), clock, Provider(settings, clock, timeout)), conn)
+        yield fake, OidcConfig(**{"issuer": fake.issuer, "client_id": CLIENT, "redirect_uri": CALLBACK, "client_secret_file": secret,
+                                  "admin_group": "wardroom-admins", **config})
     finally:
         await runner.cleanup()
-        conn.close()
+
+
+@asynccontextmanager
+async def world(tmp_path, *, public=False, timeout=5.0, **config):
+    clock = Clock()
+    async with provider(tmp_path, clock, public=public, **config) as (fake, settings):
+        conn = database()
+        try:
+            yield World(clock, fake, SignIn(settings, SessionStore(conn, clock), clock, Provider(settings, clock, timeout)), conn)
+        finally:
+            conn.close()
 
 
 def unsigned(claims, header):

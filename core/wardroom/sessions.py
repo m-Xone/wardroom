@@ -23,22 +23,8 @@ IDLE_SECONDS = 8 * 3600
 ABSOLUTE_SECONDS = 24 * 3600
 TOUCH_SECONDS = 60              # last use is written at most this often, so a session can end up to this much early
 
-USERS_SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, email TEXT NOT NULL DEFAULT '',
-  email_verified INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '',
-  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'admin')),
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
-  created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, UNIQUE (issuer, subject));
-"""
-
-# Times are seconds since 1970 here, not text as in the other tables: they are only ever subtracted.
-SESSIONS_SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-  id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users (id), created_at REAL NOT NULL, last_used_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
-"""
-
+# Times of sessions are seconds since 1970, not text as in the other tables: they are only ever subtracted. The tables are
+# in db.py.
 USER_COLUMNS = ("id", "issuer", "subject", "email", "email_verified", "name", "role", "status", "created_at", "last_seen_at")
 _SELECT_USER = "SELECT " + ", ".join(f"u.{c}" for c in USER_COLUMNS)
 
@@ -69,10 +55,11 @@ def hash_of(session_id: str) -> str:
 class SessionStore:
     """On a connection in autocommit mode (isolation_level=None), like the one in db.py, from the event-loop thread only."""
 
-    def __init__(self, conn: sqlite3.Connection, clock: Callable[[], float] = time.time):
+    def __init__(self, conn: sqlite3.Connection, clock: Callable[[], float] = time.time, joined: Callable[[str], None] = lambda user_id: None):
+        """`joined` is called with the id of whoever signs in, in the same transaction: a new user is given what each has."""
         if conn.isolation_level is not None:        # otherwise a revocation could sit in a transaction nobody commits
             raise ValueError("SessionStore needs a connection with isolation_level=None")
-        self.conn, self.clock = conn, clock
+        self.conn, self.clock, self.joined = conn, clock, joined
 
     @contextmanager
     def _together(self) -> Iterator[None]:
@@ -90,7 +77,7 @@ class SessionStore:
 
     def _now(self) -> tuple[float, str]:
         now = self.clock()
-        return now, datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="milliseconds")
+        return now, datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     # -- signing in --------------------------------------------------------------------------------
     def sign_in(self, issuer: str, subject: str, *, email: str = "", email_verified: bool = False, name: str = "",
@@ -109,6 +96,7 @@ class SessionStore:
             user = self._user("u.issuer=? AND u.subject=?", issuer, subject)
             if user.status != "active":
                 raise Disabled()            # which also takes back what was just written
+            self.joined(user.id)
             self.conn.execute("DELETE FROM sessions WHERE id_hash=? OR created_at<=? OR last_used_at<=?",
                               (hash_of(replaces), now - ABSOLUTE_SECONDS, now - IDLE_SECONDS))
             self.conn.execute("INSERT INTO sessions (id_hash, user_id, created_at, last_used_at) VALUES (?, ?, ?, ?)",
@@ -164,6 +152,8 @@ class SessionStore:
 
     def set_status(self, user_id: str, status: str) -> None:
         """Disabling also ends the user's sessions, so enabling the account later does not bring old ones back."""
+        if status not in ("active", "disabled"):
+            raise ValueError(f"no such status: {status}")
         with self._together():
             self.conn.execute("UPDATE users SET status=? WHERE id=?", (status, user_id))
             if status != "active":
@@ -172,4 +162,4 @@ class SessionStore:
 
 def _as_user(row: sqlite3.Row | tuple) -> User:
     fields = dict(zip(USER_COLUMNS, row))           # the session's columns, if any, come after the user's
-    return User(**{**fields, "email_verified": bool(fields["email_verified"])})
+    return User(**{**fields, "email_verified": bool(fields["email_verified"]), "email": fields["email"] or "", "name": fields["name"] or ""})

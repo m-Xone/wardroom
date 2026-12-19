@@ -124,6 +124,9 @@ class Ctx:
         return p
 
 
+NO_HOSTING = ("Hosted apps and previews are not available on a shared Wardroom yet. Put what you built in the workspace and say in your result how to "
+              "run it; tell the user that it could not be hosted.")
+
 Handler = Callable[[Ctx, dict], Awaitable[Any]]
 
 
@@ -602,6 +605,8 @@ async def sandbox_destroy(ctx: Ctx, a: dict):
       {"port": {"type": "integer", "description": "Port the server listens on inside the sandbox."},
        "sandbox": s("Sandbox name (default 'main').")}, ["port"])
 async def sandbox_expose(ctx: Ctx, a: dict):
+    if ctx.app.store.shared:
+        raise ToolError(NO_HOSTING)
     sb = await ctx.app.sandboxes.ensure(ctx.thread_id, _not_reserved(a.get("sandbox") or "main"), ctx.agent["id"])
     return {"url": await ctx.app.sandboxes.expose(sb, int(a["port"]))}
 
@@ -1021,6 +1026,8 @@ async def consult_ancestors(ctx: Ctx, a: dict):
        "description": s("One line describing the app.")},
       ["name", "source_dir", "kind"])
 async def deploy_app(ctx: Ctx, a: dict):
+    if ctx.app.store.shared:
+        raise ToolError(NO_HOSTING)
     if not APP_NAME.match(a["name"]):
         raise ToolError("invalid app name: use 3-40 lowercase letters, digits and '-', starting with a letter")
     source = ctx.at(a["source_dir"])
@@ -1045,6 +1052,8 @@ async def deploy_app(ctx: Ctx, a: dict):
       {"name": s("App name."), "log_lines": {"type": "integer", "description": "How many log lines to include (default 60)."}},
       ["name"])
 async def app_status(ctx: Ctx, a: dict):
+    if ctx.app.store.shared:
+        raise ToolError(NO_HOSTING)
     app_obj = await ctx.app.stoa.app(a["name"])
     logs = ""
     if app_obj.get("kind") == "service":
@@ -1055,6 +1064,8 @@ async def app_status(ctx: Ctx, a: dict):
 
 @tool("list_apps", "both", "List the web apps hosted on Stoa with their URLs and status.")
 async def list_apps(ctx: Ctx, a: dict):
+    if ctx.app.store.shared:
+        raise ToolError(NO_HOSTING)
     apps = await ctx.app.stoa.apps()
     return [{"name": x["name"], "url": x["url"], "kind": x["kind"], "status": x["status"],
              "description": (x.get("manifest") or {}).get("description", "")} for x in apps] or "No apps deployed."

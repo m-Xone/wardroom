@@ -14,8 +14,15 @@ from .upgrade import DatabaseError
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    cfg = config.load()
+    try:
+        cfg = config.load()
+    except ValueError as e:            # the settings of a shared install (shared.py), for one
+        logging.getLogger("wardroom").error("%s", e)
+        sys.exit(5)
     logging.getLogger("wardroom").info("home=%s llm=%s web=%s", cfg.home, cfg.llm_mode, cfg.web_dir)
+    if cfg.oidc:
+        logging.getLogger("wardroom").info("shared install at %s, signing in with %s%s", cfg.public_url, cfg.oidc.issuer,
+                                           "" if cfg.oidc.admin_group else "; no administrators' group is set, so nobody is an administrator")
     try:
         app = create_app(cfg)
     except DatabaseError as e:         # says what is wrong and what to do; a traceback would only bury it

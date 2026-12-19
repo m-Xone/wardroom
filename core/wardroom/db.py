@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL DEFAULT 'member', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, last_seen_at TEXT,
   UNIQUE (issuer, subject));
 
+-- Of a shared install (sessions.py). The hash of the id in the browser's cookie, never the id.
+CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
+
 CREATE TABLE IF NOT EXISTS namespaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, created_by TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS members (
   user_id TEXT NOT NULL, namespace_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', added_at TEXT NOT NULL, PRIMARY KEY (user_id, namespace_id));

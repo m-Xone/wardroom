@@ -37,6 +37,9 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   # time, and what one user's agents may cost in a day. Set for everyone alike; 0 = no such limit.
                   "max_agents_per_user": 0, "daily_budget_per_user_usd": 0.0}
 
+FAIR_SHARE = {"max_agents_per_user": 6, "daily_budget_per_user_usd": 100.0}        # the two above, where people sign in
+AWAY_DAYS = 30
+
 TERMINAL_TASK = ("done", "failed", "cancelled")
 # `disputed`: the review rounds ran out with reviewers still objecting. The author's part is over, but the task is not
 # done: nothing that depends on it starts until the director accepts it, reopens it, replaces it or cancels it.
@@ -73,6 +76,7 @@ class Store(MemoryMixin):
         self.log = logging.getLogger("wardroom")
         self._owners: dict[str, str] = {}          # thread -> owner
         self._namespaces: dict[str, str] = {}
+        self.shared = False                        # an install with sign-in (shared.py)
 
     # ------------------------------------------------------------------ settings, which are each user's own
     def owner_of(self, thread_id: str) -> str | None:
@@ -89,8 +93,14 @@ class Store(MemoryMixin):
         self.db.update("threads", thread_id, owner_id=user_id)
 
     def ownerless(self, thread_id: str) -> bool:
-        """The owner has left the namespace the thread is in."""
-        return not self.db.val("SELECT 1 FROM threads t JOIN members m ON m.namespace_id=t.namespace_id AND m.user_id=t.owner_id WHERE t.id=?", thread_id)
+        """The owner has left the namespace the thread is in, or may no longer sign in."""
+        return not self.db.val("SELECT 1 FROM threads t JOIN members m ON m.namespace_id=t.namespace_id AND m.user_id=t.owner_id "
+                               "JOIN users u ON u.id=t.owner_id AND u.status='active' WHERE t.id=?", thread_id)
+
+    def owner_away(self, thread_id: str) -> bool:
+        """The owner has not been here for so long that work and spending should not go on unattended."""
+        return self.shared and bool(self.db.val("SELECT 1 FROM threads t JOIN users u ON u.id=t.owner_id WHERE t.id=? AND u.last_seen_at < ?",
+                                                thread_id, now(-AWAY_DAYS * 86_400)))
 
     def namespace_of(self, thread_id: str) -> str | None:
         """Where a thread's memory and lessons are kept, and whose agents its agents can reach (namespaces.py)."""
@@ -112,11 +122,14 @@ class Store(MemoryMixin):
     def user_name(self, user_id: str | None) -> str:
         return (self.db.val("SELECT name FROM users WHERE id=?", user_id) if user_id else None) or "somebody who has left"
 
+    def identity(self, user_id: str) -> dict:
+        return self.db.one("SELECT name, email FROM users WHERE id=?", user_id) or {}
+
     def directory(self) -> list[dict]:
         return self.db.all("SELECT id, name, email FROM users WHERE status='active' ORDER BY name COLLATE NOCASE LIMIT 5000")
 
     def several_users(self) -> bool:
-        return self.db.val("SELECT COUNT(*) FROM users") > 1
+        return self.shared or self.db.val("SELECT COUNT(*) FROM users WHERE status='active'") > 1
 
     def profile(self, user_id: str | None) -> dict:
         return {**DEFAULT_PROFILE, **self.db.get_user_setting(user_id, "profile", {})}
@@ -127,7 +140,8 @@ class Store(MemoryMixin):
     def shared_limits(self) -> dict:
         """The limits that hold for the whole install."""
         saved = self.db.get_setting("limits", {})
-        return {k: saved.get(k, DEFAULT_LIMITS[k]) for k in SHARED_LIMITS}
+        standard = {**DEFAULT_LIMITS, **(FAIR_SHARE if self.shared else {})}
+        return {k: saved.get(k, standard[k]) for k in SHARED_LIMITS}
 
     def limits(self, user_id: str | None) -> dict:
         return {**DEFAULT_LIMITS, **self.db.get_user_setting(user_id, "limits", {}), **self.shared_limits()}

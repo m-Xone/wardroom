@@ -9,7 +9,7 @@ import time
 
 from . import models
 from .config import Config
-from .db import DB, EVERYONE, LOCAL, SHARED_LIMITS, dumps, now
+from .db import DB, EVERYONE, LOCAL, SHARED_LIMITS, NotFound, dumps, now
 from .endpoint import Endpoint
 from .events import Events
 from .decisions import Decisions
@@ -38,6 +38,9 @@ class App:
         self.db = DB(cfg.db_path)
         self.events = Events(self.db)
         self.store = Store(self.db, self.events)
+        self.store.shared = cfg.oidc is not None
+        # Nobody can sign in as the local user of an install that has become a shared one, so nothing runs for them either.
+        self.db.run("UPDATE users SET status=? WHERE id=?", "disabled" if self.store.shared else "active", LOCAL)
         # The user's custom endpoint and environment variables, in force before the provider exists: its first
         # client must already see them.
         self.endpoint = Endpoint(cfg, self.db)
@@ -305,6 +308,31 @@ class App:
         if self.endpoint.reload():
             self.runtime.resume_errors()
         self.events.emit("settings.changed", {}, to=EVERYONE)
+        self.runtime.poke()
+
+    # ------------------------------------------------------------------ people
+    def people(self) -> list[dict]:
+        """Everybody who has signed in, for administrators: who they are and what they use, never what they work on."""
+        counts = {r["owner"]: r["n"] for r in self.db.all("SELECT t.owner_id AS owner, COUNT(*) AS n FROM agents a JOIN threads t ON t.id=a.thread_id "
+                                                          "WHERE a.status='running' GROUP BY t.owner_id")}
+        return [{**u, "email_verified": bool(u["email_verified"]), "running_agents": counts.get(u["id"], 0), "spent_today_usd": self.store.spent_today(u["id"])}
+                for u in self.db.all("SELECT id, name, email, email_verified, role, status, created_at, last_seen_at FROM users WHERE id != ? OR status='active' "
+                                     "ORDER BY status, name COLLATE NOCASE", LOCAL)]
+
+    def set_user_status(self, user_id: str, status: str) -> None:
+        """A disabled user is out at once: no session, no live page, and their agents stop at the next safe point."""
+        if status not in ("active", "disabled"):
+            raise ValueError("status must be 'active' or 'disabled'")
+        if not self.db.val("SELECT 1 FROM users WHERE id=? AND id != ?", user_id, LOCAL):
+            raise NotFound(f"user {user_id} not found")
+        with self.db.tx():
+            self.db.update("users", user_id, status=status)
+            if status == "disabled":
+                self.db.run("DELETE FROM sessions WHERE user_id=?", user_id)
+        if status == "disabled":
+            self.events.cut(user_id)
+            for a in self.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.owner_id=? AND a.status='running'", user_id):
+                self.runtime.interrupt(a["id"])
         self.runtime.poke()
 
     # ------------------------------------------------------------------ deletion

@@ -14,9 +14,12 @@ import { SandboxSection } from './settings/sandbox.js';
 import { NetworkSection } from './settings/network.js';
 import { BlockedSection } from './settings/blocked.js';
 import { NamespacesSection } from './settings/namespaces.js';
+import { AccountSection, PeopleSection } from './settings/account.js';
 
 /** [section, label, what you would type to find it]. The element id of a section is `set-<section>`. */
 export const SETTINGS_SECTIONS = [
+  ['account', 'Your account', 'sign out name email'],
+  ['people', 'People', 'users members administrator disable'],
   ['access', 'Model access', 'api key oauth token sign in credentials'],
   ['endpoint', 'Model endpoint and environment', 'base url gateway proxy custom model names environment variables env headers claude code'],
   ['profile', 'Profile', 'verbosity tone custom instructions'],
@@ -48,8 +51,11 @@ export function SettingsPage({ section }) {
   const hasEgress = !!(settings && settings.egress);
   const hasLineage = !!(settings && settings.limits && 'lifespan_tokens' in settings.limits);
   const hasEndpoint = !!(settings && settings.endpoint);
+  const signIn = !!(settings && settings.sign_in);
+  const admin = !settings || !settings.user || settings.user.role === 'admin';
   const jumps = SETTINGS_SECTIONS.filter(([id]) => (settings || id === 'appearance')
-    && (hasEgress || (id !== 'network' && id !== 'blocked')) && (hasLineage || id !== 'lineage') && (hasEndpoint || id !== 'endpoint'));
+    && (hasEgress || (id !== 'network' && id !== 'blocked')) && (hasLineage || id !== 'lineage') && (hasEndpoint || id !== 'endpoint')
+    && (signIn || (id !== 'account' && id !== 'people')) && (admin || !['people', 'access', 'network'].includes(id)));
   const status = systemStatus(conn, settings, error);
   const mode = settings && settings.llm ? settings.llm.mode : null;
   // The state of the installation in one line: what a reader should know before changing anything below.
@@ -77,15 +83,16 @@ export function SettingsPage({ section }) {
         ${error ? html`<${ErrorBox} error=${error} onRetry=${() => actions.loadSettings()} compact />` : null}
         ${!settings && !error ? html`<${Loading} label="Loading settings…" />` : null}
         ${settings ? html`
-          <${ApiKeySection} settings=${settings} />
-          <${EndpointSection} settings=${settings} />
+          ${signIn ? html`<${AccountSection} settings=${settings} />` : null}
+          ${signIn && admin ? html`<${PeopleSection} me=${settings.user.id} />` : null}
+          ${admin ? html`<${ApiKeySection} settings=${settings} /><${EndpointSection} settings=${settings} />` : null}
           <${ProfileSection} settings=${settings} />
           <${NamespacesSection} />
           <${DefaultsSection} settings=${settings} />
           <${LimitsSection} settings=${settings} />
           <${LineageSection} settings=${settings} />
           <${SandboxSection} settings=${settings} />
-          ${hasEgress ? html`<${NetworkSection} settings=${settings} /><${BlockedSection} />` : null}` : null}
+          ${hasEgress ? html`${admin ? html`<${NetworkSection} settings=${settings} />` : null}<${BlockedSection} />` : null}` : null}
         <${AppearanceSection} />
         ${settings ? html`<${SystemSection} settings=${settings} conn=${conn} />` : null}
       </div>
