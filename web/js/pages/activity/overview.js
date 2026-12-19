@@ -7,6 +7,7 @@
 import { html, useMemo, useState } from '../../lib/preact.js';
 import { fmtCost, fmtTokens, plural, roleHue, roleLabel, sortAgents, statusLabel } from '../../lib/format.js';
 import { elapsed } from '../../lib/time.js';
+import { plainSnippet } from '../../lib/markdown.js';
 import { useStore } from '../../store.js';
 import { AgentLink, IconButton, Markdown, Progress, cx } from '../../components/ui.js';
 import { RaiseBudget, holdText, holdTone } from '../../components/mission-hold.js';
@@ -313,6 +314,7 @@ function CrewRow({ agent: a, task, onOpen, selected }) {
 }
 
 export function CrewPanel({ agents, tasks, usage, bus, onOpenAgent, onOpenMessages, selectedId }) {
+  const threads = useStore((x) => x.threads);
   const byTask = useMemo(() => Object.fromEntries(tasks.map((t) => [t.id, t])), [tasks]);
   // Whoever is working floats to the top; within that, a stable role order so rows do not shuffle.
   const sorted = useMemo(() => {
@@ -338,7 +340,8 @@ export function CrewPanel({ agents, tasks, usage, bus, onOpenAgent, onOpenMessag
     ${recent.length ? html`<div class="crew-msgs">
       <h3 class="part-label">Latest between agents</h3>
       ${recent.map((b) => html`<p class="crew-msg" key=${b.id}><${AgentLink} id=${b.from_agent_id} name=${b.from_name} agent=${byAgent[b.from_agent_id]} />${' '}to ${
-        byAgent[b.to] ? html`<${AgentLink} agent=${byAgent[b.to]} />` : b.to_name}: ${b.body.length > 180 ? b.body.slice(0, 179) + '…' : b.body}</p>`)}
+        byAgent[b.to] ? html`<${AgentLink} agent=${byAgent[b.to]} />` : b.to_name}${b.other_thread_id
+          ? html` <span class="muted">in ${(threads[b.other_thread_id] || {}).title || 'another thread'}</span>` : null}: ${plainSnippet(b.body, 180)}</p>`)}
       ${bus.length > recent.length ? html`<button type="button" class="link-btn" onClick=${onOpenMessages}>All ${bus.length} messages</button>` : null}
     </div>` : null}
   </aside>`;

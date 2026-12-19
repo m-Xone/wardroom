@@ -16,7 +16,7 @@ from helpers_lineage import call, crew, http, items, lesson  # noqa: E402
 from test_bequeath import ADD  # noqa: E402
 from test_succession import TESTAMENT, aged, hand_over  # noqa: E402
 
-MEMORY_KEYS = {"id", "kind", "scope", "thread_id", "title", "content", "tags", "pinned", "source", "created_at", "updated_at",
+MEMORY_KEYS = {"namespace_id", "id", "kind", "scope", "thread_id", "title", "content", "tags", "pinned", "source", "created_at", "updated_at",
                "role", "mission_id", "author", "status", "retired_reason", "locked", "stats", "source_ref"}
 AGENT_KEYS = {"id", "thread_id", "mission_id", "task_id", "role", "name", "model", "effort", "status", "activity",
               "pending_inbox", "turns", "created_at", "last_active_at", "usage", "error",

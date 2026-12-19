@@ -18,11 +18,11 @@ KEEP_EVENTS = 20_000
 class Subscription:
     def __init__(self, thread_id: str | None, audiences: tuple[str, ...]):
         self.thread_id = thread_id
-        self.audiences = audiences
+        self.audiences = audiences          # the user's own id first
         self.queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=5000)
 
-    def wants(self, event: dict) -> bool:
-        return event["owner_id"] in self.audiences and (self.thread_id is None or event["thread_id"] in (None, self.thread_id))
+    def wants(self, event: dict, people: set[str]) -> bool:
+        return (event["owner_id"] in self.audiences or self.audiences[0] in people) and (self.thread_id is None or event["thread_id"] in (None, self.thread_id))
 
 
 class Events:
@@ -30,24 +30,34 @@ class Events:
         self.db = db
         self.subs: set[Subscription] = set()
         self._since_prune = 0
-        self._owners: dict[str, str] = {}          # thread -> owner, which never changes
+        self._namespaces: dict[str, str] = {}          # thread -> its namespace, which never changes
+        self._members: dict[str, set[str]] = {}        # namespace -> who is in it now
 
-    def _owner(self, thread_id: str) -> str | None:
-        owner = self._owners.get(thread_id)
-        if owner is None:
-            owner = self.db.val("SELECT owner_id FROM threads WHERE id=?", thread_id)
-            if owner:
-                self._owners[thread_id] = owner
-        return owner
+    def _namespace(self, thread_id: str) -> str | None:
+        found = self._namespaces.get(thread_id)
+        if found is None:
+            found = self.db.val("SELECT namespace_id FROM threads WHERE id=?", thread_id)
+            if found:
+                self._namespaces[thread_id] = found
+        return found
+
+    def _people(self, audience: str | None) -> set[str]:
+        if audience not in self._members:
+            self._members[audience or ""] = {r["user_id"] for r in self.db.all("SELECT user_id FROM members WHERE namespace_id=?", audience)}
+        return self._members[audience or ""]
+
+    def forget_members(self, namespace_id: str) -> None:
+        """Somebody joined or left: the next event asks again who is in it."""
+        self._members.pop(namespace_id, None)
 
     def emit(self, type: str, data: dict[str, Any], thread_id: str | None = None, agent_id: str | None = None,
              to: str | None = None) -> None:
-        """An event of a thread goes to the thread's owner. Any other has to say who it is for: `to` is a user's id,
-        `db.EVERYONE` or `db.ADMINS`. (An event whose thread is gone reaches nobody.)"""
+        """An event of a thread goes to everybody in the thread's namespace. Any other has to say who it is for: `to` is the
+        id of a user or a namespace, `db.EVERYONE` or `db.ADMINS`. (An event whose thread is gone reaches nobody.)"""
         if to is None and thread_id is None:
             raise ValueError(f"the event '{type}' belongs to no thread and does not say who it is for")
         event = {"id": None, "ts": now(), "thread_id": thread_id, "agent_id": agent_id, "type": type, "data": data,
-                 "owner_id": to or self._owner(thread_id or "")}
+                 "owner_id": to or self._namespace(thread_id or "")}
         if type not in EPHEMERAL:
             cur = self.db.run("INSERT INTO events (ts, thread_id, agent_id, type, data, owner_id) VALUES (?,?,?,?,?,?)",
                               event["ts"], thread_id, agent_id, type, dumps(data), event["owner_id"])
@@ -56,8 +66,9 @@ class Events:
             if self._since_prune >= 2000:
                 self._since_prune = 0
                 self.db.run("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?", KEEP_EVENTS)
+        people = self._people(event["owner_id"]) if self.subs else set()
         for sub in list(self.subs):
-            if not sub.wants(event):
+            if not sub.wants(event, people):
                 continue
             try:
                 sub.queue.put_nowait(event)

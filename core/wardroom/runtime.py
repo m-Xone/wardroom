@@ -24,6 +24,7 @@ from .db import now
 from .llm import SILENT, LLMError, LLMRequest, LLMResult
 from .orch_common import finish_tool
 from .sandbox import REVIEW_SANDBOX
+from .store import DEFAULT_PROFILE
 
 if TYPE_CHECKING:
     from .app import App
@@ -76,7 +77,9 @@ def render_item(item: dict) -> str:
     # What an item carries (a job's output, another agent's words) must not be able to end it and begin another that
     # claims to come from the user.
     body = re.sub(r"<(/?)item\b", r"&lt;\1item", item["body"], flags=re.IGNORECASE)
-    sender = re.sub(r'[<>"\r\n]', " ", item["sender"])
+    data = item.get("data") or {}
+    by = (json.loads(data) if isinstance(data, str) else data).get("by") if item["sender"] == "user" else None
+    sender = re.sub(r'[<>"\r\n]', " ", f"user: {by['name']}" if by else item["sender"])        # in a shared namespace, which of them
     return f'<item kind="{item["kind"]}" from="{sender}" at="{local_stamp()}">\n{body}\n</item>'
 
 
@@ -276,8 +279,10 @@ class Runtime:
         message), never in the system prompt, so it cannot break the shared prompt cache."""
         thread = self.store.thread_row(agent["thread_id"])
         settings = json.loads(thread["settings"])
-        owner = self.store.owner_of(agent["thread_id"])
-        profile = self.store.profile(owner)
+        namespace = self.store.namespace_of(agent["thread_id"])
+        shared = self.store.is_shared(agent["thread_id"])
+        # Nobody's own profile goes into a shared thread: anybody there could have the agent repeat it.
+        profile = dict(DEFAULT_PROFILE) if shared else self.store.profile(self.store.owner_of(agent["thread_id"]))
         lines = ["<session_context>",
                  f"You are {agent['name']} (role: {agent['role']}) on the thread \"{thread['title']}\". "
                  f"Local time at session start: {local_stamp()}."]
@@ -285,6 +290,8 @@ class Runtime:
         if prompts.is_review_role(tools.rights_role(agent["role"])):
             lines.append(f"Your role reads and runs but does not change the work: your commands run in this thread's "
                          f"`{REVIEW_SANDBOX}` sandbox, where /workspace is mounted read-only and /scratch is yours to write in.")
+        if shared:
+            lines += ["", *self._company(agent["thread_id"], namespace)]
         if agent["role"] == "lead":
             lines.append(f"You are running on {agent['model']} at {agent['effort']} effort.")
             lines += ["", "## How the user wants to be addressed",
@@ -296,18 +303,18 @@ class Runtime:
                     lines.append(f"- {label}: {value}")
         elif profile["instructions"]:
             lines += ["", "## The user's standing instructions", profile["instructions"]]
-        memories = self.store.memory_list(owner, kind="memory", scope="global", limit=80)
-        lines += ["", "## Shared memory about the user"]
+        memories = self.store.memory_list(namespace, kind="memory", scope="global", limit=80)
+        lines += ["", "## What this namespace knows" if shared else "## Shared memory about the user"]
         lines += [f"- **{m['title']}**: {shown(m['content'])}" for m in memories] or ["(nothing saved yet)"]
         # Project knowledge for the thread. Lessons live in the same scope but belong to one role: they are shown
         # below, to the agents of that role only, with their track record.
-        local = [m for m in self.store.memory_list(owner, scope="thread", thread_id=agent["thread_id"], limit=400)
+        local = [m for m in self.store.memory_list(namespace, scope="thread", thread_id=agent["thread_id"], limit=400)
                  if m["kind"] != "lesson"][:40]
         if local:
             lines += ["", "## Memory and notes for this thread"]
             lines += [f"- [{m['kind']}] **{m['title']}**: {shown(m['content'])}" for m in local]
         lines += self.app.decisions.context(agent["thread_id"])
-        notes = self.store.memory_list(owner, kind="note", scope="global", limit=60)
+        notes = self.store.memory_list(namespace, kind="note", scope="global", limit=60)
         if notes:
             lines += ["", "## Shared notes (titles only; read them with memory_search)"] + [f"- {n['title']}" for n in notes]
         # The estate: what earlier agents of this role chose to pass on, and what this mission's crew has noted so
@@ -318,6 +325,18 @@ class Runtime:
         self.store.patch_agent_state(agent["id"], estate_ids=estate_ids)
         lines.append("</session_context>")
         return "\n".join(lines)
+
+    def _company(self, thread_id: str, namespace_id: str) -> list[str]:
+        """Who an agent in a shared namespace is working for."""
+        thread = self.store.thread_row(thread_id)
+        people = self.app.db.all("SELECT u.id, u.name FROM members m JOIN users u ON u.id=m.user_id WHERE m.namespace_id=? ORDER BY u.name", namespace_id)
+        return ["## Who this is for",
+                f"This thread is in the shared namespace \"{self.app.db.val('SELECT name FROM namespaces WHERE id=?', namespace_id)}\". "
+                f"{self.store.user_name(thread['owner_id'])} started it. Its members can all read it and write in it: "
+                + ", ".join(p["name"] or p["id"] for p in people[:50]) + (f" and {len(people) - 50} more" if len(people) > 50 else "") + ".",
+                "Each message from a person says which of them wrote it (from=\"user: NAME\"). Where they disagree, say so and ask, rather than following "
+                "whoever spoke last. What you save at scope `global` is known to every thread of this namespace, so save what helps the group, "
+                "and nothing personal about one of them."]
 
     def _system_notes(self, agent: dict) -> None:
         """Append queued operator notes (settings changed in the UI, memory edited elsewhere) as a mid-conversation

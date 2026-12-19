@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import api as api_module, config, routes as routes_module, viewer  # noqa: E402
 from wardroom.db import ADMINS, EVERYONE, LOCAL, now  # noqa: E402
-from wardroom.routes import ADMIN, OWNER, PUBLIC, RECORDS, USER  # noqa: E402
+from wardroom.routes import ADMIN, MEMBER, PUBLIC, RECORDS, STEWARD, USER  # noqa: E402
 
 from helpers_lineage import crew, http  # noqa: E402
 
@@ -29,13 +29,13 @@ BODIES = {"/api/threads/{thread_id}": {"title": "CHANGED"}, "/api/threads/{threa
           "/api/messages/{message_id}/answer": {"text": "CHANGED"}, "/api/threads/{thread_id}/todos": {"title": "CHANGED"},
           "/api/tasks/{task_id}": {"title": "CHANGED"}, "/api/agents/{agent_id}/message": {"content": "CHANGED"},
           "/api/agents/{agent_id}": {"effort": "low"}, "/api/missions/{mission_id}/budget": {"budget_usd": 5},
-          "/api/memory/{memory_id}": {"title": "CHANGED"}}
+          "/api/memory/{memory_id}": {"title": "CHANGED"}, "/api/namespaces/{namespace_id}": {"name": "CHANGED"}}
 
 
 def records(app, user: str) -> dict:
     """One of everything, every text of it carrying the user's word. Returns path parameter -> id."""
     word, db, store = MARK[user], app.db, app.store
-    db.insert("users", {"id": user, "name": word, "role": "member", "created_at": now()})
+    store.add_user(user, word)
     tid = store.create_thread(f"{word} thread", user)["id"]
     c = crew(app, title=word, tid=tid)
     app.post_user_message(tid, f"{word} says")
@@ -53,6 +53,9 @@ def records(app, user: str) -> dict:
                       "to_addr": "director", "to_name": "director", "body": word, "created_at": now()})
     db.insert("egress_log", {"ts": now(), "thread_id": tid, "sandbox_id": ids["sandbox_id"], "host": f"{word}.example", "port": 443,
                              "action": "deny", "reason": f"host not on the allowlist {word}"})
+    db.insert("requests", {"id": f"rq_{user}", "namespace_id": user, "from_thread_id": tid, "from_agent_id": c["lead"], "to_thread_id": tid, "title": word,
+                           "brief": word, "done_when": word, "status": "open", "created_at": now()})
+    ids.update(namespace_id=user, request_id=f"rq_{user}")
     db.insert("decisions", {"id": f"de_{user}", "thread_id": tid, "kind": "decision", "title": word, "content": word, "status": "active",
                             "created_at": now()})
     db.insert("workspace_versions", {"id": f"wv_{user}", "thread_id": tid, "label": word, "manifest": "{}", "created_at": now()})
@@ -63,7 +66,7 @@ def records(app, user: str) -> dict:
     db.set_user_setting(user, "profile", {"instructions": word})
     db.add_usage(user, "m", {"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
     for scope, kind in (("global", "memory"), ("family", "lesson"), ("thread", "lesson"), ("mission", "memory")):
-        item = store.memory_create(kind=kind, scope=scope, role="engineer" if kind == "lesson" else None, title=f"{word} {scope}", content=word, owner_id=user,
+        item = store.memory_create(kind=kind, scope=scope, role="engineer" if kind == "lesson" else None, title=f"{word} {scope}", content=word, namespace_id=user,
                                    thread_id=tid if scope in ("thread", "mission") else None, mission_id=c["mid"] if scope == "mission" else None)
     ids["memory_id"] = item["id"]
     folder = app.cfg.workspace(tid)
@@ -97,9 +100,9 @@ class World:
         tid, out = self.ids[user]["thread_id"], {}
         for (table,) in self.app.db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
             columns = {r[1] for r in self.app.db.conn.execute(f"PRAGMA table_info({table})")}
-            where = ("owner_id=?1" if "owner_id" in columns else "thread_id=?2" if "thread_id" in columns else
+            where = ("namespace_id=?1" if "namespace_id" in columns else "id=?1" if table == "namespaces" else "owner_id=?1" if "owner_id" in columns else "thread_id=?2" if "thread_id" in columns else
                      "agent_id IN (SELECT id FROM agents WHERE thread_id=?2)" if table == "transcript" else
-                     "memory_id IN (SELECT id FROM memory WHERE owner_id=?1)" if table == "memory_events" else
+                     "memory_id IN (SELECT id FROM memory WHERE namespace_id=?1)" if table == "memory_events" else
                      "user_id=?1" if "user_id" in columns else "id=?1" if table == "users" else None)
             if where:
                 out[table] = [dict(r) for r in self.app.db.conn.execute(f"SELECT * FROM {table} WHERE {where} AND ?1 != ?2", (user, tid))]
@@ -145,7 +148,7 @@ def test_every_record_of_somebody_elses_is_like_one_that_does_not_exist(world):
     tried, before, secrets = 0, world.rows("bob"), world.secrets("bob")
     files = {p: p.read_bytes() for p in (world.app.cfg.threads_dir / world.ids["bob"]["thread_id"]).rglob("*") if p.is_file()}
     for method, path in in_order(world.declared):
-        if world.declared[(method, path)] != OWNER:
+        if world.declared[(method, path)] not in (MEMBER, STEWARD):
             continue
         body = BODIES.get(path) if method in ("POST", "PATCH", "PUT") else None
         body = body or ({} if method == "POST" else None)
@@ -165,7 +168,7 @@ def test_ones_own_records_are_reached_by_the_same_requests(world):
     """Without this, a guard that refuses everybody would pass the test above."""
     secrets = world.secrets("bob")
     for method, path in in_order(world.declared):
-        if world.declared[(method, path)] != OWNER or path == "/api/threads/{thread_id}/files/raw":        # raw is not JSON
+        if world.declared[(method, path)] not in (MEMBER, STEWARD) or path == "/api/threads/{thread_id}/files/raw":        # raw is not JSON
             continue
         body = BODIES.get(path) if method in ("POST", "PATCH", "PUT") else None
         status, answer = world.ask(ANN, method, fill(path, world.ids["ann"]), body or ({} if method == "POST" else None), queries(path))
@@ -184,7 +187,7 @@ def test_lists_hold_ones_own_and_no_filter_reaches_further(world):
     asked = ["", *(f"{k}={bob[k]}" for k in ("thread_id", "mission_id", "agent_id")), "q=" + MARK["bob"], "living=0", "archived=1", "status=all",
              "ids=" + ",".join(p["id"] for p in posts), "scope=global", "scope=family&role=engineer", f"thread_id={bob['thread_id']}&scope=thread"]
     for method, path in in_order(world.declared):
-        if world.declared[(method, path)] != USER or method != "GET" or path == "/api/events":
+        if world.declared[(method, path)] != USER or method != "GET" or path in ("/api/events", "/api/users"):          # colleagues' names are for everybody
             continue
         for query in asked:
             for post in posts if "{post_id}" in path else posts[:1]:
@@ -200,10 +203,14 @@ def test_lists_hold_ones_own_and_no_filter_reaches_further(world):
     assert {"/api/threads", "/api/agents", "/api/activity", "/api/feed", "/api/attention", "/api/egress/log", "/api/egress/blocked", "/api/memory"} <= self_shown
 
 
+def test_the_directory_says_who_there_is_and_nothing_else(world):
+    assert {tuple(sorted(u)) for u in json.loads(world.ask(ANN, "GET", "/api/users")[1])} == {("email", "id", "name")}
+
+
 def test_counts_are_of_ones_own(world):
     one = {p: world.ask(ANN, "GET", p)[1] for p in ("/api/memory/outline", "/api/lineage", "/api/lineage/engineer")}
     usage = json.loads(world.ask(ANN, "GET", "/api/activity")[1])["usage_today"]
-    world.app.store.memory_create(kind="lesson", scope="family", role="engineer", title="t", owner_id="bob")
+    world.app.store.memory_create(kind="lesson", scope="family", role="engineer", title="t", namespace_id="bob")
     crew(world.app, title="more", tid=world.ids["bob"]["thread_id"], workers=3)
     assert {p: world.ask(ANN, "GET", p)[1] for p in one} == one
     assert json.loads(world.ask(ANN, "GET", "/api/activity")[1])["usage_today"] == usage and usage["cost_usd"] == 1.0
@@ -230,7 +237,7 @@ def test_what_a_user_makes_is_theirs(world):
     status, thread = world.ask(ANN, "POST", "/api/threads", {"title": "new", "message": "hello"})
     tid = json.loads(thread)["id"]
     item = json.loads(world.ask(ANN, "POST", "/api/memory", {"kind": "memory", "scope": "global", "title": "t", "content": "c"})[1])
-    owners = [world.app.db.val(f"SELECT owner_id FROM {t} WHERE id=?", i) for t, i in (("threads", tid), ("memory", item["id"]))]
+    owners = [world.app.db.val(f"SELECT namespace_id FROM {t} WHERE id=?", i) for t, i in (("threads", tid), ("memory", item["id"]))]
     assert status == 200 and owners == ["ann", "ann"]
     assert world.ask(BOB, "GET", f"/api/threads/{tid}")[0] == 404 and item["id"] not in world.ask(BOB, "GET", "/api/memory")[1]
 
@@ -238,7 +245,7 @@ def test_what_a_user_makes_is_theirs(world):
 def test_what_an_agent_writes_belongs_to_whoever_it_works_for(world):
     for scope, kind in (("global", "memory"), ("family", "lesson")):
         item = world.app.store.memory_create(kind=kind, scope=scope, role="engineer" if kind == "lesson" else None, title="t", actor=world.ids["bob"]["agent_id"], source="agent")
-        assert world.app.db.val("SELECT owner_id FROM memory WHERE id=?", item["id"]) == "bob"
+        assert world.app.db.val("SELECT namespace_id FROM memory WHERE id=?", item["id"]) == "bob"
         assert item["id"] not in world.ask(ANN, "GET", "/api/memory")[1]
 
 
@@ -299,7 +306,7 @@ def test_the_event_stream_carries_ones_own_live_and_missed(world):
         for user, word in MARK.items():
             app.store.add_message(ids[user]["thread_id"], "user", f"{word} live")
             app.events.emit("agent.delta", {"text": f"{word} delta"}, ids[user]["thread_id"], ids[user]["agent_id"])
-            app.store.memory_create(kind="memory", scope="global", title=f"{word} item", owner_id=user)
+            app.store.memory_create(kind="memory", scope="global", title=f"{word} item", namespace_id=user)
         app.events.emit("settings.changed", {"for": "all"}, to=EVERYONE)
         app.events.emit("app.changed", {"for": "admins"}, to=ADMINS)
     start = app.db.val("SELECT MAX(id) FROM events")
@@ -349,7 +356,7 @@ def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
 
 
 def test_a_row_without_an_owner_is_nobodys(world):
-    world.app.db.run("UPDATE threads SET owner_id=NULL WHERE owner_id='bob'")
+    world.app.db.run("UPDATE threads SET namespace_id=NULL WHERE namespace_id='bob'")
     for user in (ANN, BOB, ROOT, viewer.LOCAL_USER):
         assert world.ask(user, "GET", f"/api/threads/{world.ids['bob']['thread_id']}")[0] == 404
 
@@ -368,7 +375,7 @@ def test_a_route_that_does_not_say_who_may_call_it_stops_the_service(world):
     from fastapi import APIRouter
     router = APIRouter(prefix="/api")
     routes = routes_module.Routes(router, None)
-    for path, access in (("/x", "anyone"), ("/x/{thread_id}", USER), ("/x", OWNER), ("/x/{widget_id}", OWNER)):
+    for path, access in (("/x", "anyone"), ("/x/{thread_id}", USER), ("/x", MEMBER), ("/x/{widget_id}", MEMBER)):
         with pytest.raises(RuntimeError):
             routes.get(path, access)
     router.get("/open")(lambda: None)
@@ -381,7 +388,7 @@ def test_the_api_reads_through_the_caller_alone():
     writes = re.compile(r"core\.db\.(update|run)\(|core\.store\.(create_\w+|touch_thread|set_task|memory_create|memory_update|memory_delete)\(")
     for n, line in enumerate((CORE / "api.py").read_text(encoding="utf-8").splitlines(), 1):
         for use in re.finditer(r"core\.(db|store|lineage|feed)\.\w+\(", line):
-            assert writes.match(use[0]) or use[0] in ("core.store.profile(", "core.store.defaults(", "core.store.limits(", "core.store.several_users(", "core.lineage.retire_by_user("), \
+            assert writes.match(use[0]) or use[0] in ("core.store.profile(", "core.store.defaults(", "core.store.limits(", "core.store.several_users(", "core.store.directory(", "core.lineage.retire_by_user("), \
                 f"api.py:{n}: {line.strip()}"
 
 
@@ -394,4 +401,4 @@ def test_the_sole_user_of_an_install_without_sign_in_has_everything(tmp_path):
     async def go():
         return [(await http(api, "GET", p))[0] for p in (f"/api/threads/{c['tid']}", f"/api/agents/{c['worker']}", "/api/apps", "/api/settings")]
     assert asyncio.run(go()) == [200] * 4
-    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id"}
+    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id"}

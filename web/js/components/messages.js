@@ -5,6 +5,7 @@ import { clock, elapsed, fullTime } from '../lib/time.js';
 import { fmtTokens, roleHue, roleLabel, statusLabel } from '../lib/format.js';
 import { acceptanceOf, acceptanceWarning, isOpenMission, isSolo } from '../lib/missions.js';
 import { useStore } from '../store.js';
+import { useMe, writerName } from '../lib/namespaces.js';
 import { links } from '../router.js';
 import { Markdown, Progress, cx } from './ui.js';
 import { RaiseBudget, holdText, holdTone } from './mission-hold.js';
@@ -170,9 +171,11 @@ function SuccessionNotice({ message }) {
 }
 
 export function MessageRow({ message: m }) {
+  const writer = writerName((m.meta || {}).by, useMe());
   if (m.role === 'notice') return html`<${Notice} message=${m} />`;
   if (m.role === 'user') {
-    return html`<div class=${cx('msg msg-user', m.pending && 'is-pending', m.failed && 'is-failed')}>
+    return html`<div class=${cx('msg msg-user', writer && 'is-other', m.pending && 'is-pending', m.failed && 'is-failed')}>
+      ${writer ? html`<div class="msg-by">${writer}</div>` : null}
       <div class="msg-bubble"><${Markdown} text=${m.content} /></div>
       <div class="msg-foot">
         ${m.failed ? html`<span class="text-err">Not sent. ${m.error || ''}</span>

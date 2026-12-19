@@ -705,6 +705,41 @@ to `director` in a solo order is recorded, and shown, as sent to the lead.
 
 ---
 
+### 1.10 Namespaces, and work between threads
+
+A thread belongs to one namespace, and everybody in it can read and write in the thread. Everybody has a private namespace,
+whose id is their user id; shared ones have members, of whom some are managers. What §1 calls the caller's own records are
+those in the namespaces they are in. `403` also means: this is for the thread's owner or a manager of its namespace
+(deleting a thread, its missions' budgets), or for a manager (the namespace itself).
+
+| Method & path | Body | Returns |
+|---|---|---|
+| `GET /namespaces` | | `[{id, name, kind: private\|shared, created_at, threads, members: [{id, name, email, role: member\|manager}]}]`, the private one first |
+| `POST /namespaces` | `{name}` | the namespace; whoever creates it manages it |
+| `PATCH /namespaces/{id}` | `{name}` | the namespace |
+| `PUT /namespaces/{id}/members/{user_id}` | `{role?}` | the namespace. Adds somebody, or changes their role |
+| `DELETE /namespaces/{id}/members/{user_id}` | | `{ok:true}`. They see nothing of it from then on. A namespace keeps at least one manager |
+| `POST /namespaces/{id}/leave` | | `{ok:true}` |
+| `GET /users` | | `[{id, name, email}]`: everybody on the install |
+| `POST /threads/{id}/take` | | `Thread`. Become the owner of a thread whose owner has left; until then its agents are paused |
+| `GET /requests?thread_id=&open=1` | | `[Request]`, newest first |
+| `POST /requests/{id}/withdraw` | | `Request`. Only while nobody has answered it |
+
+`POST /threads` and `POST /memory` take a `namespace_id` (default: the private one). `Thread` has `namespace_id` and
+`owner: {id, name, left}`, `Memory` has `namespace_id`, and a message a person wrote in a shared namespace has
+`meta.by: {id, name}`. A message between agents of two threads has `other_thread_id`, and both threads list it.
+
+```jsonc
+// Request: work one thread asks of another
+{ "id": "rq_…", "status": "open",   // open | accepted | declined | withdrawn, then done | failed | cancelled
+  "title": "…", "brief": "…", "done_when": "…", "answer": "what the other lead said, or null",
+  "from": { "thread_id": "th_…", "title": "…", "agent_id": "ag_…", "name": "Director", "role": "director", "mission_id": "mi_… or null" },
+  "to": { "thread_id": "th_…", "title": "…" }, "mission_id": "the mission it became, or null",
+  "created_at": "…", "answered_at": null, "finished_at": null }
+```
+
+---
+
 ## 2. Core live stream (`GET /api/events`, Server-Sent Events)
 
 A stream carries the caller's own events, and those meant for everyone.
@@ -740,6 +775,8 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `sandbox.output` | `{sandbox_id, exec_id, agent_id, command?: "…" (first chunk only), text, done?: true, exit_code?: 0}` | **ephemeral**; live command output |
 | `memory.changed` | `{op: "created"\|"updated"\|"deleted", memory?: Memory, id}` | `updated` also covers a change of `stats` or `status` (kept, dropped, retired, displaced, restored). The envelope's `thread_id` is null for global and family items, so every stream receives those |
 | `lineage.changed` | `{role, thread_id}` | an agent of that role left a bequest, or a seat changed hands; refetch `/lineage` and the family. A succession also sends `agent.created` (the heir), `agent.updated` (the retired agent), `thread.updated`, and `mission.updated` / `task.updated` / `schedule.changed` for what was re-pointed, plus a `message.created` notice |
+| `request.changed` | `{request: Request}` | work asked of another thread was answered, finished or withdrawn (§1.10) |
+| `namespaces.changed` | `{id}` | a namespace was created or renamed, or its members changed; refetch `/namespaces` and `/threads` |
 | `schedule.changed` | `{thread_id}` | refetch schedules |
 | `app.changed` | `{name}` | refetch apps |
 | `settings.changed` | `{}` | refetch settings (also sent when the egress policy, a thread's `egress_allow` or the model endpoint and environment change; the payload is always empty) |

@@ -13,12 +13,14 @@ import { LimitsSection, LineageSection } from './settings/limits.js';
 import { SandboxSection } from './settings/sandbox.js';
 import { NetworkSection } from './settings/network.js';
 import { BlockedSection } from './settings/blocked.js';
+import { NamespacesSection } from './settings/namespaces.js';
 
 /** [section, label, what you would type to find it]. The element id of a section is `set-<section>`. */
 export const SETTINGS_SECTIONS = [
   ['access', 'Model access', 'api key oauth token sign in credentials'],
   ['endpoint', 'Model endpoint and environment', 'base url gateway proxy custom model names environment variables env headers claude code'],
   ['profile', 'Profile', 'verbosity tone custom instructions'],
+  ['namespaces', 'Namespaces', 'team share members people project private collaborate'],
   ['models', 'Models', 'default model effort per role override'],
   ['limits', 'Limits', 'budget daily limit concurrent agents review rounds independent check acceptance reminder'],
   ['lineage', 'Lifespan and lessons', 'lifespan tokens successor heir lessons estate'],
@@ -78,6 +80,7 @@ export function SettingsPage({ section }) {
           <${ApiKeySection} settings=${settings} />
           <${EndpointSection} settings=${settings} />
           <${ProfileSection} settings=${settings} />
+          <${NamespacesSection} />
           <${DefaultsSection} settings=${settings} />
           <${LimitsSection} settings=${settings} />
           <${LineageSection} settings=${settings} />

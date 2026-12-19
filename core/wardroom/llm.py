@@ -447,6 +447,17 @@ class MockProvider:
         if done:
             if "submit_work_order" in done:
                 return self._order_filed(h), []
+            if "answer_request" in done:
+                return SILENT, []
+            if "find_agents" in done:           # "ask another crew: ...", second step: put it to the first thread found
+                try:
+                    found = json.loads(next(r["content"] for r in h["tool_results"] if r["name"] == "find_agents"))
+                except ValueError:
+                    return "There is no other thread to ask.", []
+                return "", [("request_work", {"to": found[0]["thread_id"], "title": "Help from another crew", "done_when": "A short result is written.",
+                                              "brief": "Do the part of this work that belongs with your crew."})]
+            if "request_work" in done:
+                return "I've asked another crew for that. I'll tell you when their result is in.", []
             if "memory_save" in done:
                 return "Noted. I'll remember that across threads.", []
             if "update_settings" in done:
@@ -461,10 +472,16 @@ class MockProvider:
             low = body.lower()
             if kind == "mission_report":
                 return "The mission finished. Summary:\n\n" + body[:2000], []
+            if kind == "work_request":
+                return "", [("answer_request", {"request_id": (item.get("data") or {}).get("request_id"), "accept": True, "mode": "solo", "role": "engineer"})]
+            if kind == "request_result":
+                return "The other crew has finished. Their result:\n\n" + body[:2000], []
             if kind == "wakeup":
                 return f"Scheduled follow-up: {body}", []
             if kind != "user_message":
                 continue
+            if low.startswith("ask another crew"):
+                return "", [("find_agents", {})]
             if low.startswith("quick:"):          # a single well-defined job: one specialist, no director
                 work = body.split(":", 1)[1].strip() or body
                 return "", [("submit_work_order", {"title": work[:70], "brief": work, "mode": "solo", "role": "engineer"})]

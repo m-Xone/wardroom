@@ -23,6 +23,8 @@ export const state = {
   missions: {},                   // id → Mission
   tasks: {},                      // id → Task
   bus: {},                        // threadId → BusMessage[]
+  requests: {},                   // id → work one thread asked of another
+  namespaces: null,               // the namespaces you are in, the private one first; null until loaded
   sandboxes: {},                  // id → Sandbox
   sbOutput: {},                   // sandboxId → [{exec_id, agent_id, command, text, done, exit_code}]
   usage: {},                      // threadId → Usage (as last fetched)
@@ -185,11 +187,14 @@ function commitStep(agentId, item) {
 
 function addBus(m) {
   if (!m) return;
-  const list = state.bus[m.thread_id] || [];
-  if (list.some((x) => x.id === m.id)) return;
-  let next = list.concat(m);
-  if (next.length > BUS_MAX) next = next.slice(next.length - BUS_MAX);
-  set({ bus: { ...state.bus, [m.thread_id]: next } });
+  // One between two threads belongs to both, and its event arrives once for each.
+  for (const tid of [m.thread_id, m.other_thread_id]) {
+    const list = state.bus[tid] || [];
+    if (!tid || list.some((x) => x.id === m.id)) continue;
+    let next = list.concat(m);
+    if (next.length > BUS_MAX) next = next.slice(next.length - BUS_MAX);
+    set({ bus: { ...state.bus, [tid]: next } });
+  }
 }
 
 function appendSandboxOutput(d) {
@@ -291,6 +296,9 @@ const handlers = {
   'task.updated': (d) => upsert('tasks', d.task),
   'task.deleted': (d) => removeKey('tasks', d.task_id),
   'bus.message': (d) => addBus(d.message),
+  'request.changed': (d) => upsert('requests', d.request),
+  // Somebody joined or left: what you can see may have changed with it.
+  'namespaces.changed': () => { actions.loadNamespaces(); actions.loadThreads(state.archivedLoaded); touchAttention(); },
   'sandbox.updated': (d) => upsert('sandboxes', d.sandbox),
   'sandbox.output': (d) => appendSandboxOutput(d),
   'memory.changed': () => set({ memoryVersion: state.memoryVersion + 1 }),
@@ -382,6 +390,15 @@ export const actions = {
 
   setSettings(s) { if (s) set({ settings: s }); },
 
+  async loadNamespaces() {
+    try {
+      const list = await api.namespaces();
+      if (Array.isArray(list)) set({ namespaces: list });
+    } catch (e) {
+      // keep what was known; the connection banner says why
+    }
+  },
+
   /** Where the user is needed. One request at a time; a change that arrives meanwhile asks once more afterwards. */
   async loadAttention() {
     if (attentionBusy) { attentionAgain = true; return; }
@@ -464,6 +481,7 @@ export const actions = {
         sandboxes: replaceThreadScoped('sandboxes', threadId, a.sandboxes),
         usage: { ...state.usage, [threadId]: a.usage || null },
         activityLoaded: { ...state.activityLoaded, [threadId]: true },
+        requests: { ...state.requests, ...Object.fromEntries((a.requests || []).map((r) => [r.id, r])) },
       };
       const fetchedBus = a.bus || [];
       const ids = new Set(fetchedBus.map((m) => m.id));

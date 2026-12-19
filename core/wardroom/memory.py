@@ -93,7 +93,7 @@ class MemoryMixin:
                 name = self.db.val("SELECT agent_name FROM memory_events WHERE memory_id=? AND agent_id=? AND agent_name "
                                    "IS NOT NULL ORDER BY id LIMIT 1", row["id"], row["agent_id"])
             author = {"agent_id": row["agent_id"], "name": name, "generation": row.get("generation")}
-        return {"id": row["id"], "kind": row["kind"], "scope": row["scope"], "thread_id": row["thread_id"],
+        return {"id": row["id"], "namespace_id": row.get("namespace_id"), "kind": row["kind"], "scope": row["scope"], "thread_id": row["thread_id"],
                 "title": row["title"], "content": row["content"], "tags": json.loads(row["tags"]),
                 "pinned": bool(row["pinned"]), "source": row["source"], "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
@@ -113,14 +113,15 @@ class MemoryMixin:
         """Raw rows (with `author_name`) for callers that rank or filter on columns the API object does not carry."""
         return self.db.all(f"{_SELECT} WHERE {where}", *params)
 
-    def memory_list(self, owner_id: str, kind: str | None = None, scope: str | None = None, thread_id: str | None = None,
+    def memory_list(self, namespace_id: str, kind: str | None = None, scope: str | None = None, thread_id: str | None = None,
                     q: str | None = None, limit: int = 500, role: str | None = None, mission_id: str | None = None,
                     status: str = "active") -> list[dict]:
-        """`owner_id` is whose memory to list. It comes first and has no default, because global and family items
+        """`namespace_id` is whose memory to list, or EVERYONE where the database holds only what its reader may see
+        (viewer.py). It comes first and has no default, because global and family items
         belong to no thread: nothing else about them says that they are somebody else's."""
         if status not in ("active", "retired", "all"):
             raise ValueError("status must be 'active', 'retired' or 'all'")
-        sql, params = _SELECT + " WHERE m.owner_id=?", [owner_id]
+        sql, params = _SELECT + " WHERE (m.namespace_id=?1 OR ?1='*')", [namespace_id]
         for column, value in (("kind", kind), ("scope", scope), ("thread_id", thread_id), ("role", role),
                               ("mission_id", mission_id)):
             if value:
@@ -151,7 +152,7 @@ class MemoryMixin:
         if self._logged(row):
             self.db.insert("memory_log", {"ts": now(), "op": op, "memory_id": row["id"], "kind": row["kind"],
                                           "scope": row["scope"], "thread_id": row["thread_id"], "title": row["title"],
-                                          "actor": actor, "owner_id": row["owner_id"]})
+                                          "actor": actor, "namespace_id": row["namespace_id"]})
 
     def _actor(self, actor: Any) -> dict | None:
         """'user' / None -> None; an agent id or agents row -> {id, name, generation} (None if the agent is gone)."""
@@ -172,22 +173,22 @@ class MemoryMixin:
 
     def _memory_changed(self, op: str, row: dict) -> dict:
         obj = self.memory_obj(row)
-        self.events.emit("memory.changed", {"op": op, "id": obj["id"], "memory": obj}, obj["thread_id"], to=row["owner_id"])
+        self.events.emit("memory.changed", {"op": op, "id": obj["id"], "memory": obj}, obj["thread_id"], to=row["namespace_id"])
         return obj
 
     # ------------------------------------------------------------------ writing
     def memory_create(self, *, kind: str, scope: str, title: str, content: str = "", thread_id: str | None = None,
                       tags: list[str] | None = None, pinned: bool = False, source: str = "user", actor: str = "user",
                       role: str | None = None, mission_id: str | None = None, locked: bool = False,
-                      source_ref: str | None = None, note: str | None = None, owner_id: str | None = None) -> dict:
-        """The item belongs to the owner of its thread, or of the thread its author works in; `owner_id` is for one a
+                      source_ref: str | None = None, note: str | None = None, namespace_id: str | None = None) -> dict:
+        """The item belongs to the namespace of its thread, or of the thread its author works in; `namespace_id` is for one a
         user writes that belongs to no thread. `actor` is 'user' or the id of the agent writing; an agent becomes the item's author."""
         shape = self.memory_shape(kind, scope, thread_id, role, mission_id)
         author = self._actor(actor)
         ts = now()
         thread = shape["thread_id"] or (self.db.val("SELECT thread_id FROM agents WHERE id=?", author["id"]) if author else None)
-        owner = (self.db.val("SELECT owner_id FROM threads WHERE id=?", thread) if thread else None) or owner_id or LOCAL
-        row = {"id": new_id("me"), "owner_id": owner, **shape, "title": title.strip()[:300] or "Untitled", "content": content,
+        namespace = (self.db.val("SELECT namespace_id FROM threads WHERE id=?", thread) if thread else None) or namespace_id or LOCAL
+        row = {"id": new_id("me"), "namespace_id": namespace, **shape, "title": title.strip()[:300] or "Untitled", "content": content,
                "tags": dumps(tags or []), "pinned": 1 if pinned else 0, "source": source, "created_at": ts,
                "updated_at": ts, "agent_id": author["id"] if author else None,
                "generation": author["generation"] if author else None, "status": "active",
@@ -296,10 +297,10 @@ class MemoryMixin:
             self.db.run("DELETE FROM memory WHERE id=?", memory_id)
             self.db.run("DELETE FROM memory_events WHERE memory_id=?", memory_id)
             self._memory_log("deleted", row, actor)
-        self.events.emit("memory.changed", {"op": "deleted", "id": memory_id}, row["thread_id"], to=row["owner_id"])
+        self.events.emit("memory.changed", {"op": "deleted", "id": memory_id}, row["thread_id"], to=row["namespace_id"])
 
     def memory_changes_since(self, log_id: int, thread_id: str, exclude_actor: str) -> tuple[int, list[dict]]:
-        rows = self.db.all("SELECT * FROM memory_log WHERE id > ? AND actor != ? AND ((scope='global' AND owner_id=?) OR thread_id=?) "
-                           "ORDER BY id", log_id, exclude_actor, self.owner_of(thread_id), thread_id)
+        rows = self.db.all("SELECT * FROM memory_log WHERE id > ? AND actor != ? AND ((scope='global' AND namespace_id=?) OR thread_id=?) "
+                           "ORDER BY id", log_id, exclude_actor, self.namespace_of(thread_id), thread_id)
         top = self.db.val("SELECT COALESCE(MAX(id), 0) FROM memory_log")
         return top, rows

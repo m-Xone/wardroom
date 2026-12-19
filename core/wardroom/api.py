@@ -21,13 +21,15 @@ from . import agent_view
 from .access import Access
 from .app import App
 from .attention import attention
+from .crews import request_list
 from .config import Config
 from .db import ADMINS, EVERYONE, SHARED_LIMITS, day_start, dumps
 from .memory_outline import memory_outline
+from .namespaces import listing
 from .orchestrator import OrchestrationError
 from .sandbox import SandboxError, confine
 from .secretfile import write_private
-from .routes import ADMIN, OWNER, PUBLIC, USER, Routes, known
+from .routes import ADMIN, MEMBER, PUBLIC, RECORDS, STEWARD, USER, Routes, known
 from .safefs import Tree
 from .stoa_client import StoaError
 from .store import Conflict, NotFound, transcript_item
@@ -140,16 +142,17 @@ def create_app(cfg: Config) -> FastAPI:
     async def create_thread(body: dict = Body(default={}), v: Viewer = Depends(routes.viewer)):
         message = (body.get("message") or "").strip()
         title = (body.get("title") or "").strip() or (" ".join(message.split())[:60] if message else None)
-        thread = core.store.create_thread(title, v.id)
+        known(v, "namespace_id", body.get("namespace_id"))
+        thread = core.store.create_thread(title, v.id, body.get("namespace_id"))
         if message:
-            core.post_user_message(thread["id"], message)
+            core.post_user_message(thread["id"], message, v.id)
         return v.store.thread_obj(thread["id"])
 
-    @routes.get("/threads/{thread_id}", OWNER)
+    @routes.get("/threads/{thread_id}", MEMBER)
     async def get_thread(thread_id: str, v: Viewer = Depends(routes.viewer)):
         return v.store.thread_obj(thread_id)
 
-    @routes.patch("/threads/{thread_id}", OWNER)
+    @routes.patch("/threads/{thread_id}", MEMBER)
     async def patch_thread(thread_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         v.store.thread_row(thread_id)
         fields: dict = {}
@@ -165,12 +168,12 @@ def create_app(cfg: Config) -> FastAPI:
             core.apply_thread_settings(thread_id, body["settings"], actor="user")
         return v.store.thread_obj(thread_id)
 
-    @routes.delete("/threads/{thread_id}", OWNER)
+    @routes.delete("/threads/{thread_id}", STEWARD)
     async def delete_thread(thread_id: str):
         await core.delete_thread(thread_id)
         return {"ok": True}
 
-    @routes.get("/threads/{thread_id}/messages", OWNER)
+    @routes.get("/threads/{thread_id}/messages", MEMBER)
     async def messages(thread_id: str, after_seq: int = 0, limit: int = 500, v: Viewer = Depends(routes.viewer)):
         v.store.thread_row(thread_id)
         rows = v.db.all("SELECT * FROM (SELECT * FROM messages WHERE thread_id=? AND seq > ? ORDER BY seq DESC LIMIT ?) ORDER BY seq",
@@ -183,48 +186,48 @@ def create_app(cfg: Config) -> FastAPI:
         content = str(need(body, "content"))
         v.store.thread_row(thread_id)
         reply_to = v.feed.check_reply(body.get("reply_to"), thread_id)
-        message = core.post_user_message(thread_id, content)
+        message = core.post_user_message(thread_id, content, v.id)
         if reply_to:
             core.db.update("messages", message["id"], reply_to=reply_to)
         return message
 
-    @routes.post("/threads/{thread_id}/messages", OWNER)
+    @routes.post("/threads/{thread_id}/messages", MEMBER)
     async def post_message(thread_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         return say(v, thread_id, body)
 
-    @routes.post("/threads/{thread_id}/read", OWNER)
+    @routes.post("/threads/{thread_id}/read", MEMBER)
     async def mark_read(thread_id: str, v: Viewer = Depends(routes.viewer)):
         if v.store.thread_row(thread_id)["unread"]:
             core.store.touch_thread(thread_id, unread=0)
         return {"ok": True}
 
-    @routes.post("/messages/{message_id}/answer", OWNER)
-    async def answer_question(message_id: str, body: dict = Body(...)):
+    @routes.post("/messages/{message_id}/answer", MEMBER)
+    async def answer_question(message_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         """Answer a question the lead asked with `ask_user`: `{option: "<label>"}` to pick one, or `{text}` for any
         other answer. Returns the closed question and the user message that carries the answer to the lead."""
         option = body.get("option")
         return core.answer_question(message_id, option=str(option) if option is not None else None,
-                                    text=None if body.get("text") is None else str(body["text"]))
+                                    text=None if body.get("text") is None else str(body["text"]), user_id=v.id)
 
-    @routes.post("/threads/{thread_id}/interrupt", OWNER)
+    @routes.post("/threads/{thread_id}/interrupt", MEMBER)
     async def interrupt_thread(thread_id: str, v: Viewer = Depends(routes.viewer)):
         for a in v.db.all("SELECT id FROM agents WHERE thread_id=?", thread_id):
             core.runtime.user_stop(a["id"])
         return {"ok": True}
 
-    @routes.get("/threads/{thread_id}/todos", OWNER)
+    @routes.get("/threads/{thread_id}/todos", MEMBER)
     async def todos(thread_id: str, v: Viewer = Depends(routes.viewer)):
         rows = v.db.all("SELECT * FROM tasks WHERE thread_id=? AND kind='todo' ORDER BY created_at, rowid", thread_id)
         return [v.store.task_obj(row) for row in rows]
 
-    @routes.post("/threads/{thread_id}/todos", OWNER)
+    @routes.post("/threads/{thread_id}/todos", MEMBER)
     async def add_todo(thread_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         v.store.thread_row(thread_id)
         row = core.store.create_task(thread_id, str(need(body, "title")), kind="todo",
                                      description=str(body.get("description") or ""), status="ready", created_by="user")
         return v.store.task_obj(row)
 
-    @routes.patch("/tasks/{task_id}", OWNER)
+    @routes.patch("/tasks/{task_id}", MEMBER)
     async def patch_task(task_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         task = v.store.task_row(task_id)
         fields = {k: str(body[k]) for k in ("title", "description") if body.get(k) is not None}
@@ -236,7 +239,7 @@ def create_app(cfg: Config) -> FastAPI:
             fields["status"] = body["status"]
         return v.store.task_obj(core.store.set_task(task_id, **fields) if fields else task)
 
-    @routes.delete("/tasks/{task_id}", OWNER)
+    @routes.delete("/tasks/{task_id}", MEMBER)
     async def delete_task(task_id: str, v: Viewer = Depends(routes.viewer)):
         task = v.store.task_row(task_id)
         if task["kind"] != "todo":
@@ -245,12 +248,12 @@ def create_app(cfg: Config) -> FastAPI:
         core.events.emit("task.deleted", {"task_id": task_id}, task["thread_id"])
         return {"ok": True}
 
-    @routes.get("/threads/{thread_id}/schedules", OWNER)
+    @routes.get("/threads/{thread_id}/schedules", MEMBER)
     async def schedules(thread_id: str, v: Viewer = Depends(routes.viewer)):
         rows = v.db.all("SELECT * FROM schedules WHERE thread_id=? ORDER BY next_run_at", thread_id)
         return [v.store.schedule_obj(row) for row in rows]
 
-    @routes.delete("/schedules/{schedule_id}", OWNER)
+    @routes.delete("/schedules/{schedule_id}", MEMBER)
     async def delete_schedule(schedule_id: str, v: Viewer = Depends(routes.viewer)):
         row = v.db.one("SELECT thread_id FROM schedules WHERE id=?", schedule_id)
         if not row:
@@ -260,11 +263,11 @@ def create_app(cfg: Config) -> FastAPI:
         return {"ok": True}
 
     # ---------------------------------------------------------------- activity
-    @routes.get("/threads/{thread_id}/activity", OWNER)
+    @routes.get("/threads/{thread_id}/activity", MEMBER)
     async def thread_activity(thread_id: str, v: Viewer = Depends(routes.viewer)):
         thread = v.store.thread_obj(thread_id)
         db = v.db
-        bus = db.all("SELECT * FROM (SELECT *, rowid AS rid FROM bus WHERE thread_id=? ORDER BY created_at DESC, rowid DESC LIMIT 300) "
+        bus = db.all("SELECT * FROM (SELECT *, rowid AS rid FROM bus WHERE (thread_id=?1 OR other_thread_id=?1) ORDER BY created_at DESC, rowid DESC LIMIT 300) "
                      "ORDER BY created_at, rid", thread_id)
         return {
             "thread": thread,
@@ -272,11 +275,12 @@ def create_app(cfg: Config) -> FastAPI:
             "missions": [v.store.mission_obj(m) for m in db.all("SELECT * FROM missions WHERE thread_id=? ORDER BY created_at", thread_id)],
             "tasks": [v.store.task_obj(t) for t in db.all("SELECT * FROM tasks WHERE thread_id=? AND kind != 'todo' ORDER BY created_at, rowid", thread_id)],
             "bus": [v.store.bus_obj(b) for b in bus],
+            "requests": request_list(v.db, thread_id),
             "sandboxes": [core.sandboxes.obj(s) for s in v.db.all("SELECT * FROM sandboxes WHERE thread_id=? AND status != 'destroyed' ORDER BY created_at", thread_id)],
             "usage": v.store.usage_sum(thread_id),
         }
 
-    @routes.get("/threads/{thread_id}/usage/requests", OWNER)
+    @routes.get("/threads/{thread_id}/usage/requests", MEMBER)
     async def usage_requests(thread_id: str, limit: int = 500, v: Viewer = Depends(routes.viewer)):
         """Every model request made for this thread, oldest first, with its prompt-cache accounting.
         prompt_tokens = uncached input + cache writes + cache reads; cached_pct = share of the prompt read from cache."""
@@ -317,11 +321,11 @@ def create_app(cfg: Config) -> FastAPI:
             f"FROM agents a JOIN threads t ON t.id = a.thread_id {where} "
             "ORDER BY a.last_active_at DESC, a.rowid DESC LIMIT ?", max(1, min(limit, 2000)))
 
-    @routes.get("/agents/{agent_id}", OWNER)
+    @routes.get("/agents/{agent_id}", MEMBER)
     async def get_agent(agent_id: str, v: Viewer = Depends(routes.viewer)):
         return v.store.agent_obj(agent_id)
 
-    @routes.get("/agents/{agent_id}/transcript", OWNER)
+    @routes.get("/agents/{agent_id}/transcript", MEMBER)
     async def transcript(agent_id: str, after_seq: int = 0, before_seq: int | None = None, limit: int = 200, v: Viewer = Depends(routes.viewer)):
         v.store.agent_row(agent_id)
         limit = max(1, min(limit, 500))
@@ -333,14 +337,15 @@ def create_app(cfg: Config) -> FastAPI:
         return {"items": [transcript_item(row) for row in rows],
                 "last_seq": v.db.val("SELECT COALESCE(MAX(seq), 0) FROM transcript WHERE agent_id=?", agent_id)}
 
-    @routes.post("/agents/{agent_id}/message", OWNER)
+    @routes.post("/agents/{agent_id}/message", MEMBER)
     async def message_agent(agent_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         agent = v.store.agent_row(agent_id)
         content = str(need(body, "content"))
         if agent["role"] == "lead":
             say(v, agent["thread_id"], body)
         else:
-            core.orch.user_message_to_agent(agent_id, content, v.feed.check_reply(body.get("reply_to"), agent["thread_id"]))
+            core.orch.user_message_to_agent(agent_id, content, v.feed.check_reply(body.get("reply_to"), agent["thread_id"]),
+                                            core.writer(agent["thread_id"], v.id))
             core.runtime.poke()
         return {"ok": True}
 
@@ -361,18 +366,18 @@ def create_app(cfg: Config) -> FastAPI:
         """The whole thread of replies a post belongs to: `{root, replies (oldest first), focus}`."""
         return v.feed.thread(post_id)
 
-    @routes.post("/agents/{agent_id}/interrupt", OWNER)
+    @routes.post("/agents/{agent_id}/interrupt", MEMBER)
     async def interrupt_agent(agent_id: str, v: Viewer = Depends(routes.viewer)):
         v.store.agent_row(agent_id)
         core.runtime.user_stop(agent_id)
         return {"ok": True}
 
-    @routes.get("/agents/{agent_id}/traffic", OWNER)
+    @routes.get("/agents/{agent_id}/traffic", MEMBER)
     async def agent_traffic(agent_id: str, limit: int = 200, before: str | None = None, v: Viewer = Depends(routes.viewer)):
         """What reached this agent's work queue and what it sent, newest first: `{items, has_more}`."""
         return agent_view.agent_traffic(v, agent_id, limit, before or None)
 
-    @routes.patch("/agents/{agent_id}", OWNER)
+    @routes.patch("/agents/{agent_id}", MEMBER)
     async def patch_agent(agent_id: str, body: dict = Body(...)):
         """Change the model or effort one agent runs on (`{model?, effort?}`), from its next model call. 409 once
         it has retired. A lead's change is the thread's settings change, so the two stay in step."""
@@ -388,19 +393,19 @@ def create_app(cfg: Config) -> FastAPI:
         """Where the user is needed, across every thread that is not archived (docs/API.md §1.3)."""
         return attention(v)
 
-    @routes.get("/missions/{mission_id}", OWNER)
+    @routes.get("/missions/{mission_id}", MEMBER)
     async def get_mission(mission_id: str, v: Viewer = Depends(routes.viewer)):
         return v.store.mission_obj(mission_id)
 
-    @routes.get("/missions/{mission_id}/timeline", OWNER)
+    @routes.get("/missions/{mission_id}/timeline", MEMBER)
     async def get_mission_timeline(mission_id: str, v: Viewer = Depends(routes.viewer)):
         return mission_timeline(v, mission_id)
 
-    @routes.post("/missions/{mission_id}/cancel", OWNER)
+    @routes.post("/missions/{mission_id}/cancel", MEMBER)
     async def cancel_mission(mission_id: str):
         return core.orch.cancel_mission(mission_id, by="user")
 
-    @routes.post("/missions/{mission_id}/budget", OWNER)
+    @routes.post("/missions/{mission_id}/budget", STEWARD)
     async def mission_budget(mission_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         """Set a mission's spending budget (`budget_usd`, 0 for none) or raise it (`add_usd`). Raising it above what
         has been spent resumes a mission paused at its budget. This is the user's control: no agent tool reaches it."""
@@ -420,7 +425,7 @@ def create_app(cfg: Config) -> FastAPI:
     def _iso(ts: float) -> str:
         return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
-    @routes.get("/threads/{thread_id}/files", OWNER)
+    @routes.get("/threads/{thread_id}/files", MEMBER)
     async def list_files(thread_id: str, path: str = ""):
         root = _workspace(thread_id)
         # Agents' code can change the tree at any moment: what is checked here is reached without following links.
@@ -442,7 +447,7 @@ def create_app(cfg: Config) -> FastAPI:
         except OSError:
             raise NotFound("not a file") from None
 
-    @routes.get("/threads/{thread_id}/files/content", OWNER)
+    @routes.get("/threads/{thread_id}/files/content", MEMBER)
     async def file_content(thread_id: str, path: str):
         root = _workspace(thread_id)
         target, fh = _open(root, path)
@@ -453,7 +458,7 @@ def create_app(cfg: Config) -> FastAPI:
         return {"path": target.relative_to(root).as_posix(), "size": size, "truncated": size > MAX_TEXT, "binary": binary,
                 "text": "" if binary else data[:MAX_TEXT].decode("utf-8", "replace")}
 
-    @routes.get("/threads/{thread_id}/files/raw", OWNER)
+    @routes.get("/threads/{thread_id}/files/raw", MEMBER)
     async def file_raw(thread_id: str, path: str):
         root = _workspace(thread_id)
         target, fh = _open(root, path)
@@ -470,11 +475,11 @@ def create_app(cfg: Config) -> FastAPI:
                                           "Content-Length": str(size),
                                           "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=utf-8''{quote(target.name)}"})
 
-    @routes.post("/sandboxes/{sandbox_id}/stop", OWNER)
+    @routes.post("/sandboxes/{sandbox_id}/stop", MEMBER)
     async def stop_sandbox(sandbox_id: str):
         return core.sandboxes.obj(await core.sandboxes.stop(sandbox_id))
 
-    @routes.post("/sandboxes/{sandbox_id}/destroy", OWNER)
+    @routes.post("/sandboxes/{sandbox_id}/destroy", MEMBER)
     async def destroy_sandbox(sandbox_id: str):
         return core.sandboxes.obj(await core.sandboxes.destroy(sandbox_id))
 
@@ -492,8 +497,9 @@ def create_app(cfg: Config) -> FastAPI:
     # ---------------------------------------------------------------- memory & notes
     @routes.get("/memory", USER)
     async def memory(kind: str | None = None, scope: str | None = None, thread_id: str | None = None, q: str | None = None,
-                     role: str | None = None, mission_id: str | None = None, status: str | None = None, v: Viewer = Depends(routes.viewer)):
-        return v.store.memory_list(v.id, kind=kind or None, scope=scope or None, thread_id=thread_id or None, q=q or None,
+                     role: str | None = None, mission_id: str | None = None, status: str | None = None, namespace_id: str | None = None,
+                     v: Viewer = Depends(routes.viewer)):
+        return v.store.memory_list(namespace_id or EVERYONE, kind=kind or None, scope=scope or None, thread_id=thread_id or None, q=q or None,
                                       role=role or None, mission_id=mission_id or None, status=status or "active")
 
     @routes.get("/memory/outline", USER)
@@ -504,29 +510,34 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.post("/memory", USER)
     async def create_memory(body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         """An item written by the user, at any of the four levels. A lesson (`kind: "lesson"`) needs the `role` it is for."""
-        for name in ("thread_id", "mission_id"):
+        for name in ("thread_id", "mission_id", "namespace_id"):
             known(v, name, body.get(name))
-        return core.store.memory_create(owner_id=v.id, kind=need(body, "kind"), scope=need(body, "scope"), title=str(need(body, "title")),
+        return core.store.memory_create(namespace_id=body.get("namespace_id") or v.id, kind=need(body, "kind"), scope=need(body, "scope"), title=str(need(body, "title")),
                                         content=str(body.get("content") or ""), thread_id=body.get("thread_id"),
                                         tags=[str(t) for t in body.get("tags") or []], pinned=bool(body.get("pinned")),
                                         role=body.get("role"), mission_id=body.get("mission_id"),
                                         locked=bool(body.get("locked")), source_ref=body.get("source_ref"))
 
-    @routes.patch("/memory/{memory_id}", OWNER)
+    @routes.patch("/memory/{memory_id}", MEMBER)
     async def patch_memory(memory_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         """Edit, lock or unlock an item; `status: "active"` restores a retired lesson and `"retired"` retires one."""
+        home = v.store.memory_row(memory_id)["namespace_id"]
         for name in ("thread_id", "mission_id"):
             known(v, name, body.get(name))
+            table = RECORDS[name][0]
+            if body.get(name) and v.db.val("SELECT namespace_id FROM threads WHERE id=" + ("?" if table == "threads" else "(SELECT thread_id FROM missions WHERE id=?)"),
+                                           body[name]) != home:
+                raise ValueError("an item stays in its namespace: copy it instead")
         return core.store.memory_update(memory_id, **{k: body.get(k) for k in (
             "title", "content", "tags", "pinned", "kind", "scope", "thread_id", "role", "mission_id", "locked", "status",
             "source_ref")})
 
-    @routes.delete("/memory/{memory_id}", OWNER)
+    @routes.delete("/memory/{memory_id}", MEMBER)
     async def delete_memory(memory_id: str):
         core.store.memory_delete(memory_id)
         return {"ok": True}
 
-    @routes.get("/memory/{memory_id}/history", OWNER)
+    @routes.get("/memory/{memory_id}/history", MEMBER)
     async def memory_history(memory_id: str, v: Viewer = Depends(routes.viewer)):
         """An item's track record, oldest first: who created, kept, revised, dropped, displaced, edited or restored it."""
         return v.store.memory_history(memory_id)
@@ -542,16 +553,63 @@ def create_app(cfg: Config) -> FastAPI:
             v.store.thread_row(thread_id)
         return v.lineage.family(role, thread_id or None)
 
-    @routes.get("/agents/{agent_id}/lineage", OWNER)
+    @routes.get("/agents/{agent_id}/lineage", MEMBER)
     async def agent_lineage(agent_id: str, v: Viewer = Depends(routes.viewer)):
         return v.lineage.agent_lineage(agent_id)
 
-    @routes.post("/agents/{agent_id}/retire", OWNER)
+    @routes.post("/agents/{agent_id}/retire", MEMBER)
     async def retire_agent(agent_id: str):
         """Ask an agent to hand its seat to a successor now, whatever its age. 409 if it has already retired or has
         no open work to hand over."""
         core.lineage.retire_by_user(agent_id)
         return {"ok": True}
+
+    # ---------------------------------------------------------------- namespaces, and work between threads
+    @routes.get("/namespaces", USER)
+    async def namespaces(v: Viewer = Depends(routes.viewer)):
+        """The namespaces the caller is in, with their members; the private one first (docs/API.md §1.10)."""
+        return listing(v.db)
+
+    @routes.post("/namespaces", USER)
+    async def create_namespace(body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        return core.namespaces.create(v.id, str(need(body, "name")))
+
+    @routes.patch("/namespaces/{namespace_id}", STEWARD)
+    async def rename_namespace(namespace_id: str, body: dict = Body(...)):
+        return core.namespaces.rename(namespace_id, str(need(body, "name")))
+
+    @routes.put("/namespaces/{namespace_id}/members/{user_id}", STEWARD)
+    async def set_member(namespace_id: str, user_id: str, body: dict = Body(default={})):
+        return core.namespaces.set_member(namespace_id, user_id, str(body.get("role") or "member"))
+
+    @routes.delete("/namespaces/{namespace_id}/members/{user_id}", STEWARD)
+    async def remove_member(namespace_id: str, user_id: str):
+        core.namespaces.remove_member(namespace_id, user_id)
+        return {"ok": True}
+
+    @routes.post("/namespaces/{namespace_id}/leave", MEMBER)
+    async def leave_namespace(namespace_id: str, v: Viewer = Depends(routes.viewer)):
+        core.namespaces.remove_member(namespace_id, v.id)
+        return {"ok": True}
+
+    @routes.get("/users", USER)
+    async def users():
+        """Everybody on this install, so that they can be added to a namespace: `[{id, name, email}]`."""
+        return core.store.directory()
+
+    @routes.post("/threads/{thread_id}/take", MEMBER)
+    async def take_thread(thread_id: str, v: Viewer = Depends(routes.viewer)):
+        """Become the owner of a thread whose owner has left the namespace."""
+        return core.namespaces.take_over(thread_id, v.id)
+
+    @routes.get("/requests", USER)
+    async def requests(thread_id: str | None = None, open: int = 0, v: Viewer = Depends(routes.viewer)):
+        """Work that threads have asked of each other, newest first."""
+        return request_list(v.db, thread_id or None, bool(open))
+
+    @routes.post("/requests/{request_id}/withdraw", MEMBER)
+    async def withdraw_request(request_id: str):
+        return core.orch.withdraw_request(request_id)
 
     # ---------------------------------------------------------------- hosted apps (proxied to Stoa)
     @routes.get("/apps", ADMIN)

@@ -27,6 +27,18 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL DEFAULT 'member', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, last_seen_at TEXT,
   UNIQUE (issuer, subject));
 
+CREATE TABLE IF NOT EXISTS namespaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, created_by TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS members (
+  user_id TEXT NOT NULL, namespace_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', added_at TEXT NOT NULL, PRIMARY KEY (user_id, namespace_id));
+
+-- Work one thread asks of another (crews.py). status: open | accepted | declined | withdrawn, then done | failed | cancelled
+CREATE TABLE IF NOT EXISTS requests (
+  id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, from_thread_id TEXT NOT NULL, from_agent_id TEXT NOT NULL, from_mission_id TEXT,
+  to_thread_id TEXT NOT NULL, title TEXT NOT NULL, brief TEXT NOT NULL, done_when TEXT NOT NULL, status TEXT NOT NULL, mission_id TEXT,
+  answer TEXT, created_at TEXT NOT NULL, answered_at TEXT, finished_at TEXT);
+CREATE INDEX IF NOT EXISTS requests_to ON requests (to_thread_id, status);
+CREATE INDEX IF NOT EXISTS requests_from ON requests (from_thread_id, status);
+
 CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, key));
 
 -- What each user's agents have used on each (local) day. Kept apart from usage_log, whose rows go with their thread:
@@ -177,9 +189,11 @@ def dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-# Tables whose rows say who they belong to. Everything else belongs to a thread, or to one of these. The column allows
-# NULL, which is nobody: a row that was written without an owner is seen by no user, rather than by the wrong one.
-OWNED = ("threads", "memory", "memory_log", "events")
+# Tables whose rows say which namespace they belong to (namespaces.py). Everything else belongs to a thread, or to one of
+# these. A thread also has an owner, whose limits it counts against, and `events.owner_id` is who an event is for: a user,
+# a namespace, EVERYONE or ADMINS. The columns allow NULL, which is nobody: a row written without them is seen by no user,
+# rather than by the wrong one.
+OWNED = {"threads": ("owner_id", "namespace_id"), "memory": ("namespace_id",), "memory_log": ("namespace_id",), "events": ("owner_id",)}
 
 
 # The limits that are about the machine or the organization rather than about one user's work.
@@ -223,6 +237,8 @@ class DB:
             self._give_everything_to_the_local_user()
         if found < 3:
             self._make_settings_personal()
+        if found < 4:
+            self._give_everyone_a_namespace()
 
     def _fill_state_columns(self) -> None:
         """State that so far was only in the JSON of rows already there (state_columns.py)."""
@@ -236,8 +252,19 @@ class DB:
     def _give_everything_to_the_local_user(self) -> None:
         """Until now there was one user and no record of it."""
         self.conn.execute("INSERT OR IGNORE INTO users (id, name, role, created_at) VALUES (?, 'You', 'admin', ?)", (LOCAL, now()))
-        for table in OWNED:
-            self.conn.execute(f"UPDATE {table} SET owner_id=? WHERE owner_id IS NULL", (LOCAL,))
+        for table, columns in OWNED.items():
+            for column in columns:
+                self.conn.execute(f"UPDATE {table} SET {column}=? WHERE {column} IS NULL", (LOCAL,))
+
+    def _give_everyone_a_namespace(self) -> None:
+        """A private namespace has the id of its user, so what belonged to a user belongs to it already."""
+        for u in self.all("SELECT id FROM users"):
+            self.private_namespace(u["id"])
+        self.run("UPDATE threads SET namespace_id=owner_id WHERE namespace_id IS NULL")
+
+    def private_namespace(self, user_id: str) -> None:
+        self.run("INSERT OR IGNORE INTO namespaces (id, name, kind, created_by, created_at) VALUES (?, 'Private', 'private', ?, ?)", user_id, user_id, now())
+        self.run("INSERT OR IGNORE INTO members (user_id, namespace_id, role, added_at) VALUES (?, ?, 'manager', ?)", user_id, user_id, now())
 
     def _make_settings_personal(self) -> None:
         """The profile, the default models and most limits were the install's; they are the local user's."""
@@ -281,8 +308,12 @@ class DB:
             "sandboxes": [("mode", "TEXT NOT NULL DEFAULT ''"), ("egress", "TEXT NOT NULL DEFAULT ''"),
                           ("ip", "TEXT NOT NULL DEFAULT ''"), ("ro", "INTEGER NOT NULL DEFAULT 0")],
         }
-        for table in OWNED:
-            added[table] = added.get(table, []) + [("owner_id", "TEXT")]
+        for table in ("memory", "memory_log"):          # version 2 and 3 called it by the user
+            if "owner_id" in columns(table):
+                self.conn.execute(f"ALTER TABLE {table} RENAME COLUMN owner_id TO namespace_id")
+        for table, names in OWNED.items():
+            added[table] = added.get(table, []) + [(name, "TEXT") for name in names]
+        added["bus"] = added.get("bus", []) + [("other_thread_id", "TEXT")]        # a message to an agent of another thread
         for table, cols in state_columns.DECLARED.items():
             added[table] = added.get(table, []) + cols
         for table, cols in added.items():
@@ -307,7 +338,9 @@ class DB:
                            ("tasks_updated", "tasks (updated_at)"), ("tasks_review_of", "tasks (review_of) WHERE review_of IS NOT NULL"),
                            ("missions_created", "missions (created_at)"),
                            ("missions_finished", "missions (finished_at) WHERE finished_at IS NOT NULL"),
-                           ("threads_owner", "threads (owner_id)"), ("memory_owner", "memory (owner_id)"),
+                           ("threads_owner", "threads (owner_id)"), ("threads_namespace", "threads (namespace_id)"),
+                           ("memory_owner", "memory (namespace_id)"), ("members_of", "members (namespace_id)"),
+                           ("bus_other", "bus (other_thread_id, created_at) WHERE other_thread_id IS NOT NULL"),
                            ("messages_question", "messages (thread_id, seq) WHERE question_status='open'"),
                            ("messages_mission", "messages (mission_id) WHERE mission_id IS NOT NULL"),
                            ("missions_parent", "missions (parent_mission_id) WHERE parent_mission_id IS NOT NULL"),

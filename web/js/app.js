@@ -153,6 +153,7 @@ function App() {
 
   useEffect(() => {
     actions.loadSettings();
+    actions.loadNamespaces();
     actions.loadThreads(false);
     actions.loadAttention();
   }, [epoch]);

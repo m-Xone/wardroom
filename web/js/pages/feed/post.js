@@ -92,7 +92,8 @@ function Addressing({ to }) {
   if (!to || !to.length) return null;
   return html`<p class="post-to">to ${to.map((t, i) => html`${i ? ', ' : ''}${t.agent_id
     ? html`<a class="post-mention" href=${links.agent(t.agent_id)} style=${`--rh:${roleHue(t.role)}`}>${agentHandle(t.name)}</a>`
-    : html`<span class="post-mention-plain" style=${t.role ? `--rh:${roleHue(t.role)}` : null}>${t.name}</span>`}`)}</p>`;
+    : html`<span class="post-mention-plain" style=${t.role ? `--rh:${roleHue(t.role)}` : null}>${t.name}</span>`}${t.thread
+    ? html` in <a href=${links.feed(t.thread.id)}>${t.thread.title}</a>` : null}`)}</p>`;
 }
 
 /** The place outside the feed where this post's subject lives. */

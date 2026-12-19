@@ -7,12 +7,13 @@ import { attentionWords, threadAttention } from '../lib/attention.js';
 import { api } from '../api.js';
 import { actions, useStore } from '../store.js';
 import { links, navigate } from '../router.js';
-import { Button, Empty, ErrorBox, IconButton, Loading, StatusPill, cx } from '../components/ui.js';
-import { openMenu, toast } from '../components/overlays.js';
+import { Button, Empty, ErrorBox, IconButton, Loading, Select, StatusPill, cx } from '../components/ui.js';
+import { attempt, openMenu, toast } from '../components/overlays.js';
 import { ThreadList, threadMenuItems } from '../components/thread-list.js';
 import { Conversation } from '../components/conversation.js';
 import { Composer } from '../components/composer.js';
 import { ThreadPanel } from '../components/thread-panel.js';
+import { sharedNamespaces, useMe, useSharedNamespace } from '../lib/namespaces.js';
 
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘' : 'Ctrl+';
 
@@ -38,6 +39,9 @@ const MAP = [
 function NewThread({ onOpenList, narrow }) {
   const [sending, setSending] = useState(false);
   const [seed, setSeed] = useState(null);
+  const shared = useStore(sharedNamespaces);
+  const [chosen, setChosen] = useStored('thread.namespace', '');
+  const namespace = shared.some((n) => n.id === chosen) ? chosen : '';
   const settings = useStore((s) => s.settings);
   // A brand-new install: no thread exists, archived or not. The page then explains itself; afterwards it is just the composer.
   const none = useStore((s) => s.threadsLoaded && !s.threadsError && Object.keys(s.threads).length === 0);
@@ -47,7 +51,7 @@ function NewThread({ onOpenList, narrow }) {
   const create = async (content) => {
     setSending(true);
     try {
-      const t = await api.createThread({ message: content });
+      const t = await api.createThread({ message: content, namespace_id: namespace || undefined });
       actions.upsertThread(t);
       navigate(links.thread(t.id));
       return true;
@@ -75,6 +79,10 @@ function NewThread({ onOpenList, narrow }) {
           <a href=${links.settings('access')}>Sign in or add a key in Settings</a></div>` : null}
         <${Composer} draftKey="new" placeholder=${firstRun ? 'Describe what you need' : 'Describe what you need'}
           sending=${sending} onSend=${create} autoFocus seed=${seed} />
+        ${shared.length ? html`<label class="ns-pick"><span>In</span>
+          <${Select} value=${namespace} onChange=${setChosen} aria-label="Namespace of the new thread"
+            options=${[{ value: '', label: 'Private, only you' }, ...shared.map((n) => ({ value: n.id, label: n.name }))]} />
+          <span class="muted">${namespace ? 'Its members can read and write here, and its agents can work together.' : ''}</span></label>` : null}
         ${firstRun ? html`
           <div class="first-part">
             <h4 class="part-label">Something to try</h4>
@@ -107,6 +115,8 @@ function ThreadView({ threadId, narrow, onOpenList, panelOpen, setPanelOpen, ove
   const needs = useStore((s) => threadAttention(s.attention, threadId));
   const [loadError, setLoadError] = useState(null);
   const [missing, setMissing] = useState(null);
+  const ns = useSharedNamespace(thread ? thread.namespace_id : null);
+  const me = useMe();
 
   const load = () => {
     setLoadError(null);
@@ -151,6 +161,7 @@ function ThreadView({ threadId, narrow, onOpenList, panelOpen, setPanelOpen, ove
   }
 
   const meta = [];
+  if (ns) meta.push(thread.owner && thread.owner.id !== me && !thread.owner.left ? `${ns.name}, started by ${thread.owner.name}` : ns.name);
   if (thread.active_agents > 0) meta.push(`${plural(thread.active_agents, 'agent')} working`);
   if (thread.open_missions > 0) meta.push(`${plural(thread.open_missions, 'mission')} open`);
 
@@ -180,6 +191,9 @@ function ThreadView({ threadId, narrow, onOpenList, panelOpen, setPanelOpen, ove
         <${IconButton} icon="panel" label=${panelOpen ? 'Hide details panel' : 'Show details panel'} active=${panelOpen}
           onClick=${() => setPanelOpen(!panelOpen)} />
       </header>
+      ${thread.owner && thread.owner.left ? html`<div class="conn-banner" role="status">Whoever started this thread has left ${ns ? ns.name : 'the namespace'}, so its agents are paused.
+        <button type="button" class="link-btn" onClick=${async () => { const t = await attempt(() => api.takeThread(thread.id), 'The thread is yours now'); if (t && t.id) actions.upsertThread(t); }}>Take it over</button>
+        Its costs will then count against your limits.</div>` : null}
       <${Conversation} key=${thread.id} thread=${thread} loadError=${loadError} onRetryLoad=${load} />
     </section>
     ${panelOpen ? html`<div class=${cx('tpanel-wrap', overlayPanel && 'is-overlay')}

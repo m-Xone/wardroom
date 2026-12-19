@@ -34,6 +34,9 @@ export function attentionWords(item) {
     case 'blocked':
       return { label: 'site blocked', text: `A sandbox was refused ${item.host || item.title}${item.count > 1 ? ` ${item.count} times` : ''}. Allow it if the work needs it.`,
         href: links.settings('blocked') };
+    case 'ownerless':
+      return { label: 'has no owner', text: `“${clip(item.thread_title || 'A thread', 70)}” is paused: whoever started it has left. Open it to take it over.`,
+        href: links.thread(item.thread_id) };
     case 'daily_limit':
       return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };

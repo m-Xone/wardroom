@@ -63,11 +63,11 @@ class Lineage(SuccessionMixin, ViewsMixin):
     # ================================================================== the estate
     def bucket(self, scope: str, agent: dict) -> list[dict]:
         """The active items of one bucket as this agent has it, most recently updated first: the lessons of its role in
-        all of its user's threads (family), the lessons of its role in its thread, or everything its mission's crew has noted."""
+        all threads of its namespace (family), the lessons of its role in its thread, or everything its mission's crew has noted."""
         role, thread_id, mission_id = agent["role"], agent["thread_id"], agent["mission_id"]
         if scope == "family":
-            return self.store.memory_rows("m.scope='family' AND m.status='active' AND m.role=? AND m.owner_id=? "
-                                          "ORDER BY m.updated_at DESC, m.rowid DESC", role, self.store.owner_of(thread_id))
+            return self.store.memory_rows("m.scope='family' AND m.status='active' AND m.role=? AND m.namespace_id=? "
+                                          "ORDER BY m.updated_at DESC, m.rowid DESC", role, self.store.namespace_of(thread_id))
         if scope == "thread":
             return self.store.memory_rows("m.scope='thread' AND m.kind='lesson' AND m.status='active' AND m.role=? "
                                           "AND m.thread_id=? ORDER BY m.updated_at DESC, m.rowid DESC", role, thread_id)
@@ -310,7 +310,7 @@ class Lineage(SuccessionMixin, ViewsMixin):
         action = e["action"]
         if action == "add":
             return self._add(agent, e, displaced, fresh)
-        rows = self.store.memory_rows("m.id=? AND m.owner_id=?", e["id"], self.store.owner_of(agent["thread_id"]))
+        rows = self.store.memory_rows("m.id=? AND m.namespace_id=?", e["id"], self.store.namespace_of(agent["thread_id"]))
         if not rows:
             raise Refused("there is no item with this id")
         row = rows[0]
@@ -365,14 +365,14 @@ class Lineage(SuccessionMixin, ViewsMixin):
     # ================================================================== asking the ancestors
     def ancestors(self, agent_id: str, limit: int = MAX_ANCESTORS) -> list[dict]:
         """The parent chain, nearest first, as far as it still exists (a deleted thread takes its agents with it)
-        and is of the same user."""
+        and is of the same namespace."""
         out: list[dict] = []
         seen = {agent_id}
         me = self.db.one("SELECT parent_id, thread_id FROM agents WHERE id=?", agent_id)
-        parent_id, owner = (me["parent_id"], self.store.owner_of(me["thread_id"])) if me else (None, None)
+        parent_id, namespace = (me["parent_id"], self.store.namespace_of(me["thread_id"])) if me else (None, None)
         while parent_id and parent_id not in seen and len(out) < limit:
             parent = self.db.one("SELECT * FROM agents WHERE id=?", parent_id)
-            if not parent or self.store.owner_of(parent["thread_id"]) != owner:
+            if not parent or self.store.namespace_of(parent["thread_id"]) != namespace:
                 break
             out.append(parent)
             seen.add(parent_id)

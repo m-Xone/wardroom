@@ -192,7 +192,7 @@ def validate(t: Tool, args: Any) -> str | None:
     return None
 
 
-IN_WORKSPACE = {"fs_read", "fs_write", "fs_edit", "fs_list", "fs_search", "sandbox_exec", "deploy_app", "workspace_restore"}
+IN_WORKSPACE = {"fs_import", "fs_read", "fs_write", "fs_edit", "fs_list", "fs_search", "sandbox_exec", "deploy_app", "workspace_restore"}
 
 
 async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, bool]:
@@ -286,9 +286,10 @@ def describe_call(name: str, args: dict) -> str:
       information from someone, or when you have learned something that changes their work. Addresses: 'lead' (the
       agent that talks to the user; use it to put a question to the user), 'director', 'role:<role>' (e.g.
       'role:engineer'), an agent's exact name, or 'all' (the whole crew). A message to anyone but 'all' wakes the
-      recipient, and replies arrive in your work queue. A broadcast to 'all' wakes nobody: each agent reads it the
+      recipient, and replies arrive in your work queue. An agent of another thread is addressed by its id (from
+      `find_agents`): do that only when you need something it has, and expect it to put its own work first. A broadcast to 'all' wakes nobody: each agent reads it the
       next time it runs, so use it for information and address a specific agent when you need an answer.""",
-      {"to": s("lead | director | all | role:<role> | an agent name"), "body": s("The message, self-contained."),
+      {"to": s("lead | director | all | role:<role> | an agent name | the id of an agent in another thread"), "body": s("The message, self-contained."),
        "mission_id": s("Only for the lead when several missions exist: which mission's crew to address.")},
       ["to", "body"])
 async def send_message(ctx: Ctx, a: dict):
@@ -784,7 +785,7 @@ async def memory_search(ctx: Ctx, a: dict):
     items: list[dict] = []
 
     def found_in(scope_: str, **where) -> list[dict]:
-        rows = store.memory_list(store.owner_of(ctx.thread_id), kind=kind, scope=scope_, limit=2000, **where)
+        rows = store.memory_list(store.namespace_of(ctx.thread_id), kind=kind, scope=scope_, limit=2000, **where)
         if not (q or "").strip():
             return rows
         scored = [(matches(q, m["title"], f"{m['content']} {' '.join(m['tags'])}"), m) for m in rows]
@@ -879,7 +880,7 @@ def _editable(ctx: Ctx, memory_id: str, deleting: bool = False) -> dict:
     it wrote (its director: any of them). Nobody may change what the user has locked, and not lessons, which change only through the
     verdicts of the agents they were written for (`bequeath`) or by the user."""
     row = ctx.app.store.memory_row(memory_id)
-    if row["owner_id"] != ctx.app.store.owner_of(ctx.thread_id):
+    if row["namespace_id"] != ctx.app.store.namespace_of(ctx.thread_id):
         raise NotFound(f"memory {memory_id} not found")          # as for an id that does not exist
     if row["locked"]:
         raise ToolError("The user has locked this item: it cannot be changed or deleted. If it is wrong, tell the user.")
@@ -1258,3 +1259,86 @@ async def update_settings(ctx: Ctx, a: dict):
 async def set_thread_title(ctx: Ctx, a: dict):
     ctx.app.store.touch_thread(ctx.thread_id, title=a["title"].strip()[:120] or "Untitled")
     return "Title set."
+
+
+# ====================================================================== working with other threads (crews.py)
+
+@tool("find_agents", "both", """See which other threads there are and who is at work in them: each thread's lead, its missions, and
+      the agents busy now with what they are doing. Use it before asking for something another crew may already have built,
+      found out or decided. With no query it lists the most recently active threads.""",
+      {"query": s("Optional: what you are looking for, in a few words."), "limit": I})
+async def find_agents(ctx: Ctx, a: dict):
+    return ctx.app.orch.find_agents(ctx.agent, a.get("query"), a.get("limit")) or "No other thread matches."
+
+
+@tool("request_work", "both", """Ask another thread to take on a piece of work that belongs with what its crew knows or has built. Its
+      lead accepts or declines; you are woken with the answer and later with the result. For the lead, a director, or the
+      specialist of a solo order. The brief is all the other crew gets, so make it complete. Do not hand off what you can do
+      as well yourself: it costs the other thread's owner and takes longer.""",
+      {"to": s("The thread's id, or the id of one of its agents (from find_agents)."), "title": s("Short title."),
+       "brief": s("What is needed and why, what is known, what it has to fit together with. Stands alone."),
+       "done_when": s("What done looks like, as statements somebody else can check.")}, ["to", "title", "brief", "done_when"])
+async def request_work(ctx: Ctx, a: dict):
+    return ctx.app.orch.request_work(ctx.agent, a["to"], a["title"], a["brief"], a["done_when"])
+
+
+@tool("answer_request", "lead", """Answer a work request from another thread. Accept when it fits what this thread is for: it becomes a
+      mission here straight away and its result goes back by itself. Decline, saying why, when it does not, or when it would
+      get in the way of what your user needs. Ask your user first when it is large or you are unsure they would want it.""",
+      {"request_id": s("The request's id."), "accept": B, "note": s("Declining: why. Accepting: anything your crew should know that the request does not say."),
+       "mode": s("When accepting: crew (default) or solo.", enum=["crew", "solo"]), "role": s("With mode solo: who does it, e.g. engineer.")},
+      ["request_id", "accept"])
+async def answer_request(ctx: Ctx, a: dict):
+    return ctx.app.orch.answer_request(ctx.agent, a["request_id"], bool(a["accept"]), a.get("note"), a.get("mode"), a.get("role"))
+
+
+IMPORT_FILES, IMPORT_BYTES = 500, 50_000_000
+
+
+@tool("fs_import", "both", """Copy a file or a folder out of another thread's workspace into yours, for instance the result of work you
+      asked for. Only copies: nothing in the other workspace changes. With no path it lists what is there.""",
+      {"thread": s("The other thread's id (from find_agents, or the request's result)."), "path": s("File or folder in its workspace. Leave out to list it."),
+       "to": s("Where to put it in your workspace. Default: the same path.")}, ["thread"])
+async def fs_import(ctx: Ctx, a: dict):
+    there = ctx.app.orch._reachable(ctx.app.store.thread_row(ctx.thread_id), a["thread"].strip())
+    root = ctx.app.workspaces.shared(there["id"]).resolve()
+    tree = Tree(root)
+    path = (a.get("path") or "").replace("\\", "/").removeprefix("/workspace").strip("/")
+    if path:
+        path = confine(root, path).relative_to(root).as_posix()
+    if path.split("/")[0] == ".wardroom":
+        raise ToolError("that folder belongs to the system")
+    if not path or path == ".":
+        out: list[str] = []
+        await asyncio.to_thread(_walk, tree, "", "", 3, out)
+        return "\n".join(x for x in out if not x.startswith(".wardroom")) or "(empty)"
+    if not may(ctx.agent["role"], "write"):
+        raise ToolError("Your role judges work and does not change the workspace. Ask the director to copy it.")
+
+    def gather() -> list[tuple[str, bytes]]:
+        if tree.is_file(path):
+            names = [""]
+        elif tree.is_dir(path):
+            names = [rel for rel, _ in tree.files(SKIP_DIRS, path)]
+        else:
+            raise ToolError(f"there is no '{path}' in that thread's workspace")
+        if len(names) > IMPORT_FILES:
+            raise ToolError(f"that is {len(names)} files; the limit is {IMPORT_FILES}. Name a smaller folder")
+        got, total = [], 0
+        for rel in names:
+            data, size = tree.read(f"{path}/{rel}" if rel else path, IMPORT_BYTES - total + 1)
+            total += len(data)
+            if total > IMPORT_BYTES:
+                raise ToolError(f"that is more than {IMPORT_BYTES // 1_000_000} MB. Name a smaller part")
+            got.append((rel, data))
+        return got
+    files = await asyncio.to_thread(gather)
+    to = (a.get("to") or path).strip("/")
+    for rel, data in files:
+        p = ctx.changeable(ctx.at(f"{to}/{rel}" if rel else to))
+        if ctx.app.workspaces.stale(ctx.agent["id"], p, *ctx.place(p)):
+            raise ToolError(f"{ctx.rel(p)} exists already. Copy to another place with `to`, or remove it first")
+    for rel, data in files:
+        p = ctx.at(f"{to}/{rel}" if rel else to)
+        ctx.save(p, data, ctx.rel(p))
+    return f"Copied {len(files)} file{'' if len(files) == 1 else 's'} from \"{there['title']}\" to {to}"

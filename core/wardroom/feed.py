@@ -126,6 +126,14 @@ def _bus_reply_to(db: DB, thread_id: str, mission_id: str | None, from_agent_id:
     return reply_target(rows[::-1], sender, recipient, mission_id, lead_id, directors.get(mission_id))
 
 
+def outside_reply_to(db: DB, from_agent_id: str | None, to_addr: str) -> str | None:
+    """The same, for a message to an agent of another thread: the last one it sent the sender, unless the sender has
+    already written back since."""
+    last = db.one("SELECT id, from_agent_id FROM bus WHERE other_thread_id IS NOT NULL AND ((from_agent_id=? AND to_addr=?) OR (from_agent_id=? AND to_addr=?)) "
+                  "ORDER BY created_at DESC, rowid DESC LIMIT 1", from_agent_id, to_addr, to_addr, from_agent_id)
+    return last["id"] if last and last["from_agent_id"] == to_addr else None
+
+
 # ====================================================================== the record of hand-ins
 def note_handoff(db: DB, task_id: str, fields: dict, stamp: str) -> dict:
     """Called by `Store.set_task` with the fields it is about to write. When they carry a result (a specialist
