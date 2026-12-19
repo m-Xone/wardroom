@@ -22,6 +22,7 @@ from .runtime import Runtime
 from .sandbox import Sandboxes
 from .stoa_client import Stoa
 from .store import Store
+from .upgrade import DatabaseError
 from .workspaces import Workspaces
 
 VERBOSITY = ("terse", "normal", "detailed")
@@ -39,6 +40,7 @@ class App:
         self.events = Events(self.db)
         self.store = Store(self.db, self.events)
         self.store.shared = cfg.oidc is not None
+        self._same_kind_of_install()
         # Nobody can sign in as the local user of an install that has become a shared one, so nothing runs for them either.
         self.db.run("UPDATE users SET status=? WHERE id=?", "disabled" if self.store.shared else "active", LOCAL)
         # The user's custom endpoint and environment variables, in force before the provider exists: its first
@@ -55,6 +57,21 @@ class App:
         self.namespaces = Namespaces(self)
         self.runtime = Runtime(self)
         self._runner: asyncio.Task | None = None
+
+    def _same_kind_of_install(self) -> None:
+        """A setting that got lost must not quietly turn a shared install into a local one, where agents of everybody go
+        on without the limits and pauses of a shared one."""
+        if self.store.shared:
+            self.db.set_setting("shared", True)
+            self.db.run("UPDATE users SET status='active' WHERE status='aside'")
+        elif self.db.get_setting("shared"):
+            if not self.cfg.leave_shared:
+                self.db.conn.close()
+                raise DatabaseError("This is the database of a shared install, and WARDROOM_OIDC_ISSUER is not set. Set it as it was. To use the "
+                                    "database for a local install from now on, start once with WARDROOM_LEAVE_SHARED=1: everybody's threads but "
+                                    "the local user's are set aside.")
+            self.db.run("UPDATE users SET status='aside' WHERE id != ? AND status='active'", LOCAL)      # nothing runs for them
+            self.db.run("DELETE FROM settings WHERE key='shared'")
 
     async def start(self) -> None:
         self.endpoint.ensure()             # the user's variables are in the process before the first model call
@@ -126,7 +143,7 @@ class App:
         if mission_id:
             m = self.store.mission_row(mission_id)
             if m["thread_id"] != agent["thread_id"]:
-                raise ValueError("that mission belongs to another thread")
+                raise NotFound(f"mission {mission_id} not found")
             missions = [mission_id] if m["status"] in ("queued", "running") else []
         else:
             missions = self.orch.missions_waiting_on_lead(agent["thread_id"])
@@ -330,10 +347,19 @@ class App:
             if status == "disabled":
                 self.db.run("DELETE FROM sessions WHERE user_id=?", user_id)
         if status == "disabled":
+            self.namespaces.keep_managed(user_id)
             self.events.cut(user_id)
             for a in self.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.owner_id=? AND a.status='running'", user_id):
                 self.runtime.interrupt(a["id"])
         self.runtime.poke()
+
+    async def stop_sandboxes_of(self, user_id: str) -> None:
+        """What is running in them would go on, for hours if it is a background job. They start again when next used."""
+        for r in self.db.all("SELECT s.id FROM sandboxes s JOIN threads t ON t.id=s.thread_id WHERE t.owner_id=? AND s.status='running'", user_id):
+            try:
+                await self.sandboxes.stop(r["id"])
+            except Exception:
+                self.log.exception("could not stop sandbox %s", r["id"])
 
     # ------------------------------------------------------------------ deletion
     async def delete_thread(self, thread_id: str) -> None:

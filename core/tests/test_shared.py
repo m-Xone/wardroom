@@ -339,7 +339,7 @@ async def test_the_local_user_is_set_aside_and_comes_back(tmp_path):
         assert (await root.get(f"/api/threads/{c['tid']}"))[0] == 404
         assert LOCAL not in [u["id"] for u in (await root.get("/api/users"))[1]]
         it.core.db.conn.close()
-    core = api_module.create_app(cfg).state.core
+    core = api_module.create_app(replace(cfg, leave_shared=True)).state.core
     assert core.orch.spending_hold(agent) is None
     await core.stoa.close()
 
@@ -378,3 +378,97 @@ def test_the_service_says_what_is_wrong_with_them_and_stops(tmp_path):
     done = subprocess.run([sys.executable, "-m", "wardroom"], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=60,
                           env={**os.environ, "WARDROOM_HOME": str(tmp_path), "WARDROOM_OIDC_ISSUER": "https://id.example.com", "WARDROOM_PUBLIC_URL": ""})
     assert done.returncode == 5 and "WARDROOM_PUBLIC_URL" in done.stderr and "Traceback" not in done.stderr
+
+
+# ---- what an independent review of the above found, in code from before there were several people
+@sync
+async def test_a_session_from_the_future_is_not_good(tmp_path):
+    async with install(tmp_path) as it:
+        store, began = it.access.sign_in.store, time.time()
+        store.clock = lambda: began + 30 * 86_400
+        bob = Browser(it.api)
+        _, bob.cookies[SESSION_COOKIE] = store.sign_in(it.fake.issuer, "bob-1", name="Bob")
+        assert (await bob.get("/api/threads"))[0] == 200
+        store.clock = lambda: began
+        assert (await bob.get("/api/threads"))[0] == 401
+
+
+@sync
+async def test_the_network_policy_is_the_administrators(tmp_path):
+    async with install(tmp_path) as it:
+        bob, root = await it.sign_in(BOB), await it.sign_in(ROOT)
+        for who, status in ((bob, 403), (root, 200)):
+            tid = (await who.change("POST", "/api/threads", {"title": "t"}))[1]["id"]
+            said = await who.change("PATCH", f"/api/threads/{tid}", {"title": "changed", "settings": {"egress_allow": ["example.org"]}})
+            row = it.core.store.thread_row(tid)
+            assert said[0] == status and (row["title"] == "changed") == ("example.org" in row["settings"]) == (status == 200)
+
+
+@sync
+async def test_a_namespace_whose_manager_is_disabled_gets_another(tmp_path):
+    async with install(tmp_path) as it:
+        ann, bob, root = await it.sign_in({"sub": "ann", "name": "Ann"}), await it.sign_in(BOB), await it.sign_in(ROOT)
+        ids = {b: (await me(b))["id"] for b in (ann, bob, root)}
+        ns = (await ann.change("POST", "/api/namespaces", {"name": "Team"}))[1]["id"]
+        alone = (await ann.change("POST", "/api/namespaces", {"name": "Alone"}))[1]["id"]
+        await ann.change("PUT", f"/api/namespaces/{ns}/members/{ids[bob]}", {"role": "member"})
+        await root.change("PATCH", f"/api/people/{ids[ann]}", {"status": "disabled"})
+        role = lambda n, u: it.core.db.val("SELECT role FROM members WHERE namespace_id=? AND user_id=?", n, ids[u])  # noqa: E731
+        assert role(ns, bob) == "manager" and role(ns, ann) == "manager" and role(alone, ann) == "manager"
+
+
+@sync
+async def test_disabling_somebody_stops_what_runs_in_their_sandboxes(tmp_path):
+    async with install(tmp_path) as it:
+        bob, root = await it.sign_in(BOB), await it.sign_in(ROOT)
+        stopped = []
+
+        async def stop(sandbox_id):
+            stopped.append(sandbox_id)
+        it.core.sandboxes.stop = stop
+        for who in (bob, root):
+            tid = (await who.change("POST", "/api/threads", {"title": "t"}))[1]["id"]
+            it.core.db.insert("sandboxes", {"id": f"sb_{len((await me(who))['name'])}", "thread_id": tid, "name": "main", "image": "i", "runtime": "docker",
+                                            "network": "none", "status": "running", "container": "c", "created_at": now(), "last_used_at": now()})
+        await root.change("PATCH", f"/api/people/{(await me(bob))['id']}", {"status": "disabled"})
+        assert stopped == ["sb_3"]
+
+
+@sync
+async def test_code_runs_in_containers_of_an_allowed_image(tmp_path):
+    from wardroom import sandbox
+    was = sandbox.detect
+    d = sandbox.no_sandbox("auto", "linux", "", "")
+    async with install(tmp_path) as it:
+        try:
+            for mode, available in (("process", False), ("container", True)):
+                async def detect(_, mode=mode):
+                    return replace(d, mode=mode)
+                sandbox.detect = detect
+                assert (await it.core.sandboxes.detection(force=True)).available is available
+        finally:
+            sandbox.detect = was
+        with pytest.raises(sandbox.SandboxError, match="administrator decides"):
+            await it.core.sandboxes.ensure("th_1", "main", "ag_1", "registry.example/private")
+
+
+@sync
+async def test_a_shared_install_does_not_become_a_local_one_by_accident(tmp_path):
+    from wardroom.upgrade import DatabaseError
+    async with install(tmp_path) as it:
+        bob = await it.sign_in()
+        tid = (await bob.change("POST", "/api/threads", {"title": "t"}))[1]["id"]
+        c = crew(it.core, tid=tid)
+        it.core.db.conn.close()
+        local = replace(it.core.cfg, public_url="", oidc=None)
+        with pytest.raises(DatabaseError, match="shared install"):
+            api_module.create_app(local)
+        core = api_module.create_app(replace(local, leave_shared=True)).state.core
+        assert core.orch.spending_hold(core.store.agent_row(c["worker"])) == "ownerless"
+        core.db.conn.close()
+        core = api_module.create_app(local).state.core                         # and from then on it is a local one
+        assert core.orch.spending_hold(core.store.agent_row(c["worker"])) == "ownerless"
+        core.db.conn.close()
+        again = Install(api_module.create_app(it.core.cfg), it.fake)
+        assert [t["id"] for t in (await (await again.sign_in()).get("/api/threads"))[1]] == [tid]
+        again.core.db.conn.close()

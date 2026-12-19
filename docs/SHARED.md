@@ -10,7 +10,7 @@ and is not changed by it.
 * **Everybody's agents use one model credential**, the one an administrator saves in Settings.
 * **No app hosting or previews.** Apps have no owners yet.
 * **Never tried with a real identity provider**, only with the one in the tests, which speaks the same protocol.
-* No independent security review of the sign-in has been done.
+* The sign-in has had one independent review, by another AI agent and not by a person. What it found is fixed.
 
 ## Set it up
 
@@ -35,15 +35,25 @@ and is not changed by it.
 If a setting is wrong, Wardroom says which one and does not start. If somebody is not an administrator who should be, the log line of
 their sign-in says what the provider sent about groups.
 
+5. Give it Docker or Podman, and run `ops/firewall.sh` on the host: without that, the sandboxes of different people can reach each other.
+   On a shared install code runs in containers only.
+
+| Also | |
+|---|---|
+| `WARDROOM_SANDBOX_IMAGES` | Images that agents may use besides the default one, separated by commas. |
+| `WARDROOM_LEAVE_SHARED` | `1`, for one start, makes a local install of the database again. Without it Wardroom does not start when `WARDROOM_OIDC_ISSUER` has gone missing. |
+
 ## What to expect
 
 * **Sessions** end after 8 hours without use, and after 24 hours in any case. A page that is only open does not count as use.
-* **Administrators** manage people, credentials and limits. They see names and spending, not anybody's threads. A change of group
+* **Administrators** manage people, credentials and limits. They see names and spending, not anybody's threads. Only they
+  change which sites sandboxes may reach. A change of group
   counts from the person's next sign-in.
-* **To remove somebody**, disable them in **Settings → People**. They are signed out at once and their agents pause. Also remove them at
+* **To remove somebody**, disable them in **Settings → People**. They are signed out at once, their agents pause and
+  their sandboxes stop. A namespace they alone managed gets its longest-standing member as manager. Also remove them at
   the provider; that alone lets a session they already have go on for up to a day.
 * **Agents of somebody away for 30 days** pause, and go on when that person signs in.
 * **Each person** can have 6 agents at work and spend $100 a day, unless an administrator changes that in **Settings → Limits**.
-* **Threads from before**, when the install was a local one, are set aside: nobody can open them, and they come back if you take the
-  settings away again.
+* **Threads from before**, when the install was a local one, are set aside: nobody can open them, and they come back if you make it a
+  local one again.
 * **Run one copy of the service.** It keeps its database on its own disk.

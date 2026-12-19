@@ -21,6 +21,7 @@ from typing import Callable, Iterator
 
 IDLE_SECONDS = 8 * 3600
 ABSOLUTE_SECONDS = 24 * 3600
+SKEW_SECONDS = 120              # a session from further in the future was made while the clock was wrong, and would last too long
 TOUCH_SECONDS = 60              # last use is written at most this often, so a session can end up to this much early
 
 # Times of sessions are seconds since 1970, not text as in the other tables: they are only ever subtracted. The tables are
@@ -113,7 +114,7 @@ class SessionStore:
         if row is None:
             return None
         created_at, last_used_at = row[len(USER_COLUMNS)], row[len(USER_COLUMNS) + 1]
-        if now - created_at >= ABSOLUTE_SECONDS or now - last_used_at >= IDLE_SECONDS:
+        if now - created_at >= ABSOLUTE_SECONDS or now - last_used_at >= IDLE_SECONDS or max(created_at, last_used_at) - now > SKEW_SECONDS:
             self.revoke(session_id)
             return None
         if touch and now - last_used_at >= TOUCH_SECONDS:

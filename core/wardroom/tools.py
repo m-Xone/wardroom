@@ -8,7 +8,6 @@ depends on role (only a director may plan, only an assignee may complete) is enf
 from __future__ import annotations
 
 import asyncio
-import fnmatch
 import json
 import re
 import stat
@@ -26,6 +25,7 @@ from .orchestrator import OrchestrationError, excerpt
 from .recall import matches
 from .sandbox import REVIEW_SANDBOX, SandboxError, clip, confine
 from .safefs import Tree
+from .search import LIMIT, search
 from .stoa_client import SKIP_DIRS, StoaError
 from .merge import OURS, THEIRS
 from .workspaces import Conflict
@@ -713,42 +713,25 @@ async def fs_list(ctx: Ctx, a: dict):
     return "\n".join(out) + ("\n… [listing truncated]" if len(out) >= 600 else "") if out else "(empty)"
 
 
-def _search(tree: Tree, under: str, shown: str, rx: re.Pattern, glob: str | None, out: list[str], limit: int = 200) -> None:
-    try:
-        for rel, st in tree.files(SKIP_DIRS, under):
-            if st.st_size > 2_000_000 or (glob and not fnmatch.fnmatch(rel.rsplit("/", 1)[-1], glob)):
-                continue
-            try:
-                data, _ = tree.read(f"{under}/{rel}" if under else rel, 2_000_000)
-            except OSError:
-                continue
-            if _is_binary(data):
-                continue
-            for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
-                if rx.search(line):
-                    out.append(f"{shown}/{rel}:{n}: {line.strip()[:240]}" if shown else f"{rel}:{n}: {line.strip()[:240]}")
-                    if len(out) >= limit:
-                        return
-    except OSError:
-        return
-
-
 @tool("fs_search", "both", "Search file contents in the shared thread workspace with a regular expression.",
       {"pattern": s("Regular expression (Python syntax)."),
        "path": s("Directory to search, relative to the workspace root (default: the root)."),
        "glob": s("Only search files whose name matches, e.g. '*.py'.")}, ["pattern"])
 async def fs_search(ctx: Ctx, a: dict):
     try:
-        rx = re.compile(a["pattern"])
+        re.compile(a["pattern"])
     except re.error as e:
         raise ToolError(f"invalid regular expression: {e}") from e
     p = ctx.at(a.get("path"))
     base = ctx.workspace.resolve()
     base = base if p == base or base in p.parents else ctx.app.workspaces.shared(ctx.thread_id).resolve()
-    out: list[str] = []
     shown = p.relative_to(base).as_posix()
-    await asyncio.to_thread(_search, *ctx.place(p), "" if shown == "." else shown, rx, a.get("glob"), out)
-    return "\n".join(out) + ("\n… [more matches not shown]" if len(out) >= 200 else "") if out else "No matches."
+    try:
+        out = await search(*ctx.place(p), "" if shown == "." else shown, a["pattern"], a.get("glob"))
+    except TimeoutError:
+        raise ToolError("The search took too long and was stopped. Use a simpler pattern (repetition inside repetition, as in (a+)+, is the usual "
+                        "cause), or search a smaller directory.") from None
+    return "\n".join(out) + ("\n… [more matches not shown]" if len(out) >= LIMIT else "") if out else "No matches."
 
 
 @tool("workspace_history", "both", """Versions of this thread's workspace: one for each task whose work was merged in, newest first.
@@ -1149,7 +1132,7 @@ async def list_missions(ctx: Ctx, a: dict):
 async def get_mission(ctx: Ctx, a: dict):
     m = ctx.app.store.mission_obj(a["mission_id"])
     if m["thread_id"] != ctx.thread_id:
-        raise ToolError("that mission belongs to another thread")
+        raise NotFound(f"mission {a['mission_id']} not found")          # as for an id that does not exist
     tasks = ctx.app.db.all("SELECT key, title, role, status, attempt FROM tasks WHERE mission_id=? ORDER BY created_at, rowid", m["id"])
     return {**m, "tasks": tasks}
 
@@ -1159,7 +1142,7 @@ async def get_mission(ctx: Ctx, a: dict):
 async def cancel_mission(ctx: Ctx, a: dict):
     m = ctx.app.store.mission_row(a["mission_id"])
     if m["thread_id"] != ctx.thread_id:
-        raise ToolError("that mission belongs to another thread")
+        raise NotFound(f"mission {a['mission_id']} not found")          # as for an id that does not exist
     return {"mission_id": m["id"], "status": ctx.app.orch.cancel_mission(m["id"], by=ctx.agent["id"])["status"]}
 
 

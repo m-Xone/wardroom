@@ -707,6 +707,7 @@ core/wardroom/          the control plane
   oidc.py               the organization's provider: discovery, exchanging the code, checking the ID token
   signin.py             signing in and out, from the browser leaving to a session
   sessions.py           users who signed in, and their sessions
+  search.py             `fs_search`, in a process of its own that can be ended
   namespaces.py         who works together: members, managers, taking over a thread whose owner has left
   goals.py              a goal divided into parts that several threads do, and what starts when
   crews.py              finding, messaging and asking for work across the threads of a namespace

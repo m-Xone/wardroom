@@ -201,3 +201,29 @@ def test_a_deploy_packs_the_source_and_nothing_a_link_points_at(tmp_path):
         assert set(members) == {"./index.html", "./sub", "./sub/a.txt", "./alias", "./bad"}
         assert members["./bad"].issym() and tar.extractfile("./index.html").read() == b"<h1>hi"
     assert b"OUTSIDE" not in b"".join(sent)
+
+
+def test_a_search_that_would_never_end_is_stopped_and_holds_nobody_up(tmp_path, monkeypatch):
+    from wardroom import search
+    app = make_app(tmp_path)
+    c = crew(app)
+    (ws(app, c) / "sub").mkdir()
+    (ws(app, c) / "sub" / "a.txt").write_text("nothing\nfound é here\n", encoding="utf-8")
+    (ws(app, c) / "bad.txt").write_text("a" * 60 + "!")
+    assert call(app, c["worker"], "fs_list")[0].startswith("sub/\nsub/a.txt")
+    assert "invalid regular expression" in call(app, c["worker"], "fs_search", pattern="(")[0]
+    assert call(app, c["worker"], "fs_search", pattern="f.und é")[0] == "sub/a.txt:2: found é here"
+    assert call(app, c["worker"], "fs_search", pattern="found", path="sub", glob="*.txt")[0] == "sub/a.txt:2: found é here"
+    assert call(app, c["worker"], "fs_search", pattern="found", glob="*.py")[0] == "No matches."
+    monkeypatch.setattr(search, "SECONDS", 1)
+
+    async def both():
+        began, late = time.monotonic(), 0.0
+        task = asyncio.create_task(tools.execute(app, app.store.agent_row(c["worker"]), "fs_search", {"pattern": "(a+)+$"}))
+        while not task.done():
+            before = time.monotonic()
+            await asyncio.sleep(0.01)
+            late = max(late, time.monotonic() - before)
+        return await task, time.monotonic() - began, late
+    (text, is_error), took, late = asyncio.run(both())
+    assert is_error and "took too long" in text and took < 10 and late < 0.5

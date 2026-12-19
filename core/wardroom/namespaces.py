@@ -87,6 +87,15 @@ class Namespaces:
             self.app.runtime.interrupt(a["id"])
         self._changed(namespace_id, gone=user_id)
 
+    def keep_managed(self, gone: str) -> None:
+        """Somebody was disabled. Where they were the only manager who can still sign in, whoever has been there longest is one now."""
+        for r in self.db.all("SELECT m.namespace_id AS id FROM members m JOIN namespaces n ON n.id=m.namespace_id "
+                             "WHERE m.user_id=? AND m.role='manager' AND n.kind='shared'", gone):
+            there = self.db.all("SELECT m.user_id AS id, m.role FROM members m JOIN users u ON u.id=m.user_id "
+                                "WHERE m.namespace_id=? AND u.status='active' ORDER BY m.added_at, m.user_id", r["id"])
+            if there and not any(m["role"] == "manager" for m in there):
+                self.set_member(r["id"], there[0]["id"], "manager")
+
     def take_over(self, thread_id: str, user_id: str) -> dict:
         """A thread whose owner has left gets a new one, whose limits it counts against from now on."""
         store = self.app.store

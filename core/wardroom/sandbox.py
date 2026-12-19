@@ -70,6 +70,9 @@ class Sandboxes:
             except Exception as e:
                 self.app.log.exception("sandbox probe failed")
                 d = no_sandbox(self.cfg.sandbox_mode, "linux", f"The sandbox probe failed ({e.__class__.__name__}: {e}).", "")
+            if self.app.store.shared and d.mode == "process":       # there, commands can read what the service can under /etc
+                d = no_sandbox(self.cfg.sandbox_mode, "linux", "A shared install runs code in containers only, and there is no container engine here.",
+                               "Install Docker or Podman.")
             self._probe = (time.monotonic(), d)
             try:
                 self.egress.write_policy()       # the platform default (public or allowlist) depends on the probe
@@ -216,6 +219,9 @@ class Sandboxes:
             raise SandboxError("sandbox name must be 1-40 characters of letters, digits, '-' or '_'")
         if image:
             check_image(image)
+            if self.app.store.shared and image not in (self.cfg.sandbox_image, *self.cfg.sandbox_images):
+                allowed = ", ".join(self.cfg.sandbox_images)
+                raise SandboxError("an administrator decides which images can be used here. " + (f"Besides the default: {allowed}" if allowed else "Only the default is allowed"))
         d = await self.require()
         lock = self._locks.setdefault(f"{thread_id}/{name}", asyncio.Lock())
         async with lock:

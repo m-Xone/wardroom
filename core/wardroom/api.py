@@ -189,6 +189,8 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.patch("/threads/{thread_id}", MEMBER)
     async def patch_thread(thread_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         v.store.thread_row(thread_id)
+        if core.store.shared and v.user["role"] != "admin" and isinstance(body.get("settings"), dict) and body["settings"].get("egress_allow") is not None:
+            raise HTTPException(403, "Only an administrator can change which sites sandboxes may reach.")
         fields: dict = {}
         if body.get("title") is not None:
             fields["title"] = str(body["title"]).strip()[:200] or "Untitled"
@@ -642,6 +644,8 @@ def create_app(cfg: Config) -> FastAPI:
         if user_id == v.id:
             raise ValueError("you cannot disable yourself")
         core.set_user_status(user_id, str(need(body, "status")))
+        if body["status"] == "disabled":
+            await core.stop_sandboxes_of(user_id)
         return next(p for p in core.people() if p["id"] == user_id)
 
     @routes.post("/threads/{thread_id}/take", MEMBER)

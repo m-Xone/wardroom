@@ -43,6 +43,8 @@ class Config:
     sandbox_uid: int
     sandbox_mode: str = "auto"         # auto | gvisor | container | process | off (see sandbox_backends.detect)
     egress_direct: bool | None = None  # WARDROOM_EGRESS_DIRECT: is the firewalled bridge there? None = find out
+    sandbox_images: tuple[str, ...] = ()       # besides the default, on a shared install
+    leave_shared: bool = False                 # make a local install of what was a shared one (App)
     public_url: str = ""        # of a shared install (shared.py): the address browsers use
     oidc: Any = None            # ... and its sign-in provider, an oidc.OidcConfig. None: a local install
 
@@ -96,6 +98,8 @@ def load() -> Config:
         sandbox_uid=int(env("WARDROOM_SANDBOX_UID", "1000")),
         sandbox_mode=env("WARDROOM_SANDBOX_MODE", "auto").strip().lower() or "auto",
         egress_direct=_flag(env("WARDROOM_EGRESS_DIRECT", "")),
+        leave_shared=bool(_flag(env("WARDROOM_LEAVE_SHARED", ""))),
+        sandbox_images=tuple(env("WARDROOM_SANDBOX_IMAGES", "").replace(",", " ").split()),
         public_url=shared[0] if shared else "",
         oidc=shared[1] if shared else None,
     )

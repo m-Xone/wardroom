@@ -1,5 +1,7 @@
 // Fetch helpers for the wardroom-core REST API (docs/API.md section 1).
 
+import { forgetDrafts, lsGet, lsSet } from './lib/storage.js';
+
 export class ApiError extends Error {
   constructor(message, status) {
     super(message);
@@ -38,7 +40,16 @@ function goSignIn() {
 export async function signOut() {
   const res = await fetch('auth/sign-out', { method: 'POST' });
   const { location: next } = await res.json();
+  forgetDrafts();
+  lsSet('signed-out', Date.now());        // tells the other tabs
   location.assign(next);
+}
+
+/** Called with who is signed in. A session can also end by itself, and somebody else be the next to sign in here. */
+export function signedInAs(id) {
+  if (!signInAt || lsGet('user', null) === id) return;
+  if (lsGet('user', null)) forgetDrafts();
+  lsSet('user', id);
 }
 
 let onSignedOut = null;
@@ -52,6 +63,10 @@ function signedOut() {
 export async function signIn() {
   const health = await fetch(`${BASE}/health`).then((r) => r.json()).catch(() => null);
   signInAt = (health && health.sign_in) || null;
+  if (signInAt) {
+    // Another tab signed out. This one must not go and sign in again by itself, which the provider may do without asking.
+    window.addEventListener('storage', (e) => { if (e.key === 'wardroom.signed-out' && e.newValue) location.replace('/auth/signed-out'); });
+  }
   const m = /^#login=([A-Za-z0-9_-]+)$/.exec(location.hash);
   if (!m) return;
   history.replaceState(null, '', location.pathname + '#/');
