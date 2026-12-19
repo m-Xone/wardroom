@@ -675,6 +675,8 @@ core/wardroom/          the control plane
   sandbox.py            sandbox records and lifecycle
   sandbox_detect.py     which isolation tier this machine gets (gvisor | container | process | off)
   sandbox_backends.py   the mechanics of each tier: docker/podman, bubblewrap, none
+  state_columns.py      engine state copied out of JSON columns into ordinary ones, where the JSON is written
+  upgrade.py            the database version: refuse newer, copy then upgrade older
   sandbox_probe.py      `python -m wardroom.sandbox_probe`: the tier in force, as JSON
   egress.py             the egress policy: validation, the proxy's policy file and container, its decision log
   stoa_client.py        client for Stoa
@@ -693,6 +695,16 @@ token). On Linux, WSL included, they are `~/.local/share/wardroom` and `~/.local
 `~/Library/Application Support/Wardroom` and `…/Stoa`; on Windows `%LOCALAPPDATA%\Wardroom` and `%LOCALAPPDATA%\Stoa`.
 `WARDROOM_HOME` and `STOA_HOME` override them; the launcher always passes both to the services, and the services'
 own defaults are the same paths.
+
+### The database
+
+One SQLite file. Its version is `PRAGMA user_version` (`upgrade.py`). An older file is copied to `<home>/backups` and
+upgraded in one transaction; a newer one is refused. To change the layout, edit `SCHEMA` or the added columns in `db.py`
+and raise `upgrade.VERSION`.
+
+No query looks inside a JSON column for engine state. What queries need is copied into columns by `DB.insert` and
+`DB.update` (`state_columns.py`), so code sets the JSON and never those columns. Searching content (memory, transcripts)
+is the one use of `LIKE`.
 
 ## 11. Platforms
 

@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import state_columns, upgrade
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
@@ -153,13 +155,39 @@ class DB:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "temp_store=MEMORY"):
-            self.conn.execute(f"PRAGMA {pragma}")
-        self.conn.executescript(SCHEMA)
-        self._migrate()
+        try:
+            upgrade.check_version(self.conn, path)       # before anything here can change a file it does not understand
+            for pragma in ("busy_timeout=5000", "journal_mode=WAL", "synchronous=NORMAL", "temp_store=MEMORY"):
+                self.conn.execute(f"PRAGMA {pragma}")
+            upgrade.bring_up_to_date(self.conn, path, self._migrate)
+        except BaseException:
+            self.conn.close()
+            raise
+        upgrade.forget_old_copies(path)
         self._depth = 0
 
     def _migrate(self) -> None:
+        """From nothing, or from any earlier version, to the present one, inside the caller's transaction. A change
+        here needs a new `upgrade.VERSION`: this does not run on a database that already has it."""
+        statement = ""
+        for line in SCHEMA.splitlines(keepends=True):       # not executescript, which would commit the transaction
+            statement += line
+            if sqlite3.complete_statement(statement):
+                self.conn.execute(statement)
+                statement = ""
+        self._add_columns()
+        self._fill_state_columns()
+
+    def _fill_state_columns(self) -> None:
+        """State that so far was only in the JSON of rows already there (state_columns.py)."""
+        for table, (source, _) in state_columns.SOURCES.items():
+            for rowid, raw in self.conn.execute(f"SELECT rowid, {source} FROM {table}").fetchall():
+                found = {k: v for k, v in state_columns.derive(table, {source: raw}).items() if v}
+                if found:
+                    self.conn.execute(f"UPDATE {table} SET {', '.join(f'{k}=?' for k in found)} WHERE rowid=?", (*found.values(), rowid))
+        self.conn.execute("UPDATE transcript SET opens_turn=1 WHERE role='user' AND content LIKE '[{\"text\":%'")
+
+    def _add_columns(self) -> None:
         """Additions to tables that already exist in older databases."""
         def columns(table: str) -> set[str]:
             return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -178,7 +206,13 @@ class DB:
             # written; on a conversation message it is set only when the user replies to a post from the feed.
             "bus": [("reply_to", "TEXT")],
             "messages": [("reply_to", "TEXT")],
+            # Which isolation tier a sandbox was created in, how its network is wired (direct | proxy | none), its fixed
+            # address on the proxy network, and whether it is read-only: nothing run in it can change the workspace.
+            "sandboxes": [("mode", "TEXT NOT NULL DEFAULT ''"), ("egress", "TEXT NOT NULL DEFAULT ''"),
+                          ("ip", "TEXT NOT NULL DEFAULT ''"), ("ro", "INTEGER NOT NULL DEFAULT 0")],
         }
+        for table, cols in state_columns.DECLARED.items():
+            added[table] = added.get(table, []) + cols
         for table, cols in added.items():
             have = columns(table)
             for name, decl in cols:
@@ -201,6 +235,9 @@ class DB:
                            ("tasks_updated", "tasks (updated_at)"), ("tasks_review_of", "tasks (review_of) WHERE review_of IS NOT NULL"),
                            ("missions_created", "missions (created_at)"),
                            ("missions_finished", "missions (finished_at) WHERE finished_at IS NOT NULL"),
+                           ("messages_question", "messages (thread_id, seq) WHERE question_status='open'"),
+                           ("messages_mission", "messages (mission_id) WHERE mission_id IS NOT NULL"),
+                           ("missions_parent", "missions (parent_mission_id) WHERE parent_mission_id IS NOT NULL"),
                            ("agents_retired", "agents (retired_at) WHERE retired_at IS NOT NULL")):
             self.conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {spec}")
 
@@ -237,6 +274,7 @@ class DB:
                 self.conn.execute("COMMIT")
 
     def insert(self, table: str, row: dict) -> None:
+        row = {**row, **state_columns.derive(table, row)}
         cols = ", ".join(row)
         marks = ", ".join("?" for _ in row)
         self.conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", tuple(row.values()))
@@ -244,6 +282,7 @@ class DB:
     def update(self, table: str, row_id: str, **fields: Any) -> None:
         if not fields:
             return
+        fields.update(state_columns.derive(table, fields))
         sets = ", ".join(f"{k}=?" for k in fields)
         self.conn.execute(f"UPDATE {table} SET {sets} WHERE id=?", (*fields.values(), row_id))
 

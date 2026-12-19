@@ -218,18 +218,18 @@ class Walk(Posts):
                 asked =p["meta"].get("question", {}).get("meta", {}) if p["type"] == "question" else {}
                 if asked.get("status") == "answered":      # its answer: chosen (it names the question), or typed
                     found += self.message_posts(self.message_rows(
-                        "m.thread_id=? AND m.seq>? AND m.role='user' AND (m.meta LIKE ? OR m.created_at<=?) "
-                        "ORDER BY m.seq LIMIT 40", tid, p["_seq"], f'%"question_id":"{src}"%', asked.get("answered_at") or ""))
+                        "m.thread_id=? AND m.seq>? AND m.role='user' AND (m.question_id=? OR m.created_at<=?) "
+                        "ORDER BY m.seq LIMIT 40", tid, p["_seq"], src, asked.get("answered_at") or ""))
             elif p["type"] == "mission" and p["id"] == f"{src}#start":
                 found += self.mission_posts([m for m in [self.mission(src)] if m], ("end",))
                 # the independent checks of its report, and for a solo order the one task that is the mission
                 found += self.task_posts(self.db.all(
                     "SELECT * FROM tasks WHERE mission_id=? AND (kind='acceptance' OR (kind='work' AND key='solo'))", src))
                 found += self.message_posts(self.message_rows(
-                    f"m.thread_id=? AND m.role='notice' AND m.meta LIKE ? AND {POSTED}", tid, f'%"mission_id":"{src}"%'))
+                    f"m.thread_id=? AND m.role='notice' AND m.mission_id=? AND {POSTED}", tid, src))
             elif p["type"] == "mission" and p["id"] == f"{src}#end":
-                for notice in self.db.all("SELECT id FROM messages WHERE thread_id=? AND role='notice' AND meta LIKE ? "
-                                          "AND meta LIKE '%\"kind\":\"mission_finished\"%'", tid, f'%"mission_id":"{src}"%'):
+                for notice in self.db.all("SELECT id FROM messages WHERE thread_id=? AND role='notice' "
+                                          "AND kind='mission_finished' AND mission_id=?", tid, src):
                     found += self._said_after(notice["id"])
                 found += self.legacy_posts([(self.mission(src) or {}).get("director_agent_id")])
             elif p["type"] in ("handoff", "review"):

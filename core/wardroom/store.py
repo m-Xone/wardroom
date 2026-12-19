@@ -175,10 +175,9 @@ class Store(MemoryMixin):
     def open_questions(self, thread_id: str | None = None) -> list[dict]:
         """Questions the lead has put to the user (ask_user) that are still unanswered, oldest first. A question is
         an agent message whose meta is {kind: question, status: open | answered, options, mission_ids, answer}."""
-        sql = ("SELECT * FROM messages WHERE role='agent' AND meta LIKE '%\"kind\":\"question\"%' "
-               "AND meta LIKE '%\"status\":\"open\"%'")
+        sql = "SELECT * FROM messages WHERE role='agent' AND question_status='open'"
         rows = self.db.all(sql + " AND thread_id=? ORDER BY seq", thread_id) if thread_id else self.db.all(sql + " ORDER BY created_at")
-        return [m for m in map(self.message_obj, rows) if m["meta"].get("kind") == "question" and m["meta"].get("status") == "open"]
+        return [self.message_obj(r) for r in rows]
 
     # ------------------------------------------------------------------ agents
     def agent_row(self, agent_id: str) -> dict:
@@ -216,9 +215,8 @@ class Store(MemoryMixin):
     def find_parent(self, thread_id: str, role: str) -> dict | None:
         """The agent a newborn of this role descends from: the most recently created agent of the same role that
         has left a bequest, in the same thread if there is one, else in any thread."""
-        rows = self.db.all("SELECT id, generation, state FROM agents WHERE role=? AND state LIKE '%\"bequeathed_at\"%' "
-                           "ORDER BY (thread_id = ?) DESC, created_at DESC, rowid DESC LIMIT 50", role, thread_id)
-        return next((r for r in rows if json.loads(r["state"]).get("bequeathed_at")), None)
+        return self.db.one("SELECT id, generation FROM agents WHERE role=? AND bequeathed_at IS NOT NULL "
+                           "ORDER BY (thread_id = ?) DESC, created_at DESC, rowid DESC LIMIT 1", role, thread_id)
 
     def create_agent(self, thread_id: str, role: str, mission_id: str | None = None, task_id: str | None = None,
                      model: str | None = None, effort: str | None = None, emit: bool = True,
@@ -404,9 +402,7 @@ class Store(MemoryMixin):
         """The mission and every workstream under it."""
         out, i = [mission_id], 0
         while i < len(out):
-            for r in self.db.all("SELECT id, data FROM missions WHERE data LIKE ?", f'%"mission":"{out[i]}"%'):
-                if (data_object(r["data"], f"mission {r['id']}").get("parent") or {}).get("mission") == out[i] and r["id"] not in out:
-                    out.append(r["id"])
+            out += [r["id"] for r in self.db.all("SELECT id FROM missions WHERE parent_mission_id=?", out[i]) if r["id"] not in out]
             i += 1
         return out
 

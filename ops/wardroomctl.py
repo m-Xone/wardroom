@@ -23,6 +23,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -1061,6 +1062,88 @@ def cmd_logs(ctx: Context, lines: int = 60) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- going back to an earlier database
+
+def database_copies(ctx: Context) -> list[Path]:
+    """The copies made before each upgrade (core/wardroom/upgrade.py), newest first."""
+    return sorted((ctx.home / "backups").glob("wardroom-v*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def check_database(path: Path) -> int:
+    """The version of a Wardroom database file, once it is known to be one and to be sound."""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        try:
+            if conn.execute("PRAGMA integrity_check(1)").fetchone()[0] != "ok":
+                raise LauncherError(f"{path} is damaged")
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads'").fetchone():
+                raise LauncherError(f"{path} is not a Wardroom database")
+            return conn.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise LauncherError(f"{path} cannot be read as a database: {exc}") from exc
+
+
+def copy_database(source: Path, target: Path) -> None:
+    """Make `target` hold exactly what `source` does, through SQLite, so that neither file's journal is left behind."""
+    a = sqlite3.connect(str(source))
+    try:
+        b = sqlite3.connect(str(target))
+        try:
+            a.backup(b)
+        finally:
+            b.close()
+    finally:
+        a.close()
+
+
+def cmd_restore(ctx: Context, name: str | None = None) -> int:
+    copies = database_copies(ctx)
+    if not name:
+        if not copies:
+            say(f"There are no copies in {ctx.home / 'backups'}. One is made before each upgrade of the database.")
+            return 0
+        say("Copies of the database, newest first:")
+        for p in copies:
+            say(f"  {p.name}   {time.strftime('%Y-%m-%d %H:%M', time.localtime(p.stat().st_mtime))}   {p.stat().st_size / 1e6:.1f} MB")
+        say(f"Go back to one with:  {ctx.cli} restore <name>   Work done since then is not in it.")
+        return 0
+    chosen = next((p for p in copies if p.name == name), None)
+    if chosen is None:
+        raise LauncherError(f"there is no copy named '{name}'. See them with:  {ctx.cli} restore")
+    version = check_database(chosen)
+    lock = acquire_lock(ctx.lock_path)
+    if lock is None or core_is_up(ctx):
+        if lock is not None:
+            lock.close()
+        raise LauncherError(f"Wardroom is running. Stop it first:  {ctx.cli} stop")
+    try:
+        current = ctx.home / "wardroom.db"
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+        if current.exists():
+            try:
+                kept = ctx.home / "backups" / f"wardroom-v{check_database(current)}-{stamp}-replaced.db"
+                os.close(os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                copy_database(current, kept)
+                check_database(kept)
+            except LauncherError:           # what is there now is not a sound database: set it aside, whole
+                kept = current.with_name(f"wardroom.db.damaged-{stamp}")
+                for suffix in ("", "-wal", "-shm"):
+                    part = current.with_name(current.name + suffix)
+                    if part.exists():
+                        part.rename(kept.with_name(kept.name + suffix))
+            say(f"What was there is kept as {kept}")
+        copy_database(chosen, current)
+        if check_database(current) != version:
+            raise LauncherError(f"the database does not match the copy; do not start Wardroom. The copy is still at {chosen}")
+    finally:
+        lock.close()
+    say(f"Restored {chosen.name} (database version {version}).")
+    say("A newer Wardroom upgrades it again when it starts. To stay on an older Wardroom, install that before starting.")
+    return 0
+
+
 def cmd_open(ctx: Context) -> int:
     open_browser(ctx)
     return 0
@@ -1153,6 +1236,8 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="say whether it is running and how (exit 0 running, 3 not running)")
     logs = commands.add_parser("logs", help="print the last lines of the service logs")
     logs.add_argument("lines", nargs="?", type=int, default=60)
+    restore = commands.add_parser("restore", help="go back to a copy of the database made before an upgrade; without a name, list them")
+    restore.add_argument("name", nargs="?")
     commands.add_parser("open", help="open the web app in a browser")
     commands.add_parser("doctor", help="check this machine; exit 0 when Wardroom can run")
     commands.add_parser("login", help="sign in to the Claude API with Anthropic's ant CLI")
@@ -1187,6 +1272,8 @@ def main(argv: list[str] | None = None) -> int:
             return Supervisor(ctx, mock=args.mock).run()
         if command == "logs":
             return cmd_logs(ctx, args.lines)
+        if command == "restore":
+            return cmd_restore(ctx, args.name)
         simple = {"stop": cmd_stop, "status": cmd_status, "open": cmd_open, "doctor": cmd_doctor,
                   "login": cmd_login, "auth": cmd_auth}
         return simple[command](ctx)

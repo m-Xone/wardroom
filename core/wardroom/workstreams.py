@@ -43,9 +43,8 @@ class WorkstreamsMixin:
         return out
 
     def children_of(self, mission_id: str, only_open: bool = True) -> list[dict]:
-        rows = self.db.all("SELECT * FROM missions WHERE data LIKE ?" + (" AND status IN ('queued','running')" if only_open else ""),
-                           f'%"mission":"{mission_id}"%')
-        return [m for m in rows if (self.parent_of(m) or {}).get("mission") == mission_id]
+        return self.db.all("SELECT * FROM missions WHERE parent_mission_id=?" + (" AND status IN ('queued','running')" if only_open else ""),
+                           mission_id)
 
     def open_workstream(self, agent: dict, key: str, title: str, brief: str, done_when: str, budget_usd: float | None,
                         depends_on: list | None, checks: list | None) -> dict:
