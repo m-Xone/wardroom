@@ -29,6 +29,8 @@ def same(a: str, b: str) -> bool:
 
 
 class Access:
+    OPEN = (("GET", "/api/health"), ("POST", "/api/login"))          # the only requests that need no sign-in
+
     def __init__(self, path: Path):
         self.path = path
         try:
@@ -53,7 +55,7 @@ class Access:
         return {"token": self.token, "ticket": self.ticket} if expires > time.monotonic() else None
 
     def allows(self, method: str, path: str, authorization: str, ticket: str) -> bool:
-        if (method, path) in (("GET", "/api/health"), ("POST", "/api/login")):
+        if (method, path) in self.OPEN:
             return True
         scheme, _, value = authorization.partition(" ")
         if scheme.lower() == "bearer" and same(value.strip(), self.token):

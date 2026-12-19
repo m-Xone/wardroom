@@ -601,6 +601,8 @@ missions, threads, and restarts of the core.
   Every core request needs this install's token (`access.py`), kept in `secrets/api_token`. The launcher signs a browser
   in with a single-use code; the web app sends the token as a header, never as a cookie, because cookies are shared by
   every port of a host. Core also rejects non-local `Host` headers and cross-origin state-changing requests.
+* Every record belongs to a user, and the API reads only through the caller's own view of the database (§10, Owners).
+  An install without sign-in has one user, `local`, who is its administrator.
 * Workspaces can be changed by agents' code at any moment, so the host reaches what is in them one path component at a
   time, following no link (`safefs.py`): file tools, the file viewer, deploys and merges.
 * Agent-produced files are served as downloads with `nosniff` and a sandboxing CSP, never rendered on the core's
@@ -681,6 +683,8 @@ core/wardroom/          the control plane
   egress.py             the egress policy: validation, the proxy's policy file and container, its decision log
   stoa_client.py        client for Stoa
   api.py                REST + SSE + static web app
+  routes.py             who may call each route: public, any user, the record's owner, administrators
+  viewer.py             what one user can read: a read-only connection on which every table holds only their rows
 core/tests/           end-to-end tests on the mock provider; live-provider tests against a fake Messages API;
                       host_integration.py (real sandboxes + Stoa, run on the provisioned host)
 stoa/                 the hosting service
@@ -705,6 +709,21 @@ and raise `upgrade.VERSION`.
 No query looks inside a JSON column for engine state. What queries need is copied into columns by `DB.insert` and
 `DB.update` (`state_columns.py`), so code sets the JSON and never those columns. Searching content (memory, transcripts)
 is the one use of `LIKE`.
+
+### Owners
+
+`threads`, `memory`, `memory_log` and `events` have an `owner_id`; everything else belongs to a thread. A row without an
+owner is seen by nobody.
+
+* **Reading.** The API never reads through the engine's connection. Each user has a read-only one on which every table
+  name is a temporary view of that user's rows (`viewer.py`), so a query that forgets to ask whose rows it wants still
+  gets only theirs. A new table needs a rule in `viewer.RULES`; until it has one it reads as empty and a test fails.
+* **Routes.** Every route declares who may call it (`routes.py`), and the service does not start if one does not. For a
+  route that names a record, the record is looked up in the caller's view before anything else happens. Somebody else's
+  is answered exactly like one that does not exist.
+* **Events.** An event of a thread goes to the thread's owner. Any other has to say who it is for, or `emit` raises.
+* **The engine** still sees everything, since it runs everybody's agents. Lessons, global memory and the profile are not
+  yet kept apart between users inside it, so nothing may create a second user until they are.
 
 ## 11. Platforms
 

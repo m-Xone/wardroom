@@ -16,6 +16,10 @@ of `<home>/secrets/api_token`; without it the answer is `401`. `POST /login-code
 minutes; `POST /login` `{code}` returns `{token, ticket}`. `?ticket=` stands in for the header on `GET /events` and
 `GET /threads/{id}/files/raw` only.
 
+Lists hold the caller's own records. A record of somebody else's is answered with `404`, exactly like one that does not
+exist. `403` means that only an administrator may do this: everything under `/apps`, every change under `/settings`, and
+`POST /login-code`. An install without sign-in has a single user, who is an administrator.
+
 ### 1.1 Objects
 
 ```jsonc
@@ -698,7 +702,9 @@ to `director` in a solo order is recorded, and shown, as sent to the lead.
 
 ## 2. Core live stream (`GET /api/events`, Server-Sent Events)
 
-Query: `thread_id` (optional — omit for every thread), `after` (optional last seen event id).
+A stream carries the caller's own events, and those meant for everyone.
+
+Query: `thread_id` (optional — omit for every thread of yours), `after` (optional last seen event id).
 Each SSE message has `event: <type>` and `data: <json envelope>`:
 
 ```jsonc

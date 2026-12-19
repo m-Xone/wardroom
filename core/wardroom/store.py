@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import feed, models, prompts
-from .db import DB, Conflict, NotFound, dumps, new_id, now  # noqa: F401  (NotFound and Conflict are re-exported)
+from .db import LOCAL, DB, Conflict, NotFound, dumps, new_id, now  # noqa: F401  (NotFound and Conflict are re-exported)
 from .events import Events
 from .memory import MemoryMixin
 
@@ -121,14 +121,14 @@ class Store(MemoryMixin):
         if emit:
             self.events.emit("thread.updated", {"thread": self.thread_obj(thread_id)}, thread_id)
 
-    def create_thread(self, title: str | None = None) -> dict:
+    def create_thread(self, title: str | None = None, owner_id: str = LOCAL) -> dict:
         tid = new_id("th")
         d, p = self.defaults(), self.profile()
         ts = now()
         settings = {"model": d["lead_model"], "effort": d["lead_effort"], "verbosity": p["verbosity"],
                     "tone": "", "instructions": ""}
         with self.db.tx():
-            self.db.insert("threads", {"id": tid, "title": (title or "New thread").strip()[:200], "created_at": ts,
+            self.db.insert("threads", {"id": tid, "owner_id": owner_id, "title": (title or "New thread").strip()[:200], "created_at": ts,
                                        "updated_at": ts, "settings": dumps(settings)})
             lead = self.create_agent(tid, "lead", model=settings["model"], effort=settings["effort"], emit=False)
             self.db.update("threads", tid, lead_agent_id=lead["id"])
