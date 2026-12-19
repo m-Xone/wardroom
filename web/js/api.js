@@ -122,6 +122,17 @@ export const api = {
   stopSandbox: (id) => post(`/sandboxes/${enc(id)}/stop`),
   destroySandbox: (id) => post(`/sandboxes/${enc(id)}/destroy`),
 
+  // namespaces, and work between threads (docs/API.md §1.10)
+  namespaces: () => get('/namespaces'),
+  createNamespace: (name) => post('/namespaces', { name }),
+  renameNamespace: (id, name) => patch(`/namespaces/${enc(id)}`, { name }),
+  setMember: (id, userId, role) => put(`/namespaces/${enc(id)}/members/${enc(userId)}`, { role }),
+  removeMember: (id, userId) => del(`/namespaces/${enc(id)}/members/${enc(userId)}`),
+  leaveNamespace: (id) => post(`/namespaces/${enc(id)}/leave`),
+  users: () => get('/users'),
+  takeThread: (id) => post(`/threads/${enc(id)}/take`),
+  withdrawRequest: (id) => post(`/requests/${enc(id)}/withdraw`),
+
   // memory
   memory: (params, signal) => get('/memory', params, signal),
   createMemory: (body) => post('/memory', body),

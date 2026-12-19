@@ -2,8 +2,9 @@
 
   PUBLIC   no sign-in: health, and signing in itself
   USER     anyone signed in; what comes back is limited to their own records by `viewer.py`
-  OWNER    the route names a record, which has to be the caller's. Somebody else's is answered exactly like one that
-           does not exist, so that nobody can find out which records there are
+  MEMBER   the route names a record, which has to be in a namespace the caller is in. Any other is answered exactly like
+           one that does not exist, so that nobody can find out which records there are
+  STEWARD  the same, and the caller has to be the owner of the thread it belongs to or a manager of the namespace
   ADMIN    what belongs to the whole install
 
 A route cannot be added without one: `Routes` asks for it, checks it against the names in the path, and `check` refuses
@@ -19,13 +20,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from .db import NotFound
 from .viewer import Viewer, Viewers
 
-PUBLIC, USER, OWNER, ADMIN = "public", "user", "owner", "admin"
+PUBLIC, USER, MEMBER, STEWARD, ADMIN = "public", "user", "member", "steward", "admin"
 # path parameter -> (table, what the record is called)
 RECORDS = {"thread_id": ("threads", "thread"), "message_id": ("messages", "message"), "task_id": ("tasks", "task"),
            "schedule_id": ("schedules", "schedule"), "agent_id": ("agents", "agent"), "mission_id": ("missions", "mission"),
-           "sandbox_id": ("sandboxes", "sandbox"), "memory_id": ("memory", "memory")}
+           "sandbox_id": ("sandboxes", "sandbox"), "memory_id": ("memory", "memory"), "namespace_id": ("namespaces", "namespace"), "request_id": ("requests", "request")}
 # parameters that name no record of a table: the handler looks these up through the caller's view
-OTHER = {"post_id", "role", "name", "verb"}
+OTHER = {"post_id", "role", "name", "verb", "user_id"}
 
 
 class Routes:
@@ -53,6 +54,9 @@ class Routes:
                 value = request.path_params[name]
                 if not self.viewers.of(user).db.val(f"SELECT 1 FROM {table} WHERE id=?", value):
                     raise NotFound(f"{what} {value} not found")
+                if access == STEWARD and not steward(self.viewers.of(user), name, value):
+                    raise HTTPException(403, "Only the thread's owner or a manager of its namespace can do this." if name != "namespace_id"
+                                        else "Only a manager of the namespace can do this.")
         return guard
 
     def _add(self, method: str, path: str, access: str) -> Callable:
@@ -61,7 +65,7 @@ class Routes:
         if unknown:
             raise RuntimeError(f"{method} {path}: say in routes.py what '{unknown[0]}' names")
         records = [n for n in names if n in RECORDS]
-        if access not in (PUBLIC, USER, OWNER, ADMIN) or (access == OWNER) != bool(records):
+        if access not in (PUBLIC, USER, MEMBER, STEWARD, ADMIN) or (access in (MEMBER, STEWARD)) != bool(records):
             raise RuntimeError(f"{method} {path}: access '{access}' does not fit a path that names {records or 'no record'}")
         self.declared[(method, self.router.prefix + path)] = access
         return getattr(self.router, method.lower())(path, dependencies=[Depends(self._guard(access, records))])
@@ -86,6 +90,15 @@ class Routes:
             for method in getattr(route, "methods", None) or ():
                 if method != "HEAD" and (method, getattr(route, "path", "")) not in self.declared:
                     raise RuntimeError(f"{method} {getattr(route, 'path', route)} does not say who may call it (routes.py)")
+
+
+def steward(viewer: Viewer, name: str, value: str) -> bool:
+    """Whether the caller owns the thread this record belongs to, or manages its namespace."""
+    if name == "namespace_id":
+        return bool(viewer.db.val("SELECT 1 FROM members WHERE namespace_id=? AND user_id=? AND role='manager'", value, viewer.id))
+    thread = value if name == "thread_id" else viewer.db.val(f"SELECT thread_id FROM {RECORDS[name][0]} WHERE id=?", value)
+    return bool(viewer.db.val("SELECT 1 FROM threads t WHERE t.id=? AND (t.owner_id=? OR EXISTS (SELECT 1 FROM members m WHERE "
+                              "m.namespace_id=t.namespace_id AND m.user_id=? AND m.role='manager'))", thread, viewer.id, viewer.id))
 
 
 def known(viewer: Viewer, name: str, value: Any) -> None:

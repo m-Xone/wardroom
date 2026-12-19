@@ -6,6 +6,7 @@ import { plural, statusLabel } from '../lib/format.js';
 import { plainSnippet } from '../lib/markdown.js';
 import { threadAttention, threadAttentionLine } from '../lib/attention.js';
 import { arrowNav } from './shortcuts.js';
+import { useSharedNamespace } from '../lib/namespaces.js';
 import { api } from '../api.js';
 import { actions, useStore } from '../store.js';
 import { links, navigate } from '../router.js';
@@ -64,7 +65,8 @@ function stateLine(t) {
 function ThreadItem({ thread: t, active, now, onPick, needs, attentionKnown }) {
   const lm = t.last_message;
   const preview = lm ? (lm.role === 'user' ? 'You: ' : '') + plainSnippet(lm.preview || '', 160) : 'No messages yet';
-  const line = stateLine(t);
+  const ns = useSharedNamespace(t.namespace_id);
+  const line = [ns ? ns.name : '', stateLine(t)].filter(Boolean).join(' · ');
   // Where you are needed in this thread: the same words and the same amber dot as everywhere else (lib/attention.js).
   // Until the list of what needs you has loaded, an open question is still known from the thread itself.
   const need = needs.length ? threadAttentionLine(needs)

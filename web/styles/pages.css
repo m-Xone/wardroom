@@ -60,3 +60,17 @@
   .sys-detail { grid-column: 2 / -1; }
 }
 
+
+/* namespaces, and work between threads */
+.ns-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
+.ns-pick .select, .ns-pick select { width: auto; min-width: 170px; }
+.ns-person { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ns-block .net-row select { width: auto; }
+.ns-rename { margin-left: 8px; font-weight: 400; }
+.msg-by { margin: 0 4px 3px; font-size: 12px; color: var(--text-2, inherit); }
+.rq-sec { margin-bottom: 20px; }
+.rq-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 10px; }
+.rq p { margin: 0; }
+.rq-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.rq-sub, .rq-answer { font-size: 13px; padding-left: 14px; }
+.rq-answer { overflow-wrap: anywhere; }

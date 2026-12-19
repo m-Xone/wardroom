@@ -13,6 +13,7 @@ no longer so:
 * `agent_error`  a lead, or an agent of an open mission, stopped on an error (not listed again when its mission
                  already is, as `error`)
 * `blocked`      a sandbox asked for a site in the last day and was refused for a reason the user can change
+* `ownerless`    a thread's owner has left its namespace: its agents wait until a member takes the thread over
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
 
 Archived threads are left out: archiving a thread is the user saying they are done with it.
@@ -96,6 +97,11 @@ def attention(core) -> dict:
             continue
         add("blocked", b["thread_id"], b["host"], b["reason"], b["last_ts"], key=b["host"], host=b["host"],
             port=b["port"], count=b["count"])
+
+    for t in threads.values():
+        if core.store.ownerless(t["id"]):
+            add("ownerless", t["id"], "This thread has no owner", "Whoever started it has left the namespace, so its agents are paused until a member "
+                "takes it over.", None, key=t["id"])
 
     cap, _ = core.store.daily_cap(core.id)
     spent = core.store.spent_today(core.id)

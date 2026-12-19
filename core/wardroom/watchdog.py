@@ -65,7 +65,9 @@ class WatchdogMixin:
         return bool(cap) and self.store.spent_today(owner) >= cap
 
     def spending_hold(self, agent: dict) -> str | None:
-        """Why this agent may not call the model right now: 'daily', 'budget', or None."""
+        """Why this agent may not call the model right now: 'ownerless', 'daily', 'budget', or None."""
+        if self.store.ownerless(agent["thread_id"]):
+            return "ownerless"            # whoever pays for this thread has left; somebody has to take it over
         if self.daily_hold(agent["thread_id"]):
             return "daily"
         if agent["mission_id"] and any(self._hold_reason(m) == "budget" for m in self.lineage_of(agent["mission_id"])):
@@ -267,13 +269,13 @@ class WatchdogMixin:
         for m in self.db.all("SELECT * FROM missions WHERE status='running'"):
             data = json.loads(m["data"] or "{}")
             hold = data.get("hold") or {}
-            if hold.get("reason") == "budget" or self.daily_hold(m["thread_id"]):
+            if hold.get("reason") == "budget" or self.daily_hold(m["thread_id"]) or self.store.ownerless(m["thread_id"]):
                 continue
             agents = self.db.all("SELECT * FROM agents WHERE mission_id=?", m["id"])
             if not agents:
                 self.schedule(m["id"])      # a mission with tasks and nobody on them yet: staff what is ready
                 continue
-            if any(a["status"] in ("running", "queued") for a in agents) or self.children_of(m["id"]):
+            if any(a["status"] in ("running", "queued") for a in agents) or self.children_of(m["id"]) or self.awaits_request(m["id"]):
                 if hold:
                     self.store.patch_mission_data(m["id"], hold=None)
                 else:

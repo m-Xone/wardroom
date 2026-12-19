@@ -8,6 +8,7 @@ import { fullTime } from '../lib/time.js';
 import { roleLabel } from '../lib/format.js';
 import { useStore } from '../store.js';
 import { ALLOWED, KIND_LABEL, kindWord, rolePlural, scopeChoice, scopesFor } from '../pages/memory/levels.js';
+import { sharedNamespaces } from '../lib/namespaces.js';
 import { Button, ErrorBox, Field, Markdown, Segmented, Select, cx } from './ui.js';
 import { confirmDialog, toast } from './overlays.js';
 
@@ -56,6 +57,7 @@ export function shapeOf(form) {
   if (form.scope === 'thread') body.thread_id = form.thread_id;
   if (form.scope === 'mission') body.mission_id = form.mission_id;
   if (form.kind === 'lesson') body.role = form.role;
+  if (form.in_namespace && (form.scope === 'global' || form.scope === 'family')) body.namespace_id = form.in_namespace;
   return body;
 }
 
@@ -84,6 +86,7 @@ function audience(form, roles, threadTitle, missionTitle) {
 /** Where an item lives: the level, then the role, thread and mission that level needs. Used by the editor and the move dialog. */
 export function WhereFields({ form, patch, fixedThread }) {
   const roles = useStore((s) => (s.settings && s.settings.roles) || []);
+  const shared = useStore(sharedNamespaces);
   const threadOptions = useThreadOptions();
   const scopes = scopesFor(form.kind).filter((s) => !fixedThread || s === 'thread' || s === 'mission');
   const needMissions = form.scope === 'mission' && !!form.thread_id;
@@ -131,6 +134,10 @@ export function WhereFields({ form, patch, fixedThread }) {
         : html`<${Select} value=${form.mission_id || ''} onChange=${(mission_id) => patch({ mission_id: mission_id || null })} aria-label="Mission"
             disabled=${!missions.data}
             options=${[{ value: '', label: missions.data ? 'Choose a mission…' : 'Loading missions…' }].concat(missionOptions)} />`}
+    <//>` : null}
+    ${!form.id && !fixedThread && shared.length && (form.scope === 'global' || form.scope === 'family') ? html`<${Field} label="Namespace">
+      <${Select} value=${form.in_namespace || ''} onChange=${(in_namespace) => patch({ in_namespace })} aria-label="Namespace"
+        options=${[{ value: '', label: 'Private, only your own threads' }].concat(shared.map((n) => ({ value: n.id, label: n.name })))} />
     <//>` : null}
     <p class="mm-audience">${audience(form, roles, threadTitle, missionTitle)}</p>
   </div>`;

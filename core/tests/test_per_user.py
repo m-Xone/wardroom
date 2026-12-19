@@ -27,6 +27,8 @@ def spend(app, user, usd):
 
 def two(tmp_path, workers=1):
     app = make_app(tmp_path)
+    for u in ("ann", "bob"):
+        app.store.add_user(u, u.capitalize())
     return app, *(crew(app, title=u, tid=app.store.create_thread(u, u)["id"], workers=workers) for u in ("ann", "bob"))
 
 
@@ -104,18 +106,18 @@ def test_a_full_estate_makes_room_only_among_ones_own_lessons(tmp_path):
     for user, n in (("ann", 3), ("bob", 5)):
         app.apply_global_settings({"limits": {"estate_size": 3}}, user)
         for i in range(n):
-            app.store.memory_create(kind="lesson", scope="family", role="engineer", title=f"{user} {i}", owner_id=user)
+            app.store.memory_create(kind="lesson", scope="family", role="engineer", title=f"{user} {i}", namespace_id=user)
     out = call(app, a["worker"], "bequeath", lessons=[{"action": "add", "title": "new", "content": "c", "scope": "family", "why": "w"},
                                                       {"action": "add", "title": "bob 1", "content": "c", "scope": "family", "why": "w"}])[0]
     assert len(out["recorded"]) == 2 and all(d["title"].startswith("ann") for d in out["displaced"])
-    assert len(app.store.memory_list("bob", scope="family")) == 5 and app.db.val("SELECT owner_id FROM memory WHERE title='new'") == "ann"
+    assert len(app.store.memory_list("bob", scope="family")) == 5 and app.db.val("SELECT namespace_id FROM memory WHERE title='new'") == "ann"
 
 
 def test_what_changed_is_told_to_ones_own_leads(tmp_path):
     app, a, b = two(tmp_path)
     for c in (a, b):
         app.store.append_transcript(c["lead"], "user", [{"type": "text", "text": "hi"}])
-    app.store.memory_create(kind="memory", scope="global", title="bobs birthday", content="in May", owner_id="bob")
+    app.store.memory_create(kind="memory", scope="global", title="bobs birthday", content="in May", namespace_id="bob")
     app.apply_global_settings({"profile": {"instructions": "call me Robert", "verbosity": "terse"}}, "bob")
     told = {}
     for c in (a, b):
@@ -137,6 +139,7 @@ def test_two_users_at_work_at_once_never_meet(tmp_path):
         await app.start()
         try:
             for user, word in words.items():
+                app.store.add_user(user, user)
                 app.apply_global_settings({"profile": {"instructions": f"mention {word}"}}, user)
             for n in range(2):
                 for user, word in words.items():
@@ -149,15 +152,15 @@ def test_two_users_at_work_at_once_never_meet(tmp_path):
     app = asyncio.run(scenario())
     rows = app.db.all("SELECT t.owner_id AS owner, a.id, a.parent_id, x.content FROM transcript x JOIN agents a ON a.id=x.agent_id JOIN threads t ON t.id=a.thread_id")
     ids = {u: {r["id"] for r in app.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.owner_id=?", u)} for u in words}
-    ids["ann"] |= {r["id"] for r in app.db.all("SELECT id FROM memory WHERE owner_id='ann'")}
-    ids["bob"] |= {r["id"] for r in app.db.all("SELECT id FROM memory WHERE owner_id='bob'")}
+    ids["ann"] |= {r["id"] for r in app.db.all("SELECT id FROM memory WHERE namespace_id='ann'")}
+    ids["bob"] |= {r["id"] for r in app.db.all("SELECT id FROM memory WHERE namespace_id='bob'")}
     for user, other in (("ann", "bob"), ("bob", "ann")):
         mine = "\n".join(r["content"] for r in rows if r["owner"] == user)
         assert words[user] in mine and words[other] not in mine and not [i for i in ids[other] if i in mine]
         assert {r["parent_id"] for r in rows if r["owner"] == user} & ids[user]                     # inheritance did happen
         assert not {r["parent_id"] for r in rows if r["owner"] == user} & ids[other]
-        assert app.db.val("SELECT COUNT(*) FROM memory WHERE owner_id=? AND kind='lesson'", user)
-        assert not app.db.val("SELECT COUNT(*) FROM memory WHERE owner_id=? AND (title LIKE ? OR content LIKE ?)", user, *[f"%{words[other]}%"] * 2)
+        assert app.db.val("SELECT COUNT(*) FROM memory WHERE namespace_id=? AND kind='lesson'", user)
+        assert not app.db.val("SELECT COUNT(*) FROM memory WHERE namespace_id=? AND (title LIKE ? OR content LIKE ?)", user, *[f"%{words[other]}%"] * 2)
 
 
 # ------------------------------------------------------------------ settings

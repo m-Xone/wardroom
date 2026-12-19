@@ -97,7 +97,7 @@ class Walk(Posts):
         out = []
         if wanted("message"):
             out.append(self._source("SELECT b.*, b.created_at AS _ts, b.id AS _pid FROM bus b WHERE 1=1",
-                                    "b.created_at", "b.id", "b.thread_id", self.bus_posts, scope, cursor, newer))
+                                    "b.created_at", "b.id", "b.thread_id=? OR b.other_thread_id", self.bus_posts, scope, cursor, newer))
         if wanted("conversation", "question", "mission"):
             out.append(self._source(MESSAGES + POSTED, "m.created_at", "m.id", "m.thread_id", self.message_posts,
                                     scope, cursor, newer))
@@ -130,8 +130,8 @@ class Walk(Posts):
         while True:
             sql, params = select, []
             if scope.thread_id:
-                sql += f" AND {thread}=?"
-                params.append(scope.thread_id)
+                sql += f" AND ({thread}=?)"
+                params += [scope.thread_id] * (1 + thread.count("?"))
             if cursor and newer and first:
                 sql += f" AND {ts} >= ?"
                 params.append(cursor[0])

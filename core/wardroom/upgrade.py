@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-VERSION = 3                    # 1: engine state in columns; 2: owners; 3: settings and spending of each user
+VERSION = 4                    # 1: engine state in columns; 2: owners; 3: settings and spending of each user; 4: namespaces
 KEEP_DAYS = 30
 PREFIX = "wardroom-v"           # wardroom-v<version>-<UTC time>.db; ops/wardroomctl.py lists them by this name
 log = logging.getLogger("wardroom")

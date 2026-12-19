@@ -28,14 +28,16 @@ def make_old(path: Path) -> None:
     """Take a present-day database back to version 0: the state only in the JSON, as every earlier version left it."""
     conn = sqlite3.connect(path, isolation_level=None)
     for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name IN "
-                                "('messages_question','messages_mission','missions_parent','threads_owner','memory_owner')").fetchall():
+                                "('messages_question','messages_mission','missions_parent','threads_owner','threads_namespace','memory_owner','bus_other')").fetchall():
         conn.execute(f"DROP INDEX {name}")
     for table, columns in state_columns.DECLARED.items():
         for column, _ in columns:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
-    for table in dbmod.OWNED:
-        conn.execute(f"ALTER TABLE {table} DROP COLUMN owner_id")
-    for table in ("users", "user_settings", "usage_daily"):
+    for table, columns in dbmod.OWNED.items():
+        for column in columns:
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    conn.execute("ALTER TABLE bus DROP COLUMN other_thread_id")
+    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests"):
         conn.execute(f"DROP TABLE {table}")
     conn.execute("PRAGMA user_version=0")
     conn.close()
@@ -80,7 +82,8 @@ def test_an_old_database_is_copied_upgraded_and_reads_the_same(tmp_path):
     old = dump(path)
     DB(path).conn.close()
     after = dump(path)
-    assert [u.pop("created_at") < now() for u in before["users"] + after["users"]] == [True, True]
+    for table, column in (("users", "created_at"), ("namespaces", "created_at"), ("members", "added_at")):
+        assert [r.pop(column) < now() for r in before[table] + after[table]] == [True, True]
     assert after == before                                            # every column came back from the JSON alone
     copies = list((path.parent / "backups").glob("*.db"))
     assert len(copies) == 1 and copies[0].name.startswith("wardroom-v0-") and dump(copies[0]) == old

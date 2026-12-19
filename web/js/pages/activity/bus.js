@@ -5,6 +5,7 @@ import { useStickyScroll } from '../../lib/hooks.js';
 import { roleHue, roleLabel } from '../../lib/format.js';
 import { clockSec, fullTime } from '../../lib/time.js';
 import { useStore } from '../../store.js';
+import { links } from '../../router.js';
 import { AgentLink, Empty, Markdown, Select } from '../../components/ui.js';
 import { sortAgents } from '../../lib/format.js';
 
@@ -36,6 +37,7 @@ function involves(m, agent) {
 
 export function BusView({ messages, agents: agentList }) {
   const agents = useStore((s) => s.agents);
+  const threads = useStore((s) => s.threads);
   const [filter, setFilter] = useState('');
   const [onlyDirect, setOnlyDirect] = useState(false);
   const filterAgent = filter ? agents[filter] : null;
@@ -79,6 +81,7 @@ export function BusView({ messages, agents: agentList }) {
                   <${Icon} name="arrow-right" size=${12} class="muted" />
                   ${agents[m.to] ? html`<${AgentLink} agent=${agents[m.to]} class="bus-to role-text" />`
                     : html`<span class=${hue == null ? 'bus-to' : 'bus-to role-text'} style=${hue == null ? null : `--rh:${hue}`}>${toLabel(m, agents)}</span>`}
+                  ${m.other_thread_id ? html`<span class="muted">in <a href=${links.threadActivity(m.other_thread_id, { view: 'messages' })}>${(threads[m.other_thread_id] || {}).title || 'another thread'}</a></span>` : null}
                   <time class="time" title=${fullTime(m.created_at)}>${clockSec(m.created_at)}</time>
                 </div>
                 <${Markdown} text=${m.body} class="md-compact bus-body" />

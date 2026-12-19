@@ -17,6 +17,7 @@ from .jobs import Jobs
 from .lineage import Lineage
 from .llm import make_provider
 from .orchestrator import Orchestrator
+from .namespaces import Namespaces
 from .runtime import Runtime
 from .sandbox import Sandboxes
 from .stoa_client import Stoa
@@ -48,6 +49,7 @@ class App:
         self.jobs = Jobs(self)
         self.workspaces = Workspaces(self)
         self.decisions = Decisions(self)
+        self.namespaces = Namespaces(self)
         self.runtime = Runtime(self)
         self._runner: asyncio.Task | None = None
 
@@ -65,10 +67,15 @@ class App:
         self.endpoint.close()              # the process environment is as the service was started
 
     # ------------------------------------------------------------------ conversation entry point
-    def post_user_message(self, thread_id: str, content: str) -> dict:
+    def writer(self, thread_id: str, user_id: str | None) -> dict | None:
+        """Who is speaking, for a thread in which it could be one of several people."""
+        return {"id": user_id, "name": self.store.user_name(user_id)} if user_id and self.store.is_shared(thread_id) else None
+
+    def post_user_message(self, thread_id: str, content: str, user_id: str | None = None) -> dict:
         thread = self.store.thread_row(thread_id)
         asked = self.store.open_questions(thread_id)
-        msg = self.store.add_message(thread_id, "user", content)
+        by = self.writer(thread_id, user_id)
+        msg = self.store.add_message(thread_id, "user", content, meta={"by": by} if by else None)
         if asked:
             # Typing a reply is the other way to answer. It closes what was open, so that nothing keeps waiting on a
             # question the user believes they have dealt with; the lead is told, and asks again if it was not an answer.
@@ -80,7 +87,7 @@ class App:
                             f"{'a question' if len(asked) == 1 else 'questions'} open to them, and that closed "
                             f"{'it' if len(asked) == 1 else 'them'}:\n{listed}\nRead the message as their answer. If it does "
                             "not answer a question you still need answered, ask it again with `ask_user`.", wake=False)
-        self.store.push(thread["lead_agent_id"], "user_message", content, sender="user")
+        self.store.push(thread["lead_agent_id"], "user_message", content, sender="user", data={"by": by} if by else None)
         self.runtime.poke()
         return msg
 
@@ -129,7 +136,7 @@ class App:
                 "answer": {"text": answer[:4000], "via": via, "option": option}}
         return self.store.set_message_meta(q["id"], meta)
 
-    def answer_question(self, message_id: str, option: str | None = None, text: str | None = None) -> dict:
+    def answer_question(self, message_id: str, option: str | None = None, text: str | None = None, user_id: str | None = None) -> dict:
         """The user picked an option or typed another answer. Either way it reaches the lead as a message from them."""
         q = self.store.message_obj(self.store.message_row(message_id))
         meta = q["meta"]
@@ -146,14 +153,15 @@ class App:
             answer, via = (text or "").strip(), "other"
             if not answer:
                 raise ValueError("the answer is empty")
+        by = self.writer(q["thread_id"], user_id)
         closed = self._close_question(q, answer, via, option)
-        msg = self.store.add_message(q["thread_id"], "user", answer, meta={"kind": "answer", "question_id": message_id})
+        msg = self.store.add_message(q["thread_id"], "user", answer, meta={"kind": "answer", "question_id": message_id, **({"by": by} if by else {})})
         asked = " ".join(q["content"].split())
         asked = asked if len(asked) <= 400 else asked[:399] + "…"
         how = "chose the option" if via == "option" else "typed their own answer"
         lead = self.store.thread_row(q["thread_id"])["lead_agent_id"]
         self.store.push(lead, "user_message", f"In answer to your question \"{asked}\", the user {how}:\n\n{answer}", sender="user",
-                        data={"question_id": message_id})
+                        data={"question_id": message_id, **({"by": by} if by else {})})
         self.runtime.poke()
         return {"question": closed, "message": msg}
 
@@ -163,6 +171,8 @@ class App:
         or the id of the lead agent acting on the user's request."""
         thread = self.store.thread_row(thread_id)
         settings = json.loads(thread["settings"])
+        if make_global and self.store.is_shared(thread_id):
+            raise ValueError("this thread is in a shared namespace, so it changes nobody's own settings: use scope 'thread'")
         applied: dict = {}
         if changes.get("model") is not None:
             model_id = models.resolve(str(changes["model"]))
@@ -234,7 +244,7 @@ class App:
             if changed:
                 note = ("Operator update: the user changed their global preferences: " +
                         ", ".join(f"{k} = {v!r}" for k, v in changed.items()) + ". Follow them from now on.")
-                for t in self.db.all("SELECT id, lead_agent_id, settings FROM threads WHERE archived=0 AND owner_id=?", user_id):
+                for t in self.db.all("SELECT id, lead_agent_id, settings FROM threads WHERE archived=0 AND namespace_id=?", user_id):
                     if "verbosity" in changed:
                         s = json.loads(t["settings"])
                         s["verbosity"] = changed["verbosity"]
@@ -299,7 +309,7 @@ class App:
 
     # ------------------------------------------------------------------ deletion
     async def delete_thread(self, thread_id: str) -> None:
-        owner = self.store.thread_row(thread_id)["owner_id"]
+        namespace = self.store.thread_row(thread_id)["namespace_id"]
         agent_ids = [a["id"] for a in self.db.all("SELECT id FROM agents WHERE thread_id=?", thread_id)]
         running = [self.runtime.turns[aid] for aid in agent_ids if aid in self.runtime.turns]
         for task in running:
@@ -307,6 +317,7 @@ class App:
         if running:      # let every turn unwind completely before its rows disappear
             await asyncio.gather(*running, return_exceptions=True)
         await self.sandboxes.destroy_thread(thread_id)
+        self.orch._requests_of_deleted(thread_id)
         with self.db.tx():
             if agent_ids:
                 marks = ",".join("?" * len(agent_ids))
@@ -320,4 +331,4 @@ class App:
             self.db.run(f"DELETE FROM memory WHERE {doomed}", thread_id)
             self.db.run("DELETE FROM threads WHERE id=?", thread_id)
         await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
-        self.events.emit("thread.deleted", {"thread_id": thread_id}, to=owner)
+        self.events.emit("thread.deleted", {"thread_id": thread_id}, to=namespace)

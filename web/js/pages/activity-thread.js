@@ -17,6 +17,7 @@ import { BusView } from './activity/bus.js';
 import { Mesh } from './activity/mesh.js';
 import { SandboxesView } from './activity/sandboxes.js';
 import { FilesView } from './activity/files.js';
+import { RequestsSection } from './activity/requests.js';
 
 const NONE = [];
 const VIEWS = ['overview', 'mesh', 'messages', 'sandboxes', 'files'];
@@ -42,6 +43,8 @@ export function ActivityThreadPage({ threadId, query }) {
   const allSandboxes = useStore((s) => s.sandboxes);
   const bus = useStore((s) => s.bus[threadId]) || NONE;
   const fetchedUsage = useStore((s) => s.usage[threadId]);
+  const allRequests = useStore((s) => s.requests);
+  const requests = useMemo(() => Object.values(allRequests).filter((r) => r.from.thread_id === threadId || r.to.thread_id === threadId), [allRequests, threadId]);
   const wide = useMediaQuery('(min-width: 1100px)');
   // Tick every second while a crew is working so "Running for …" keeps pace with the timeline.
   const now = useNow(thread && thread.state === 'working' ? 1000 : 15000);
@@ -82,6 +85,7 @@ export function ActivityThreadPage({ threadId, query }) {
   else if (view === 'overview') {
     body = html`<div class=${cx('mc', wide && 'is-split')}>
       <div class="mc-main">
+        ${only ? null : html`<${RequestsSection} requests=${requests} threadId=${threadId} now=${now} />`}
         ${only && missions.length > 1 ? html`<p class="mc-filter">Showing one mission.
           <button type="button" class="link-btn" onClick=${() => setQuery({ mission: null })}>Show all ${missions.length}</button></p>` : null}
         ${shown.map((m, i) => html`<${MissionSection} key=${m.id} mission=${m} agents=${agentsById} now=${now}

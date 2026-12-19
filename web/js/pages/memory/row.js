@@ -5,6 +5,7 @@ import { html, useState } from '../../lib/preact.js';
 import { Icon } from '../../lib/icons.js';
 import { ago, fullTime } from '../../lib/time.js';
 import { plainSnippet } from '../../lib/markdown.js';
+import { useSharedNamespace } from '../../lib/namespaces.js';
 import { api } from '../../api.js';
 import { links } from '../../router.js';
 import { AgentLink, IconButton, Markdown, cx } from '../../components/ui.js';
@@ -68,6 +69,7 @@ function Provenance({ m, ctx, historyOpen, onHistory }) {
  * onChanged(saved | null): called after any change made from this row, so the list can refetch at once.
  */
 export function MemoryRow({ item: m, ctx, onChanged }) {
+  const ns = useSharedNamespace(m.namespace_id);
   const [open, setOpen] = useState(false);
   const [history, setHistory] = useState(false);
   const [dialog, setDialog] = useState(null);     // 'edit' | 'move' | null
@@ -123,7 +125,8 @@ export function MemoryRow({ item: m, ctx, onChanged }) {
     </div>
     ${open ? html`<div class="mm-row-full">
       ${m.content && m.content.trim() ? html`<${Markdown} text=${m.content} class="md-compact" />` : html`<p class="muted">No content.</p>`}
-      ${(m.tags || []).length || m.source_ref || m.locked ? html`<p class="mm-row-extra">
+      ${ns || (m.tags || []).length || m.source_ref || m.locked ? html`<p class="mm-row-extra">
+        ${ns ? html`<span>Namespace: ${ns.name}</span>` : null}
         ${(m.tags || []).length ? html`<span>Tags: ${m.tags.join(', ')}</span>` : null}
         ${m.source_ref ? html`<span>Source: ${m.source_ref}</span>` : null}
         ${m.locked ? html`<span>${LOCK_EXPLAINED}</span>` : null}

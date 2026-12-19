@@ -1,7 +1,7 @@
-"""What one signed-in user can read.
+"""What one signed-in user can read: what is in the namespaces they are a member of (namespaces.py).
 
 The API never reads through the engine's database handle. Each user has a read-only connection of their own on which
-every table name is a temporary view of that user's rows: SQLite looks in the temporary schema first, so
+every table name is a temporary view of those rows: SQLite looks in the temporary schema first, so
 `SELECT * FROM agents` there cannot return anybody else's agent, whatever the query around it does or forgets. The
 same reading code (store, feed, lineage) therefore serves the engine and the API unchanged.
 
@@ -30,23 +30,29 @@ LOCAL_USER = {"id": LOCAL, "role": "admin"}
 
 # One lookup by primary key for each row. `thread_id IN (SELECT ...)` reads as well but is built anew for every row of a
 # correlated query, which made searching the feed three times slower.
-OF_THREAD = "EXISTS (SELECT 1 FROM main.threads o WHERE o.id={table}.thread_id AND o.owner_id='{me}')"
+THREAD = "main.threads o JOIN main.members n ON n.user_id='{me}' AND n.namespace_id=o.namespace_id"
+OF_THREAD = f"EXISTS (SELECT 1 FROM {THREAD} WHERE o.id={{table}}.thread_id)"
+IN_NAMESPACE = "EXISTS (SELECT 1 FROM main.members n WHERE n.user_id='{me}' AND n.namespace_id={table}.namespace_id)"
 RULES: dict[str, str] = {
-    "threads": "owner_id='{me}'",
-    **{t: OF_THREAD for t in ("messages", "agents", "inbox", "missions", "tasks", "bus", "sandboxes", "egress_log", "schedules",
+    "threads": IN_NAMESPACE,
+    **{t: OF_THREAD for t in ("messages", "agents", "inbox", "missions", "tasks", "sandboxes", "egress_log", "schedules",
                               "decisions", "workspace_versions", "jobs", "usage_log")},
-    "transcript": "EXISTS (SELECT 1 FROM main.agents a JOIN main.threads o ON o.id=a.thread_id "
-                  "WHERE a.id={table}.agent_id AND o.owner_id='{me}')",
-    "memory": "owner_id='{me}'", "memory_log": "owner_id='{me}'",
-    "memory_events": "EXISTS (SELECT 1 FROM main.memory o WHERE o.id={table}.memory_id AND o.owner_id='{me}')",
-    "events": "owner_id IN ({audiences})",
-    "users": "id='{me}'", "user_settings": "user_id='{me}'", "usage_daily": "user_id='{me}'",
+    "bus": f"EXISTS (SELECT 1 FROM {THREAD} WHERE o.id IN ({{table}}.thread_id, {{table}}.other_thread_id))",
+    "transcript": f"EXISTS (SELECT 1 FROM main.agents a JOIN {THREAD} WHERE o.id=a.thread_id AND a.id={{table}}.agent_id)",
+    "memory": IN_NAMESPACE, "memory_log": IN_NAMESPACE, "requests": IN_NAMESPACE, "members": IN_NAMESPACE,
+    "memory_events": "EXISTS (SELECT 1 FROM main.memory o JOIN main.members n ON n.user_id='{me}' AND n.namespace_id=o.namespace_id WHERE o.id={table}.memory_id)",
+    "namespaces": "EXISTS (SELECT 1 FROM main.members n WHERE n.user_id='{me}' AND n.namespace_id={table}.id)",
+    "events": "(owner_id IN ({audiences}) OR EXISTS (SELECT 1 FROM main.members n WHERE n.user_id='{me}' AND n.namespace_id={table}.owner_id))",
+    # oneself, and whoever one shares a namespace with
+    "users": "(id='{me}' OR EXISTS (SELECT 1 FROM main.members n JOIN main.members k ON k.namespace_id=n.namespace_id "
+             "WHERE n.user_id='{me}' AND k.user_id={table}.id))",
+    "user_settings": "user_id='{me}'", "usage_daily": "user_id='{me}'",
     # The install's settings, which reading code needs (limits, for one). What of them a user is shown is up to the route.
     "settings": "1"}
 
 
 def audiences(user: dict) -> tuple[str, ...]:
-    """Whose live events this user gets."""
+    """Whose live events this user gets, besides those of the namespaces they are in at the time."""
     return (user["id"], EVERYONE, *((ADMINS,) if user["role"] == "admin" else ()))
 
 

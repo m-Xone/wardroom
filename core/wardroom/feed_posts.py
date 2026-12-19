@@ -157,7 +157,9 @@ class Posts(TaskPosts, LineagePosts):
                 addressed = [{"name": name, "role": to[5:]}]
             else:
                 addressed = [self.addressee(to, name)]
-            author = self.author(r["from_agent_id"], r["from_name"]) if r["from_agent_id"] else dict(USER)
+                if r.get("other_thread_id"):         # an agent of another thread
+                    addressed[0]["thread"] = {"id": r["other_thread_id"], "title": (self.thread(r["other_thread_id"]) or {}).get("title") or "another thread"}
+            author = self.author(r["from_agent_id"], r["from_name"]) if r["from_agent_id"] else dict(USER, name=r["from_name"] or "You")
             out.append(self.make(r["id"], "message", r["created_at"], r["thread_id"], author, r["body"], src=r["id"],
                                  mission_id=r["mission_id"], to=addressed, reply_to=r.get("reply_to")))
         return out
@@ -218,7 +220,8 @@ class Posts(TaskPosts, LineagePosts):
                         and answer.get("text") == r["content"][:4000] and (asked.get("answered_at") or "") >= r["created_at"]:
                     parent = r["closed_id"]
                 lead = self.seat(tid, "lead", r["created_at"])
-                out.append(self.make(r["id"], "conversation", r["created_at"], tid, dict(USER), r["content"],
+                out.append(self.make(r["id"], "conversation", r["created_at"], tid,
+                                     dict(USER, name=meta["by"]["name"], user_id=meta["by"]["id"]) if meta.get("by") else dict(USER), r["content"],
                                      to=[self.addressee(lead)] if lead else [], reply_to=parent, **common))
             elif r["role"] == "agent" and kind == "question":
                 out.append(self.make(r["id"], "question", r["created_at"], tid, self.author(r["agent_id"]), r["content"],

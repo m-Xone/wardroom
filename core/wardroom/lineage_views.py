@@ -9,6 +9,7 @@ import json
 from typing import TYPE_CHECKING
 
 from . import prompts
+from .db import EVERYONE
 
 if TYPE_CHECKING:
     from .app import App
@@ -42,7 +43,6 @@ class ViewsMixin:
     def family(self, role: str, thread_id: str | None = None) -> dict:
         """One role's family tree (its most recent agents in every thread, oldest first) and its estate. `thread_id`
         adds that thread's lessons for the role to the estate; it does not narrow the agents."""
-        owner = self.app.id
         rows = self.db.all(
             "SELECT * FROM (SELECT a.*, a.rowid AS rid, t.title AS thread_title FROM agents a LEFT JOIN threads t "
             "ON t.id = a.thread_id WHERE a.role=? ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?) ORDER BY created_at, rid",
@@ -56,9 +56,9 @@ class ViewsMixin:
                            "turns": a["turns"], "cost_usd": json.loads(a["usage"] or "{}").get("cost_usd", 0.0),
                            "has_testament": bool(a["testament"]),
                            "bequest": {k: int(bequest.get(k) or 0) for k in ("added", "kept", "revised", "dropped")}})
-        lessons = self.store.memory_list(owner, scope="family", role=role, status="all")
+        lessons = self.store.memory_list(EVERYONE, scope="family", role=role, status="all")
         if thread_id:
-            lessons += self.store.memory_list(owner, scope="thread", kind="lesson", role=role, thread_id=thread_id, status="all")
+            lessons += self.store.memory_list(EVERYONE, scope="thread", kind="lesson", role=role, thread_id=thread_id, status="all")
         return {"role": role, "label": prompts.role_label(role), "agents": agents, "lessons": lessons}
 
     def agent_lineage(self, agent_id: str) -> dict:

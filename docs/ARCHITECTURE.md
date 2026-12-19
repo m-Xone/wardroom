@@ -601,7 +601,7 @@ missions, threads, and restarts of the core.
   Every core request needs this install's token (`access.py`), kept in `secrets/api_token`. The launcher signs a browser
   in with a single-use code; the web app sends the token as a header, never as a cookie, because cookies are shared by
   every port of a host. Core also rejects non-local `Host` headers and cross-origin state-changing requests.
-* Every record belongs to a user, and the API reads only through the caller's own view of the database (§10, Owners).
+* Every record belongs to a user, and the API reads only through the caller's own view of the database (§10, Namespaces and owners).
   An install without sign-in has one user, `local`, who is its administrator.
 * Workspaces can be changed by agents' code at any moment, so the host reaches what is in them one path component at a
   time, following no link (`safefs.py`): file tools, the file viewer, deploys and merges.
@@ -683,8 +683,10 @@ core/wardroom/          the control plane
   egress.py             the egress policy: validation, the proxy's policy file and container, its decision log
   stoa_client.py        client for Stoa
   api.py                REST + SSE + static web app
-  routes.py             who may call each route: public, any user, the record's owner, administrators
-  viewer.py             what one user can read: a read-only connection on which every table holds only their rows
+  routes.py             who may call each route: public, any user, members of the record's namespace, its stewards, administrators
+  namespaces.py         who works together: members, managers, taking over a thread whose owner has left
+  crews.py              finding, messaging and asking for work across the threads of a namespace
+  viewer.py             what one user can read: a read-only connection on which every table holds only what is in their namespaces
 core/tests/           end-to-end tests on the mock provider; live-provider tests against a fake Messages API;
                       host_integration.py (real sandboxes + Stoa, run on the provisioned host)
 stoa/                 the hosting service
@@ -710,22 +712,30 @@ No query looks inside a JSON column for engine state. What queries need is copie
 `DB.update` (`state_columns.py`), so code sets the JSON and never those columns. Searching content (memory, transcripts)
 is the one use of `LIKE`.
 
-### Owners
+### Namespaces and owners
 
-`threads`, `memory`, `memory_log` and `events` have an `owner_id`; everything else belongs to a thread. A row without an
-owner is seen by nobody.
+A thread, a memory item and a lesson belong to a namespace (`namespaces.py`); everything else belongs to a thread. Whoever is
+in a namespace can read and write in all of it. Everybody has a private one, whose id is their user id. A thread also has
+an owner, whose limits it counts against; if they leave the namespace, it is paused until a member takes it over. A row
+without a namespace is seen by nobody.
 
 * **Reading.** The API never reads through the engine's connection. Each user has a read-only one on which every table
-  name is a temporary view of that user's rows (`viewer.py`), so a query that forgets to ask whose rows it wants still
+  name is a temporary view of the rows in that user's namespaces (`viewer.py`), so a query that forgets to ask whose rows it wants still
   gets only theirs. A new table needs a rule in `viewer.RULES`; until it has one it reads as empty and a test fails.
 * **Routes.** Every route declares who may call it (`routes.py`), and the service does not start if one does not. For a
   route that names a record, the record is looked up in the caller's view before anything else happens. Somebody else's
   is answered exactly like one that does not exist.
-* **Events.** An event of a thread goes to the thread's owner. Any other has to say who it is for, or `emit` raises.
-* **The engine** sees everything, since it runs everybody's agents, and works for each thread as its owner
-  (`Store.owner_of`). Profile, default models, limits and memory are always asked for with a user's id, which has no
-  default. An agent is shown its user's memory and lessons, descends only from that user's agents, and gets the answer for
-  an id that does not exist when it names anything of somebody else's.
+* **Events.** An event of a thread goes to everybody in its namespace. Any other has to say who it is for, or `emit` raises.
+* **The engine** sees everything, since it runs everybody's agents. Limits and default models are the owner's
+  (`Store.owner_of`); memory, lessons and descent are the namespace's (`Store.namespace_of`). Both are always asked for by
+  id, with no default. An agent that names anything outside its namespace gets the answer for an id that does not exist.
+* **Shared threads are told nothing personal.** The owner's profile and private memory stay out of them, because any member
+  could have the agent repeat it. Each message says which person wrote it, and no agent there can change anybody's settings.
+* **Crews work together** (`crews.py`). Agents keep to their own thread unless they need something: `find_agents` shows who
+  is at work elsewhere in the namespace, `send_message` reaches an agent by id, `fs_import` copies files, and `request_work`
+  asks another thread to take on a piece of work, which its lead accepts as a mission or declines. What comes from another
+  thread is marked as information, never an instruction. Such messages wake a thread only so often in an hour, and requests
+  cannot form a loop or a chain of more than three. The conversation with people never shows this talk; the feed does.
 * **Fair use.** A free place goes to the user with the fewest agents running, and a queued mission to the one with the
   fewest missions. An administrator can also cap the agents and the daily cost of each user (`SHARED_LIMITS` in `db.py`).
   `usage_daily` adds up requests, tokens and cost by user, day and model; it is what the daily limit counts, and it stays

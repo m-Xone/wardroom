@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 
 from . import models, prompts
 from .acceptance import AcceptanceMixin
+from .crews import CrewsMixin
 from .db import dumps, new_id, now
 from .orch_common import (BUDGET_WARNING, JUDGING_KINDS, MAX_INSPECTIONS, MAX_NUDGES, OPEN_TASK,  # noqa: F401
                           STALL_SECONDS, WAIT_REMINDER_SECONDS, OrchestrationError, excerpt, quoted, task_data)
@@ -46,7 +47,7 @@ BOARD_FULL = 40                # tasks listed one by one in every notice to a di
 RESERVED_KEY = re.compile(r"^(accept\.\d+|solo)$")      # task keys the system uses itself
 
 
-class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, WatchdogMixin):
+class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, WatchdogMixin, CrewsMixin):
     def __init__(self, app: "App"):
         self.app = app
         self.db = app.db
@@ -173,6 +174,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         obj = self.store.set_mission(mission_id, status="cancelled", finished_at=now())
         if by != "parent":
             self._workstream_ended(m, "cancelled", "It was called off.")
+        self._request_ended(m, "cancelled", "The thread that had taken it on called it off.")
         self.store.add_message(m["thread_id"], "notice", f"Mission cancelled: {m['title']}",
                                meta={"kind": "mission_finished", "mission_id": mission_id, "status": "cancelled"})
         if by == "user":
@@ -181,12 +183,14 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         return obj
 
     def _close_tasks(self, mission_id: str) -> None:
+        self._withdraw_of(mission_id)
         for t in self.db.all(f"SELECT id FROM tasks WHERE mission_id=? AND {OPEN_TASK}", mission_id):
             self._cancel_child(self.store.set_task(t["id"], status="cancelled"))
 
     def _report_to_lead(self, m: dict, body: str, status: str, sender: str = "director") -> None:
         self.store.add_message(m["thread_id"], "notice", f"Mission {status}: {m['title']}",
                                meta={"kind": "mission_finished", "mission_id": m["id"], "status": status})
+        self._request_ended(m, status, body)
         if self._workstream_ended(m, status, body):
             return                    # it reports to the director of the mission it is part of
         lead = self.store.thread_row(m["thread_id"])["lead_agent_id"]
@@ -805,8 +809,12 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
 
     # ================================================================== messaging (the thread bus)
     def send(self, sender: dict, to: str, body: str, mission_id: str | None = None) -> dict:
-        """Route a message from one agent to others in the thread. Returns {delivered_to: [names]}."""
+        """Route a message from one agent to others in the thread, or to one in another thread of the same namespace.
+        Returns {delivered_to: [names]}."""
         thread = self.store.thread_row(sender["thread_id"])
+        outside = self._elsewhere(thread, (to or "").strip())
+        if outside:
+            return self._send_outside(sender, thread, outside, body)
         mid = mission_id or sender["mission_id"]
         if not mid:   # the lead: default to its most recent mission
             mid = self.db.val("SELECT id FROM missions WHERE thread_id=? AND parent_mission_id IS NULL "
@@ -873,7 +881,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
             return self.store.living_heir(row["id"])
         return row
 
-    def user_message_to_agent(self, agent_id: str, body: str, reply_to: str | None = None) -> None:
+    def user_message_to_agent(self, agent_id: str, body: str, reply_to: str | None = None, by: dict | None = None) -> None:
         """`reply_to` is the feed post the user was answering, if they replied to one there."""
         agent = self.store.agent_row(agent_id)
         if agent["status"] == "retired":
@@ -881,7 +889,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
             if not heir:
                 raise OrchestrationError(f"{agent['name']} has retired and nobody holds its seat")
             agent, agent_id = heir, heir["id"]
-        self.store.add_bus(agent["thread_id"], agent["mission_id"], None, "You", agent_id, agent["name"], body,
+        self.store.add_bus(agent["thread_id"], agent["mission_id"], None, by["name"] if by else "You", agent_id, agent["name"], body,
                            reply_to=reply_to)
         self.store.push(agent_id, "user_message" if agent["role"] == "lead" else "message", body, sender="user",
-                        data={"direct": True})
+                        data={"direct": True, **({"by": by} if by else {})})

@@ -69,17 +69,49 @@ class Store(MemoryMixin):
         self.db = db
         self.events = events
         self.log = logging.getLogger("wardroom")
-        self._owners: dict[str, str] = {}          # thread -> owner, which never changes
+        self._owners: dict[str, str] = {}          # thread -> owner
+        self._namespaces: dict[str, str] = {}
 
     # ------------------------------------------------------------------ settings, which are each user's own
     def owner_of(self, thread_id: str) -> str | None:
-        """Whose thread this is, and so whose settings, memory and spending its agents work with."""
-        owner = self._owners.get(thread_id)
+        """Whose limits and default models a thread's agents work with, and whose spending they add to."""
+        owner = self._owners.get(thread_id) if self.events else None         # a view (viewer.py) is not told of a new owner
         if owner is None:
             owner = self.db.val("SELECT owner_id FROM threads WHERE id=?", thread_id)
             if owner:
                 self._owners[thread_id] = owner
         return owner
+
+    def set_owner(self, thread_id: str, user_id: str) -> None:
+        self._owners.pop(thread_id, None)
+        self.db.update("threads", thread_id, owner_id=user_id)
+
+    def ownerless(self, thread_id: str) -> bool:
+        """The owner has left the namespace the thread is in."""
+        return not self.db.val("SELECT 1 FROM threads t JOIN members m ON m.namespace_id=t.namespace_id AND m.user_id=t.owner_id WHERE t.id=?", thread_id)
+
+    def namespace_of(self, thread_id: str) -> str | None:
+        """Where a thread's memory and lessons are kept, and whose agents its agents can reach (namespaces.py)."""
+        found = self._namespaces.get(thread_id)
+        if found is None:
+            found = self.db.val("SELECT namespace_id FROM threads WHERE id=?", thread_id)
+            if found:
+                self._namespaces[thread_id] = found
+        return found
+
+    def is_shared(self, thread_id: str) -> bool:
+        return self.db.val("SELECT kind FROM namespaces WHERE id=?", self.namespace_of(thread_id)) == "shared"
+
+    def add_user(self, user_id: str, name: str, role: str = "member", email: str | None = None) -> None:
+        with self.db.tx():
+            self.db.insert("users", {"id": user_id, "name": name, "role": role, "email": email, "created_at": now()})
+            self.db.private_namespace(user_id)
+
+    def user_name(self, user_id: str | None) -> str:
+        return (self.db.val("SELECT name FROM users WHERE id=?", user_id) if user_id else None) or "somebody who has left"
+
+    def directory(self) -> list[dict]:
+        return self.db.all("SELECT id, name, email FROM users WHERE status='active' ORDER BY name COLLATE NOCASE LIMIT 5000")
 
     def several_users(self) -> bool:
         return self.db.val("SELECT COUNT(*) FROM users") > 1
@@ -130,7 +162,9 @@ class Store(MemoryMixin):
         last = self.db.one("SELECT role, content, created_at FROM messages WHERE thread_id=? AND role != 'notice' "
                            "ORDER BY seq DESC LIMIT 1", tid)
         return {
-            "id": tid, "title": row["title"], "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "id": tid, "namespace_id": row["namespace_id"],
+            "owner": {"id": row["owner_id"], "name": self.db.val("SELECT name FROM users WHERE id=?", row["owner_id"]), "left": self.ownerless(tid)},
+            "title": row["title"], "created_at": row["created_at"], "updated_at": row["updated_at"],
             "archived": bool(row["archived"]), "lead_agent_id": row["lead_agent_id"],
             "settings": json.loads(row["settings"]),
             "state": "working" if active else ("waiting" if open_missions else "idle"),
@@ -145,14 +179,14 @@ class Store(MemoryMixin):
         if emit:
             self.events.emit("thread.updated", {"thread": self.thread_obj(thread_id)}, thread_id)
 
-    def create_thread(self, title: str | None = None, owner_id: str = LOCAL) -> dict:
+    def create_thread(self, title: str | None = None, owner_id: str = LOCAL, namespace_id: str | None = None) -> dict:
         tid = new_id("th")
         d, p = self.defaults(owner_id), self.profile(owner_id)
         ts = now()
         settings = {"model": d["lead_model"], "effort": d["lead_effort"], "verbosity": p["verbosity"],
                     "tone": "", "instructions": ""}
         with self.db.tx():
-            self.db.insert("threads", {"id": tid, "owner_id": owner_id, "title": (title or "New thread").strip()[:200], "created_at": ts,
+            self.db.insert("threads", {"id": tid, "owner_id": owner_id, "namespace_id": namespace_id or owner_id, "title": (title or "New thread").strip()[:200], "created_at": ts,
                                        "updated_at": ts, "settings": dumps(settings)})
             lead = self.create_agent(tid, "lead", model=settings["model"], effort=settings["effort"], emit=False)
             self.db.update("threads", tid, lead_agent_id=lead["id"])
@@ -238,10 +272,10 @@ class Store(MemoryMixin):
 
     def find_parent(self, thread_id: str, role: str) -> dict | None:
         """The agent a newborn of this role descends from: the most recently created agent of the same role that
-        has left a bequest, in the same thread if there is one, else in any thread of the same user."""
+        has left a bequest, in the same thread if there is one, else in any thread of the same namespace."""
         return self.db.one("SELECT a.id, a.generation FROM agents a JOIN threads t ON t.id = a.thread_id "
-                           "WHERE a.role=? AND a.bequeathed_at IS NOT NULL AND t.owner_id=? "
-                           "ORDER BY (a.thread_id = ?) DESC, a.created_at DESC, a.rowid DESC LIMIT 1", role, self.owner_of(thread_id), thread_id)
+                           "WHERE a.role=? AND a.bequeathed_at IS NOT NULL AND t.namespace_id=? "
+                           "ORDER BY (a.thread_id = ?) DESC, a.created_at DESC, a.rowid DESC LIMIT 1", role, self.namespace_of(thread_id), thread_id)
 
     def create_agent(self, thread_id: str, role: str, mission_id: str | None = None, task_id: str | None = None,
                      model: str | None = None, effort: str | None = None, emit: bool = True,
@@ -502,20 +536,23 @@ class Store(MemoryMixin):
         return {"id": row["id"], "thread_id": row["thread_id"], "mission_id": row["mission_id"],
                 "from_agent_id": row["from_agent_id"], "from_name": row["from_name"], "to": row["to_addr"],
                 "to_name": row["to_name"], "body": row["body"], "created_at": row["created_at"],
-                "reply_to": row.get("reply_to")}
+                "reply_to": row.get("reply_to"), "other_thread_id": row.get("other_thread_id")}
 
     def add_bus(self, thread_id: str, mission_id: str | None, from_agent_id: str | None, from_name: str,
-                to_addr: str, to_name: str, body: str, reply_to: str | None = None) -> dict:
+                to_addr: str, to_name: str, body: str, reply_to: str | None = None, other_thread_id: str | None = None) -> dict:
         """`reply_to` is given only for a message the user sent as a reply to a post in the feed. For everything
         else the message this one answers is worked out here, by one rule (feed.reply_target), never by a model."""
-        if reply_to is None:
+        if reply_to is None and other_thread_id:
+            reply_to = feed.outside_reply_to(self.db, from_agent_id, to_addr)
+        elif reply_to is None:
             reply_to = feed.bus_reply_to(self.db, thread_id, mission_id, from_agent_id, to_addr)
         row = {"id": new_id("bm"), "thread_id": thread_id, "mission_id": mission_id, "from_agent_id": from_agent_id,
                "from_name": from_name, "to_addr": to_addr, "to_name": to_name, "body": body, "created_at": now(),
-               "reply_to": reply_to}
+               "reply_to": reply_to, "other_thread_id": other_thread_id}
         self.db.insert("bus", row)
         obj = self.bus_obj(row)
-        self.events.emit("bus.message", {"message": obj}, thread_id, from_agent_id)
+        for thread in (thread_id, *([other_thread_id] if other_thread_id else [])):
+            self.events.emit("bus.message", {"message": obj}, thread, from_agent_id)
         return obj
 
     # Memory and notes (the four-level hierarchy, lessons and their track records) live in memory.py.
