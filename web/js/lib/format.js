@@ -6,7 +6,8 @@ export function fmtTokens(n) {
   if (n < 10000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
   if (n < 1e6) return Math.round(n / 1000) + 'k';
   if (n < 1e7) return (n / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
-  return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (n < 1e9) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  return (n / 1e9).toFixed(2).replace(/\.?0+$/, '') + 'B';
 }
 
 export function fmtCost(usd) {

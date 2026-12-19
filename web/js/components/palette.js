@@ -21,6 +21,7 @@ const PAGES = [
   ['Goals', links.goals(), 'goal', 'projects ambitious parts plan board'],
   ['Lineage', links.lineage(), 'lineage', 'families generations heirs'],
   ['Apps', links.apps(), 'apps', 'deployed web apps stoa'],
+  ['Usage', links.usage(), 'usage', 'tokens cost cache spending fleet'],
   ['Settings', links.settings(), 'settings', 'preferences configuration'],
 ];
 const KIND_WORD = { need: 'needs you', action: 'action', page: 'page', thread: 'thread', agent: 'agent', family: 'family', setting: 'settings' };
@@ -71,6 +72,7 @@ function useItems(route, onHelp) {
   const storeAgents = useStore((s) => s.agents);
   const attention = useStore((s) => s.attention);
   const noApps = useStore((s) => !!(s.settings && s.settings.sign_in));       // nothing is hosted on a shared install yet
+  const admin = useStore((s) => !!(s.settings && s.settings.user && s.settings.user.role === 'admin'));
   const roles = useStore((s) => (s.settings && s.settings.roles) || NONE);
   const theme = useTheme();
   const index = useAgentIndex();
@@ -97,7 +99,7 @@ function useItems(route, onHelp) {
       run: () => theme.setPref(theme.resolved === 'dark' ? 'light' : 'dark'), keywords: 'appearance colour color mode' });
     out.push({ id: 'act:keys', kind: 'action', label: 'Keyboard shortcuts', icon: 'info', run: onHelp, keywords: 'help keys hotkeys', keys: '?' });
 
-    for (const [label, href, icon, keywords] of PAGES) if (label !== 'Apps' || !noApps) out.push({ id: `page:${label}`, kind: 'page', label, href, icon, keywords });
+    for (const [label, href, icon, keywords] of PAGES) if ((label !== 'Apps' || !noApps) && (label !== 'Usage' || admin)) out.push({ id: `page:${label}`, kind: 'page', label, href, icon, keywords });
 
     const recent = Object.values(threads).sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
     for (const t of recent) {

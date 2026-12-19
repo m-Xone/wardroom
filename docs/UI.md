@@ -114,6 +114,17 @@ is asked for its own when its work is done; an agent whose context grows too lar
 *What it is for:* web apps your agents have built and deployed on this machine: open one, read its logs, roll it
 back to an earlier release.
 
+## Usage
+
+*What it is for:* seeing what the whole install spends, and how well the prompt cache works. Administrators have it, which on your own computer
+is you.
+
+*Look first at:* **Read from cache**. Agents reread their history on every step, so that share decides most of the cost. A day on which it
+drops soon shows in **Spent each day**.
+
+*Worth knowing:* costs are at list prices. **Saved** is the difference to the same tokens without a cache; it can be below zero for somebody whose
+agents write to the cache and seldom read it again. There are names and numbers here and nothing about the work.
+
 ## Settings
 
 Each section has its own address (`#/settings/limits`, …), and the links at the top jump to one. The ones you are

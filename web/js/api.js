@@ -175,6 +175,7 @@ export const api = {
   leaveNamespace: (id) => post(`/namespaces/${enc(id)}/leave`),
   users: () => get('/users'),
   people: () => get('/people'),
+  fleetUsage: (days) => get('/usage/fleet', { days }),
   setPerson: (id, status) => patch(`/people/${enc(id)}`, { status }),
   goals: () => get('/goals'),
   goal: (id) => get(`/goals/${enc(id)}`),
