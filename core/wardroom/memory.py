@@ -17,7 +17,7 @@ import json
 from typing import Any
 
 from . import prompts
-from .db import DB, NotFound, dumps, new_id, now
+from .db import DB, LOCAL, NotFound, dumps, new_id, now
 from .events import Events
 
 SCOPES = ("global", "family", "thread", "mission")
@@ -149,7 +149,7 @@ class MemoryMixin:
         if self._logged(row):
             self.db.insert("memory_log", {"ts": now(), "op": op, "memory_id": row["id"], "kind": row["kind"],
                                           "scope": row["scope"], "thread_id": row["thread_id"], "title": row["title"],
-                                          "actor": actor})
+                                          "actor": actor, "owner_id": row["owner_id"]})
 
     def _actor(self, actor: Any) -> dict | None:
         """'user' / None -> None; an agent id or agents row -> {id, name, generation} (None if the agent is gone)."""
@@ -170,19 +170,22 @@ class MemoryMixin:
 
     def _memory_changed(self, op: str, row: dict) -> dict:
         obj = self.memory_obj(row)
-        self.events.emit("memory.changed", {"op": op, "id": obj["id"], "memory": obj}, obj["thread_id"])
+        self.events.emit("memory.changed", {"op": op, "id": obj["id"], "memory": obj}, obj["thread_id"], to=row["owner_id"])
         return obj
 
     # ------------------------------------------------------------------ writing
     def memory_create(self, *, kind: str, scope: str, title: str, content: str = "", thread_id: str | None = None,
                       tags: list[str] | None = None, pinned: bool = False, source: str = "user", actor: str = "user",
                       role: str | None = None, mission_id: str | None = None, locked: bool = False,
-                      source_ref: str | None = None, note: str | None = None) -> dict:
-        """`actor` is 'user' or the id of the agent writing; an agent becomes the item's author."""
+                      source_ref: str | None = None, note: str | None = None, owner_id: str | None = None) -> dict:
+        """The item belongs to the owner of its thread, or of the thread its author works in; `owner_id` is for one a
+        user writes that belongs to no thread. `actor` is 'user' or the id of the agent writing; an agent becomes the item's author."""
         shape = self.memory_shape(kind, scope, thread_id, role, mission_id)
         author = self._actor(actor)
         ts = now()
-        row = {"id": new_id("me"), **shape, "title": title.strip()[:300] or "Untitled", "content": content,
+        thread = shape["thread_id"] or (self.db.val("SELECT thread_id FROM agents WHERE id=?", author["id"]) if author else None)
+        owner = (self.db.val("SELECT owner_id FROM threads WHERE id=?", thread) if thread else None) or owner_id or LOCAL
+        row = {"id": new_id("me"), "owner_id": owner, **shape, "title": title.strip()[:300] or "Untitled", "content": content,
                "tags": dumps(tags or []), "pinned": 1 if pinned else 0, "source": source, "created_at": ts,
                "updated_at": ts, "agent_id": author["id"] if author else None,
                "generation": author["generation"] if author else None, "status": "active",
@@ -291,7 +294,7 @@ class MemoryMixin:
             self.db.run("DELETE FROM memory WHERE id=?", memory_id)
             self.db.run("DELETE FROM memory_events WHERE memory_id=?", memory_id)
             self._memory_log("deleted", row, actor)
-        self.events.emit("memory.changed", {"op": "deleted", "id": memory_id}, row["thread_id"])
+        self.events.emit("memory.changed", {"op": "deleted", "id": memory_id}, row["thread_id"], to=row["owner_id"])
 
     def memory_changes_since(self, log_id: int, thread_id: str, exclude_actor: str) -> tuple[int, list[dict]]:
         rows = self.db.all("SELECT * FROM memory_log WHERE id > ? AND actor != ? AND (scope='global' OR thread_id=?) "

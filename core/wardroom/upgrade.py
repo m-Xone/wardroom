@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-VERSION = 1
+VERSION = 2                    # 1: engine state in columns; 2: owners
 KEEP_DAYS = 30
 PREFIX = "wardroom-v"           # wardroom-v<version>-<UTC time>.db; ops/wardroomctl.py lists them by this name
 log = logging.getLogger("wardroom")
@@ -76,8 +76,8 @@ def forget_old_copies(path: Path) -> None:
             log.warning("could not remove the old database copy %s", copy)
 
 
-def bring_up_to_date(conn: sqlite3.Connection, path: Path, change: Callable[[], None]) -> None:
-    """Run `change`, which takes a database of any earlier version to this one, unless there is nothing to do."""
+def bring_up_to_date(conn: sqlite3.Connection, path: Path, change: Callable[[int], None]) -> None:
+    """Run `change`, which takes a database of the version it is given to this one, unless there is nothing to do."""
     found = check_version(conn, path)
     if found == VERSION:
         return
@@ -90,7 +90,7 @@ def bring_up_to_date(conn: sqlite3.Connection, path: Path, change: Callable[[], 
         log.info("upgrading the database from version %d to %d; the copy from before is %s", found, VERSION, copy)
     conn.execute("BEGIN IMMEDIATE")
     try:
-        change()
+        change(found)
         conn.execute(f"PRAGMA user_version={VERSION}")
         conn.execute("COMMIT")
     except BaseException as e:

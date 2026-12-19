@@ -28,10 +28,10 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from .config import REPO_ROOT
-from .db import dumps
+from .db import ADMINS, EVERYONE, dumps
 from .sandbox_backends import CONTAINER_MODES, Engine, SandboxError, container_user, host_path, last_line, parse_json
 
 if TYPE_CHECKING:
@@ -271,7 +271,7 @@ class Egress:
         settings["egress_allow"] = allow
         self.app.store.touch_thread(thread_id, settings=dumps(settings))
         self._changed()
-        self.app.events.emit("settings.changed", {})
+        self.app.events.emit("settings.changed", {}, to=EVERYONE)
         if self.app.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id=?", thread["lead_agent_id"]):
             self.app.store.add_system_note(
                 thread["lead_agent_id"], "Operator update: the user changed which hosts this thread's sandboxes may "
@@ -516,7 +516,7 @@ class Egress:
             self.app.db.run("DELETE FROM egress_log WHERE id <= (SELECT MAX(id) FROM egress_log) - ?", LOG_KEEP)
             self._save_cursor(offset + len(fresh), self._head(self.log_path))
         for row in denied.values():                      # one event per distinct denial in a batch, not per retry
-            self.app.events.emit("egress.event", dict(row), row["thread_id"])
+            self.app.events.emit("egress.event", dict(row), row["thread_id"], to=None if row["thread_id"] else ADMINS)      # a sandbox nobody can place
         return len(rows)
 
     def _save_cursor(self, offset: int, head: str) -> None:
@@ -540,7 +540,8 @@ class Egress:
                 "port": entry.get("port") if type(entry.get("port")) is int else 0,
                 "action": entry["action"], "reason": str(entry.get("reason") or "")[:300]}
 
-    def log_rows(self, thread_id: str | None = None, action: str | None = None, limit: int = 200) -> list[dict]:
+    def log_rows(self, thread_id: str | None = None, action: str | None = None, limit: int = 200, db: Any = None) -> list[dict]:
+        """`db`: read what one user may see (viewer.py) rather than everything."""
         where, params = [], []
         if thread_id:
             where.append("thread_id=?")
@@ -551,16 +552,17 @@ class Egress:
             where.append("action=?")
             params.append(action)
         sql = "SELECT * FROM egress_log" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT ?"
-        return self.app.db.all(sql, *params, max(1, min(int(limit), 1000)))
+        return (db or self.app.db).all(sql, *params, max(1, min(int(limit), 1000)))
 
-    def blocked(self, thread_id: str | None = None) -> list[dict]:
+    def blocked(self, thread_id: str | None = None, db: Any = None) -> list[dict]:
         """Distinct hosts the proxy has refused, newest first: what the UI offers the user to allow."""
+        db = db or self.app.db
         scope, params = (" AND thread_id=?", [thread_id]) if thread_id else ("", [])
-        groups = self.app.db.all("SELECT host, COUNT(*) AS count, MAX(id) AS last_id FROM egress_log "
+        groups = db.all("SELECT host, COUNT(*) AS count, MAX(id) AS last_id FROM egress_log "
                                  f"WHERE action='deny' AND host != ''{scope} GROUP BY host ORDER BY last_id DESC", *params)
         out = []
         for g in groups:
-            last = self.app.db.one("SELECT ts, thread_id, sandbox_id, port, reason FROM egress_log WHERE id=?", g["last_id"])
+            last = db.one("SELECT ts, thread_id, sandbox_id, port, reason FROM egress_log WHERE id=?", g["last_id"])
             out.append({"host": g["host"], "count": g["count"], "last_ts": last["ts"], "port": last["port"],
                         "reason": last["reason"], "thread_id": last["thread_id"], "sandbox_id": last["sandbox_id"],
                         "allowed": host_listed(g["host"], self.allow_list(thread_id or last["thread_id"]))})

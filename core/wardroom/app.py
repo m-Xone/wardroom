@@ -9,7 +9,7 @@ import time
 
 from . import models
 from .config import Config
-from .db import DB, dumps, now
+from .db import DB, EVERYONE, dumps, now
 from .endpoint import Endpoint
 from .events import Events
 from .decisions import Decisions
@@ -199,7 +199,7 @@ class App:
                 defaults["lead_effort"] = applied["effort"]
             self.db.set_setting("profile", profile)
             self.db.set_setting("defaults", defaults)
-            self.events.emit("settings.changed", {})
+            self.events.emit("settings.changed", {}, to=EVERYONE)
         summary = ", ".join(f"{k} = {v!r}" if k in ("tone", "instructions") else f"{k} = {v}" for k, v in applied.items())
         self.store.add_message(thread_id, "notice", f"Settings changed: {summary}",
                                meta={"kind": "settings_changed", "changes": applied})
@@ -276,19 +276,19 @@ class App:
             self.db.set_setting("limits", limits)
         if endpoint is not None and self.endpoint.commit(endpoint):
             self.runtime.resume_errors()        # the next model call uses it; agents stopped on an error get another go
-        self.events.emit("settings.changed", {})
+        self.events.emit("settings.changed", {}, to=EVERYONE)
         self.runtime.poke()
 
     def reload_endpoint(self) -> None:
         """Read Claude Code's settings file again (the user asked). What changed in it takes effect at once."""
         if self.endpoint.reload():
             self.runtime.resume_errors()
-        self.events.emit("settings.changed", {})
+        self.events.emit("settings.changed", {}, to=EVERYONE)
         self.runtime.poke()
 
     # ------------------------------------------------------------------ deletion
     async def delete_thread(self, thread_id: str) -> None:
-        self.store.thread_row(thread_id)
+        owner = self.store.thread_row(thread_id)["owner_id"]
         agent_ids = [a["id"] for a in self.db.all("SELECT id FROM agents WHERE thread_id=?", thread_id)]
         running = [self.runtime.turns[aid] for aid in agent_ids if aid in self.runtime.turns]
         for task in running:
@@ -309,4 +309,4 @@ class App:
             self.db.run(f"DELETE FROM memory WHERE {doomed}", thread_id)
             self.db.run("DELETE FROM threads WHERE id=?", thread_id)
         await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
-        self.events.emit("thread.deleted", {"thread_id": thread_id})
+        self.events.emit("thread.deleted", {"thread_id": thread_id}, to=owner)

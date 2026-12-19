@@ -16,8 +16,16 @@ from typing import Any, Iterator
 
 from . import state_columns, upgrade
 
+LOCAL = "local"                # the one user of an install without sign-in
+EVERYONE, ADMINS = "*", "@admin"      # who a live event is for, when it is not one user
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY, issuer TEXT, subject TEXT, email TEXT, email_verified INTEGER NOT NULL DEFAULT 0, name TEXT,
+  role TEXT NOT NULL DEFAULT 'member', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, last_seen_at TEXT,
+  UNIQUE (issuer, subject));
 
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -150,6 +158,11 @@ def dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+# Tables whose rows say who they belong to. Everything else belongs to a thread, or to one of these. The column allows
+# NULL, which is nobody: a row that was written without an owner is seen by no user, rather than by the wrong one.
+OWNED = ("threads", "memory", "memory_log", "events")
+
+
 class DB:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -166,7 +179,7 @@ class DB:
         upgrade.forget_old_copies(path)
         self._depth = 0
 
-    def _migrate(self) -> None:
+    def _migrate(self, found: int) -> None:
         """From nothing, or from any earlier version, to the present one, inside the caller's transaction. A change
         here needs a new `upgrade.VERSION`: this does not run on a database that already has it."""
         statement = ""
@@ -176,7 +189,10 @@ class DB:
                 self.conn.execute(statement)
                 statement = ""
         self._add_columns()
-        self._fill_state_columns()
+        if found < 1:
+            self._fill_state_columns()
+        if found < 2:
+            self._give_everything_to_the_local_user()
 
     def _fill_state_columns(self) -> None:
         """State that so far was only in the JSON of rows already there (state_columns.py)."""
@@ -186,6 +202,12 @@ class DB:
                 if found:
                     self.conn.execute(f"UPDATE {table} SET {', '.join(f'{k}=?' for k in found)} WHERE rowid=?", (*found.values(), rowid))
         self.conn.execute("UPDATE transcript SET opens_turn=1 WHERE role='user' AND content LIKE '[{\"text\":%'")
+
+    def _give_everything_to_the_local_user(self) -> None:
+        """Until now there was one user and no record of it."""
+        self.conn.execute("INSERT OR IGNORE INTO users (id, name, role, created_at) VALUES (?, 'You', 'admin', ?)", (LOCAL, now()))
+        for table in OWNED:
+            self.conn.execute(f"UPDATE {table} SET owner_id=? WHERE owner_id IS NULL", (LOCAL,))
 
     def _add_columns(self) -> None:
         """Additions to tables that already exist in older databases."""
@@ -211,6 +233,8 @@ class DB:
             "sandboxes": [("mode", "TEXT NOT NULL DEFAULT ''"), ("egress", "TEXT NOT NULL DEFAULT ''"),
                           ("ip", "TEXT NOT NULL DEFAULT ''"), ("ro", "INTEGER NOT NULL DEFAULT 0")],
         }
+        for table in OWNED:
+            added[table] = added.get(table, []) + [("owner_id", "TEXT")]
         for table, cols in state_columns.DECLARED.items():
             added[table] = added.get(table, []) + cols
         for table, cols in added.items():
@@ -235,6 +259,7 @@ class DB:
                            ("tasks_updated", "tasks (updated_at)"), ("tasks_review_of", "tasks (review_of) WHERE review_of IS NOT NULL"),
                            ("missions_created", "missions (created_at)"),
                            ("missions_finished", "missions (finished_at) WHERE finished_at IS NOT NULL"),
+                           ("threads_owner", "threads (owner_id)"), ("memory_owner", "memory (owner_id)"),
                            ("messages_question", "messages (thread_id, seq) WHERE question_status='open'"),
                            ("messages_mission", "messages (mission_id) WHERE mission_id IS NOT NULL"),
                            ("missions_parent", "missions (parent_mission_id) WHERE parent_mission_id IS NOT NULL"),
