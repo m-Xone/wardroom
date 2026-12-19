@@ -21,6 +21,7 @@ from .namespaces import Namespaces
 from .runtime import Runtime
 from .sandbox import Sandboxes
 from .stoa_client import Stoa
+from .sealing import open_seal
 from .store import Store
 from .upgrade import DatabaseError
 from .workspaces import Workspaces
@@ -37,6 +38,13 @@ class App:
         cfg.home.mkdir(parents=True, exist_ok=True)
         cfg.threads_dir.mkdir(parents=True, exist_ok=True)
         self.db = DB(cfg.db_path)
+        try:
+            seal = open_seal(self.db.conn, cfg.home, cfg.encryption)
+        except BaseException:
+            self.db.conn.close()
+            raise
+        if seal:
+            self.db.use(seal)
         self.events = Events(self.db)
         self.store = Store(self.db, self.events)
         self.store.shared = cfg.oidc is not None
@@ -386,4 +394,6 @@ class App:
             self.db.run(f"DELETE FROM memory WHERE {doomed}", thread_id)
             self.db.run("DELETE FROM threads WHERE id=?", thread_id)
         await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
+        if self.db.seal:
+            self.db.seal.forget_thread(namespace, thread_id)
         self.events.emit("thread.deleted", {"thread_id": thread_id}, to=namespace)

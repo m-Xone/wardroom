@@ -7,14 +7,18 @@ agent's work queue (inbox), missions, the thread task queue, the inter-agent bus
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 from . import state_columns, upgrade
+
+if TYPE_CHECKING:
+    from .sealing import Seal
 
 LOCAL = "local"                # the one user of an install without sign-in
 EVERYONE, ADMINS = "*", "@admin"      # who a live event is for, when it is not one user
@@ -221,8 +225,12 @@ def user_setting(db: Any, user_id: str | None, key: str, default: Any = None) ->
     return json.loads(raw) if raw is not None else default
 
 
+WRITES = re.compile(r"\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+")
+
+
 class DB:
     def __init__(self, path: Path):
+        self.seal: Seal | None = None
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -236,6 +244,23 @@ class DB:
             raise
         upgrade.forget_old_copies(path)
         self._depth = 0
+
+    def use(self, seal: "Seal") -> None:
+        """From here on content is encrypted in the database, and nobody above this class sees that (sealing.py)."""
+        self.seal = seal
+        self.conn.create_function("wr_open", -1, seal.read)
+        self.shadow()
+
+    def shadow(self) -> None:
+        """Views over the tables with encrypted columns, without what the engine cannot read."""
+        from .sealing import COLUMNS
+        self.conn.execute("SAVEPOINT shadow")
+        for table in COLUMNS:
+            have = [r["name"] for r in self.conn.execute(f"PRAGMA main.table_info({table})").fetchall()]
+            self.conn.execute(f"DROP VIEW IF EXISTS temp.{table}")
+            self.conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {self.seal.columns(table, have)} FROM main.{table} WHERE {self.seal.left_out(table)}")
+        self.conn.execute("RELEASE shadow")
+        self.seal.broken_changed = False
 
     def _migrate(self, found: int) -> None:
         """From nothing, or from any earlier version, to the present one, inside the caller's transaction. A change
@@ -290,7 +315,8 @@ class DB:
             self.update("goals", g["id"], spent_usd=round(sum(json.loads(r["usage"] or "{}").get("cost_usd", 0) for r in rows), 6))
 
     def private_namespace(self, user_id: str) -> None:
-        self.run("INSERT OR IGNORE INTO namespaces (id, name, kind, created_by, created_at) VALUES (?, 'Private', 'private', ?, ?)", user_id, user_id, now())
+        if not self.val("SELECT 1 FROM namespaces WHERE id=?", user_id):
+            self.insert("namespaces", {"id": user_id, "name": "Private", "kind": "private", "created_by": user_id, "created_at": now()})
         self.run("INSERT OR IGNORE INTO members (user_id, namespace_id, role, added_at) VALUES (?, ?, 'manager', ?)", user_id, user_id, now())
 
     def _make_settings_personal(self) -> None:
@@ -341,6 +367,8 @@ class DB:
         for table, names in OWNED.items():
             added[table] = added.get(table, []) + [(name, "TEXT") for name in names]
         added["missions"] = added.get("missions", []) + [("goal_id", "TEXT")]       # the goal it is a part of (goals.py), workstreams included
+        for table in ("inbox", "events", "memory_events", "memory_log"):          # what an encrypted value there is bound to (sealing.py)
+            added[table] = added.get(table, []) + [("uid", "TEXT")]
         added["goals"] = [("budget_usd", "REAL NOT NULL DEFAULT 0"), ("spent_usd", "REAL NOT NULL DEFAULT 0"),
                           ("paused", "INTEGER NOT NULL DEFAULT 0"), ("warned", "INTEGER NOT NULL DEFAULT 0")]
         added["requests"] = [("part_id", "TEXT")]           # the part of a goal it is for
@@ -378,19 +406,35 @@ class DB:
                            ("agents_retired", "agents (retired_at) WHERE retired_at IS NOT NULL")):
             self.conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {spec}")
 
+    def _execute(self, sql: str, params: tuple, fetch: str = "") -> Any:
+        """Reading goes to the views, if there are any, and writing past them."""
+        found = WRITES.match(sql) if self.seal is not None else None
+        try:
+            cursor = self.conn.execute(f"{found[0]}main.{sql[found.end():]}" if found else sql, params)
+            return getattr(cursor, fetch)() if fetch else cursor
+        except sqlite3.OperationalError as e:
+            raise (self.seal.explain(e) if self.seal is not None else e) from None
+
+    def _dict(self, row: sqlite3.Row) -> dict:
+        out = dict(row)
+        if self.seal is not None:
+            out.pop("rowid", None)          # there only because of the view
+        return out
+
     def all(self, sql: str, *params: Any) -> list[dict]:
-        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+        return [self._dict(r) for r in self._execute(sql, params, "fetchall")]
 
     def one(self, sql: str, *params: Any) -> dict | None:
-        row = self.conn.execute(sql, params).fetchone()
-        return dict(row) if row else None
+        row = self._execute(sql, params, "fetchone")
+        return self._dict(row) if row else None
 
     def val(self, sql: str, *params: Any) -> Any:
-        row = self.conn.execute(sql, params).fetchone()
+        row = self._execute(sql, params, "fetchone")
         return row[0] if row else None
 
     def run(self, sql: str, *params: Any) -> sqlite3.Cursor:
-        return self.conn.execute(sql, params)
+        """Not for writing content: that goes through `insert` and `update`, which know what has to be encrypted."""
+        return self._execute(sql, params)
 
     @contextmanager
     def tx(self) -> Iterator[None]:
@@ -410,18 +454,23 @@ class DB:
             if self._depth == 0:
                 self.conn.execute("COMMIT")
 
-    def insert(self, table: str, row: dict) -> None:
+    def insert(self, table: str, row: dict) -> int:
+        """Returns the number of the row."""
         row = {**row, **state_columns.derive(table, row)}
+        if self.seal is not None:
+            row = self.seal.close(table, row)
         cols = ", ".join(row)
         marks = ", ".join("?" for _ in row)
-        self.conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", tuple(row.values()))
+        return self.conn.execute(f"INSERT INTO main.{table} ({cols}) VALUES ({marks})", tuple(row.values())).lastrowid or 0
 
     def update(self, table: str, row_id: str, **fields: Any) -> None:
         if not fields:
             return
         fields.update(state_columns.derive(table, fields))
+        if self.seal is not None:
+            fields = self.seal.close_fields(table, row_id, fields)
         sets = ", ".join(f"{k}=?" for k in fields)
-        self.conn.execute(f"UPDATE {table} SET {sets} WHERE id=?", (*fields.values(), row_id))
+        self.conn.execute(f"UPDATE main.{table} SET {sets} WHERE id=?", (*fields.values(), row_id))
 
     # -- global key/value settings ---------------------------------------------------------------
     def get_setting(self, key: str, default: Any = None) -> Any:
@@ -437,8 +486,11 @@ class DB:
         return user_setting(self, user_id, key, default)
 
     def set_user_setting(self, user_id: str, key: str, value: Any) -> None:
+        row = {"user_id": user_id, "key": key, "value": dumps(value)}
+        if self.seal is not None:
+            row = self.seal.close("user_settings", row)
         self.run("INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?) ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value",
-                 user_id, key, dumps(value))
+                 user_id, key, row["value"])
 
     def add_usage(self, user_id: str, model: str, used: dict) -> None:
         """One model request, added to the user's day."""

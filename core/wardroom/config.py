@@ -44,6 +44,7 @@ class Config:
     sandbox_mode: str = "auto"         # auto | gvisor | container | process | off (see sandbox_backends.detect)
     egress_direct: bool | None = None  # WARDROOM_EGRESS_DIRECT: is the firewalled bridge there? None = find out
     sandbox_images: tuple[str, ...] = ()       # besides the default, on a shared install
+    encryption: Any = None                     # sealing.Encryption, or None: content is stored as it is
     leave_shared: bool = False                 # make a local install of what was a shared one (App)
     public_url: str = ""        # of a shared install (shared.py): the address browsers use
     oidc: Any = None            # ... and its sign-in provider, an oidc.OidcConfig. None: a local install
@@ -81,6 +82,8 @@ def load() -> Config:
     if env("WARDROOM_OIDC_ISSUER"):
         from .shared import from_environment
         shared = from_environment(os.environ)
+    from .sealing import from_environment as encryption_from
+    encryption = encryption_from(os.environ, shared=shared is not None)
     stoa_url = env("STOA_URL", "http://127.0.0.1:7800").rstrip("/")
     return Config(
         home=home,
@@ -98,6 +101,7 @@ def load() -> Config:
         sandbox_uid=int(env("WARDROOM_SANDBOX_UID", "1000")),
         sandbox_mode=env("WARDROOM_SANDBOX_MODE", "auto").strip().lower() or "auto",
         egress_direct=_flag(env("WARDROOM_EGRESS_DIRECT", "")),
+        encryption=encryption,
         leave_shared=bool(_flag(env("WARDROOM_LEAVE_SHARED", ""))),
         sandbox_images=tuple(env("WARDROOM_SANDBOX_IMAGES", "").replace(",", " ").split()),
         public_url=shared[0] if shared else "",

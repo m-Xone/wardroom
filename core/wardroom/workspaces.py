@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .db import dumps, new_id, now
+from .history import Files
 from .merge import MID, OURS, THEIRS, merge3
 from .orch_common import task_data
 from .safefs import Tree
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
 MAX_FILE = 25_000_000          # larger files are not copied, merged or kept: agents reach them in the workspace itself
 MAX_TEXT = 2_000_000           # larger text is not merged by lines
 SKIP = set(SKIP_DIRS) | {".cache", ".mypy_cache", ".next", ".gradle"}
-Manifest = dict[str, list]     # path -> [sha256, permission bits]
+Manifest = dict[str, list]     # path -> [name of the content (history.py), permission bits]
 
 
 class Conflict(Exception):
@@ -87,26 +88,17 @@ class Workspaces:
         return prefix
 
     # ================================================================== files and manifests
-    def _history(self, thread_id: str) -> Path:
-        path = self.app.cfg.threads_dir / thread_id / "history"
-        (path / "blobs").mkdir(parents=True, exist_ok=True)
-        return path
+    def _history(self, thread_id: str) -> Files:
+        return Files(self.app.cfg.threads_dir / thread_id / "history", thread_id, self.db.seal)
 
     def _lock(self, thread_id: str) -> threading.RLock:
         return self._locks.setdefault(thread_id, threading.RLock())
 
     def _put(self, thread_id: str, data: bytes) -> str:
-        sha = hashlib.sha256(data).hexdigest()
-        path = self._history(thread_id) / "blobs" / sha[:2] / sha
-        if not path.exists():
-            path.parent.mkdir(exist_ok=True)
-            tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
-            tmp.write_bytes(data)
-            tmp.replace(path)
-        return sha
+        return self._history(thread_id).put(data)
 
-    def _get(self, thread_id: str, sha: str) -> bytes:
-        return (self._history(thread_id) / "blobs" / sha[:2] / sha).read_bytes()
+    def _get(self, thread_id: str, name: str) -> bytes:
+        return self._history(thread_id).get(name)
 
     def tree(self, thread_id: str) -> Tree:
         """The thread's workspace. Copies inside it are always reached through it, without following links: agents
@@ -126,19 +118,11 @@ class Workspaces:
             out[rel] = [self._put(thread_id, data), mode]
         return out
 
-    def _base_path(self, t: dict) -> Path:
-        return self._history(t["thread_id"]) / f"base-{t['id']}.json"
-
     def _base(self, t: dict) -> Manifest:
-        try:
-            return json.loads(self._base_path(t).read_text("utf-8"))
-        except FileNotFoundError:
-            return {}
+        return self._history(t["thread_id"]).base(t["id"])
 
     def _set_base(self, t: dict, manifest: Manifest) -> None:
-        tmp = self._base_path(t).with_suffix(".tmp")
-        tmp.write_text(json.dumps(manifest), "utf-8")
-        tmp.replace(self._base_path(t))
+        self._history(t["thread_id"]).set_base(t["id"], manifest)
 
     def _fill(self, thread_id: str, prefix: str, manifest: Manifest) -> None:
         tree = self.tree(thread_id)
@@ -303,7 +287,7 @@ class Workspaces:
         for name in tree.names(".wardroom/reviews"):
             if re.search(rf"-{re.escape(t['id'][-6:])}\.a\d+$", name):
                 tree.remove(f".wardroom/reviews/{name}")
-        self._base_path(t).unlink(missing_ok=True)
+        self._history(t["thread_id"]).drop_base(t["id"])
 
     # ================================================================== history
     def _manifest_id(self, tid: str, manifest: Manifest) -> str:

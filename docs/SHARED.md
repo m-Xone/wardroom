@@ -6,10 +6,10 @@ and is not changed by it.
 
 ## Not ready for real use yet
 
-* **Content is not encrypted.** Whoever can read the server's disk or its backups can read every thread. Encryption is the next step.
+* **There is no recovery kit yet.** Whoever loses the organization key or the key store loses everything. That is the next step.
 * **Everybody's agents use one model credential**, the one an administrator saves in Settings.
 * **No app hosting or previews.** Apps have no owners yet.
-* **Never tried with a real identity provider**, only with the one in the tests, which speaks the same protocol.
+* **Never tried with a real identity provider or a real Vault**, only with stand-ins in the tests that speak the same protocols.
 * The sign-in has had one independent review, by another AI agent and not by a person. What it found is fixed.
 
 ## Set it up
@@ -35,13 +35,41 @@ and is not changed by it.
 If a setting is wrong, Wardroom says which one and does not start. If somebody is not an administrator who should be, the log line of
 their sign-in says what the provider sent about groups.
 
-5. Give it Docker or Podman, and run `ops/firewall.sh` on the host: without that, the sandboxes of different people can reach each other.
+5. Choose where the organization key is, as described under [Encryption](#encryption). Wardroom does not start without.
+6. Give it Docker or Podman, and run `ops/firewall.sh` on the host: without that, the sandboxes of different people can reach each other.
    On a shared install code runs in containers only.
 
 | Also | |
 |---|---|
 | `WARDROOM_SANDBOX_IMAGES` | Images that agents may use besides the default one, separated by commas. |
 | `WARDROOM_LEAVE_SHARED` | `1`, for one start, makes a local install of the database again. Without it Wardroom does not start when `WARDROOM_OIDC_ISSUER` has gone missing. |
+
+## Encryption
+
+What people and agents write is encrypted in the database and in the history of workspaces: titles, messages, transcripts, tasks, memory,
+goals and people's own settings. Each thread has a key; the namespace it is in has one that opens those; and the organization key, which
+opens the namespaces', stays in HashiCorp Vault.
+
+| Variable | |
+|---|---|
+| `WARDROOM_ENCRYPTION` | `vault`, or `file` for trying it out: then the organization key is a file beside the data, which protects a copied database and nothing more. |
+| `WARDROOM_VAULT_URL`, `WARDROOM_VAULT_KEY` | Where Vault is, and the name of a Transit key made with `type=aes256-gcm96 derived=true`. |
+| `WARDROOM_VAULT_TOKEN_FILE` | A file with a token that may `update` `transit/encrypt/<key>` and `transit/decrypt/<key>`, and nothing else. It is read again for every request, so it can be renewed. |
+| `WARDROOM_VAULT_MOUNT`, `WARDROOM_VAULT_NAMESPACE`, `WARDROOM_VAULT_CA_FILE` | If they are not the usual. |
+| `WARDROOM_KEY_STORE` | The file with the encrypted keys (default `keys/keys.db` in the data directory). |
+| `WARDROOM_KEY_FILE` | With `file`: the organization key (default `keys/organization.json` in the data directory). |
+
+* **Back up the key store, separately from the database.** Neither is of use without the other. Keep its copies for a short time only: they
+  are what would bring back a thread that was deleted.
+* **The people who run Vault should not be Wardroom administrators.** Somebody who is both can read everything.
+* **If Vault is away**, people can work for up to an hour with what is open. Then pages say so and agents pause, and both go on by
+  themselves when it is back.
+* **Not encrypted:** who is in which namespace, times, states, models, costs, which sites sandboxes contacted, sandbox names, people's names
+  and addresses, and the files in live workspaces, which sandboxes have to read. Put the data directory on an encrypted disk.
+* **The model provider** gets the content of every request, as before.
+
+A local install can use the same settings. Turning encryption on converts what is there at the next start; copies from before remain in
+`backups` for 30 days. To go back, stop Wardroom and run `python -m wardroom.sealing decrypt` in `core/`, then remove the settings.
 
 ## What to expect
 

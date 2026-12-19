@@ -102,14 +102,14 @@ class World:
     def rows(self, user: str) -> dict:
         """Everything of one user's in the database, asked of the database itself and not through the views."""
         tid, out = self.ids[user]["thread_id"], {}
-        for (table,) in self.app.db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
-            columns = {r[1] for r in self.app.db.conn.execute(f"PRAGMA table_info({table})")}
+        for (table,) in self.app.db.conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'").fetchall():
+            columns = {r[1] for r in self.app.db.conn.execute(f"PRAGMA main.table_info({table})")}
             where = ("namespace_id=?1" if "namespace_id" in columns else "id=?1" if table == "namespaces" else "owner_id=?1" if "owner_id" in columns else "thread_id=?2" if "thread_id" in columns else
                      "agent_id IN (SELECT id FROM agents WHERE thread_id=?2)" if table == "transcript" else
                      "memory_id IN (SELECT id FROM memory WHERE namespace_id=?1)" if table == "memory_events" else
                      "user_id=?1" if "user_id" in columns else "id=?1" if table == "users" else None)
             if where:
-                out[table] = [dict(r) for r in self.app.db.conn.execute(f"SELECT * FROM {table} WHERE {where} AND ?1 != ?2", (user, tid))]
+                out[table] = self.app.db.all(f"SELECT * FROM {table} WHERE {where} AND ?1 != ?2", user, tid)
         return out
 
     def secrets(self, user: str) -> set[str]:
@@ -354,7 +354,7 @@ def test_every_table_has_a_rule_and_one_without_reads_as_empty(world):
 def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
     """The views on their own, without the guard in front of them."""
     for user in (ANN, BOB):
-        db, rows = viewer.ReadDB(world.app.cfg.db_path, user), world.rows(user["id"])
+        db, rows = viewer.ReadDB(world.app.cfg.db_path, user, world.app.db.seal), world.rows(user["id"])
         for table in rows:
             assert sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, rows[table])), table
 

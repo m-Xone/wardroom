@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   tests:
-    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}${{ matrix.encryption && ', encrypted' || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -25,6 +25,9 @@ jobs:
         include:
           - os: ubuntu-latest
             python: "3.11"        # the oldest Wardroom supports
+          - os: ubuntu-latest
+            python: "3.12"
+            encryption: file      # the same tests, over a database that is encrypted (sealing.py)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -36,6 +39,8 @@ jobs:
           cache-dependency-path: ops/requirements.txt
       - run: python -m pip install -r ops/requirements.txt pytest
       - run: python -m pytest core/tests stoa -q -o faulthandler_timeout=240
+        env:
+          WARDROOM_ENCRYPTION: ${{ matrix.encryption || 'off' }}
 
   web:
     name: Web app syntax

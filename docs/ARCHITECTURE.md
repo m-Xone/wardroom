@@ -707,6 +707,9 @@ core/wardroom/          the control plane
   oidc.py               the organization's provider: discovery, exchanging the code, checking the ID token
   signin.py             signing in and out, from the browser leaving to a session
   sessions.py           users who signed in, and their sessions
+  crypto/               keys, the format of encrypted values, the key store, the key file and Vault
+  sealing.py            which columns are encrypted and under whose key; turning it on and off
+  history.py            the files of workspace versions, readable or encrypted
   search.py             `fs_search`, in a process of its own that can be ended
   namespaces.py         who works together: members, managers, taking over a thread whose owner has left
   goals.py              a goal divided into parts that several threads do, and what starts when
@@ -736,6 +739,25 @@ and raise `upgrade.VERSION`.
 No query looks inside a JSON column for engine state. What queries need is copied into columns by `DB.insert` and
 `DB.update` (`state_columns.py`), so code sets the JSON and never those columns. Searching content (memory, transcripts)
 is the one use of `LIKE`.
+
+### Encryption
+
+Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shared one. `crypto/` has the keys and the format of a value;
+`sealing.py` joins them to the database.
+
+* **Writing content goes through `DB.insert` and `DB.update` only.** They know the row, and so whose key it needs and what the value is bound
+  to: its table, row and column, so that a value copied elsewhere does not open. `DB.run` is for everything else.
+* **Reading needs nothing.** On the engine's connection, too, each table with encrypted columns is a temporary view that decrypts them.
+  Conditions, sorting and `LIKE` work as before; an index on an encrypted column would not.
+* **A new text column** has to be listed in `sealing.COLUMNS`, or in `test_sealing.py` with the ones that hold nothing anybody wrote.
+* **Keys** are loaded when needed, 15 minutes at a time and an hour at most. Whoever can wait loads them first (`Viewers.ready`, the start of a
+  turn); the rest stops for the moment it takes. Both follow from the namespace: it has a key, each of its threads has one, and its memory,
+  goals and settings share one.
+* **What cannot be read** is an error to whoever asks, never an empty value, and is not written over. The engine leaves that thread or
+  namespace out and goes on with the others. When the key service is away the engine pauses, and nothing fails.
+* **Converting** (`_convert`) runs before anything else has the database, in batches that can be cut off at any point. No reader ever has to
+  guess which form a value is in.
+* The history of a workspace (`history.py`) is encrypted as well, under names that do not give away which files are in it.
 
 ### Namespaces and owners
 

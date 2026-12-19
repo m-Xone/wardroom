@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from . import models, prompts
 from .checks import run_checks
+from .crypto import CryptoError
 from .db import NotFound, new_id, now
 from .decisions import DecisionError, working
 from .lineage import LineageError
@@ -220,6 +221,8 @@ async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, b
         result = await t.handler(Ctx(app, current, prefix), args)
     except (ToolError, OrchestrationError, SandboxError, StoaError, ValueError, NotFound) as e:
         return str(e), True
+    except CryptoError:     # what is stored cannot be opened: the turn stops, and goes on when it can be (runtime.py)
+        raise
     except Exception as e:  # a bug in a handler must not kill the agent's turn
         app.log.exception("tool %s crashed", name)
         return f"Internal error in {name}: {e.__class__.__name__}: {e}", True

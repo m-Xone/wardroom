@@ -22,6 +22,9 @@ answer is `403`. A `GET` keeps a session going only with `X-Wardroom-Active: 1`,
 Beside the API there are `GET /auth/sign-in?to=<path>`, `GET /auth/callback`, `POST /auth/sign-out` (returns `{location}`, where to go
 next) and `GET /auth/signed-out`.
 
+`503` means that the key service cannot be reached, on an install that encrypts: nothing is lost, and the same request works later. `500` with
+"cannot be read" means that a stored value was damaged or changed.
+
 Lists hold the caller's own records. A record of somebody else's is answered with `404`, exactly like one that does not
 exist. `403` means that only an administrator may do this: everything under `/apps`, the credentials and the endpoint under
 `/settings`, the parts of `PATCH /settings` that everyone shares, and `POST /login-code`. An install without sign-in has a single user, who is an administrator.

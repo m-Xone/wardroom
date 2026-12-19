@@ -20,6 +20,7 @@ from collections import Counter, deque
 from typing import TYPE_CHECKING
 
 from . import models, prompts, tools
+from .crypto import CryptoError
 from .db import now
 from .llm import SILENT, LLMError, LLMRequest, LLMResult
 from .orch_common import finish_tool
@@ -93,6 +94,8 @@ class Runtime:
         self._wake = asyncio.Event()
         self._stopping = False
         self._last_watchdog = 0.0
+        self.locked: str | None = None          # why nothing can be decrypted at the moment
+        self.cut_off: set[str] = set()          # agents that this stopped in the middle of a turn
         self.turn_seats: dict[str, tuple[str, str | None]] = {}          # role and user of each agent in `turns`
         self.outage: dict | None = None         # {kind, detail, since, probes, next_probe} while the model API is down
         self.last_ok = 0.0                      # when a model call last succeeded (time.time())
@@ -118,10 +121,17 @@ class Runtime:
         self.interrupt(agent_id)
 
     async def run(self) -> None:
-        self.recover()
+        recovered = False
         while not self._stopping:
             try:
+                if not recovered:
+                    self.recover()
+                    recovered = True
+                self._take_up()
                 self.step()
+                self._opened()
+            except CryptoError as e:
+                self._cannot_read(e)
             except Exception:
                 self.app.log.exception("supervisor step failed")
             try:
@@ -129,6 +139,34 @@ class Runtime:
             except asyncio.TimeoutError:
                 pass
             self._wake.clear()
+
+    # ------------------------------------------------------------------ when content cannot be decrypted (sealing.py)
+    def _cannot_read(self, e: Exception) -> None:
+        if self.app.db.seal.set_aside(e):       # one thread or namespace: the others go on without it
+            self.app.db.shadow()
+            self.poke()
+        elif not self.locked:
+            self.locked = str(e)
+            self.app.log.error("agents are paused, because what they work on cannot be opened: %s", e)
+
+    def _opened(self) -> None:
+        if self.locked:
+            self.app.log.info("what agents work on can be opened again")
+            self.locked = None
+        seal = self.app.db.seal
+        if seal:
+            seal.try_refused_again()
+            if seal.broken_changed:
+                self.app.db.shadow()
+
+    def _take_up(self) -> None:
+        """Agents whose turn ended because the key service was away, which is nobody's failure."""
+        for agent_id in list(self.cut_off):
+            if self.app.db.val("SELECT status FROM agents WHERE id=?", agent_id) not in (None, "retired"):
+                self._repair(agent_id)
+                self.store.push(agent_id, "notice", "Your last turn was interrupted, because what is stored here could not be opened for a while. "
+                                                    "Review where you were and continue from there.")
+            self.cut_off.discard(agent_id)
 
     async def shutdown(self) -> None:
         self._stopping = True
@@ -248,10 +286,18 @@ class Runtime:
     # ================================================================== a turn
     async def _guarded_turn(self, agent_id: str) -> None:
         try:
+            if self.app.db.seal:
+                thread = self.app.db.val("SELECT thread_id FROM agents WHERE id=?", agent_id)
+                await self.app.db.seal.warm([self.store.namespace_of(thread)] if thread else [])
             await self._turn(agent_id)
         except asyncio.CancelledError:
             self.app.db.run("UPDATE agents SET status='idle', activity='' WHERE id=? AND status != 'retired'", agent_id)
             raise
+        except CryptoError as e:
+            self.app.log.error("the turn of %s stopped: %s", agent_id, e)
+            self.app.db.run("UPDATE agents SET status='idle', activity='' WHERE id=? AND status != 'retired'", agent_id)
+            self.cut_off.add(agent_id)
+            self._cannot_read(e)
         except Exception as e:
             self.app.log.exception("turn crashed for %s", agent_id)
             try:
