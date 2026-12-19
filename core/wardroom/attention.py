@@ -75,9 +75,8 @@ def attention(core) -> dict:
             held_on_error.add(m["id"])
         add(kind, m["thread_id"], m["title"], hold.get("detail") or "", hold.get("since"), key=m["id"], mission_id=m["id"])
 
-    for m in db.all("SELECT * FROM missions WHERE status='done' AND data LIKE '%\"acceptance\"%' ORDER BY finished_at"):
-        thread = threads.get(m["thread_id"])
-        state = (json.loads(m.get("data") or "{}").get("acceptance") or {}).get("state")
+    for m in db.all("SELECT * FROM missions WHERE status='done' AND acceptance_state IS NOT NULL ORDER BY finished_at"):
+        thread, state = threads.get(m["thread_id"]), m["acceptance_state"]
         if thread and state in UNCHECKED and not _seen_after(db, thread, m["finished_at"]):
             add("unchecked", m["thread_id"], m["title"], state, m["finished_at"], key=m["id"], mission_id=m["id"], state=state)
 

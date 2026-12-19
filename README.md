@@ -103,6 +103,9 @@ a credential, agents stop with a notice and resume once you add one.
 opening a tab; `./wardroom start --foreground` stays attached to the terminal.
 `start --mock` (PowerShell: `start -Mock`) runs with a scripted offline model, so you can explore the UI and the
 whole queue → director → crew → review → report pipeline without spending anything.
+`./wardroom restore` lists the copies of the database that are made before each upgrade and kept for 30 days, and
+`./wardroom restore <name>` goes back to one (Windows: `python ops\wardroomctl.py restore`; with WSL, run `./wardroom
+restore` inside the distro). An older Wardroom refuses a database that a newer one has upgraded.
 On Windows, `.\wardroom.ps1 autostart` / `unautostart` starts Wardroom when you sign in.
 
 ## Isolation

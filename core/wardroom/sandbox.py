@@ -56,14 +56,6 @@ class Sandboxes:
         self._probe_lock = asyncio.Lock()
         self._locks: dict[str, asyncio.Lock] = {}
         self._process: ProcessBackend | None = None
-        # Columns added with the isolation tiers: which tier a sandbox was created in, how its network is wired
-        # (direct | proxy | none), and its fixed address on the proxy network.
-        have = {c["name"] for c in app.db.all("PRAGMA table_info(sandboxes)")}
-        for column in ("mode", "egress", "ip"):
-            if column not in have:
-                app.db.run(f"ALTER TABLE sandboxes ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
-        if "ro" not in have:        # 1 = a read-only sandbox: nothing run in it can change the workspace
-            app.db.run("ALTER TABLE sandboxes ADD COLUMN ro INTEGER NOT NULL DEFAULT 0")
         self.egress = Egress(app, self)
 
     # ------------------------------------------------------------------ what this machine offers

@@ -161,13 +161,13 @@ def running_turns(app: "App") -> dict:
     """When the turn each running agent is in began: `{turns: [{agent_id, thread_id, turn, started_at}]}`.
 
     A turn opens with the row that delivers the agent's queue, which is the only kind of user row that both
-    starts with text and carries the text of what was delivered in its tags. Rows written later in the turn
+    starts with text (`opens_turn`) and carries the text of what was delivered in its tags. Rows written later in the turn
     start with tool results, or (a reply cut off by the output limit) carry a bare notice tag."""
     out = []
     for a in app.db.all("SELECT id, thread_id, turns, last_active_at FROM agents WHERE status='running' ORDER BY last_active_at"):
         started = None
-        for row in app.db.all("SELECT created_at, meta FROM transcript WHERE agent_id=? AND role='user' "
-                              "AND content LIKE '[{\"text\":%' ORDER BY seq DESC LIMIT 8", a["id"]):
+        for row in app.db.all("SELECT created_at, meta FROM transcript WHERE agent_id=? AND opens_turn=1 "
+                              "ORDER BY seq DESC LIMIT 8", a["id"]):
             tags = json.loads(row["meta"] or "{}").get("tags") or []
             if tags and "text" in tags[0]:
                 started = row["created_at"]

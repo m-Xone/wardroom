@@ -97,7 +97,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
     def tick(self) -> None:
         """Dispatcher: move queued work orders to a director (or, for a solo order, to its specialist) as capacity allows."""
         limit = self.store.limits()["max_concurrent_missions"]
-        running = self.db.val("SELECT COUNT(*) FROM missions WHERE status='running' AND data NOT LIKE '%\"parent\":{%'")
+        running = self.db.val("SELECT COUNT(*) FROM missions WHERE status='running' AND parent_mission_id IS NULL")
         for m in self.db.all("SELECT * FROM missions WHERE status='queued' ORDER BY created_at"):
             if running >= limit:
                 break
@@ -561,8 +561,8 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
             return []
         out = []
         for t in self.db.all("SELECT * FROM tasks WHERE mission_id=? AND status IN ('blocked','ready') AND assignee_agent_id IS NULL "
-                             "AND data LIKE '%\"assign_to\"%' ORDER BY created_at, rowid", mission_id):
-            holder = self.store.living_heir(task_data(t).get("assign_to") or "")
+                             "AND assign_to IS NOT NULL ORDER BY created_at, rowid", mission_id):
+            holder = self.store.living_heir(t["assign_to"])
             if holder and holder["id"] == agent_id:
                 out.append(t)
         return out
@@ -575,10 +575,9 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
     def _flush_deferred_legacy(self, mission_id: str) -> None:
         """Ask the agents whose legacy request was put off for follow-up work that will now never reach them (it
         was cancelled, or the mission is over)."""
-        for a in self.db.all("SELECT id, state FROM agents WHERE mission_id=? AND state LIKE '%\"legacy_deferred\"%' "
+        for a in self.db.all("SELECT id, legacy_deferred FROM agents WHERE mission_id=? AND legacy_deferred IS NOT NULL "
                              "AND status NOT IN ('retired','error')", mission_id):
-            task_id = json.loads(a["state"]).get("legacy_deferred")
-            task = self.db.one("SELECT id, key, status FROM tasks WHERE id=?", task_id) if task_id else None
+            task = self.db.one("SELECT id, key, status FROM tasks WHERE id=?", a["legacy_deferred"])
             if not task or task["status"] not in ("done", "failed") or self.has_more_work(a["id"], task["id"]):
                 continue
             self.app.lineage.ask_legacy(a["id"], f"task {task['key']} is {'done' if task['status'] == 'done' else 'closed as failed'}, "
@@ -805,7 +804,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         thread = self.store.thread_row(sender["thread_id"])
         mid = mission_id or sender["mission_id"]
         if not mid:   # the lead: default to its most recent mission
-            mid = self.db.val("SELECT id FROM missions WHERE thread_id=? AND data NOT LIKE '%\"parent\":{%' "
+            mid = self.db.val("SELECT id FROM missions WHERE thread_id=? AND parent_mission_id IS NULL "
                               "ORDER BY (status IN ('queued','running')) DESC, created_at DESC LIMIT 1", thread["id"])
         target = (to or "").strip()
         low = target.lower()

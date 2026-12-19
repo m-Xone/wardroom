@@ -645,7 +645,7 @@ class Runtime:
         self.outage.update(probes=n + 1, next_probe=time.monotonic() + PROBE_SECONDS[min(n, len(PROBE_SECONDS) - 1)])
         if not self.store.wakeable_agents():        # everyone is waiting out a retry delay: bring one forward
             self.app.db.run("UPDATE inbox SET available_at=? WHERE id=(SELECT MIN(i.id) FROM inbox i JOIN agents a ON "
-                            "a.id=i.agent_id WHERE i.delivered_at IS NULL AND i.data LIKE '%\"retry\":true%' AND "
+                            "a.id=i.agent_id WHERE i.delivered_at IS NULL AND i.is_retry=1 AND "
                             "a.status != 'retired')", now())
         return True
 
@@ -657,7 +657,7 @@ class Runtime:
         self.outage = None
         ts = now()
         self.app.db.run("UPDATE inbox SET available_at=? WHERE delivered_at IS NULL AND available_at > ? AND "
-                        "data LIKE '%\"retry\":true%'", ts, ts)
+                        "is_retry=1", ts, ts)
         self.poke()
 
     def _give_up_task(self, agent_id: str, why: str) -> None:

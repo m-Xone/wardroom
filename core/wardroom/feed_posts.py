@@ -37,17 +37,16 @@ FINISHED = ("done", "failed", "cancelled")
 # What a message from the lead may be answering: something you said, its own question, or the end of a mission
 # (whose report it is then relaying). Which of them it is, `Posts._anchor` decides.
 ANCHORS = ("SELECT id, thread_id, seq, role, content, meta, created_at FROM messages WHERE thread_id=? AND seq<? AND "
-           "(role='user' OR (role='agent' AND meta LIKE '%\"kind\":\"question\"%') "
-           "OR (role='notice' AND meta LIKE '%\"kind\":\"mission_finished\"%')) ORDER BY seq DESC LIMIT ? OFFSET ?")
+           "(role='user' OR (role='agent' AND kind='question') "
+           "OR (role='notice' AND kind='mission_finished')) ORDER BY seq DESC LIMIT ? OFFSET ?")
 MESSAGES = (
     "SELECT m.*, m.created_at AS _ts, m.id AS _pid, "
     "CASE WHEN m.role='user' AND m.reply_to IS NULL THEN (SELECT p.id FROM messages p WHERE p.thread_id=m.thread_id "
-    "AND p.seq<m.seq AND p.seq>=m.seq-40 AND p.role='agent' AND p.meta LIKE '%\"via\":\"message\"%' "
+    "AND p.seq<m.seq AND p.seq>=m.seq-40 AND p.role='agent' AND p.answered_via='message' "
     "AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.thread_id=m.thread_id AND u.seq>p.seq AND u.seq<m.seq "
-    "AND u.role='user' AND u.meta NOT LIKE '%\"kind\":\"answer\"%') "
+    "AND u.role='user' AND COALESCE(u.kind,'')!='answer') "
     "ORDER BY p.seq DESC LIMIT 1) END AS closed_id FROM messages m WHERE ")
-POSTED = ("(m.role IN ('user','agent') OR (m.role='notice' AND (m.meta LIKE '%\"kind\":\"mission_hold\"%' "
-          "OR m.meta LIKE '%\"kind\":\"mission_resumed\"%')))")
+POSTED = ("(m.role IN ('user','agent') OR (m.role='notice' AND m.kind IN ('mission_hold','mission_resumed')))")
 
 
 def marks(values: Iterable) -> str:
