@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom.app import App  # noqa: E402
 from wardroom.orch_common import MAX_INSPECTIONS, OrchestrationError  # noqa: E402
+from wardroom.db import LOCAL  # noqa: E402
 
 from helpers_roles import (BRIEF, REPORT, acceptance_states, agent, assignee, briefed_crew, call, finish, hand_in,  # noqa: E402
                            inspect, items, last, mission, plan, spec, task)
@@ -33,7 +34,7 @@ def inspectors(app: App, c: dict) -> list[dict]:
 
 def test_the_report_is_held_until_an_inspector_accepts_it(tmp_path):
     app = make_app(tmp_path)
-    assert app.store.limits()["acceptance"] == 1 and MAX_INSPECTIONS == 2
+    assert app.store.limits(LOCAL)["acceptance"] == 1 and MAX_INSPECTIONS == 2
     c = ready(app)
     app.store.patch_mission_data(c["mid"], done_when="DONE-WHEN-9Z: the table is in metres.")
     out = hand_in(app, c)

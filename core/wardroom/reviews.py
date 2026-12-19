@@ -195,7 +195,7 @@ class ReviewsMixin:
             self._work_settled(m, done, f"Task {target['key']} \"{target['title']}\" ({target['role']}) {outcome} "
                                         f"(attempt {target['attempt']}).{gap}\n\nResult:\n{excerpt(target['result'], 3000)}")
             self._settled(done)
-        elif target["attempt"] < self.store.limits()["max_review_rounds"]:
+        elif target["attempt"] < self.store.limits(self.store.owner_of(target["thread_id"]))["max_review_rounds"]:
             # Back to the author. Remember who has to look again: the objectors, each as the same agent, and any
             # role whose review never produced a verdict. Reviewers who approved are not asked again.
             again = [{"role": r["role"], "prior": r["id"], "agent": r["assignee_agent_id"]} for r, _ in objections]

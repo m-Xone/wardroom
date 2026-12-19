@@ -12,10 +12,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom.app import App  # noqa: E402
-from wardroom.db import Conflict, now  # noqa: E402
+from wardroom.db import LOCAL, Conflict, now  # noqa: E402
 from wardroom.llm import LLMError  # noqa: E402
 
-from helpers_lineage import call, close_mission, crew, items, state  # noqa: E402
+from helpers_lineage import families, call, close_mission, crew, items, state  # noqa: E402
 from test_bequeath import ADD  # noqa: E402
 from test_holds import LONG_AGO  # noqa: E402
 from test_lineage import reviewed_task, reviewer_of  # noqa: E402
@@ -120,7 +120,7 @@ def test_an_elders_bequest_needs_a_testament_and_hands_the_seat_over(tmp_path):
     for testament in (None, "Too short to be a handover.", "x" * 199):
         text, err = call(app, old, "bequeath", lessons=[ADD], testament=testament)
         assert err and "at least 200 characters" in text and "what is decided" in text
-    assert app.store.memory_list(status="all") == [] and "bequeathed_at" not in state(app, old)
+    assert app.store.memory_list(LOCAL, status="all") == [] and "bequeathed_at" not in state(app, old)
     assert app.store.agent_row(old)["status"] != "retired"
 
     first_event = app.db.val("SELECT COALESCE(MAX(id), 0) FROM events")
@@ -225,7 +225,7 @@ def test_an_elder_that_does_not_hand_over_is_succeeded_by_the_system(tmp_path):
     item = items(app, heir["id"], "inheritance")[0]
     assert "## No testament" in item["body"] and "left no testament" in item["body"] and "## Testament" not in item["body"]
     assert "## The conversation with the user" in item["body"] and json.loads(item["data"])["forced"] is True
-    assert app.lineage.family("lead")["agents"][0]["has_testament"] is False
+    assert families(app).family("lead")["agents"][0]["has_testament"] is False
 
     app.lineage.retire_by_user(idle)                          # asked, but its task then finishes: nothing to hand over
     app.db.update("tasks", c["tasks"][1], status="done")

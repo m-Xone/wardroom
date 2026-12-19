@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, FastAPI, Request
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -22,7 +22,7 @@ from .access import Access
 from .app import App
 from .attention import attention
 from .config import Config
-from .db import ADMINS, EVERYONE, dumps
+from .db import ADMINS, EVERYONE, SHARED_LIMITS, day_start, dumps
 from .memory_outline import memory_outline
 from .orchestrator import OrchestrationError
 from .sandbox import SandboxError, confine
@@ -113,6 +113,10 @@ def create_app(cfg: Config) -> FastAPI:
 
     api.add_exception_handler(NotFound, fail(404))
     api.add_exception_handler(Conflict, fail(409))
+    @api.exception_handler(HTTPException)
+    async def refused(_: Request, exc: HTTPException):
+        return JSONResponse({"error": str(exc.detail)}, exc.status_code)
+
     for exc_type in (ValueError, OrchestrationError, SandboxError, KeyError):
         api.add_exception_handler(exc_type, fail(400))
 
@@ -293,12 +297,12 @@ def create_app(cfg: Config) -> FastAPI:
         agents = db.all("SELECT * FROM agents WHERE status IN ('running','queued','waiting') ORDER BY last_active_at DESC")
         missions = db.all("SELECT * FROM missions WHERE status IN ('queued','running') ORDER BY created_at")
         thread_ids = {a["thread_id"] for a in agents} | {m["thread_id"] for m in missions}
-        midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
         return {
             "agents": [v.store.agent_obj(a) for a in agents],
             "missions": [v.store.mission_obj(m) for m in missions],
             "threads": [{"id": t["id"], "title": t["title"]} for t in db.all("SELECT id, title FROM threads") if t["id"] in thread_ids],
-            "usage_today": v.store.usage_sum(since=midnight.strftime("%Y-%m-%dT%H:%M:%S.000Z")),
+            # The cost is what counts against the daily limit, with that of threads deleted since.
+            "usage_today": {**v.store.usage_sum(since=day_start()), "cost_usd": v.store.spent_today(v.id)},
             "queue_depth": db.val("SELECT COUNT(*) FROM inbox WHERE delivered_at IS NULL")
                            + db.val("SELECT COUNT(*) FROM missions WHERE status='queued'"),
         }
@@ -489,7 +493,7 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.get("/memory", USER)
     async def memory(kind: str | None = None, scope: str | None = None, thread_id: str | None = None, q: str | None = None,
                      role: str | None = None, mission_id: str | None = None, status: str | None = None, v: Viewer = Depends(routes.viewer)):
-        return v.store.memory_list(kind=kind or None, scope=scope or None, thread_id=thread_id or None, q=q or None,
+        return v.store.memory_list(v.id, kind=kind or None, scope=scope or None, thread_id=thread_id or None, q=q or None,
                                       role=role or None, mission_id=mission_id or None, status=status or "active")
 
     @routes.get("/memory/outline", USER)
@@ -582,9 +586,16 @@ def create_app(cfg: Config) -> FastAPI:
         return {"ok": True}
 
     # ---------------------------------------------------------------- settings & system
-    async def settings_obj() -> dict:
+    async def settings_obj(user: dict) -> dict:
         health = await core.stoa.health()
-        return {
+        limits, admin = core.store.limits(user["id"]), user["role"] == "admin"
+        shared = core.store.several_users()
+        if not shared:             # rules between users mean nothing to the only one
+            limits = {k: v for k, v in limits.items() if k not in ("max_agents_per_user", "daily_budget_per_user_usd")}
+        out = {
+            "user": {"id": user["id"], "role": user["role"]},
+            # what of `limits` is the same for everyone and only an administrator changes
+            "shared_limits": [k for k in SHARED_LIMITS if k in limits],
             # `api_key` describes the credential in use (the name predates OAuth support): present, source
             # (file | token | env | profile | federation | none | mock), kind (api_key | oauth | none), detail.
             "llm": {"mode": core.provider.mode, "api_key": core.provider.credentials(),
@@ -596,66 +607,73 @@ def create_app(cfg: Config) -> FastAPI:
             "efforts": models.EFFORTS,
             # every role, legacy ones included: {id, label, description, kind: working | review | system, legacy}
             "roles": prompts.role_catalogue(),
-            "profile": core.store.profile(), "defaults": core.store.defaults(), "limits": core.store.limits(),
+            "profile": core.store.profile(user["id"]), "defaults": core.store.defaults(user["id"]), "limits": limits,
             "sandbox": await core.sandboxes.probe(),
             "egress": await core.sandboxes.egress.describe(),
             "stoa": {"available": bool(health), "base_url": cfg.stoa_public_url},
             "version": __version__,
         }
+        if not admin:              # how the install reaches the model is for those who run it
+            del out["endpoint"], out["llm"]["stored"]
+            out["llm"]["api_key"] = {k: out["llm"]["api_key"].get(k) for k in ("present", "source", "kind")}
+        return out
 
     @routes.get("/settings", USER)
-    async def get_settings():
-        return await settings_obj()
+    async def get_settings(v: Viewer = Depends(routes.viewer)):
+        return await settings_obj(v.user)
 
-    @routes.patch("/settings", ADMIN)
-    async def patch_settings(body: dict = Body(...)):
-        core.apply_global_settings(body)
-        return await settings_obj()
+    @routes.patch("/settings", USER)
+    async def patch_settings(body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        shared = core.shared_part(body)
+        if shared and v.user["role"] != "admin":
+            raise HTTPException(403, f"Only an administrator can change {', '.join(shared)}: it is the same for everyone.")
+        core.apply_global_settings(body, v.id)
+        return await settings_obj(v.user)
 
     def store_secret(path: Path, value: str) -> None:
         if any(ch.isspace() for ch in value) or len(value) < 8:
             raise ValueError("that does not look like a credential (it must be a single token with no spaces)")
         write_private(path, value)           # mode 0600, swapped into place in one step
 
-    async def credentials_changed() -> dict:
+    async def credentials_changed(user: dict) -> dict:
         core.events.emit("settings.changed", {}, to=EVERYONE)
         core.runtime.resume_errors()         # agents that stopped for lack of credentials get another go
-        return await settings_obj()
+        return await settings_obj(user)
 
     @routes.put("/settings/api-key", ADMIN)
-    async def put_key(body: dict = Body(...)):
+    async def put_key(body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         store_secret(cfg.api_key_path, str(need(body, "key")).strip())
-        return await credentials_changed()
+        return await credentials_changed(v.user)
 
     @routes.delete("/settings/api-key", ADMIN)
-    async def delete_key():
+    async def delete_key(v: Viewer = Depends(routes.viewer)):
         cfg.api_key_path.unlink(missing_ok=True)
-        return await credentials_changed()
+        return await credentials_changed(v.user)
 
     @routes.put("/settings/auth-token", ADMIN)
-    async def put_token(body: dict = Body(...)):
+    async def put_token(body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         token = str(need(body, "token")).strip()
         for prefix in ("ANTHROPIC_AUTH_TOKEN=", "Bearer "):      # tolerate a pasted .env line or header value
             token = token.removeprefix(prefix).strip().strip('"')
         store_secret(cfg.auth_token_path, token)
-        return await credentials_changed()
+        return await credentials_changed(v.user)
 
     @routes.delete("/settings/auth-token", ADMIN)
-    async def delete_token():
+    async def delete_token(v: Viewer = Depends(routes.viewer)):
         cfg.auth_token_path.unlink(missing_ok=True)
-        return await credentials_changed()
+        return await credentials_changed(v.user)
 
     @routes.post("/settings/credentials/recheck", ADMIN)
-    async def recheck_credentials():
+    async def recheck_credentials(v: Viewer = Depends(routes.viewer)):
         """Call after signing in outside Wardroom (`ant auth login`): re-reads the environment and wakes stalled agents."""
-        return await credentials_changed()
+        return await credentials_changed(v.user)
 
     @routes.post("/settings/endpoint/reload", ADMIN)
-    async def reload_endpoint():
+    async def reload_endpoint(v: Viewer = Depends(routes.viewer)):
         """Read Claude Code's settings file again. In use: what changed in it takes effect now. Not in use: this is
         the only thing that opens the file, so the user can see what turning it on would do; nothing is applied."""
         core.reload_endpoint()
-        return await settings_obj()
+        return await settings_obj(v.user)
 
     @routes.get("/health", PUBLIC)
     async def health():

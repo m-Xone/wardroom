@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wardroom import config  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.store import transcript_item  # noqa: E402
+from wardroom.db import LOCAL  # noqa: E402
 
 
 def make_app(tmp_path: Path) -> App:
@@ -143,8 +144,8 @@ def test_memory_settings_and_schedule(tmp_path):
         thread = app.store.create_thread("Prefs")
         tid, lead = thread["id"], thread["lead_agent_id"]
         app.post_user_message(tid, "remember I prefer metric units")
-        await until(lambda: app.store.memory_list(scope="global"), what="memory saved")
-        assert app.store.memory_list(scope="global")[0]["source"] == "agent"
+        await until(lambda: app.store.memory_list(LOCAL, scope="global"), what="memory saved")
+        assert app.store.memory_list(LOCAL, scope="global")[0]["source"] == "agent"
         # The scripted lead answers one thing per model call, so a message that lands in the middle of its tool
         # round is read but not acted on. Let each turn end before sending the next request.
         idle = lambda: app.store.agent_row(lead)["status"] == "idle"
@@ -259,7 +260,7 @@ def test_delete_thread_mid_mission_leaves_nothing_behind(tmp_path):
             assert app.db.val(f"SELECT COUNT(*) FROM {table} WHERE {column}=?", tid) == 0, table
         assert app.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id NOT IN (SELECT id FROM agents)") == 0
         assert not (app.cfg.threads_dir / tid).exists()
-        assert [m["title"] for m in app.store.memory_list()] == ["Stays"]
+        assert [m["title"] for m in app.store.memory_list(LOCAL)] == ["Stays"]
         assert app.store.thread_obj(keep["id"])["state"] == "idle"
         assert not app.runtime.turns
     run(tmp_path, scenario)

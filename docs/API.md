@@ -17,8 +17,8 @@ minutes; `POST /login` `{code}` returns `{token, ticket}`. `?ticket=` stands in 
 `GET /threads/{id}/files/raw` only.
 
 Lists hold the caller's own records. A record of somebody else's is answered with `404`, exactly like one that does not
-exist. `403` means that only an administrator may do this: everything under `/apps`, every change under `/settings`, and
-`POST /login-code`. An install without sign-in has a single user, who is an administrator.
+exist. `403` means that only an administrator may do this: everything under `/apps`, the credentials and the endpoint under
+`/settings`, the parts of `PATCH /settings` that everyone shares, and `POST /login-code`. An install without sign-in has a single user, who is an administrator.
 
 ### 1.1 Objects
 
@@ -277,7 +277,7 @@ hold a few more than `limit`.
 | `unchecked` | a crew mission is `done` with `acceptance.state` `skipped` or `unavailable` (its report was delivered without passing the independent check) and the user has not opened the thread since it finished: the thread has unread messages, and the newest one they have read is older than the mission's end | `state` |
 | `agent_error` | a lead, or an agent of an open mission, has status `error`. Not listed when its mission is already listed as `error` | |
 | `blocked` | in the last 24 hours a sandbox was refused a site for a reason a change of policy would fix (`host not on the allowlist`, `port not allowed`, `ip address not listed`), and the site is still not allowed | `host`, `port`, `count` |
-| `daily_limit` | today's spending has reached `limits.daily_budget_usd` | `spent_usd`, `cap_usd` |
+| `daily_limit` | your spending today has reached `limits.daily_budget_usd`, or `limits.daily_budget_per_user_usd` if that is lower | `spent_usd`, `cap_usd` |
 
 ### 1.4 Memory & notes
 
@@ -349,7 +349,7 @@ hold a few more than `limit`.
 | Method & path | Body | Returns |
 |---|---|---|
 | `GET /settings` | | `Settings` |
-| `PATCH /settings` | partial `Settings` (only `profile`, `defaults`, `limits`, `egress` and `endpoint` are writable; `egress` as in §1.7, `endpoint` as below) | `Settings` |
+| `PATCH /settings` | partial `Settings` (only `profile`, `defaults`, `limits`, `egress` and `endpoint` are writable; `egress` as in §1.7, `endpoint` as below). `403` when someone who is not an administrator sends `egress`, `endpoint` or one of `shared_limits`; nothing is stored then | `Settings` |
 | `PUT /settings/api-key` | `{key}` | `Settings` |
 | `DELETE /settings/api-key` | | `Settings` |
 | `PUT /settings/auth-token` | `{token}` | `Settings` (saves an OAuth bearer token; used when no API key is saved) |
@@ -359,8 +359,11 @@ hold a few more than `limit`.
 | `GET /health` | | `{ok:true, version, uptime_s}` |
 
 ```jsonc
-// Settings
-{ "llm": { "mode": "live",                    // live | mock (mock = scripted offline provider for testing)
+// Settings. `profile`, `defaults` and `limits` are the caller's own, apart from `shared_limits`; the rest is the install's.
+// Without the administrator role, `endpoint`, `llm.stored` and `llm.api_key.detail` are left out.
+{ "user": { "id": "local", "role": "admin" },  // who is asking: admin | member
+  "shared_limits": ["max_concurrent_agents", "max_concurrent_missions"],     // the limits that hold for everyone alike
+  "llm": { "mode": "live",                    // live | mock (mock = scripted offline provider for testing)
            // the credential in use (named api_key for history). Resolution order: saved API key, saved OAuth
            // token, then the environment (env vars, then the `ant auth login` OAuth profile, which self-renews).
            "api_key": { "present": true, "source": "profile",    // file | token | env | profile | federation | none | mock
@@ -389,6 +392,8 @@ hold a few more than `limit`.
                 "max_inspections": 2,          // 1..10; independent checks of one report (a long mission gets two more)
                 "question_defaults": 1,        // 0 | 1; a question's stated default applies when its time has passed
                 "long_mission_budget_usd": 0,  // 0 = the same as mission_budget_usd
+                // only once the install has more than one user, and shared by all of them; 0 = none:
+                "max_agents_per_user": 0, "daily_budget_per_user_usd": 0,
                 "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
                                                //   before it is delivered (`Mission.acceptance`); read when the report is handed in
   "sandbox":  { "available": true,              // false = no code can be run on this machine (mode "off")

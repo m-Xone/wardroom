@@ -203,4 +203,5 @@ def test_settings_carry_the_lineage_limits(tmp_path):
         await app.stoa.close()
 
     asyncio.run(scenario())
-    assert app.lineage.estate_size() == 20 and app.lineage.lifespan() == 0
+    lead = app.store.agent_row(app.store.create_thread("t")["lead_agent_id"])
+    assert app.lineage.estate_size(lead) == 20 and app.lineage.lifespan(lead) == 0

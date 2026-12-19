@@ -9,7 +9,7 @@ import time
 
 from . import models
 from .config import Config
-from .db import DB, EVERYONE, dumps, now
+from .db import DB, EVERYONE, LOCAL, SHARED_LIMITS, dumps, now
 from .endpoint import Endpoint
 from .events import Events
 from .decisions import Decisions
@@ -191,15 +191,16 @@ class App:
             # it once; thinking blocks the new model cannot read are dropped by the API, not by us.
             self.store.set_agent(thread["lead_agent_id"], **agent_fields)
         if make_global:
-            profile = {**self.store.profile(), **{k: applied[k] for k in ("verbosity", "tone", "instructions") if k in applied}}
-            defaults = self.store.defaults()
+            owner = thread["owner_id"]
+            profile = {**self.store.profile(owner), **{k: applied[k] for k in ("verbosity", "tone", "instructions") if k in applied}}
+            defaults = self.store.defaults(owner)
             if "model" in applied:
                 defaults["lead_model"] = applied["model"]
             if "effort" in applied:
                 defaults["lead_effort"] = applied["effort"]
-            self.db.set_setting("profile", profile)
-            self.db.set_setting("defaults", defaults)
-            self.events.emit("settings.changed", {}, to=EVERYONE)
+            self.db.set_user_setting(owner, "profile", profile)
+            self.db.set_user_setting(owner, "defaults", defaults)
+            self.events.emit("settings.changed", {}, to=owner)
         summary = ", ".join(f"{k} = {v!r}" if k in ("tone", "instructions") else f"{k} = {v}" for k, v in applied.items())
         self.store.add_message(thread_id, "notice", f"Settings changed: {summary}",
                                meta={"kind": "settings_changed", "changes": applied})
@@ -209,23 +210,31 @@ class App:
                                        "Follow the new settings from now on.")
         return applied
 
-    def apply_global_settings(self, patch: dict) -> None:
+    @staticmethod
+    def shared_part(patch: dict) -> list[str]:
+        """What in a settings change is the install's rather than the user's own, and so for an administrator."""
+        limits = patch.get("limits")
+        return [k for k in ("endpoint", "egress") if patch.get(k) is not None] + \
+            [k for k in SHARED_LIMITS if isinstance(limits, dict) and limits.get(k) is not None]
+
+    def apply_global_settings(self, patch: dict, user_id: str = LOCAL) -> None:
+        """Settings changed by `user_id`: their own, and the install's. The API lets only administrators send the latter."""
         # The model endpoint and environment: checked in full before anything in this request is stored, and put in
         # force last, so that a request with an invalid part leaves it exactly as it was.
         endpoint = self.endpoint.check(patch["endpoint"]) if patch.get("endpoint") is not None else None
         if isinstance(patch.get("egress"), dict):       # the sandbox network policy; validated before anything is stored
             self.sandboxes.egress.apply(patch["egress"])
         if isinstance(patch.get("profile"), dict):
-            profile = {**self.store.profile(), **{k: v for k, v in patch["profile"].items() if k in ("verbosity", "tone", "instructions")}}
+            profile = {**self.store.profile(user_id), **{k: v for k, v in patch["profile"].items() if k in ("verbosity", "tone", "instructions")}}
             if profile["verbosity"] not in VERBOSITY:
                 raise ValueError(f"verbosity must be one of {list(VERBOSITY)}")
-            before = self.store.profile()
-            self.db.set_setting("profile", profile)
+            before = self.store.profile(user_id)
+            self.db.set_user_setting(user_id, "profile", profile)
             changed = {k: v for k, v in profile.items() if before.get(k) != v}
             if changed:
                 note = ("Operator update: the user changed their global preferences: " +
                         ", ".join(f"{k} = {v!r}" for k, v in changed.items()) + ". Follow them from now on.")
-                for t in self.db.all("SELECT id, lead_agent_id, settings FROM threads WHERE archived=0"):
+                for t in self.db.all("SELECT id, lead_agent_id, settings FROM threads WHERE archived=0 AND owner_id=?", user_id):
                     if "verbosity" in changed:
                         s = json.loads(t["settings"])
                         s["verbosity"] = changed["verbosity"]
@@ -234,7 +243,7 @@ class App:
                     if self.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id=?", t["lead_agent_id"]):
                         self.store.add_system_note(t["lead_agent_id"], note)
         if isinstance(patch.get("defaults"), dict):
-            defaults = self.store.defaults()
+            defaults = self.store.defaults(user_id)
             for key in ("lead_model", "crew_model"):
                 if patch["defaults"].get(key):
                     model_id = models.resolve(patch["defaults"][key])
@@ -256,11 +265,11 @@ class App:
                         raise ValueError(f"unknown model '{name}' for role {role}")
                     role_models[role] = model_id
                 defaults["role_models"] = role_models
-            self.db.set_setting("defaults", defaults)
+            self.db.set_user_setting(user_id, "defaults", defaults)
         if isinstance(patch.get("limits"), dict):
-            limits = self.store.limits()
+            limits = self.store.limits(user_id)
             bounds = {"max_concurrent_agents": (1, 200), "max_agents_per_mission": (1, 200),
-                      "max_concurrent_missions": (1, 50), "max_review_rounds": (1, 10),
+                      "max_concurrent_missions": (1, 50), "max_agents_per_user": (0, 200), "max_review_rounds": (1, 10),
                       "question_reminder_minutes": (0, 43_200),
                       # lineage: prompt size at which an agent hands over (0 = never of old age), lessons kept per
                       # bucket of the estate, and whether settled agents are asked for a legacy (0 | 1)
@@ -270,13 +279,15 @@ class App:
             for key, (lo, hi) in bounds.items():
                 if patch["limits"].get(key) is not None:
                     limits[key] = max(lo, min(int(patch["limits"][key]), hi))
-            for key in ("mission_budget_usd", "long_mission_budget_usd", "daily_budget_usd"):      # dollars at list prices; 0 = no ceiling
+            for key in ("mission_budget_usd", "long_mission_budget_usd", "daily_budget_usd", "daily_budget_per_user_usd"):      # dollars at list prices; 0 = no ceiling
                 if patch["limits"].get(key) is not None:
                     limits[key] = round(max(0.0, min(float(patch["limits"][key]), 100_000.0)), 2)
-            self.db.set_setting("limits", limits)
+            self.db.set_user_setting(user_id, "limits", {k: v for k, v in limits.items() if k not in SHARED_LIMITS})
+            if any(patch["limits"].get(k) is not None for k in SHARED_LIMITS):
+                self.db.set_setting("limits", {k: limits[k] for k in SHARED_LIMITS})
         if endpoint is not None and self.endpoint.commit(endpoint):
             self.runtime.resume_errors()        # the next model call uses it; agents stopped on an error get another go
-        self.events.emit("settings.changed", {}, to=EVERYONE)
+        self.events.emit("settings.changed", {}, to=EVERYONE if self.shared_part(patch) else user_id)
         self.runtime.poke()
 
     def reload_endpoint(self) -> None:

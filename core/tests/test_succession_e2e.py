@@ -9,10 +9,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom.app import App  # noqa: E402
-from wardroom.db import now  # noqa: E402
+from wardroom.db import LOCAL, now  # noqa: E402
 from wardroom.llm import LLMResult  # noqa: E402
 
-from helpers_lineage import first_message, items, memory, settled, state  # noqa: E402
+from helpers_lineage import families, first_message, items, memory, settled, state  # noqa: E402
 from test_pipeline import agent_messages, assert_valid_transcript, run, until  # noqa: E402
 
 WORK = "Please research and build a prototype of a tide calculator"
@@ -203,7 +203,7 @@ def test_a_spending_limit_hit_after_a_hand_over_is_not_passed_to_the_heir(tmp_pa
         thread = app.store.create_thread("Ceiling")
         tid, old = thread["id"], thread["lead_agent_id"]
         # The daily ceiling is reached by the very request in which the lead hands over.
-        app.provider = Leaver("cling", during_first=lambda: app.db.set_setting("limits", {**app.store.limits(), "daily_budget_usd": 0.00001}))
+        app.provider = Leaver("cling", during_first=lambda: app.db.set_user_setting(LOCAL, "limits", {**app.store.limits(LOCAL), "daily_budget_usd": 0.00001}))
         app.lineage.retire_by_user(old)
         await until(lambda: app.store.agent_row(old)["status"] == "retired" and not app.runtime.turns, what="the hand-over")
         heir = app.store.agent_row(old)["heir_id"]
@@ -213,8 +213,7 @@ def test_a_spending_limit_hit_after_a_hand_over_is_not_passed_to_the_heir(tmp_pa
         # must not be told to resume a turn it never had. It waits for the ceiling with its inheritance, like anyone.
         assert [i["kind"] for i in items(app, heir)] == ["inheritance"] and app.store.agent_row(heir)["turns"] == 0
         assert not [i for i in items(app, old) if not i["delivered_at"]]
-        app.db.set_setting("limits", {**app.store.limits(), "daily_budget_usd": 0})
-        app.orch._daily = None
+        app.db.set_user_setting(LOCAL, "limits", {**app.store.limits(LOCAL), "daily_budget_usd": 0})
         app.runtime.poke()
         await until(lambda: app.store.agent_row(heir)["turns"] == 1, what="the heir to start once the ceiling lifts")
         await settled(app)
@@ -310,8 +309,8 @@ def test_a_second_mission_inherits_what_the_first_one_learned(tmp_path):
             assert kept["stats"] == {"kept": 1, "revised": 0, "dropped": 0} and kept["status"] == "active"
             assert [e["agent_name"] for e in app.store.memory_history(left[0]["id"])] == [elder["name"], younger["name"]]
             assert state(app, younger["id"])["bequest"] == {"kept": 1, "added": 2}
-        assert app.lineage.family("researcher")["agents"][0]["bequest"] == {"added": 2, "kept": 0, "revised": 0, "dropped": 0}
-        engineers = next(f for f in app.lineage.families()["families"] if f["role"] == "engineer")
+        assert families(app).family("researcher")["agents"][0]["bequest"] == {"added": 2, "kept": 0, "revised": 0, "dropped": 0}
+        engineers = next(f for f in families(app).families()["families"] if f["role"] == "engineer")
         assert (engineers["agents"], engineers["living"], engineers["generations"], engineers["lessons"]) == (2, 2, 2, {"family": 2, "thread": 2})
         for a in app.db.all("SELECT id, status FROM agents WHERE thread_id=?", tid):
             assert a["status"] == "idle", a

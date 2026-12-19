@@ -27,6 +27,15 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL DEFAULT 'member', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, last_seen_at TEXT,
   UNIQUE (issuer, subject));
 
+CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, key));
+
+-- What each user's agents have used on each (local) day. Kept apart from usage_log, whose rows go with their thread:
+-- deleting a thread must not give back what it spent. Numbers only, nothing about what the work was.
+CREATE TABLE IF NOT EXISTS usage_daily (
+  user_id TEXT NOT NULL, day TEXT NOT NULL, model TEXT NOT NULL, requests INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL,
+  PRIMARY KEY (user_id, day, model));
+
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   archived INTEGER NOT NULL DEFAULT 0, lead_agent_id TEXT, settings TEXT NOT NULL DEFAULT '{}',
@@ -149,6 +158,16 @@ def parse_ts(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
 
+def day_start() -> str:
+    """Local midnight, as a UTC timestamp comparable with the ones in the database."""
+    midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def today() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d")
+
+
 def new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(6)}"
 
@@ -161,6 +180,15 @@ def dumps(value: Any) -> str:
 # Tables whose rows say who they belong to. Everything else belongs to a thread, or to one of these. The column allows
 # NULL, which is nobody: a row that was written without an owner is seen by no user, rather than by the wrong one.
 OWNED = ("threads", "memory", "memory_log", "events")
+
+
+# The limits that are about the machine or the organization rather than about one user's work.
+SHARED_LIMITS = ("max_concurrent_agents", "max_concurrent_missions", "max_agents_per_user", "daily_budget_per_user_usd")
+
+
+def user_setting(db: Any, user_id: str | None, key: str, default: Any = None) -> Any:
+    raw = db.val("SELECT value FROM user_settings WHERE user_id=? AND key=?", user_id, key)
+    return json.loads(raw) if raw is not None else default
 
 
 class DB:
@@ -193,6 +221,8 @@ class DB:
             self._fill_state_columns()
         if found < 2:
             self._give_everything_to_the_local_user()
+        if found < 3:
+            self._make_settings_personal()
 
     def _fill_state_columns(self) -> None:
         """State that so far was only in the JSON of rows already there (state_columns.py)."""
@@ -208,6 +238,24 @@ class DB:
         self.conn.execute("INSERT OR IGNORE INTO users (id, name, role, created_at) VALUES (?, 'You', 'admin', ?)", (LOCAL, now()))
         for table in OWNED:
             self.conn.execute(f"UPDATE {table} SET owner_id=? WHERE owner_id IS NULL", (LOCAL,))
+
+    def _make_settings_personal(self) -> None:
+        """The profile, the default models and most limits were the install's; they are the local user's."""
+        for key in ("profile", "defaults", "limits"):
+            value = self.get_setting(key)
+            if not isinstance(value, dict):
+                continue
+            mine = {k: v for k, v in value.items() if key != "limits" or k not in SHARED_LIMITS}
+            shared = {k: v for k, v in value.items() if k not in mine}
+            if mine:
+                self.set_user_setting(LOCAL, key, mine)
+            self.run("DELETE FROM settings WHERE key=?", key)
+            if shared:
+                self.set_setting(key, shared)
+        self.run("INSERT INTO usage_daily (user_id, day, model, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd) "
+                 "SELECT ?, date(ts, 'localtime') AS day, model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), "
+                 "COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cost_usd),0) "
+                 "FROM usage_log WHERE date(ts, 'localtime') IS NOT NULL GROUP BY day, model", LOCAL)
 
     def _add_columns(self) -> None:
         """Additions to tables that already exist in older databases."""
@@ -319,3 +367,18 @@ class DB:
     def set_setting(self, key: str, value: Any) -> None:
         self.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                  key, dumps(value))
+
+    # -- one user's settings and spending --------------------------------------------------------
+    def get_user_setting(self, user_id: str | None, key: str, default: Any = None) -> Any:
+        return user_setting(self, user_id, key, default)
+
+    def set_user_setting(self, user_id: str, key: str, value: Any) -> None:
+        self.run("INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?) ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value",
+                 user_id, key, dumps(value))
+
+    def add_usage(self, user_id: str, model: str, used: dict) -> None:
+        """One model request, added to the user's day."""
+        columns = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd")
+        self.run(f"INSERT INTO usage_daily (user_id, day, model, requests, {', '.join(columns)}) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?) "
+                 "ON CONFLICT(user_id, day, model) DO UPDATE SET requests = requests + 1, "
+                 + ", ".join(f"{c} = {c} + excluded.{c}" for c in columns), user_id, today(), model, *(used[c] for c in columns))

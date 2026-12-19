@@ -97,8 +97,8 @@ def attention(core) -> dict:
         add("blocked", b["thread_id"], b["host"], b["reason"], b["last_ts"], key=b["host"], host=b["host"],
             port=b["port"], count=b["count"])
 
-    cap = float(core.store.limits().get("daily_budget_usd") or 0)
-    spent = core.store.spent_today()
+    cap, _ = core.store.daily_cap(core.id)
+    spent = core.store.spent_today(core.id)
     if cap and spent >= cap:
         add("daily_limit", "", "The daily spending limit is reached", f"${spent:.2f} spent of ${cap:.2f}", None, key="today",
             spent_usd=round(spent, 4), cap_usd=cap)

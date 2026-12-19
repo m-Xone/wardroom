@@ -16,6 +16,7 @@ import json
 import re
 import time
 from datetime import datetime
+from collections import Counter, deque
 from typing import TYPE_CHECKING
 
 from . import models, prompts, tools
@@ -89,7 +90,7 @@ class Runtime:
         self._wake = asyncio.Event()
         self._stopping = False
         self._last_watchdog = 0.0
-        self.turn_roles: dict[str, str] = {}
+        self.turn_seats: dict[str, tuple[str, str | None]] = {}          # role and user of each agent in `turns`
         self.outage: dict | None = None         # {kind, detail, since, probes, next_probe} while the model API is down
         self.last_ok = 0.0                      # when a model call last succeeded (time.time())
         self._tool_lists = {kind: tools.tool_list(kind) for kind in ("lead", "crew")}
@@ -140,27 +141,38 @@ class Runtime:
         self.app.sandboxes.tick()      # new egress decisions from the proxy's log
         # Leads and directors have a few slots of their own, on top of the limit: however many specialists are in the
         # middle of long turns, the user can reach a lead and a director can react to what its crew hands in.
-        limit = self.store.limits()["max_concurrent_agents"]
+        shared = self.store.shared_limits()
+        limit, each = shared["max_concurrent_agents"], shared["max_agents_per_user"]
         busy = {"lead": 0, "director": 0, "crew": 0}
+        running, leads = Counter(), Counter()            # agents at work, by user
         for aid in self.turns:
-            busy[self._pool(self.turn_roles.get(aid, ""))] += 1
+            role, owner = self.turn_seats.get(aid, ("", None))
+            busy[self._pool(role)] += 1
+            running[owner] += 1
+            leads[owner] += role == "lead"
         probing = self._outage_step()
         if probing is False:
             return self._periodic()
-        over_daily = self.app.orch.daily_hold()
+        waiting: dict[str | None, deque] = {}            # user -> their agents with something to do, longest waiting first
         for agent_id in self.store.wakeable_agents():
-            if agent_id in self.turns:
-                continue
+            agent = self.app.db.one("SELECT id, thread_id, mission_id, role FROM agents WHERE id=?", agent_id) if agent_id not in self.turns else None
+            if agent:
+                waiting.setdefault(self.store.owner_of(agent["thread_id"]), deque()).append(agent)
+        while waiting:
+            owner = min(waiting, key=lambda o: running[o])        # a free place goes to whoever has the fewest agents running
+            agent = waiting[owner].popleft()
+            if not waiting[owner]:
+                del waiting[owner]
+            agent_id = agent["id"]
             # Spending ceilings: the work stays in the agent's queue, undelivered, until the ceiling lifts.
-            agent = self.app.db.one("SELECT thread_id, mission_id, role FROM agents WHERE id=?", agent_id)
-            if not agent:
-                continue
-            if over_daily:
-                self.app.orch.announce_daily_hold(agent["thread_id"])
-                continue
-            if self.app.orch.spending_hold(agent):
+            held = self.app.orch.spending_hold(agent)
+            if held:
+                if held == "daily":
+                    self.app.orch.announce_daily_hold(agent["thread_id"])
                 continue
             pool = self._pool(agent["role"])
+            if each and running[owner] >= each and not (pool == "lead" and not leads[owner]):
+                continue       # the user's own share is taken, except that one of their leads can always answer
             total = sum(busy.values())
             room = {"lead": busy["lead"] < LEAD_SLOTS or total < limit,
                     "director": busy["crew"] + busy["director"] < limit + DIRECTOR_SLOTS,
@@ -168,7 +180,9 @@ class Runtime:
             if not room:
                 continue       # stays 'queued' in its own work queue until a slot frees up
             busy[pool] += 1
-            self.turn_roles[agent_id] = agent["role"]
+            running[owner] += 1
+            leads[owner] += pool == "lead"
+            self.turn_seats[agent_id] = (agent["role"], owner)
             self.turns[agent_id] = asyncio.create_task(self._guarded_turn(agent_id))
             if probing:
                 break          # one agent finds out whether the API is back; the others wait for its answer
@@ -244,7 +258,7 @@ class Runtime:
             self._give_up_task(agent_id, f"an internal error stopped this agent: {e}")
         finally:
             self.turns.pop(agent_id, None)
-            self.turn_roles.pop(agent_id, None)
+            self.turn_seats.pop(agent_id, None)
             self.interrupts.discard(agent_id)
             self.poke()
 
@@ -262,7 +276,8 @@ class Runtime:
         message), never in the system prompt, so it cannot break the shared prompt cache."""
         thread = self.store.thread_row(agent["thread_id"])
         settings = json.loads(thread["settings"])
-        profile = self.store.profile()
+        owner = self.store.owner_of(agent["thread_id"])
+        profile = self.store.profile(owner)
         lines = ["<session_context>",
                  f"You are {agent['name']} (role: {agent['role']}) on the thread \"{thread['title']}\". "
                  f"Local time at session start: {local_stamp()}."]
@@ -281,18 +296,18 @@ class Runtime:
                     lines.append(f"- {label}: {value}")
         elif profile["instructions"]:
             lines += ["", "## The user's standing instructions", profile["instructions"]]
-        memories = self.store.memory_list(kind="memory", scope="global", limit=80)
+        memories = self.store.memory_list(owner, kind="memory", scope="global", limit=80)
         lines += ["", "## Shared memory about the user"]
         lines += [f"- **{m['title']}**: {shown(m['content'])}" for m in memories] or ["(nothing saved yet)"]
         # Project knowledge for the thread. Lessons live in the same scope but belong to one role: they are shown
         # below, to the agents of that role only, with their track record.
-        local = [m for m in self.store.memory_list(scope="thread", thread_id=agent["thread_id"], limit=400)
+        local = [m for m in self.store.memory_list(owner, scope="thread", thread_id=agent["thread_id"], limit=400)
                  if m["kind"] != "lesson"][:40]
         if local:
             lines += ["", "## Memory and notes for this thread"]
             lines += [f"- [{m['kind']}] **{m['title']}**: {shown(m['content'])}" for m in local]
         lines += self.app.decisions.context(agent["thread_id"])
-        notes = self.store.memory_list(kind="note", scope="global", limit=60)
+        notes = self.store.memory_list(owner, kind="note", scope="global", limit=60)
         if notes:
             lines += ["", "## Shared notes (titles only; read them with memory_search)"] + [f"- {n['title']}" for n in notes]
         # The estate: what earlier agents of this role chose to pass on, and what this mission's crew has noted so

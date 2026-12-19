@@ -14,6 +14,7 @@ from wardroom import orchestrator  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.llm import LLMError, LLMResult  # noqa: E402
 from wardroom.orch_common import OrchestrationError  # noqa: E402
+from wardroom.db import LOCAL  # noqa: E402
 
 from helpers_roles import (REPORT, acceptance_states, agent, assignee, briefed_crew, finish, hand_in, inspect, items,  # noqa: E402
                            last, mission, patrol, quiet, task)
@@ -147,7 +148,7 @@ def test_a_budget_hold_delays_the_check_and_raising_it_starts_it(tmp_path):
 def test_switched_off_the_report_is_delivered_at_once(tmp_path):
     app = make_app(tmp_path)
     app.apply_global_settings({"limits": {"acceptance": 0}})
-    assert app.store.limits()["acceptance"] == 0
+    assert app.store.limits(LOCAL)["acceptance"] == 0
     c = briefed_crew(app)
     finish(app, c)
     out = hand_in(app, c)
@@ -167,7 +168,7 @@ def test_switched_off_the_report_is_delivered_at_once(tmp_path):
     assert (out["status"], out["acceptance"]) == ("done", {"state": "skipped", "round": 1, "findings": F1})
     assert "## Not independently accepted" in out["report"] and out["report"].endswith(f"> {F1}") and "inspected 1 time;" in out["report"]
     assert app.db.val("SELECT COUNT(*) FROM tasks WHERE mission_id=? AND kind='acceptance'", c2["mid"]) == 1
-    assert app.apply_global_settings({"limits": {"acceptance": 7}}) is None and app.store.limits()["acceptance"] == 1     # clamped to 0 | 1
+    assert app.apply_global_settings({"limits": {"acceptance": 7}}) is None and app.store.limits(LOCAL)["acceptance"] == 1     # clamped to 0 | 1
 
 
 def test_cancelled_and_failed_missions_have_no_check(tmp_path):

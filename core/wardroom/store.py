@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
 from typing import Any
 
 from . import feed, models, prompts
-from .db import LOCAL, DB, Conflict, NotFound, dumps, new_id, now  # noqa: F401  (NotFound and Conflict are re-exported)
+from .db import LOCAL, SHARED_LIMITS, DB, Conflict, NotFound, dumps, new_id, now, today  # noqa: F401  (NotFound and Conflict are re-exported)
 from .events import Events
 from .memory import MemoryMixin
 
@@ -31,7 +30,10 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   # when the user has not answered by the time it names
                   "max_inspections": 2, "question_defaults": 1,
                   # the budget of a mission commissioned as long; 0 = the same as any other
-                  "long_mission_budget_usd": 0.0}
+                  "long_mission_budget_usd": 0.0,
+                  # Fair use on an install that several people share: how many agents one user may have running at a
+                  # time, and what one user's agents may cost in a day. Set for everyone alike; 0 = no such limit.
+                  "max_agents_per_user": 0, "daily_budget_per_user_usd": 0.0}
 
 TERMINAL_TASK = ("done", "failed", "cancelled")
 # `disputed`: the review rounds ran out with reviewers still objecting. The author's part is over, but the task is not
@@ -62,30 +64,52 @@ def data_object(raw: Any, what: str) -> dict:
     return {}
 
 
-def day_start() -> str:
-    """Local midnight, as a UTC timestamp comparable with the ones in the database."""
-    midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
-    return midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-
-
 class Store(MemoryMixin):
     def __init__(self, db: DB, events: Events):
         self.db = db
         self.events = events
         self.log = logging.getLogger("wardroom")
+        self._owners: dict[str, str] = {}          # thread -> owner, which never changes
 
-    # ------------------------------------------------------------------ global settings
-    def profile(self) -> dict:
-        return {**DEFAULT_PROFILE, **self.db.get_setting("profile", {})}
+    # ------------------------------------------------------------------ settings, which are each user's own
+    def owner_of(self, thread_id: str) -> str | None:
+        """Whose thread this is, and so whose settings, memory and spending its agents work with."""
+        owner = self._owners.get(thread_id)
+        if owner is None:
+            owner = self.db.val("SELECT owner_id FROM threads WHERE id=?", thread_id)
+            if owner:
+                self._owners[thread_id] = owner
+        return owner
 
-    def defaults(self) -> dict:
-        return {**DEFAULT_DEFAULTS, **self.db.get_setting("defaults", {})}
+    def several_users(self) -> bool:
+        return self.db.val("SELECT COUNT(*) FROM users") > 1
 
-    def limits(self) -> dict:
-        return {**DEFAULT_LIMITS, **self.db.get_setting("limits", {})}
+    def profile(self, user_id: str | None) -> dict:
+        return {**DEFAULT_PROFILE, **self.db.get_user_setting(user_id, "profile", {})}
 
-    def model_for_role(self, role: str) -> tuple[str, str]:
-        d = self.defaults()
+    def defaults(self, user_id: str | None) -> dict:
+        return {**DEFAULT_DEFAULTS, **self.db.get_user_setting(user_id, "defaults", {})}
+
+    def shared_limits(self) -> dict:
+        """The limits that hold for the whole install."""
+        saved = self.db.get_setting("limits", {})
+        return {k: saved.get(k, DEFAULT_LIMITS[k]) for k in SHARED_LIMITS}
+
+    def limits(self, user_id: str | None) -> dict:
+        return {**DEFAULT_LIMITS, **self.db.get_user_setting(user_id, "limits", {}), **self.shared_limits()}
+
+    def daily_cap(self, user_id: str | None) -> tuple[float, bool]:
+        """What this user's agents may cost today (0 = no limit), and whether that is the install's rule for everyone
+        rather than the user's own choice. The lower of the two holds."""
+        limits = self.limits(user_id)
+        own, shared = float(limits["daily_budget_usd"] or 0), float(limits["daily_budget_per_user_usd"] or 0)
+        return (shared, True) if shared and (not own or shared < own) else (own, False)
+
+    def spent_today(self, user_id: str | None) -> float:
+        return round(self.db.val("SELECT SUM(cost_usd) FROM usage_daily WHERE user_id=? AND day=?", user_id, today()) or 0, 4)
+
+    def model_for_role(self, role: str, user_id: str | None) -> tuple[str, str]:
+        d = self.defaults(user_id)
         if role == "lead":
             return d["lead_model"], d["lead_effort"]
         return d["role_models"].get(role) or d["crew_model"], d["crew_effort"]
@@ -123,7 +147,7 @@ class Store(MemoryMixin):
 
     def create_thread(self, title: str | None = None, owner_id: str = LOCAL) -> dict:
         tid = new_id("th")
-        d, p = self.defaults(), self.profile()
+        d, p = self.defaults(owner_id), self.profile(owner_id)
         ts = now()
         settings = {"model": d["lead_model"], "effort": d["lead_effort"], "verbosity": p["verbosity"],
                     "tone": "", "instructions": ""}
@@ -191,7 +215,7 @@ class Store(MemoryMixin):
             row = self.agent_row(row)
         pending = self.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL", row["id"])
         tokens = self.age_tokens(row["id"])
-        lifespan = int(self.limits().get("lifespan_tokens") or 0)
+        lifespan = int(self.limits(self.owner_of(row["thread_id"])).get("lifespan_tokens") or 0)
         return {
             "id": row["id"], "thread_id": row["thread_id"], "mission_id": row["mission_id"], "task_id": row["task_id"],
             "role": row["role"], "name": row["name"], "model": row["model"], "effort": row["effort"],
@@ -214,16 +238,17 @@ class Store(MemoryMixin):
 
     def find_parent(self, thread_id: str, role: str) -> dict | None:
         """The agent a newborn of this role descends from: the most recently created agent of the same role that
-        has left a bequest, in the same thread if there is one, else in any thread."""
-        return self.db.one("SELECT id, generation FROM agents WHERE role=? AND bequeathed_at IS NOT NULL "
-                           "ORDER BY (thread_id = ?) DESC, created_at DESC, rowid DESC LIMIT 1", role, thread_id)
+        has left a bequest, in the same thread if there is one, else in any thread of the same user."""
+        return self.db.one("SELECT a.id, a.generation FROM agents a JOIN threads t ON t.id = a.thread_id "
+                           "WHERE a.role=? AND a.bequeathed_at IS NOT NULL AND t.owner_id=? "
+                           "ORDER BY (a.thread_id = ?) DESC, a.created_at DESC, a.rowid DESC LIMIT 1", role, self.owner_of(thread_id), thread_id)
 
     def create_agent(self, thread_id: str, role: str, mission_id: str | None = None, task_id: str | None = None,
                      model: str | None = None, effort: str | None = None, emit: bool = True,
                      parent_id: str | None = None, name: str | None = None) -> dict:
         """`parent_id` and `name` are given only for an heir taking over a seat (succession); otherwise the parent is
         found among the role's earlier agents and the name comes from the thread's per-role counter."""
-        default_model, default_effort = self.model_for_role(role)
+        default_model, default_effort = self.model_for_role(role, self.owner_of(thread_id))
         with self.db.tx():
             if name is None:
                 seqs = json.loads(self.db.val("SELECT agent_seq FROM threads WHERE id=?", thread_id) or "{}")
@@ -406,9 +431,6 @@ class Store(MemoryMixin):
             i += 1
         return out
 
-    def spent_today(self) -> float:
-        return self.usage_sum(since=day_start())["cost_usd"]
-
     def set_mission(self, mission_id: str, **fields: Any) -> dict:
         self.db.update("missions", mission_id, **fields)
         obj = self.mission_obj(mission_id)
@@ -509,6 +531,9 @@ class Store(MemoryMixin):
         for k, v in delta.items():
             total[k] = round(total[k] + v, 6) if k == "cost_usd" else total[k] + v
         self.db.update("agents", agent_id, usage=dumps(total))
+        owner = self.owner_of(agent["thread_id"])
+        if owner:
+            self.db.add_usage(owner, model, delta)
         self.db.insert("usage_log", {"ts": now(), "thread_id": agent["thread_id"], "agent_id": agent_id, "model": model,
                                      "input_tokens": delta["input_tokens"], "output_tokens": delta["output_tokens"],
                                      "cache_read_tokens": delta["cache_read_tokens"],

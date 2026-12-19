@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wardroom import tools  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.db import dumps, now  # noqa: E402
+from wardroom.viewer import LOCAL_USER, Viewer  # noqa: E402
 
 from test_pipeline import until  # noqa: E402
 
@@ -63,6 +64,11 @@ def lesson(app: App, role: str, title: str, scope: str = "family", thread_id: st
     if kept or dropped or last_generation:
         app.db.update("memory", obj["id"], stats=dumps({"kept": kept, "dropped": dropped, "last_generation": last_generation}))
     return app.store.memory_obj(app.store.memory_row(obj["id"]))
+
+
+def families(app: App):
+    """The family views, as the API gives them to the user."""
+    return Viewer(app, LOCAL_USER).lineage
 
 
 def memory(app: App, memory_id: str) -> dict:

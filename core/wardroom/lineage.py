@@ -57,17 +57,17 @@ class Lineage(SuccessionMixin, ViewsMixin):
         self.db = app.db
         self.store = app.store
 
-    def estate_size(self) -> int:
-        return max(1, int(self.store.limits().get("estate_size") or 12))
+    def estate_size(self, agent: dict) -> int:
+        return max(1, int(self.store.limits(self.store.owner_of(agent["thread_id"])).get("estate_size") or 12))
 
     # ================================================================== the estate
-    def bucket(self, scope: str, role: str | None = None, thread_id: str | None = None,
-               mission_id: str | None = None) -> list[dict]:
-        """The active items of one bucket, most recently updated first: the lessons of a role everywhere (family),
-        the lessons of a role in one thread, or everything a mission's crew has noted."""
+    def bucket(self, scope: str, agent: dict) -> list[dict]:
+        """The active items of one bucket as this agent has it, most recently updated first: the lessons of its role in
+        all of its user's threads (family), the lessons of its role in its thread, or everything its mission's crew has noted."""
+        role, thread_id, mission_id = agent["role"], agent["thread_id"], agent["mission_id"]
         if scope == "family":
-            return self.store.memory_rows("m.scope='family' AND m.status='active' AND m.role=? "
-                                          "ORDER BY m.updated_at DESC, m.rowid DESC", role)
+            return self.store.memory_rows("m.scope='family' AND m.status='active' AND m.role=? AND m.owner_id=? "
+                                          "ORDER BY m.updated_at DESC, m.rowid DESC", role, self.store.owner_of(thread_id))
         if scope == "thread":
             return self.store.memory_rows("m.scope='thread' AND m.kind='lesson' AND m.status='active' AND m.role=? "
                                           "AND m.thread_id=? ORDER BY m.updated_at DESC, m.rowid DESC", role, thread_id)
@@ -85,9 +85,9 @@ class Lineage(SuccessionMixin, ViewsMixin):
 
     def estate(self, agent: dict) -> dict[str, list[dict]]:
         """What an agent born now would be shown: at most `estate_size` items per bucket."""
-        size = self.estate_size()
-        out = {"family": self.rank(self.bucket("family", role=agent["role"]))[:size],
-               "thread": self.rank(self.bucket("thread", role=agent["role"], thread_id=agent["thread_id"]))[:size],
+        size = self.estate_size(agent)
+        out = {"family": self.rank(self.bucket("family", agent))[:size],
+               "thread": self.rank(self.bucket("thread", agent))[:size],
                "mission": []}
         if agent["mission_id"]:      # working notes of the crew, not lessons: they are not bound by the size of the estate
             out["mission"] = self.store.memory_rows("m.scope='mission' AND m.status='active' AND m.mission_id=? "
@@ -161,10 +161,10 @@ class Lineage(SuccessionMixin, ViewsMixin):
         is put off while it already has more to do on the mission (another task open, or one queued for it): it is
         asked when that settles instead, or when it turns out the further work will never reach it. Without a
         subject the rule is simply once per agent."""
-        if not int(self.store.limits().get("legacy_reflection") or 0):
-            return False
         agent = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
         if not agent or agent["status"] in ("error", "retired"):
+            return False
+        if not int(self.store.limits(self.store.owner_of(agent["thread_id"])).get("legacy_reflection") or 0):
             return False
         state = self.store.agent_state(agent_id)
         asked = state.get("legacy_asked")
@@ -310,7 +310,7 @@ class Lineage(SuccessionMixin, ViewsMixin):
         action = e["action"]
         if action == "add":
             return self._add(agent, e, displaced, fresh)
-        rows = self.store.memory_rows("m.id=?", e["id"])
+        rows = self.store.memory_rows("m.id=? AND m.owner_id=?", e["id"], self.store.owner_of(agent["thread_id"]))
         if not rows:
             raise Refused("there is no item with this id")
         row = rows[0]
@@ -338,12 +338,12 @@ class Lineage(SuccessionMixin, ViewsMixin):
         scope = e["scope"]
         if scope == "mission" and not agent["mission_id"]:
             raise Refused("you are not on a mission; use scope 'thread' or 'family'")
-        rows = self.bucket(scope, role=agent["role"], thread_id=agent["thread_id"], mission_id=agent["mission_id"])
+        rows = self.bucket(scope, agent)
         twin = next((r for r in rows if r["title"].strip().lower() == e["title"].lower()), None)
         if twin:
             raise Refused(f"the estate already holds a lesson with this title ({twin['id']}); revise that one instead")
         victim = None
-        if scope != "mission" and len(rows) >= self.estate_size():      # the notes a mission works by make way for nothing
+        if scope != "mission" and len(rows) >= self.estate_size(agent):      # the notes a mission works by make way for nothing
             movable = [r for r in self.rank(rows) if not r["locked"] and not r["pinned"] and r["id"] not in fresh]
             if not movable:
                 raise Refused("the estate is full and nothing in it can make room (locked or pinned by the user, or "
@@ -364,13 +364,15 @@ class Lineage(SuccessionMixin, ViewsMixin):
 
     # ================================================================== asking the ancestors
     def ancestors(self, agent_id: str, limit: int = MAX_ANCESTORS) -> list[dict]:
-        """The parent chain, nearest first, as far as it still exists (a deleted thread takes its agents with it)."""
+        """The parent chain, nearest first, as far as it still exists (a deleted thread takes its agents with it)
+        and is of the same user."""
         out: list[dict] = []
         seen = {agent_id}
-        parent_id = self.db.val("SELECT parent_id FROM agents WHERE id=?", agent_id)
+        me = self.db.one("SELECT parent_id, thread_id FROM agents WHERE id=?", agent_id)
+        parent_id, owner = (me["parent_id"], self.store.owner_of(me["thread_id"])) if me else (None, None)
         while parent_id and parent_id not in seen and len(out) < limit:
             parent = self.db.one("SELECT * FROM agents WHERE id=?", parent_id)
-            if not parent:
+            if not parent or self.store.owner_of(parent["thread_id"]) != owner:
                 break
             out.append(parent)
             seen.add(parent_id)

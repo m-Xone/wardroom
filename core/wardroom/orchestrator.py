@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import TYPE_CHECKING
 
 from . import models, prompts
@@ -50,7 +51,6 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         self.app = app
         self.db = app.db
         self.store = app.store
-        self._daily: tuple[float, bool] | None = None      # (checked at, over the daily ceiling)
         self._daily_announced: set[tuple] = set()
 
     # ================================================================== missions
@@ -64,7 +64,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
             raise OrchestrationError("mode must be 'crew' or 'solo'")
         if profile not in ("standard", "long"):
             raise OrchestrationError("profile must be 'standard' or 'long'")
-        limits = self.store.limits()
+        limits = self.store.limits(self.store.owner_of(thread_id))
         budget = float(limits["mission_budget_usd"] or 0)
         if profile == "long" and float(limits.get("long_mission_budget_usd") or 0):
             budget = float(limits["long_mission_budget_usd"])       # set by the user; agents only say what kind of work it is
@@ -95,14 +95,19 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         return [c.strip() for c in checks]
 
     def tick(self) -> None:
-        """Dispatcher: move queued work orders to a director (or, for a solo order, to its specialist) as capacity allows."""
-        limit = self.store.limits()["max_concurrent_missions"]
-        running = self.db.val("SELECT COUNT(*) FROM missions WHERE status='running' AND parent_mission_id IS NULL")
-        for m in self.db.all("SELECT * FROM missions WHERE status='queued' ORDER BY created_at"):
-            if running >= limit:
-                break
+        """Dispatcher: move queued work orders to a director (or, for a solo order, to its specialist) as capacity allows.
+        A free place goes to the user with the fewest missions running, and to their oldest order."""
+        queued = self.db.all("SELECT * FROM missions WHERE status='queued' ORDER BY created_at")
+        if not queued:
+            return
+        limit = self.store.shared_limits()["max_concurrent_missions"]
+        running = Counter(self.store.owner_of(m["thread_id"]) for m in
+                          self.db.all("SELECT thread_id FROM missions WHERE status='running' AND parent_mission_id IS NULL"))
+        while queued and running.total() < limit:
+            m = min(queued, key=lambda q: running[self.store.owner_of(q["thread_id"])])       # the first, so the oldest, of equals
+            queued.remove(m)
             self._start(m)
-            running += 1
+            running[self.store.owner_of(m["thread_id"])] += 1
 
     def _start(self, m: dict) -> None:
         if self.is_solo(m):
@@ -116,7 +121,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
 
     def work_order(self, m: dict) -> str:
         """What a director is handed for mission `m`: at kick-off, and again when an heir takes the seat over."""
-        limits = self.store.limits()
+        limits = self.store.limits(self.store.owner_of(m["thread_id"]))
         data = json.loads(m["data"] or "{}")
         body = f"# Work order: {m['title']}\n\n{m['brief']}\n\n"
         if data.get("done_when"):
@@ -138,7 +143,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
                      "own `done_when` and checks, and keep your own board small. Put what others build to on the register "
                      "(`decision_record`). Order the work so that the riskiest assumption is tested first, and so that stopping after any "
                      "milestone leaves something usable.")
-        if self._acceptance_on():
+        if self._acceptance_on(m):
             body += ("\n\n## Acceptance\nWhen you call `complete_mission`, an independent inspector checks the result against "
                      "this work order" + (" and its \"Done when\"" if data.get("done_when") else "") + " before the report is "
                      f"delivered: at most {self.max_inspections(m)} checks, after which the report goes out with whatever was left "
@@ -407,7 +412,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
                     bad = ", ".join(d["key"] for d in deps if d["status"] in ("failed", "cancelled"))
                     self._notify_director(m, f"Task {t['key']} \"{t['title']}\" cannot start: its dependency {bad} did not "
                                              f"complete. Re-plan (add a replacement task, or cancel {t['key']}).", t)
-        cap = self.store.limits()["max_agents_per_mission"]
+        cap = self.store.limits(self.store.owner_of(m["thread_id"]))["max_agents_per_mission"]
         active = sum(1 for t in tasks if t["status"] == "running")
         for t in tasks:
             if t["status"] == "ready" and not t["assignee_agent_id"]:
