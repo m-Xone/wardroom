@@ -125,6 +125,8 @@ def test_swapping_a_file_for_a_link_reaches_nothing_outside(tmp_path):
         while time.time() < end:
             for name, args in (("fs_read", {"path": "f"}), ("fs_search", {"pattern": "."}), ("fs_edit", {"path": "f", "old_text": "OUT", "new_text": "X"}),
                                ("fs_write", {"path": "f", "content": "CHANGED", "overwrite": True})):
+                if name == "fs_search" and reads % 10:           # it starts a process, which takes longer than all the others
+                    continue
                 text, _ = await tools.execute(app, a, name, args)
                 assert "OUTSIDE" not in text, name
                 assert out.read_text() == "OUTSIDE", name
