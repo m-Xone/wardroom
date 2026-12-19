@@ -22,6 +22,7 @@ import { FeedPage } from './pages/feed.js';
 import { LineagePage } from './pages/lineage.js';
 import { MemoryPage } from './pages/memory.js';
 import { AppsPage } from './pages/apps.js';
+import { UsagePage } from './pages/usage.js';
 import { SettingsPage } from './pages/settings.js';
 
 const NAV = [
@@ -32,10 +33,11 @@ const NAV = [
   { id: 'memory', label: 'Memory', icon: 'memory', href: links.memory() },
   { id: 'lineage', label: 'Lineage', icon: 'lineage', href: links.lineage() },
   { id: 'apps', label: 'Apps', icon: 'apps', href: links.apps() },
+  { id: 'usage', label: 'Usage', icon: 'usage', href: links.usage() },
   { id: 'settings', label: 'Settings', icon: 'settings', href: links.settings() },
 ];
 const PAGE_NAMES = { threads: 'Threads', goals: 'Goals', activity: 'Activity', agent: 'Agent', feed: 'Feed', 'all-hands': 'All Hands', memory: 'Memory', lineage: 'Lineage',
-  apps: 'Apps', settings: 'Settings' };
+  apps: 'Apps', usage: 'Usage', settings: 'Settings' };
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘' : 'Ctrl+';
 
 function Rail({ route, onJump }) {
@@ -70,7 +72,7 @@ function Rail({ route, onJump }) {
       <span class="rail-label">Jump</span>
     </button>
     <ul class="rail-nav">
-      ${NAV.filter((n) => n.id !== 'apps' || !(settings && settings.sign_in)).map((n) => html`<li key=${n.id}>
+      ${NAV.filter((n) => (n.id !== 'apps' || !(settings && settings.sign_in)) && (n.id !== 'usage' || (settings && settings.user && settings.user.role === 'admin'))).map((n) => html`<li key=${n.id}>
         <a class=${cx('rail-link', current === n.id && 'is-active')} href=${n.href}
           aria-current=${current === n.id ? 'page' : null} title=${n.label}>
           <span class="rail-icon">
@@ -129,6 +131,7 @@ function Page({ route, onExitRoom }) {
     case 'lineage': return html`<${LineagePage} role=${route.role} query=${route.query} />`;
     case 'memory': return html`<${MemoryPage} query=${route.query} />`;
     case 'apps': return html`<${AppsPage} />`;
+    case 'usage': return html`<${UsagePage} />`;
     case 'settings': return html`<${SettingsPage} section=${route.section} />`;
     default: return html`<${ThreadsPage} threadId=${route.threadId} isNew=${!!route.isNew} />`;
   }

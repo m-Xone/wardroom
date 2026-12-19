@@ -6,6 +6,7 @@ const dot = (cx, cy) => `<circle cx="${cx}" cy="${cy}" r="1.5" fill="currentColo
 const PATHS = {
   goal: '<path d="M6 21V4M6 4.5c4-2.2 8 2 12.5 0v9c-4.5 2-8.5-2.2-12.5 0"/>',
   threads: '<path d="M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-9l-4.5 3.5V17H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/>',
+  usage: '<path d="M4 20h16M7 16.5v-5M12 16.5v-11M17 16.5v-8"/>',
   activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
   memory: '<path d="M7.5 3.5H18a1 1 0 0 1 1 1v16H7.5A2.5 2.5 0 0 1 5 18V6a2.5 2.5 0 0 1 2.5-2.5z"/><path d="M5 18a2.5 2.5 0 0 1 2.5-2.5H19M9.5 8h5"/>',
   apps: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',

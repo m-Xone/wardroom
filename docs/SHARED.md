@@ -46,7 +46,8 @@ their sign-in says what the provider sent about groups.
 ## What to expect
 
 * **Sessions** end after 8 hours without use, and after 24 hours in any case. A page that is only open does not count as use.
-* **Administrators** manage people, credentials and limits. They see names and spending, not anybody's threads. Only they
+* **Administrators** manage people, credentials and limits. They see names and spending (in full under
+  **Usage**), not anybody's threads. Only they
   change which sites sandboxes may reach. A change of group
   counts from the person's next sign-in.
 * **To remove somebody**, disable them in **Settings → People**. They are signed out at once, their agents pause and

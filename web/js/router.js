@@ -9,7 +9,7 @@
 //   #/goals  #/goals/<id>   goals several threads work towards, and the board of one
 //   #/lineage  #/lineage/<role>   families of agents and what they have learned   (?thread=)
 //   #/all-hands            every living agent in one live 3D room
-//   #/memory  #/apps
+//   #/memory  #/apps  #/usage
 //   #/settings  #/settings/<section>   settings, scrolled to one section (account, people, access, endpoint, profile, namespaces, models, limits,
 //                                      lineage, sandbox, network, blocked, appearance, system)
 import { useEffect, useState } from './lib/preact.js';
@@ -35,7 +35,7 @@ export function parseHash(hash) {
   if (seg[0] === 'lineage') return { page: 'lineage', threadId: null, role: seg[1] || null, query };
   if (seg[0] === 'settings') return { page: 'settings', threadId: null, section: seg[1] || null, query };
   if (seg[0] === 'all-hands') return { page: 'all-hands', threadId: null, query };
-  if (seg[0] === 'memory' || seg[0] === 'apps') return { page: seg[0], threadId: null, query };
+  if (seg[0] === 'memory' || seg[0] === 'apps' || seg[0] === 'usage') return { page: seg[0], threadId: null, query };
   return { page: 'threads', threadId: null, query };
 }
 
@@ -61,6 +61,7 @@ export const links = {
   allHands: () => '#/all-hands',
   memory: () => '#/memory',
   apps: () => '#/apps',
+  usage: () => '#/usage',
   settings: (section) => (section ? `#/settings/${encodeURIComponent(section)}` : '#/settings'),
 };
 

@@ -362,6 +362,7 @@ hold a few more than `limit`.
 | `DELETE /settings/auth-token` | | `Settings` |
 | `POST /settings/credentials/recheck` | | `Settings` (call after signing in outside Wardroom with `ant auth login`; wakes agents that stopped for lack of credentials) |
 | `POST /settings/endpoint/reload` | | `Settings` (reads Claude Code's settings file again; see "Model endpoint and environment" below) |
+| `GET /usage/fleet?days=30` | | administrators only: what everybody's agents used in the last `days` days, today included. `{days, from, to, total, before, by_day: [{day, …}], by_model: [{model, label, …}], people: [{id, name, email, …}], now: {running_agents, queued_agents, running_missions, queued_missions}}`, where `total`, `before` (as many days before) and each `…` are `{requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, prompt_tokens, cached_pct, cost_usd, uncached_cost_usd}`. `cached_pct` is null when nothing was read; `uncached_cost_usd` is the same tokens at full price |
 | `GET /people` | | administrators only: everybody who has signed in, `[{id, name, email, email_verified, role, status, created_at, last_seen_at, running_agents, spent_today_usd}]` |
 | `PATCH /people/{id}` | `{status: "active" \| "disabled"}` | administrators only, and not for yourself: that person. Disabling ends their sessions and live pages and pauses their agents |
 | `GET /health` | | `{ok:true, version, uptime_s, sign_in}`; `sign_in` is where to sign in, or null on a local install |
