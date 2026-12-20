@@ -351,7 +351,7 @@ def test_nothing_fails_while_the_key_service_is_away(remote, caplog):
         status, said = await http(api, "GET", f"/api/threads/{c['tid']}")
         assert status == 503 and "Nothing is lost" in said["error"]
         assert (await http(api, "GET", "/api/health"))[0] == 200
-        assert tuple(app.db.conn.execute("SELECT status FROM main.agents WHERE id=?", (c["worker"],)).fetchone()) == ("idle",)
+        assert tuple(app.db.conn.execute("SELECT status FROM main.agents WHERE id=?", (c["worker"],)).fetchone()) == ("running",)
         kms.away, clock[0] = False, clock[0] + 10
         await until(lambda: not app.runtime.locked and app.db.val("SELECT turns FROM agents WHERE id=?", c["worker"]), timeout=30, what="the engine to go on")
         await app.runtime.shutdown()
@@ -420,21 +420,29 @@ def test_settings_that_cannot_be_read_are_not_replaced(two):
     assert app.store.profile("local")["instructions"] == "keep me"
 
 
-def test_threads_elsewhere_rest_too_when_their_owners_settings_cannot_be_read(tmp_path):
-    """Their limits decide what those may spend."""
+def test_threads_elsewhere_are_held_when_their_owners_settings_cannot_be_read(tmp_path):
+    """Their limits decide what those may spend. The threads are still there for the others in that namespace."""
     app = App(cfg_at(tmp_path))
     for user in ("ann", "bob"):
         app.store.add_user(user, user)
     space = app.namespaces.create("ann", "Team")["id"]
     app.namespaces.set_member(space, "bob")
-    hers, his = (app.store.create_thread("t", user, space)["id"] for user in ("ann", "bob"))
+    hers, his = (crew(app, tid=app.store.create_thread("t", user, space)["id"]) for user in ("ann", "bob"))
     app.db.set_user_setting("ann", "limits", {"daily_budget_usd": 1})
     app.db.conn.execute("UPDATE main.user_settings SET value='planted'")
     with pytest.raises(PlaintextError) as e:
         app.store.limits("ann")
     app.db.seal.set_aside(e.value)
     app.db.shadow()
-    assert [t["id"] for t in app.db.all("SELECT id FROM threads")] == [his] != [hers]
+    assert app.orch.spending_hold(app.store.agent_row(hers["worker"])) == "unreadable" and app.orch.spending_hold(app.store.agent_row(his["worker"])) is None
+
+    async def step():
+        app.runtime.step()
+        app.orch.watchdog()
+        await app.runtime.shutdown()
+    asyncio.run(step())                                                # and the engine's rounds, which ask for her limits, do not stop there
+    with pytest.raises(PlaintextError):
+        app.apply_global_settings({"limits": {"daily_budget_usd": 5}}, "ann")
     close(app)
 
 
@@ -468,27 +476,126 @@ def test_nothing_of_others_is_decrypted_on_the_way_to_ones_own(tmp_path, monkeyp
     close(app)
 
 
-def test_one_damaged_value_does_not_lock_the_install(tmp_path, monkeypatch, caplog):
+def test_what_is_damaged_can_be_set_aside(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
     app = lived_in(tmp_path)
     before = told(app)
     close(app)
     app = App(cfg_at(tmp_path))
-    app.db.conn.execute("UPDATE main.messages SET content='wr-enc:1:0011223344556677:AAAA' WHERE seq=1")
+    bad = "wr-enc:1:0011223344556677:AAAA"
+    worker = app.db.val("SELECT agent_id FROM transcript LIMIT 1")
+    for sql in ("messages SET content=? WHERE seq=1", "missions SET data=?", "tasks SET key=?, title=title", "goals SET report=?", "threads SET settings=?", "user_settings SET value=?",
+                f"transcript SET content=? WHERE agent_id='{worker}' AND seq=1"):
+        app.db.conn.execute(f"UPDATE main.{sql}", (bad,))
     blob = next((tmp_path / "home" / "threads").glob("*/history/sealed/blobs/*/*"))
     blob.write_bytes(b"wr-blob:1:0011223344556677:x")
     close(app)
     there = cfg_at(tmp_path)
-    monkeypatch.setattr(config, "load", lambda: there)
-    assert sealing.main(["decrypt"]) == 1 and "messages.content" in caplog.text and str(blob) in caplog.text and "Nothing was changed" in caplog.text
-    monkeypatch.undo()
+
+    def command(name):
+        with monkeypatch.context() as m:
+            m.setattr(config, "load", lambda: there)
+            return sealing.main([name])
+    assert command("decrypt") == 1 and "messages.content" in caplog.text and str(blob) in caplog.text and "Nothing was changed" in caplog.text
     close(App(cfg_at(tmp_path)))                                       # so it still starts
-    monkeypatch.setattr(config, "load", lambda: there)
-    assert sealing.main(["decrypt", "--leave-damaged"]) == 0
-    monkeypatch.undo()
-    app = App(cfg_at(tmp_path, None))
-    after = told(app)
-    assert after["messages"][0]["content"].startswith("wr-enc:") and after["messages"][1:] == before["messages"][1:] and after["memory"] == before["memory"]
+    assert command("repair") == 0 and command("repair") == 0 and "nothing to repair" in caplog.text
+    kept = [json.loads(line) for line in next((tmp_path / "home" / "unreadable").glob("*.jsonl")).read_text("utf-8").splitlines()]
+    assert {r["table"] for r in kept} == {"messages", "missions", "tasks", "goals", "threads", "user_settings", "transcript"} and any(r["row"].get("content") == bad for r in kept)
+    assert not blob.exists() and [p for p in (tmp_path / "home" / "unreadable").iterdir() if p.name.endswith(blob.name)]
+    for encryption in (FILE, None):
+        api = api_module.create_app(cfg_at(tmp_path, encryption))
+        app = api.state.core
+        after = told(app)
+        assert after["messages"][0]["content"] == sealing.GONE and after["messages"][1:] == before["messages"][1:] and after["memory"] == before["memory"]
+        assert app.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id=?", worker) == 0 and "start afresh" in app.db.val("SELECT body FROM inbox WHERE agent_id=? ORDER BY id DESC", worker)
+        assert app.db.val("SELECT report FROM goals") is None
+
+        async def use():
+            app.runtime.recover()
+            app.runtime.step()
+            for thread in app.db.all("SELECT id FROM threads"):
+                assert app.store.thread_obj(thread["id"])["settings"] == {}
+            await app.runtime.shutdown()
+        asyncio.run(use())
+        close(app)
+        if encryption:
+            assert command("decrypt") == 0
+
+
+def test_an_agent_at_work_when_its_namespace_is_left_out_comes_back(tmp_path):
+    """In the middle of a model call, it sees its own thread disappear. What it had been sent is not lost either."""
+    app = App(cfg_at(tmp_path))
+    app.store.add_user("ann", "Ann")
+    a, b = crew(app), crew(app, title="Two")
+    hers = crew(app, tid=app.store.create_thread("b", "ann")["id"])
+    other = app.store.add_message(b["tid"], "user", "x")["id"]
+    good = app.db.conn.execute("SELECT content FROM main.messages WHERE id=?", (other,)).fetchone()[0]
+    real, calls = app.provider.complete, []
+
+    async def run():
+        async def slow(req, *args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                app.db.conn.execute("UPDATE main.messages SET content='planted' WHERE id=?", (other,))
+                with pytest.raises(PlaintextError) as e:
+                    app.store.message_row(other)
+                app.runtime._cannot_read(e.value)                      # as when somebody else in the engine meets it
+                await asyncio.sleep(60)                                # the call is not waited for
+            return await real(req, *args, **kwargs)
+        app.provider.complete = slow
+        app.store.push(a["worker"], "notice", "the only copy of this")
+        await app.start()
+        await until(lambda: app.runtime._resting(a["worker"]) and a["worker"] not in app.runtime.turns, timeout=20, what="the turn to end")
+        status = app.db.conn.execute("SELECT status FROM main.agents WHERE id=?", (a["worker"],)).fetchone()[0]
+        assert status == "running"
+        app.store.push(hers["worker"], "notice", "go")
+        app.runtime.poke()
+        await until(lambda: app.db.val("SELECT turns FROM agents WHERE id=?", hers["worker"]), timeout=20, what="the others to go on")
+        app.db.conn.execute("UPDATE main.messages SET content=? WHERE id=?", (good, other))
+        app.db.seal._looked -= 1000
+        app.runtime.poke()
+        await until(lambda: (app.db.val("SELECT turns FROM agents WHERE id=?", a["worker"]) or 0) >= 2, timeout=20, what="it to come back")
+        await settled(app)
+        await app.runtime.shutdown()
+    asyncio.run(run())
+    said = app.db.val("SELECT GROUP_CONCAT(content) FROM transcript WHERE agent_id=?", a["worker"])
+    assert "the only copy of this" in said and "could not be opened for a while" in said
+    assert app.db.val("SELECT status FROM agents WHERE id=?", a["worker"]) != "error"
     close(app)
+
+
+def test_a_turn_that_finds_its_thread_gone_has_not_failed(two):
+    """When it was left out in the very moment before the turn looked."""
+    _, app, a, _ = two
+    app.store.push(a["worker"], "notice", "x")
+
+    async def turn(agent_id):
+        app.db.seal.broken = {"namespace": {"local"}}
+        app.db.shadow()
+        app.store.agent_row(agent_id)
+    app.runtime._turn = turn
+    asyncio.run(app.runtime._guarded_turn(a["worker"]))
+    app.db.seal.broken = {}
+    app.db.shadow()
+    assert app.store.agent_row(a["worker"])["status"] != "error" and app.db.val("SELECT status FROM tasks WHERE id=?", a["task"]) != "failed"
+
+
+def test_what_an_agent_had_taken_from_its_queue_goes_back(two):
+    """It is cut off after taking a message and before writing it down."""
+    _, app, a, _ = two
+    app.store.push(a["worker"], "notice", "the only copy")
+    app.db.conn.execute("UPDATE main.memory_log SET title='x'")
+    context = app.runtime._context
+
+    def breaking(agent):
+        app.db.conn.execute("UPDATE main.threads SET settings='planted' WHERE id=?", (a["tid"],))
+        return context(agent)
+    app.runtime._context = breaking
+
+    async def run():
+        await app.runtime._guarded_turn(a["worker"])
+    asyncio.run(run())
+    assert app.db.conn.execute("SELECT COUNT(*) FROM main.inbox WHERE agent_id=? AND delivered_at IS NULL", (a["worker"],)).fetchone()[0] >= 1
 
 
 @pytest.mark.parametrize("cut", ["unlink", "rmtree"])
@@ -570,12 +677,65 @@ def test_an_older_key_store_is_noticed(tmp_path):
     assert app.store.thread_row(newer)["title"] == "newer"
     close(app)
     shutil.copy(tmp_path / "older.db", keys)
-    app = App(cfg_at(tmp_path, replace(FILE, keys_are_lost=True)))
+    with pytest.raises(DatabaseError, match="WARDROOM_KEYS_ARE_LOST=2"):
+        App(cfg_at(tmp_path, replace(FILE, keys_are_lost="1")))
+    api = api_module.create_app(cfg_at(tmp_path, replace(FILE, keys_are_lost="2")))
+    app = api.state.core
     app.db.set_user_setting("ann", "profile", {"tone": "x"})
-    assert app.store.profile("ann")["tone"] == "x"
-    with pytest.raises(UnknownKey):
-        app.store.thread_row(newer)
+    assert app.store.profile("ann")["tone"] == "x" and app.store.thread_row(newer)["title"] == sealing.GONE
+
+    async def ask():
+        for method, path, body in (("GET", "/api/threads", None), ("GET", "/api/settings", None), ("PATCH", "/api/settings", {"profile": {"tone": "y"}}),
+                                   ("GET", "/api/namespaces", None), ("GET", "/api/attention", None), ("POST", "/api/threads", {"title": "t"})):
+            assert (await http(api, method, path, body))[0] == 200, path
+        await app.stoa.close()
+    asyncio.run(ask())
+    app.db.conn.close()
+    close(App(cfg_at(tmp_path)))                                       # the setting is not needed again
+
+
+def test_a_thread_deleted_since_the_copy_of_the_database_was_made(tmp_path):
+    app = App(cfg_at(tmp_path))
+    a, b = crew(app), crew(app, title="Two")
+    app.db.insert("requests", {"id": "rq_1", "namespace_id": "local", "from_thread_id": b["tid"], "from_agent_id": b["lead"], "to_thread_id": a["tid"], "title": "t",
+                               "brief": "b", "done_when": "d", "status": "accepted", "created_at": now()})
+    path = app.cfg.db_path
+    app.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    shutil.copy(path, tmp_path / "copy.db")
+    asyncio.run(app.delete_thread(a["tid"]))
     close(app)
+    shutil.copy(tmp_path / "copy.db", path)
+    app = App(cfg_at(tmp_path))
+    assert [t["id"] for t in app.db.all("SELECT id FROM threads")] == [b["tid"]] and app.db.val("SELECT status FROM requests") == "cancelled"
+    assert app.db.val("SELECT COUNT(*) FROM agents WHERE thread_id=?", a["tid"]) == 0
+    close(app)
+
+
+def test_a_damaged_thread_does_not_take_the_list_from_everybody(two):
+    api, app, a, b = two
+    app.db.conn.execute("UPDATE main.threads SET title='planted' WHERE id=?", (a["tid"],))
+    status, threads = asyncio.run(http(api, "GET", "/api/threads"))
+    assert status == 200 and {t["id"]: t.get("unreadable", False) for t in threads} == {a["tid"]: True, b["tid"]: False}
+
+
+def test_what_was_begun_by_one_version_is_finished_by_the_next(tmp_path, monkeypatch):
+    app = lived_in(tmp_path)
+    before = told(app)
+    close(app)
+    columns, bound, where = sealing.COLUMNS["messages"]
+    monkeypatch.setitem(sealing.COLUMNS, "messages", (("meta",), bound, where))
+    from wardroom import history
+
+    def die(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(history, "convert_history", die)               # every table is done, the end is not
+    with pytest.raises(KeyboardInterrupt):
+        App(cfg_at(tmp_path))
+    monkeypatch.undo()
+    app = App(cfg_at(tmp_path))
+    assert told(app) == before
+    close(app)
+    assert holds(tmp_path, "zebrafinch says") == []
 
 
 def test_a_namespace_that_rests_loses_nothing_meanwhile(two):

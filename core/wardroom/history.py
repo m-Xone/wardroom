@@ -75,7 +75,7 @@ class Files:
         (self.root / f"base-{task_id}.json").unlink(missing_ok=True)
 
 
-def damaged_history(conn: sqlite3.Connection, seal: "Seal", home: Path) -> list[str]:
+def damaged_history(conn: sqlite3.Connection, seal: "Seal", home: Path) -> list[Path]:
     """The encrypted files that do not open."""
     bad = []
     for (thread_id,) in conn.execute("SELECT id FROM main.threads").fetchall():
@@ -85,18 +85,17 @@ def damaged_history(conn: sqlite3.Connection, seal: "Seal", home: Path) -> list[
                 try:
                     files._read(path, path.name)
                 except (DecryptError, NoKeys):
-                    bad.append(str(path))
+                    bad.append(path)
     return bad
 
 
-def convert_history(conn: sqlite3.Connection, seal: "Seal", home: Path, on: bool, skip: frozenset[str] = frozenset()) -> None:
-    """Every thread's, to the other form, without the files in `skip`. What was there goes last, so this can be cut off and
-    started again."""
+def convert_history(conn: sqlite3.Connection, seal: "Seal", home: Path, on: bool) -> None:
+    """Every thread's, to the other form. What was there goes last, so this can be cut off and started again."""
     for (thread_id,) in conn.execute("SELECT id FROM main.threads").fetchall():
         folder = home / "threads" / thread_id / "history"
         old, new = Files(folder, thread_id, None if on else seal), Files(folder, thread_id, seal if on else None, durable=True)
-        names = [p.name for p in (old.root / "blobs").glob("*/*") if not p.name.endswith(".tmp") and str(p) not in skip]
-        tasks = [p.name[5:-5] for p in old.root.glob("base-*.json") if str(p) not in skip]
+        names = [p.name for p in (old.root / "blobs").glob("*/*") if not p.name.endswith(".tmp")]
+        tasks = [p.name[5:-5] for p in old.root.glob("base-*.json")]
         versions = conn.execute("SELECT id, manifest FROM main.workspace_versions WHERE thread_id=?", (thread_id,)).fetchall()
         manifests = {m for _, m in versions}
         moved = {name: new.put(old.get(name)) for name in names if name not in manifests}
@@ -117,7 +116,7 @@ def convert_history(conn: sqlite3.Connection, seal: "Seal", home: Path, on: bool
             conn.execute("ROLLBACK")
             raise
         # The bases first: with their blobs gone they could not be converted if this is cut off in between.
-        for left in old.root.glob("base-*"):
+        for left in list(old.root.glob("base-*")):
             left.unlink()
         if (old.root / "blobs").exists():
             shutil.rmtree(old.root / "blobs")

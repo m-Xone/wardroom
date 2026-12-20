@@ -95,7 +95,7 @@ class Runtime:
         self._stopping = False
         self._last_watchdog = 0.0
         self.locked: str | None = None          # why nothing can be decrypted at the moment
-        self.cut_off: set[str] = set()          # agents that this stopped in the middle of a turn
+        self.claimed: dict[str, list[int]] = {}         # what an agent took from its queue and has not written down yet
         self.turn_seats: dict[str, tuple[str, str | None]] = {}          # role and user of each agent in `turns`
         self.outage: dict | None = None         # {kind, detail, since, probes, next_probe} while the model API is down
         self.last_ok = 0.0                      # when a model call last succeeded (time.time())
@@ -144,6 +144,9 @@ class Runtime:
     def _cannot_read(self, e: Exception) -> None:
         if self.app.db.seal.set_aside(e):       # one namespace: the others go on without it
             self.app.db.shadow()
+            for agent_id, task in list(self.turns.items()):
+                if task is not asyncio.current_task() and self._resting(agent_id):
+                    task.cancel()                # to it, its own thread would seem to be gone
             self.poke()
         elif not self.locked:
             self.locked = str(e)
@@ -159,14 +162,28 @@ class Runtime:
             if seal.broken_changed:
                 self.app.db.shadow()
 
+    def _resting(self, agent_id: str) -> bool:
+        """The agent is there, and left out of what the engine reads."""
+        db = self.app.db
+        return db.seal is not None and bool(db.val("SELECT 1 FROM main.agents WHERE id=?", agent_id)) and not db.val("SELECT 1 FROM agents WHERE id=?", agent_id)
+
     def _take_up(self) -> None:
-        """Agents whose turn ended because the key service was away, which is nobody's failure."""
-        for agent_id in list(self.cut_off):
-            if self.app.db.val("SELECT status FROM agents WHERE id=?", agent_id) not in (None, "retired"):
-                self._repair(agent_id)
-                self.store.push(agent_id, "notice", "Your last turn was interrupted, because what is stored here could not be opened for a while. "
-                                                    "Review where you were and continue from there.")
-            self.cut_off.discard(agent_id)
+        """Agents whose turn ended because something could not be opened, which is nobody's failure. They are left marked as
+        running, so that it is known after a restart as well; one that is, and has no turn, has to be sent on its way again."""
+        if self.app.db.seal is None:
+            return
+        for a in self.app.db.all("SELECT id FROM agents WHERE status='running'"):
+            if a["id"] not in self.turns:
+                self._repair(a["id"])
+                self.app.db.update("agents", a["id"], status="idle", activity="")
+                self.store.push(a["id"], "notice", "Your last turn was interrupted, because what is stored here could not be opened for a while. "
+                                                   "Review where you were and continue from there.")
+
+    def _rest(self, agent_id: str) -> None:
+        """End the record of a turn as `_take_up` expects it. What it had taken from its queue and not written down goes back."""
+        taken = self.claimed.get(agent_id)
+        if taken:
+            self.app.db.run(f"UPDATE inbox SET delivered_at=NULL WHERE id IN ({','.join('?' * len(taken))})", *taken)
 
     async def shutdown(self) -> None:
         self._stopping = True
@@ -291,14 +308,19 @@ class Runtime:
                 await self.app.db.seal.warm([self.store.namespace_of(thread)] if thread else [])
             await self._turn(agent_id)
         except asyncio.CancelledError:
-            self.app.db.run("UPDATE agents SET status='idle', activity='' WHERE id=? AND status != 'retired'", agent_id)
+            if self._resting(agent_id):
+                self._rest(agent_id)
+            else:
+                self.app.db.run("UPDATE agents SET status='idle', activity='' WHERE id=? AND status != 'retired'", agent_id)
             raise
         except CryptoError as e:
             self.app.log.error("the turn of %s stopped: %s", agent_id, e)
-            self.app.db.run("UPDATE agents SET status='idle', activity='' WHERE id=? AND status != 'retired'", agent_id)
-            self.cut_off.add(agent_id)
+            self._rest(agent_id)
             self._cannot_read(e)
         except Exception as e:
+            if self._resting(agent_id):          # left out since it began, so what it looked for was not there
+                self._rest(agent_id)
+                return
             self.app.log.exception("turn crashed for %s", agent_id)
             try:
                 self.store.set_agent(agent_id, status="error", activity="", error=f"internal error: {e}")
@@ -308,6 +330,7 @@ class Runtime:
         finally:
             self.turns.pop(agent_id, None)
             self.turn_seats.pop(agent_id, None)
+            self.claimed.pop(agent_id, None)
             self.interrupts.discard(agent_id)
             self.poke()
 
@@ -458,6 +481,7 @@ class Runtime:
             if agent["status"] == "queued":
                 store.set_agent(agent_id, status=self._rest_status(agent))
             return
+        self.claimed[agent_id] = [i["id"] for i in items]
         turn = agent["turns"] + 1
         store.set_agent(agent_id, status="running", turns=turn, activity="reading its queue", error=None, last_active_at=now())
         if store.agent_state(agent_id).get("stopped_by_user"):
@@ -476,6 +500,7 @@ class Runtime:
             blocks.append({"type": "text", "text": render_item(it)})
             tags.append({"kind": it["kind"], "from": it["sender"], "text": it["body"][:8000]})
         store.append_transcript(agent_id, "user", blocks, {"tags": tags})
+        self.claimed.pop(agent_id, None)
         self._system_notes(agent)
 
         inbox_hint = [{"kind": i["kind"], "sender": i["sender"], "body": i["body"], "data": i["data"]} for i in items]

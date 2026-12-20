@@ -23,7 +23,8 @@ Beside the API there are `GET /auth/sign-in?to=<path>`, `GET /auth/callback`, `P
 next) and `GET /auth/signed-out`.
 
 `503` means that the key service cannot be reached, on an install that encrypts: nothing is lost, and the same request works later. `500` with
-"cannot be read" means that a stored value was damaged or changed.
+"cannot be read" means that a stored value was damaged or changed. In `GET /threads` such a thread has `"unreadable": true` and no more than its ids and
+times.
 
 Lists hold the caller's own records. A record of somebody else's is answered with `404`, exactly like one that does not
 exist. `403` means that only an administrator may do this: everything under `/apps`, the credentials and the endpoint under

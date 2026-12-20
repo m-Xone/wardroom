@@ -201,6 +201,7 @@ class Keyring:
         self._found: dict[str, tuple[_Loaded, _DataKeys]] = {}         # by key id, for `key`
         self.lock = threading.RLock()              # held while keys are looked at or changed, never while the KMS is asked
         self._away: KMSUnavailable | None = None        # since a caller that cannot wait found the KMS away
+        self.patience = 0.0                        # longer than NOW_SECONDS while nothing else is waiting, as at the start
         self._asker: asyncio.AbstractEventLoop | None = None         # the loop on which such callers have it asked
         self._checked = False
         self._timer: asyncio.TimerHandle | None = None
@@ -210,6 +211,9 @@ class Keyring:
 
     def scopes(self) -> set[tuple[str, str]]:
         return self._store.scopes() if self._store else set()
+
+    def destroyed_threads(self) -> set[str]:
+        return self._store.destroyed_threads() if self._store else set()
 
     # -- opening -----------------------------------------------------------------------------------------------------
     async def open_thread(self, user_id: str, thread_id: str, *, create: bool = False) -> Scope:
@@ -254,10 +258,10 @@ class Keyring:
         # time either: looking up a name can hang for much longer, and cannot be cancelled.
         answer = asyncio.run_coroutine_threadsafe(asking, self._asking_loop())
         try:
-            return answer.result(NOW_SECONDS)
+            return answer.result(self.patience or NOW_SECONDS)
         except TookTooLong:
             answer.cancel()
-            raise KMSUnavailable(f"the KMS did not answer within {NOW_SECONDS:.0f} seconds") from None
+            raise KMSUnavailable(f"the KMS did not answer within {self.patience or NOW_SECONDS:.0f} seconds") from None
 
     def _asking_loop(self) -> asyncio.AbstractEventLoop:
         with self.lock:
@@ -269,15 +273,20 @@ class Keyring:
     def _look_for_it(self, e: KMSUnavailable) -> None:
         """Until it is back, nobody else is kept waiting to find out that it is not: one task looks, in the background."""
         async def look() -> None:
-            while self._away:
-                await asyncio.sleep(AWAY_SECONDS)
-                try:
-                    await self._unwrap(self._store.fact("check") or "", CHECK)
-                except KMSUnavailable:
-                    continue
-                except KMSError:
-                    pass                     # it answers, at least; what it says is for the callers to hear
-                self._away = None
+            try:
+                while self._away:
+                    await asyncio.sleep(AWAY_SECONDS)
+                    try:
+                        await self._unwrap(self._store.fact("check") or "", CHECK)
+                    except KMSUnavailable:
+                        continue
+                    except KMSError:
+                        pass                 # it answers, at least; what it says is for the callers to hear
+                    return
+            except Exception:
+                log.exception("looking whether the KMS is back failed")
+            finally:
+                self._away = None            # whatever ended this: the next caller finds out for itself
         with self.lock:
             if self._away is None and not all(getattr(k, "immediate", False) for k in (self._kms, *self._previous)):
                 self._away = e
@@ -418,14 +427,21 @@ class Keyring:
             raise
 
     async def _refused_altogether(self, e: KMSRefused) -> None:
-        """If the KMS refuses the store's own test value as well, this is not about one user: an expired token, say, or a
-        policy that was changed. That is put right without anybody's keys having to be forgotten meanwhile."""
-        kept = self._store.fact("check")
-        if kept is not None:
-            try:
-                await self._unwrap(kept, CHECK)
-            except KMSError:
-                raise KMSUnavailable(f"the KMS refuses everything it is asked: {e}") from None
+        """If the KMS refuses the store's own test value as well, and the users added last, this is not about one user: an
+        expired token, say, or a policy that was changed. That is put right without anybody's keys having to be forgotten
+        meanwhile. (The test value alone says too little: like the oldest users' keys, it may need a version of the
+        organization key that is not allowed any more.)"""
+        others = [(self._store.fact("check"), CHECK), *((r["wrapped"], f"user:{r['user_id']}") for r in self._store.newest_users(3))]
+        for wrapped, context in others:
+            if wrapped is not None:
+                try:
+                    await self._unwrap(wrapped, context)
+                    return
+                except KMSUnavailable:
+                    raise
+                except KMSRefused:
+                    pass
+        raise KMSUnavailable(f"the KMS refuses everything it is asked: {e}") from None
 
     def _install(self, user_id: str, row: sqlite3.Row, raw: bytes) -> None:
         with self.lock:

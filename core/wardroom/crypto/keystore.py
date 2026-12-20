@@ -109,6 +109,9 @@ class KeyStore:
     def user(self, user_id: str) -> sqlite3.Row | None:
         return next(iter(self._rows("SELECT * FROM users WHERE user_id=?", user_id)), None)
 
+    def newest_users(self, count: int) -> list[sqlite3.Row]:
+        return self._rows("SELECT * FROM users WHERE state='active' ORDER BY created_at DESC, wrapped_at DESC LIMIT ?", count)
+
     def users(self, wrapped_before: float | None = None) -> list[str]:
         """Users with keys; with a time, those whose user key was last wrapped before it."""
         limit = float("inf") if wrapped_before is None else wrapped_before
@@ -182,7 +185,12 @@ class KeyStore:
 
     def destroy_scope(self, user_id: str, kind: str, scope_id: str) -> None:
         with self._change():
-            self._conn.execute("DELETE FROM data_keys WHERE user_id=? AND kind=? AND scope_id=?", (user_id, kind, scope_id))
+            if self._conn.execute("DELETE FROM data_keys WHERE user_id=? AND kind=? AND scope_id=?", (user_id, kind, scope_id)).rowcount:
+                # That it was destroyed, and is not merely missing: an older copy of the main database may still have the rows.
+                self._conn.execute("INSERT INTO facts VALUES (?, ?) ON CONFLICT DO NOTHING", (f"destroyed:{kind}:{scope_id}", str(int(time.time()))))
+
+    def destroyed_threads(self) -> set[str]:
+        return {r["name"].split(":", 2)[2] for r in self._rows("SELECT name FROM facts WHERE name LIKE 'destroyed:thread:%'")}
 
     # -- facts about the store itself --------------------------------------------------------------------------------
     def fact(self, name: str) -> str | None:

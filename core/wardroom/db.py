@@ -220,6 +220,20 @@ OWNED = {"threads": ("owner_id", "namespace_id"), "memory": ("namespace_id",), "
 SHARED_LIMITS = ("max_concurrent_agents", "max_concurrent_missions", "max_agents_per_user", "daily_budget_per_user_usd")
 
 
+def drop_thread(conn: sqlite3.Connection, thread_id: str) -> None:
+    """Every row of a thread, inside the caller's transaction. Lessons and memory of its namespace stay: they are not the thread's."""
+    conn.execute("DELETE FROM main.transcript WHERE agent_id IN (SELECT id FROM main.agents WHERE thread_id=?)", (thread_id,))
+    for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "decisions", "workspace_versions", "usage_log", "events"):
+        conn.execute(f"DELETE FROM main.{table} WHERE thread_id=?", (thread_id,))
+    doomed = "scope IN ('thread','mission') AND thread_id=?"
+    conn.execute(f"DELETE FROM main.memory_events WHERE memory_id IN (SELECT id FROM main.memory WHERE {doomed})", (thread_id,))
+    conn.execute(f"DELETE FROM main.memory WHERE {doomed}", (thread_id,))
+    conn.execute("UPDATE main.requests SET status='cancelled', finished_at=? WHERE ? IN (from_thread_id, to_thread_id) AND status IN ('open','accepted')", (now(), thread_id))
+    conn.execute("DELETE FROM main.goal_parts WHERE goal_id IN (SELECT id FROM main.goals WHERE thread_id=?)", (thread_id,))
+    conn.execute("DELETE FROM main.goals WHERE thread_id=?", (thread_id,))
+    conn.execute("DELETE FROM main.threads WHERE id=?", (thread_id,))
+
+
 def user_setting(db: Any, user_id: str | None, key: str, default: Any = None) -> Any:
     raw = db.val("SELECT value FROM user_settings WHERE user_id=? AND key=?", user_id, key)
     return json.loads(raw) if raw is not None else default

@@ -841,3 +841,57 @@ def test_a_store_that_another_process_has_just_begun_is_not_a_changed_one(rig):
         return fact(name)
     rig.store.fact = late
     assert second.open_now("u2", "thread", "b", create=True)
+
+
+def test_looking_for_the_kms_survives_any_error(rig, monkeypatch):
+    from wardroom.crypto import keyring
+    monkeypatch.setattr(keyring, "AWAY_SECONDS", 0.05)
+    ring = rig.ring()
+    ring.open_now("u1", "thread", "a", create=True)
+    rig.clock.now += 3600
+    rig.kms.away = True
+    fact = rig.store.fact
+    rig.store.fact = lambda name: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
+    with pytest.raises(KMSUnavailable):
+        ring.open_now("u1", "thread", "a")
+    time.sleep(0.3)
+    rig.kms.away, rig.store.fact = False, fact
+    until = time.monotonic() + 5
+    while ring._away and time.monotonic() < until:
+        time.sleep(0.02)
+    assert ring.open_now("u1", "thread", "a")
+    ring.close()
+
+
+def test_the_test_value_being_refused_does_not_mean_everything_is(rig):
+    """An organization key whose oldest versions are not allowed any more refuses it, and the oldest users."""
+    ring = rig.ring()
+    for user in ("u1", "u2"):
+        ring.open_now(user, "thread", user, create=True)
+    unwrap = rig.kms.unwrap
+
+    async def old_ones_refused(wrapped, context):
+        if context != "user:u2":
+            raise KMSRefused("no")
+        return await unwrap(wrapped, context)
+    rig.kms.unwrap = old_ones_refused
+    rig.clock.now += 3600
+    with pytest.raises(KMSRefused):
+        ring.open_now("u1", "thread", "u1")
+    assert ring.open_now("u2", "thread", "u2")
+    ring.close()
+
+
+def test_more_patience_while_nothing_else_is_waiting(rig, monkeypatch):
+    from wardroom.crypto import keyring
+    monkeypatch.setattr(keyring, "NOW_SECONDS", 0.1)
+    wrap = rig.kms.wrap
+
+    async def slow(key, context):
+        await asyncio.sleep(0.2)
+        return await wrap(key, context)
+    rig.kms.wrap = slow
+    ring = rig.ring()
+    ring.patience = 10
+    assert ring.open_now("u1", "thread", "a", create=True)
+    ring.close()

@@ -63,9 +63,10 @@ opens the namespaces', stays in HashiCorp Vault.
   are what would bring back a thread that was deleted.
 * **The people who run Vault should not be Wardroom administrators.** Somebody who is both can read everything.
 * **If a stored value is damaged**, whoever opens it is told, and the agents of that namespace rest until it is put right or the thread is
-  deleted. Everybody else goes on.
+  deleted. Everybody else goes on. If there is no better copy, stop Wardroom and run `python -m wardroom.sealing repair` in `core/`. It moves what
+  cannot be read to the folder `unreadable`, as it is, and puts placeholders in its place.
 * **If you put back an older key store**, Wardroom notices that keys are missing and does not start. Put the newest one back. If it is lost,
-  `WARDROOM_KEYS_ARE_LOST=1` goes on without what those keys open.
+  start once with the setting that the message names: it goes on without what those keys open.
 * **If Vault is away**, people can work for up to an hour with what is open. Then pages say so and agents pause, and both go on by
   themselves when it is back.
 * **Not encrypted:** who is in which namespace, times, states, models, costs, which sites sandboxes contacted, sandbox names, people's names
@@ -74,7 +75,7 @@ opens the namespaces', stays in HashiCorp Vault.
 
 A local install can use the same settings. Turning encryption on converts what is there at the next start; copies from before remain in
 `backups` for 30 days. To go back, stop Wardroom and run `python -m wardroom.sealing decrypt` in `core/`, then remove the settings.
-If something is damaged, it says what before changing anything.
+If something is damaged, it says what before changing anything, and `repair` has to come first.
 
 ## What to expect
 

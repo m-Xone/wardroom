@@ -10,7 +10,7 @@ import time
 from . import models
 from .config import Config
 from .crypto import CryptoError
-from .db import DB, EVERYONE, LOCAL, SHARED_LIMITS, NotFound, dumps, now
+from .db import DB, EVERYONE, LOCAL, NotFound, SHARED_LIMITS, drop_thread, dumps, now
 from .endpoint import Endpoint
 from .events import Events
 from .decisions import Decisions
@@ -199,6 +199,8 @@ class App:
         """Change model / effort / verbosity / tone / instructions for a thread. `actor` is 'user' (from the UI)
         or the id of the lead agent acting on the user's request."""
         thread = self.store.thread_row(thread_id)
+        for key in ("profile", "defaults") if make_global else ():
+            self.db.get_user_setting(thread["owner_id"], key)
         settings = json.loads(thread["settings"])
         if make_global and self.store.is_shared(thread_id):
             raise ValueError("this thread is in a shared namespace, so it changes nobody's own settings: use scope 'thread'")
@@ -258,6 +260,8 @@ class App:
 
     def apply_global_settings(self, patch: dict, user_id: str = LOCAL) -> None:
         """Settings changed by `user_id`: their own, and the install's. The API lets only administrators send the latter."""
+        for key in ("profile", "defaults", "limits"):
+            self.db.get_user_setting(user_id, key)           # an error if it cannot be read: it is about to be written again
         # The model endpoint and environment: checked in full before anything in this request is stored, and put in
         # force last, so that a request with an invalid part leaves it exactly as it was.
         endpoint = self.endpoint.check(patch["endpoint"]) if patch.get("endpoint") is not None else None
@@ -388,22 +392,10 @@ class App:
         for tell in (self.orch._goals_of_deleted, self.orch._requests_of_deleted):
             try:
                 tell(thread_id)
-            except CryptoError as e:
+            except (CryptoError, NotFound) as e:
                 self.log.error("deleting %s, whoever waited for it could not be told: %s", thread_id, e)
         with self.db.tx():
-            if agent_ids:
-                marks = ",".join("?" * len(agent_ids))
-                self.db.run(f"DELETE FROM transcript WHERE agent_id IN ({marks})", *agent_ids)
-            for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "decisions", "workspace_versions", "usage_log", "events"):
-                self.db.run(f"DELETE FROM {table} WHERE thread_id=?", thread_id)
-            # Thread- and mission-scope memory goes with the thread, and its history with it. Family lessons and
-            # global memory stay: they belong to a role and to the user, not to this thread.
-            doomed = "scope IN ('thread','mission') AND thread_id=?"
-            self.db.run(f"DELETE FROM memory_events WHERE memory_id IN (SELECT id FROM memory WHERE {doomed})", thread_id)
-            self.db.run(f"DELETE FROM memory WHERE {doomed}", thread_id)
-            self.db.run("DELETE FROM goal_parts WHERE goal_id IN (SELECT id FROM main.goals WHERE thread_id=?)", thread_id)
-            self.db.run("DELETE FROM goals WHERE thread_id=?", thread_id)
-            self.db.run("DELETE FROM threads WHERE id=?", thread_id)
+            drop_thread(self.db.conn, thread_id)
         if self.db.seal:                 # at once: whatever is still said about it belongs to nobody, and is under no key of its own
             self.db.seal.forget_thread(namespace, thread_id)
             self.db.run("DELETE FROM events WHERE thread_id=?", thread_id)

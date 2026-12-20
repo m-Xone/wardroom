@@ -181,8 +181,8 @@ def create_app(cfg: Config) -> FastAPI:
     # ---------------------------------------------------------------- threads & conversation
     @routes.get("/threads", USER)
     async def threads(archived: int = 0, v: Viewer = Depends(routes.viewer)):
-        rows = v.db.all("SELECT * FROM threads WHERE archived=? ORDER BY updated_at DESC", 1 if archived else 0)
-        return [v.store.thread_obj(row) for row in rows]
+        ids = [r["id"] for r in v.db.all("SELECT id FROM threads WHERE archived=? ORDER BY updated_at DESC", 1 if archived else 0)]
+        return [v.store.thread_line(i) for i in ids]
 
     @routes.post("/threads", USER)
     async def create_thread(body: dict = Body(default={}), v: Viewer = Depends(routes.viewer)):
