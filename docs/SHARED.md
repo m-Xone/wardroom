@@ -9,7 +9,8 @@ and is not changed by it.
 * **There is no recovery kit yet.** Whoever loses the organization key or the key store loses everything. That is the next step.
 * **Everybody's agents use one model credential**, the one an administrator saves in Settings.
 * **No app hosting or previews.** Apps have no owners yet.
-* **Never tried with a real identity provider or a real Vault**, only with stand-ins in the tests that speak the same protocols.
+* **Little tried.** Signing in was tried by hand with Keycloak 26.8 and encryption with Vault 2.2, each on one machine; no other provider, and no
+  organization's own setup.
 * The sign-in has had one independent review, by another AI agent and not by a person. What it found is fixed.
 
 ## Set it up
