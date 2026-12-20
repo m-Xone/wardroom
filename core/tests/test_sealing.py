@@ -81,6 +81,8 @@ def close(app: App) -> None:
     asyncio.run(app.stoa.close())
     app.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     app.db.conn.close()
+    if app.db.seal:
+        app.db.seal.ring.release()
 
 
 def holds(folder: Path, word: str) -> list[str]:
@@ -691,7 +693,25 @@ def test_an_older_key_store_is_noticed(tmp_path):
         await app.stoa.close()
     asyncio.run(ask())
     app.db.conn.close()
+    app.db.seal.ring.release()
     close(App(cfg_at(tmp_path)))                                       # the setting is not needed again
+
+
+def test_a_start_that_fails_lets_go_of_the_key_store(tmp_path, monkeypatch):
+    closed, close_store = [], sealing.KeyStore.close
+    monkeypatch.setattr(sealing.KeyStore, "close", lambda self: (closed.append(1), close_store(self)))
+    app = App(cfg_at(tmp_path))
+    crew(app)
+    close(app)
+    key = tmp_path / "home" / "keys" / "organization.json"
+    key.rename(tmp_path / "away.json")
+    with pytest.raises(DatabaseError):
+        App(cfg_at(tmp_path))
+    (tmp_path / "away.json").rename(key)
+    monkeypatch.setattr(sealing, "_has_its_keys", lambda *a: (_ for _ in ()).throw(DatabaseError("no")))
+    with pytest.raises(DatabaseError):
+        App(cfg_at(tmp_path))
+    assert len(closed) == 3
 
 
 def test_a_thread_deleted_since_the_copy_of_the_database_was_made(tmp_path):

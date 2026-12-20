@@ -354,16 +354,20 @@ def open_seal(conn: sqlite3.Connection, home: Path, wanted: Encryption | None) -
     if state and "columns" not in state:
         raise DatabaseError("The database was encrypted by a version of Wardroom that was never released. Go back to a copy from before, in the folder 'backups'.")
     seal = Seal(conn, _keyring(home, wanted, create=not state))
-    if state.get("state") == "on":
-        _has_its_keys(conn, seal, home, wanted)
-    while True:
-        state = state_of(conn)
-        # What was begun is finished as it was begun. Then come the columns that a newer Wardroom encrypts and that one did not.
-        todo = state["todo"] if state.get("state") == "encrypting" else _missing(state.get("columns", {}))
-        if not todo:
-            break
-        _convert(conn, seal, home, state, "encrypting", todo)
-    seal.ring.patience = 0.0
+    try:
+        if state.get("state") == "on":
+            _has_its_keys(conn, seal, home, wanted)
+        while True:
+            state = state_of(conn)
+            # What was begun is finished as it was begun. Then come the columns that a newer Wardroom encrypts and that one did not.
+            todo = state["todo"] if state.get("state") == "encrypting" else _missing(state.get("columns", {}))
+            if not todo:
+                break
+            _convert(conn, seal, home, state, "encrypting", todo)
+        seal.ring.patience = 0.0
+    except BaseException:
+        seal.ring.release()
+        raise
     return seal
 
 
@@ -373,11 +377,14 @@ def _missing(have: dict) -> dict[str, list[str]]:
 
 
 def _keyring(home: Path, wanted: Encryption, create: bool) -> Keyring:
+    ring = None
     try:
         ring = Keyring(Mode.REQUIRED, KeyStore(wanted.store_path(home), create=create), wanted.kms(home))
         ring.patience = 30.0                                              # nothing else is waiting yet
         ring.open_now(INSTALL, PERSONAL, INSTALL, create=create)          # asks the KMS once: a wrong key shows now
     except CryptoError as e:
+        if ring:
+            ring.release()
         raise DatabaseError(f"The database cannot be opened, because its keys cannot be: {e}") from e
     return ring
 
@@ -577,7 +584,7 @@ def main(argv: list[str]) -> int:
         cfg = config.load()
         if not cfg.db_path.exists() or cfg.encryption is None:
             raise DatabaseError("There is no database here, or WARDROOM_ENCRYPTION is not set as it was.")
-        db = DB(cfg.db_path)
+        db, seal = DB(cfg.db_path), None
         try:
             db.conn.execute("PRAGMA locking_mode=EXCLUSIVE")
             try:
@@ -602,6 +609,8 @@ def main(argv: list[str]) -> int:
             _convert(db.conn, seal, cfg.home, state, "decrypting", state["todo"] if state["state"] == "decrypting" else state["columns"])
         finally:
             db.conn.close()
+            if seal:
+                seal.ring.release()
     except (DatabaseError, CryptoError, ValueError) as e:
         log.error("%s", e)
         return 1

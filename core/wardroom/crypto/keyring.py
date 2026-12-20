@@ -469,6 +469,12 @@ class Keyring:
             self._asker.call_soon_threadsafe(self._asker.stop)
             self._asker = None
 
+    def release(self) -> None:
+        """`close`, and let go of the key store's file, which on Windows nobody else can move or replace until then."""
+        self.close()
+        if self._store is not None:
+            self._store.close()
+
     def sweep(self) -> None:
         """Forget what has run out. Runs by itself while anything is loaded; without it an unused key would only be
         noticed to be too old when somebody next asks for it."""
