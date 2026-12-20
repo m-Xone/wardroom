@@ -11,7 +11,7 @@ and is not changed by it.
 * **No app hosting or previews.** Apps have no owners yet.
 * **Little tried.** Signing in was tried by hand with Keycloak 26.8 and encryption with Vault 2.2, each on one machine; no other provider, and no
   organization's own setup.
-* The sign-in has had one independent review, by another AI agent and not by a person. What it found is fixed.
+* Sign-in and encryption have been reviewed by other AI agents, and not by a person. What they found is fixed, or listed here as a step or a limit.
 
 ## Set it up
 

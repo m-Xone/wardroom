@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .crypto import CryptoError, KMSUnavailable
 from .db import NotFound, new_id, now
 
 if TYPE_CHECKING:
@@ -121,4 +122,12 @@ def describe(db, row: dict) -> dict:
 
 def listing(db) -> list[dict]:
     """Every namespace `db` can see, the private one first."""
-    return [describe(db, r) for r in db.all("SELECT * FROM namespaces ORDER BY kind, name COLLATE NOCASE")]
+    rows = []
+    for r in db.all("SELECT id, kind, created_at FROM namespaces"):
+        try:
+            rows.append({**r, "name": db.val("SELECT name FROM namespaces WHERE id=?", r["id"])})
+        except KMSUnavailable:
+            raise
+        except CryptoError:
+            rows.append({**r, "name": "A namespace that cannot be read"})
+    return [describe(db, r) for r in sorted(rows, key=lambda r: (r["kind"], r["name"].casefold()))]

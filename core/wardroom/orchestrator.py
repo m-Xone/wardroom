@@ -115,11 +115,12 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         if self.is_solo(m):
             self._start_solo(m)
             return
-        director = self.store.create_agent(m["thread_id"], "director", mission_id=m["id"])
-        self.store.set_mission(m["id"], status="running", director_agent_id=director["id"], started_at=now())
-        self.store.add_message(m["thread_id"], "notice", f"Mission started: {m['title']}",
-                               meta={"kind": "mission_started", "mission_id": m["id"]})
-        self.store.push(director["id"], "mission_kickoff", self.work_order(m), sender="lead", data={"mission_id": m["id"]})
+        with self.db.tx():             # all of it or none: a mission without its kick-off would wait for nothing
+            director = self.store.create_agent(m["thread_id"], "director", mission_id=m["id"])
+            self.store.set_mission(m["id"], status="running", director_agent_id=director["id"], started_at=now())
+            self.store.add_message(m["thread_id"], "notice", f"Mission started: {m['title']}",
+                                   meta={"kind": "mission_started", "mission_id": m["id"]})
+            self.store.push(director["id"], "mission_kickoff", self.work_order(m), sender="lead", data={"mission_id": m["id"]})
 
     def work_order(self, m: dict) -> str:
         """What a director is handed for mission `m`: at kick-off, and again when an heir takes the seat over."""

@@ -84,6 +84,13 @@ def render_item(item: dict) -> str:
     return f'<item kind="{item["kind"]}" from="{sender}" at="{local_stamp()}">\n{body}\n</item>'
 
 
+LOCKED_SECONDS = 3.0           # between looks at whether what is stored can be opened again
+
+
+class Locked(Exception):
+    """Nothing can be opened yet: this round is left out."""
+
+
 class Runtime:
     def __init__(self, app: "App"):
         self.app = app
@@ -94,6 +101,7 @@ class Runtime:
         self._wake = asyncio.Event()
         self._stopping = False
         self._last_watchdog = 0.0
+        self.look_at = 0.0                      # when to see whether it can be
         self.locked: str | None = None          # why nothing can be decrypted at the moment
         self.claimed: dict[str, list[int]] = {}         # what an agent took from its queue and has not written down yet
         self.turn_seats: dict[str, tuple[str, str | None]] = {}          # role and user of each agent in `turns`
@@ -124,12 +132,16 @@ class Runtime:
         recovered = False
         while not self._stopping:
             try:
+                if self.locked and not await self._answers_again():
+                    raise Locked
                 if not recovered:
                     self.recover()
                     recovered = True
                 self._take_up()
                 self.step()
                 self._opened()
+            except Locked:
+                pass
             except CryptoError as e:
                 self._cannot_read(e)
             except Exception:
@@ -148,9 +160,22 @@ class Runtime:
                 if task is not asyncio.current_task() and self._resting(agent_id):
                     task.cancel()                # to it, its own thread would seem to be gone
             self.poke()
-        elif not self.locked:
+            return
+        self.look_at = time.monotonic() + LOCKED_SECONDS
+        if not self.locked:
             self.locked = str(e)
             self.app.log.error("agents are paused, because what they work on cannot be opened: %s", e)
+
+    async def _answers_again(self) -> bool:
+        """Whether to go on after a pause. Asked every few seconds: every turn that starts would ask as well, and in vain."""
+        if time.monotonic() < self.look_at:
+            return False
+        try:
+            await self.app.db.seal.ring.answers()
+            return True
+        except CryptoError:
+            self.look_at = time.monotonic() + LOCKED_SECONDS
+            return False
 
     def _opened(self) -> None:
         if self.locked:
@@ -577,6 +602,7 @@ class Runtime:
                     result_hint.append({"name": c["name"], "content": text, "is_error": is_error})
                 out_tags: list[dict] = []
                 arrived = store.claim_inbox(agent_id)       # steering: fold in whatever landed while we were busy
+                self.claimed[agent_id] = [it["id"] for it in arrived]
                 for it in arrived:
                     out_blocks.append({"type": "text", "text": render_item(it)})
                     out_tags.append({"kind": it["kind"], "from": it["sender"], "text": it["body"][:8000]})
@@ -587,6 +613,7 @@ class Runtime:
                     out_blocks.append({"type": "text", "text": "[This turn was interrupted by the user. Stop here; you will be woken when there is more to do.]"})
                     out_tags.append({"kind": "notice", "from": "system"})
                 store.append_transcript(agent_id, "user", out_blocks, {"tags": out_tags})
+                self.claimed.pop(agent_id, None)
                 self._system_notes(agent)
                 if interrupted:
                     raise Interrupted()

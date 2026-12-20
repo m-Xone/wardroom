@@ -697,6 +697,114 @@ def test_an_older_key_store_is_noticed(tmp_path):
     close(App(cfg_at(tmp_path)))                                       # the setting is not needed again
 
 
+def test_repair_does_not_take_an_older_key_store_for_damage(tmp_path, monkeypatch, caplog):
+    app = App(cfg_at(tmp_path))
+    crew(app)
+    close(app)
+    keys = tmp_path / "home" / "keys" / "keys.db"
+    shutil.copy(keys, tmp_path / "older.db")
+    app = App(cfg_at(tmp_path))
+    newer = app.store.create_thread("newer")["id"]
+    close(app)
+    shutil.copy(keys, tmp_path / "newest.db")
+    shutil.copy(tmp_path / "older.db", keys)
+    there = cfg_at(tmp_path)
+    for name in ("repair", "decrypt"):
+        with monkeypatch.context() as m:
+            m.setattr(config, "load", lambda: there)
+            assert sealing.main([name]) == 1
+    assert caplog.text.count("older copy of the key store") == 2 and not (tmp_path / "home" / "unreadable").exists()
+    shutil.copy(tmp_path / "newest.db", keys)
+    app = App(cfg_at(tmp_path))
+    assert app.store.thread_row(newer)["title"] == "newer"
+    close(app)
+
+
+@pytest.mark.parametrize("first", ["repair", "decrypt"])
+def test_columns_that_are_not_encrypted_yet_are_not_damaged(tmp_path, monkeypatch, first):
+    app = lived_in(tmp_path)
+    before = told(app)
+    close(app)
+    columns, bound, where = sealing.COLUMNS["messages"]
+    monkeypatch.setitem(sealing.COLUMNS, "messages", (("meta",), bound, where))
+    close(App(cfg_at(tmp_path)))
+    monkeypatch.undo()
+    there = cfg_at(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(config, "load", lambda: there)
+        assert sealing.main([first]) == 0                              # by the newer version, before it has ever started
+    assert not (tmp_path / "home" / "unreadable").exists()
+    app = App(cfg_at(tmp_path, FILE if first == "repair" else None))
+    assert told(app) == before
+    close(app)
+
+
+def test_a_refused_namespace_is_not_asked_for_over_and_over(remote):
+    _, app, kms = remote
+    clock = [1000.0]
+    app.db.seal.ring._clock = lambda: clock[0]
+    app.store.add_user("ann", "Ann")
+    a, b = crew(app, tid=app.store.create_thread("a", "ann")["id"]), crew(app)
+    for c in (a, b):
+        app.store.push(c["worker"], "notice", "go")
+    clock[0] += 7200
+    kms.refuse_context = "user:ann"
+
+    async def run():
+        await app.start()
+        await until(lambda: app.db.val("SELECT turns FROM agents WHERE id=?", b["worker"]), timeout=20, what="the other namespace to work")
+        await asyncio.sleep(0.5)
+        asked = kms.unwraps
+        await asyncio.sleep(1.5)
+        assert kms.unwraps - asked < 10
+        await app.runtime.shutdown()
+        await app.stoa.close()
+    asyncio.run(run())
+
+
+def test_a_key_service_that_is_away_is_not_asked_over_and_over(remote):
+    _, app, kms = remote
+    clock = [1000.0]
+    app.db.seal.ring._clock = lambda: clock[0]
+    c = crew(app)
+    app.store.push(c["worker"], "notice", "go")
+    clock[0] += 7200
+    kms.away = True
+
+    async def run():
+        await app.start()
+        await until(lambda: app.runtime.locked, timeout=20, what="the engine to pause")
+        asked = kms.unwraps
+        for _ in range(150):
+            app.runtime.poke()
+            await asyncio.sleep(0.01)
+        assert kms.unwraps - asked < 5
+        await app.runtime.shutdown()
+        await app.stoa.close()
+    asyncio.run(run())
+
+
+def test_a_refused_namespace_does_not_take_a_members_other_things(remote):
+    api, app, kms = remote
+    space = app.namespaces.create("local", "Team")["id"]
+    theirs, mine = app.store.create_thread("theirs", "local", space)["id"], app.store.create_thread("mine")["id"]
+    app.store.add_message(theirs, "agent", "?", meta={"kind": "question", "status": "open"})
+    app.db.seal.ring.evict(space)
+    kms.refuse_context = f"user:{space}"
+
+    async def run():
+        status, threads = await http(api, "GET", "/api/threads")
+        assert status == 200 and {t["id"]: t["title"] for t in threads} == {theirs: "This thread cannot be read", mine: "mine"}
+        for method, path, body in (("GET", f"/api/threads/{mine}", None), ("GET", f"/api/threads/{mine}/messages", None), ("GET", "/api/settings", None),
+                                   ("POST", "/api/threads", {"title": "new"})):
+            assert (await http(api, method, path, body))[0] == 200, path
+        assert {n["name"] for n in (await http(api, "GET", "/api/namespaces"))[1]} == {"Private", "A namespace that cannot be read"}
+        assert [i["kind"] for i in (await http(api, "GET", "/api/attention"))[1]["items"]] == ["unreadable"]
+        assert (await http(api, "GET", f"/api/threads/{theirs}"))[0] == 500
+        await app.stoa.close()
+    asyncio.run(run())
+
+
 def test_a_start_that_fails_lets_go_of_the_key_store(tmp_path, monkeypatch):
     closed, close_store = [], sealing.KeyStore.close
     monkeypatch.setattr(sealing.KeyStore, "close", lambda self: (closed.append(1), close_store(self)))

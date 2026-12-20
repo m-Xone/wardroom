@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 
+from .crypto import CryptoError, KMSUnavailable
 from .db import now
 from .goals import stuck
 from .orch_common import MAX_NUDGES
@@ -53,7 +54,21 @@ def _seen_after(db, thread: dict, ts: str | None) -> bool:
     return bool(ts and last_read and last_read >= ts)
 
 
+UNREADABLE = ("Something here cannot be read, because it was damaged or its key is refused. Agents of this namespace rest until that is put right.")
+
+
 def attention(core) -> dict:
+    try:
+        return _attention(core)
+    except KMSUnavailable:
+        raise
+    except CryptoError:          # what else needs the user cannot be told from here, but this does
+        item = {"id": "unreadable:", "kind": "unreadable", "thread_id": None, "thread_title": None, "mission_id": None, "agent_id": None,
+                "title": "Something cannot be read", "detail": UNREADABLE, "since": None}
+        return {"items": [item], "count": 1, "threads": {}}
+
+
+def _attention(core) -> dict:
     db = core.db
     threads = {t["id"]: t for t in db.all("SELECT id, title, unread FROM threads WHERE archived=0")}
     items: list[dict] = []
@@ -121,8 +136,7 @@ def attention(core) -> dict:
                 "takes it over.", None, key=t["id"])
 
     for namespace_id in core.resting():
-        add("unreadable", "", "Agents are resting", "Something here cannot be read, because it was damaged or its key is refused. Agents of this "
-            "namespace rest until that is put right.", None, key=namespace_id)
+        add("unreadable", "", "Agents are resting", UNREADABLE, None, key=namespace_id)
 
     cap, _ = core.store.daily_cap(core.id)
     spent = core.store.spent_today(core.id)

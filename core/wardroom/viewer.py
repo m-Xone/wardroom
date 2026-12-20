@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from .crypto import CryptoError, KMSUnavailable
 from .db import ADMINS, EVERYONE, LOCAL, user_setting
 
 if TYPE_CHECKING:
@@ -151,7 +152,13 @@ class Viewers:
     async def ready(self, user: dict) -> Viewer:
         """`of`, with the keys of the user's namespaces in memory, so that reading does not have to stop and fetch them."""
         if self.core.db.seal:
-            await self.core.db.seal.warm([r["namespace_id"] for r in self.core.db.all("SELECT namespace_id FROM members WHERE user_id=?", user["id"])])
+            for r in self.core.db.all("SELECT namespace_id FROM members WHERE user_id=?", user["id"]):
+                try:
+                    await self.core.db.seal.warm([r["namespace_id"]])
+                except KMSUnavailable:
+                    raise
+                except CryptoError:
+                    pass                 # whoever reads something in there is told; the user's other namespaces are none the worse
         return self.of(user)
 
     def close(self) -> None:

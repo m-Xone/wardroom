@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
 import shutil
 import sqlite3
@@ -31,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from .crypto import (CryptoError, DecryptError, KeysDestroyed, KeyStore, Keyring, KMSRefused, KMSUnavailable, LocalKeyFile, Mode, PlaintextError,
+from .crypto import (CryptoError, DecryptError, KeysDestroyed, KeyStore, Keyring, KMSRefused, KMSUnavailable, LocalKeyFile, Mode, NoKeys, PlaintextError,
                      VaultTransit, values)
 from .crypto.keyring import PERSONAL, THREAD
 from .db import drop_thread, now
@@ -183,7 +184,11 @@ class Seal:
     async def warm(self, namespaces: list[str]) -> None:
         """Have the keys in memory before code that cannot wait needs them."""
         for namespace in namespaces:
-            await self.ring.open_personal(namespace)
+            try:
+                await self.ring.open_personal(namespace)
+            except CryptoError as e:
+                e.place = ("namespaces", (namespace,))          # type: ignore[attr-defined]
+                raise
 
     # ------------------------------------------------------------------ writing
     def close(self, table: str, row: dict, fields: dict | None = None) -> dict:
@@ -356,7 +361,7 @@ def open_seal(conn: sqlite3.Connection, home: Path, wanted: Encryption | None) -
     seal = Seal(conn, _keyring(home, wanted, create=not state))
     try:
         if state.get("state") == "on":
-            _has_its_keys(conn, seal, home, wanted)
+            _has_its_keys(conn, seal, home, wanted, state["columns"])
         while True:
             state = state_of(conn)
             # What was begun is finished as it was begun. Then come the columns that a newer Wardroom encrypts and that one did not.
@@ -389,7 +394,7 @@ def _keyring(home: Path, wanted: Encryption, create: bool) -> Keyring:
     return ring
 
 
-def _has_its_keys(conn: sqlite3.Connection, seal: Seal, home: Path, wanted: Encryption) -> None:
+def _has_its_keys(conn: sqlite3.Connection, seal: Seal, home: Path, wanted: Encryption, encrypted: dict, done: dict | None = None) -> None:
     """An older key store, put back, lacks the keys of what is newer. Going on would make new ones beside those that are
     still in the right store somewhere, and what is written under them would be lost when that one returns."""
     have, destroyed = seal.ring.scopes(), seal.ring.destroyed_threads()
@@ -415,7 +420,7 @@ def _has_its_keys(conn: sqlite3.Connection, seal: Seal, home: Path, wanted: Encr
     log.warning("%s. They get new ones, and what cannot be read is set aside", said)
     for namespace in spaces:
         seal.new_namespace(namespace)
-    repair(conn, seal, home, {})
+    repair(conn, seal, home, encrypted, done or {})
 
 
 def _rows(conn: sqlite3.Connection, table: str, after: int):
@@ -491,22 +496,22 @@ def _namespaces(conn: sqlite3.Connection) -> set[str]:
     return {i for i in found if i and i[0] not in "*@"}
 
 
-def _damaged(conn: sqlite3.Connection, seal: Seal, home: Path, done: dict) -> tuple[dict, list[Path], list[str]]:
-    """What does not open: {table: {row: [columns]}}, files, and the same for people to read. `done` is how far decrypting got."""
+def _damaged(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, done: dict) -> tuple[dict, list[Path], list[str]]:
+    """What does not open: {table: {row: [columns]}}, files, and the same for people to read. `encrypted` are the
+    columns that are, which may not be all of COLUMNS yet: the others hold text that is not to be taken for damage. `done` is
+    how far decrypting got."""
     from .history import damaged_history
     rows_of: dict[str, dict[int, list[str]]] = {}
     said = []
-    for table, (columns, bound, _) in COLUMNS.items():
-        after = done.get(table, -1)
+    for table, columns in encrypted.items():
+        bound, after = COLUMNS[table][1], done.get(table, -1)
         while rows := _rows(conn, table, after):
             after = rows[-1]["rid"]
             for r in rows:
                 for c in columns:
                     try:
                         seal.read(table, c, r[c], *(r[b] for b in bound))
-                    except KMSUnavailable:
-                        raise
-                    except CryptoError as e:
+                    except (DecryptError, NoKeys) as e:         # anything else is about the keys, and not damage
                         rows_of.setdefault(table, {}).setdefault(r["rid"], []).append(c)
                         said.append(f"{table}.{c} {'/'.join(str(r[b]) for b in bound)}: {e}")
     files = damaged_history(conn, seal, home)
@@ -517,10 +522,10 @@ GONE = "[could not be read any more]"
 JSON_COLUMNS = {"settings": "{}", "meta": "{}", "state": "{}", "data": "{}", "value": "{}", "tags": "[]", "depends_on": "[]"}
 
 
-def repair(conn: sqlite3.Connection, seal: Seal, home: Path, done: dict) -> int:
+def repair(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, done: dict) -> int:
     """Set aside what cannot be read, as it is, and put something valid in its place, so that everything around it can be
     used again. An agent with a gap in its transcript could not be understood by the model, so it starts a new one."""
-    rows_of, files, said = _damaged(conn, seal, home, done)
+    rows_of, files, said = _damaged(conn, seal, home, encrypted, done)
     if not said:
         return 0
     folder = home / "unreadable"
@@ -553,6 +558,8 @@ def repair(conn: sqlite3.Connection, seal: Seal, home: Path, done: dict) -> int:
                                                 "data": "{}", "body": "What you had said and done so far was damaged and could not be read any more, so you start afresh. "
                                                 "Look at the task board, the decisions and the workspace to see where things stand."})
                     conn.execute(f"INSERT INTO main.inbox ({', '.join(note)}) VALUES ({', '.join('?' * len(note))})", tuple(note.values()))
+            f.flush()
+            os.fsync(f.fileno())
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
@@ -597,16 +604,17 @@ def main(argv: list[str]) -> int:
                 raise DatabaseError("The database is not encrypted, or encrypting it was not finished. Start Wardroom to finish that.")
             seal = Seal(db.conn, _keyring(cfg.home, cfg.encryption, create=False))
             state.setdefault("done", {})
-            reached = state["done"] if state["state"] == "decrypting" else {}
+            encrypted, reached = (state["todo"], state["done"]) if state["state"] == "decrypting" else (state["columns"], {})
+            _has_its_keys(db.conn, seal, cfg.home, cfg.encryption, encrypted, reached)       # with an older key store, good content looks damaged
             if argv == ["repair"]:
-                if not repair(db.conn, seal, cfg.home, reached):
+                if not repair(db.conn, seal, cfg.home, encrypted, reached):
                     log.info("Everything can be read. There is nothing to repair.")
                 return 0
-            _, _, said = _damaged(db.conn, seal, cfg.home, reached)
+            _, _, said = _damaged(db.conn, seal, cfg.home, encrypted, reached)
             if said:
                 raise DatabaseError(f"Nothing was changed, because some of it cannot be read:\n  {_some(said)}\nIf there is no better copy of the database or the key "
                                     "store, run `python -m wardroom.sealing repair` first: it sets these aside and puts placeholders in their place.")
-            _convert(db.conn, seal, cfg.home, state, "decrypting", state["todo"] if state["state"] == "decrypting" else state["columns"])
+            _convert(db.conn, seal, cfg.home, state, "decrypting", encrypted)
         finally:
             db.conn.close()
             if seal:

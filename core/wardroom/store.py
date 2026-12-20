@@ -6,7 +6,7 @@ import logging
 from typing import Any
 
 from . import feed, models, prompts
-from .crypto import CryptoError, DecryptError, NoKeys
+from .crypto import CryptoError, KMSUnavailable
 from .db import LOCAL, SHARED_LIMITS, DB, Conflict, NotFound, dumps, new_id, now, today  # noqa: F401  (NotFound and Conflict are re-exported)
 from .events import Events
 from .memory import MemoryMixin
@@ -188,7 +188,9 @@ class Store(MemoryMixin):
         """`thread_obj` for the list of threads, which one that is damaged must not take from everybody."""
         try:
             return self.thread_obj(thread_id)
-        except (DecryptError, NoKeys):
+        except KMSUnavailable:
+            raise
+        except CryptoError:
             row = self.db.one("SELECT id, namespace_id, owner_id, created_at, updated_at, archived, lead_agent_id, unread FROM threads WHERE id=?", thread_id) or {}
             return {**row, "owner": {"id": row["owner_id"], "name": self.user_name(row["owner_id"]), "left": self.ownerless(thread_id)}, "archived": bool(row["archived"]),
                     "title": "This thread cannot be read", "unreadable": True, "settings": {}, "state": "idle", "open_missions": 0, "active_agents": 0, "open_questions": 0,

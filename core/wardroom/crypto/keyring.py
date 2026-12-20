@@ -426,6 +426,13 @@ class Keyring:
             self.evict(user_id)              # also what is still in memory: the KMS no longer allows it
             raise
 
+    async def answers(self) -> None:
+        """KMSUnavailable unless the KMS is there and does what it is asked."""
+        try:
+            await self._unwrap(self._store.fact("check") or "", CHECK)
+        except KMSRefused as e:
+            await self._refused_altogether(e)
+
     async def _refused_altogether(self, e: KMSRefused) -> None:
         """If the KMS refuses the store's own test value as well, and the users added last, this is not about one user: an
         expired token, say, or a policy that was changed. That is put right without anybody's keys having to be forgotten
