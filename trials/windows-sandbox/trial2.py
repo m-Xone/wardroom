@@ -278,7 +278,7 @@ def subst_q():
         "python relative x": [str(PY), "-c", "print(open('x').read())"],
         "node /workspace/x": ["node", "-e", "console.log(require('fs').readFileSync('/workspace/x','utf8'))"],
         "cmd \\workspace\\x": ["cmd", "/c", "type \\workspace\\x"],
-        "powershell /workspace/x": ["powershell", "-NoProfile", "-Command", "Get-Content /workspace/x"],
+        "powershell .NET /workspace/x": ["powershell", "-NoProfile", "-Command", "[IO.File]::ReadAllText('/workspace/x')"],
     }
     for label, argv in checks.items():
         show(f"{label} (cwd W:/workspace)", try_run(boxes["ac"], argv, cwd=WS, timeout=50))
@@ -292,7 +292,7 @@ def helper_q():
         "import sys, json\n"
         "sys.path.insert(0, r'%s')\n" % str(SRC) +
         "from acbox import Box\n"
-        "b = Box('wardroom.trial2.ac')\n"
+        "b = Box('wardroom.trial2.ac', caps=('wardroomTrial2Tools',))\n"
         "r = b.run([r'%s','-u','-c', %r], r'%s', json.loads(sys.argv[1]), timeout=60, stream=True)\n" % (str(PY), worker, str(seen(WS))) +
         "print('HELPER DONE', r.code, flush=True)\n")
 
