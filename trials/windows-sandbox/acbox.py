@@ -1,0 +1,251 @@
+"""Trial only: start one command in an AppContainer (or LPAC) inside a Job Object, with ctypes and nothing else.
+
+    box = Box("name"); box.grant(folder, "M"); r = box.run(["cmd", "/c", "ver"], cwd=folder, env={...}, timeout=20)
+"""
+from __future__ import annotations
+
+import ctypes as C
+import ctypes.wintypes as W
+import msvcrt
+import os
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+
+k32 = C.WinDLL("kernel32", use_last_error=True)
+adv = C.WinDLL("advapi32", use_last_error=True)
+uenv = C.WinDLL("userenv", use_last_error=True)
+kbase = C.WinDLL("kernelbase", use_last_error=True)
+P = C.c_void_p
+SIZE = C.c_size_t
+
+HANDLE_LIST, SECURITY_CAPS, JOB_LIST, AAP_POLICY = 0x20002, 0x20009, 0x2000D, 0x2000F
+
+
+class SIDATTR(C.Structure):
+    _fields_ = [("Sid", P), ("Attributes", W.DWORD)]
+
+
+class SECCAPS(C.Structure):
+    _fields_ = [("AppContainerSid", P), ("Capabilities", C.POINTER(SIDATTR)), ("CapabilityCount", W.DWORD),
+                ("Reserved", W.DWORD)]
+
+
+class STARTUPINFO(C.Structure):
+    _fields_ = [("cb", W.DWORD), ("r", W.LPWSTR), ("desktop", W.LPWSTR), ("title", W.LPWSTR), ("x", W.DWORD),
+                ("y", W.DWORD), ("xs", W.DWORD), ("ys", W.DWORD), ("xc", W.DWORD), ("yc", W.DWORD), ("fill", W.DWORD),
+                ("flags", W.DWORD), ("show", W.WORD), ("cb2", W.WORD), ("r2", P), ("hin", W.HANDLE),
+                ("hout", W.HANDLE), ("herr", W.HANDLE)]
+
+
+class STARTUPINFOEX(C.Structure):
+    _fields_ = [("si", STARTUPINFO), ("attrs", P)]
+
+
+class PROCINFO(C.Structure):
+    _fields_ = [("hProcess", W.HANDLE), ("hThread", W.HANDLE), ("pid", W.DWORD), ("tid", W.DWORD)]
+
+
+class BASIC(C.Structure):
+    _fields_ = [("PerProcessUserTime", C.c_int64), ("PerJobUserTime", C.c_int64), ("LimitFlags", W.DWORD),
+                ("MinWS", SIZE), ("MaxWS", SIZE), ("ActiveProcessLimit", W.DWORD), ("Affinity", SIZE),
+                ("Priority", W.DWORD), ("Scheduling", W.DWORD)]
+
+
+class EXTENDED(C.Structure):
+    _fields_ = [("Basic", BASIC), ("io", C.c_uint64 * 6), ("ProcessMemory", SIZE), ("JobMemory", SIZE),
+                ("PeakProcess", SIZE), ("PeakJob", SIZE)]
+
+
+class ACCOUNTING(C.Structure):
+    _fields_ = [("User", C.c_int64), ("Kernel", C.c_int64), ("PUser", C.c_int64), ("PKernel", C.c_int64),
+                ("Faults", W.DWORD), ("Total", W.DWORD), ("Active", W.DWORD), ("Terminated", W.DWORD)]
+
+
+class CPURATE(C.Structure):
+    _fields_ = [("Flags", W.DWORD), ("Rate", W.DWORD)]
+
+
+def _sig(lib, name, res, *args):
+    f = getattr(lib, name)
+    f.restype, f.argtypes = res, args
+    return f
+
+
+CreateJob = _sig(k32, "CreateJobObjectW", W.HANDLE, P, W.LPCWSTR)
+SetJob = _sig(k32, "SetInformationJobObject", W.BOOL, W.HANDLE, C.c_int, P, W.DWORD)
+QueryJob = _sig(k32, "QueryInformationJobObject", W.BOOL, W.HANDLE, C.c_int, P, W.DWORD, P)
+TerminateJob = _sig(k32, "TerminateJobObject", W.BOOL, W.HANDLE, W.UINT)
+Close = _sig(k32, "CloseHandle", W.BOOL, W.HANDLE)
+InitAttrs = _sig(k32, "InitializeProcThreadAttributeList", W.BOOL, P, W.DWORD, W.DWORD, C.POINTER(SIZE))
+UpdateAttr = _sig(k32, "UpdateProcThreadAttribute", W.BOOL, P, W.DWORD, SIZE, P, SIZE, P, P)
+CreateProcess = _sig(k32, "CreateProcessW", W.BOOL, W.LPCWSTR, W.LPWSTR, P, P, W.BOOL, W.DWORD, P, W.LPCWSTR, P, P)
+Wait = _sig(k32, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
+ExitCode = _sig(k32, "GetExitCodeProcess", W.BOOL, W.HANDLE, C.POINTER(W.DWORD))
+CreateProfile = _sig(uenv, "CreateAppContainerProfile", C.c_long, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, P, W.DWORD, C.POINTER(P))
+DeriveSid = _sig(uenv, "DeriveAppContainerSidFromAppContainerName", C.c_long, W.LPCWSTR, C.POINTER(P))
+DeleteProfile = _sig(uenv, "DeleteAppContainerProfile", C.c_long, W.LPCWSTR)
+SidToString = _sig(adv, "ConvertSidToStringSidW", W.BOOL, P, C.POINTER(P))
+StringToSid = _sig(adv, "ConvertStringSidToSidW", W.BOOL, W.LPCWSTR, C.POINTER(P))
+DeriveCap = _sig(kbase, "DeriveCapabilitySidsFromName", W.BOOL, W.LPCWSTR, C.POINTER(C.POINTER(P)), C.POINTER(W.DWORD),
+                 C.POINTER(C.POINTER(P)), C.POINTER(W.DWORD))
+
+
+def check(ok, what):
+    if not ok:
+        raise C.WinError(C.get_last_error(), what)
+
+
+def sid_text(sid) -> str:
+    out = P()
+    check(SidToString(sid, C.byref(out)), "ConvertSidToStringSid")
+    return C.wstring_at(out.value)
+
+
+def capability(name: str):
+    """The SID of a capability; any name has one, so an application can have a capability of its own."""
+    g, s, gn, sn = C.POINTER(P)(), C.POINTER(P)(), W.DWORD(), W.DWORD()
+    check(DeriveCap(name, C.byref(g), C.byref(gn), C.byref(s), C.byref(sn)), "DeriveCapabilitySidsFromName")
+    return s[0]
+
+
+def icacls(*args) -> str:
+    r = subprocess.run(["icacls", *map(str, args)], capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        raise OSError(f"icacls {args}: {(r.stdout + r.stderr).strip()[-300:]}")
+    return r.stdout
+
+
+def grant(path, sid: str, rights: str, inherit: bool = True) -> None:
+    icacls(path, "/grant", f"*{sid}:{'(OI)(CI)' if inherit else ''}{rights}", "/q")
+
+
+def revoke(path, sid: str) -> None:
+    icacls(path, "/remove:g", f"*{sid}", "/q")
+
+
+@dataclass
+class Result:
+    code: int | None
+    out: str
+    seconds: float
+    timed_out: bool = False
+    usage: dict = field(default_factory=dict)
+    left: int = 0       # processes still in the job when the main one ended
+
+
+class Box:
+    def __init__(self, name: str, profile: bool = True, lpac: bool = False, caps: tuple = ()):
+        self.name, self.lpac, self.sid = name, lpac, P()
+        if profile:
+            hr = CreateProfile(name, name, name, None, 0, C.byref(self.sid)) & 0xFFFFFFFF
+            if hr == 0x800700B7:
+                hr = DeriveSid(name, C.byref(self.sid)) & 0xFFFFFFFF
+        else:
+            hr = DeriveSid(name, C.byref(self.sid)) & 0xFFFFFFFF
+        if hr:
+            raise OSError(f"AppContainer profile: 0x{hr:08x}")
+        self.sid_str = sid_text(self.sid)
+        self.caps = [capability(c) for c in caps]
+
+    def delete(self) -> int:
+        return DeleteProfile(self.name) & 0xFFFFFFFF
+
+    def job(self, memory=2 << 30, processes=64, cpu_seconds=None, cpu_percent=None, ui=True):
+        job = CreateJob(None, None)
+        check(job, "CreateJobObject")
+        x = EXTENDED()
+        x.Basic.LimitFlags = 0x2000 | 0x8 | 0x200 | 0x400       # kill on close, active processes, job memory, no error box
+        x.Basic.ActiveProcessLimit, x.JobMemory = processes, memory
+        if cpu_seconds:
+            x.Basic.LimitFlags |= 0x4
+            x.Basic.PerJobUserTime = int(cpu_seconds * 1e7)
+        check(SetJob(job, 9, C.byref(x), C.sizeof(x)), "job limits")
+        if ui:
+            v = W.DWORD(0xFF)       # handles, clipboard read and write, system parameters, display, atoms, desktop, exit
+            check(SetJob(job, 4, C.byref(v), 4), "job user interface limits")
+        if cpu_percent:
+            r = CPURATE(0x1 | 0x4, cpu_percent * 100)
+            check(SetJob(job, 15, C.byref(r), C.sizeof(r)), "job CPU rate")
+        return job
+
+    def run(self, argv, cwd, env: dict, timeout=30, container=True, linger=0.0, while_running=None, in_job=True, **limits) -> Result:
+        """container=False starts the same command, in the same way, without the sandbox: the control."""
+        t0 = time.perf_counter()
+        job = self.job(**limits) if in_job else None
+        r_fd, w_fd = os.pipe()
+        nul = os.open("NUL", os.O_RDWR)
+        hout, hin = msvcrt.get_osfhandle(w_fd), msvcrt.get_osfhandle(nul)
+        os.set_handle_inheritable(hout, True)
+        os.set_handle_inheritable(hin, True)
+        n = 1 + bool(job) + (2 if container and self.lpac else 1 if container else 0)
+        size = SIZE()
+        InitAttrs(None, n, 0, C.byref(size))
+        buf = C.create_string_buffer(size.value)
+        check(InitAttrs(buf, n, 0, C.byref(size)), "attribute list")
+        keep = []
+
+        def attr(which, value):
+            keep.append(value)
+            check(UpdateAttr(buf, 0, which, C.byref(value), C.sizeof(value), None, None), f"attribute {which:x}")
+
+        attr(HANDLE_LIST, (W.HANDLE * 2)(hout, hin))
+        if job:
+            attr(JOB_LIST, (W.HANDLE * 1)(job))
+        if container:
+            arr = (SIDATTR * max(1, len(self.caps)))(*[SIDATTR(s, 4) for s in self.caps])
+            attr(SECURITY_CAPS, SECCAPS(self.sid, arr, len(self.caps), 0))
+            if self.lpac:
+                attr(AAP_POLICY, W.DWORD(1))
+        si = STARTUPINFOEX()
+        si.si.cb, si.si.flags = C.sizeof(si), 0x100
+        si.si.hin, si.si.hout, si.si.herr = hin, hout, hout
+        si.attrs = C.addressof(buf)
+        line = C.create_unicode_buffer(argv if isinstance(argv, str) else subprocess.list2cmdline(list(map(str, argv))))
+        block = C.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda i: i[0].upper())) + "\0")
+        pi = PROCINFO()
+        ok = CreateProcess(None, line, None, None, True, 0x80000 | 0x400 | 0x08000000, block, str(cwd), C.byref(si), C.byref(pi))
+        err = C.get_last_error()
+        os.close(w_fd)
+        os.close(nul)
+        if not ok:
+            os.close(r_fd)
+            if job:
+                Close(job)
+            raise C.WinError(err, f"CreateProcess {line.value[:80]}")
+        chunks: list[bytes] = []
+
+        def read():
+            with os.fdopen(r_fd, "rb", 0) as f:
+                while b := f.read(65536):
+                    chunks.append(b)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        deadline, timed_out, code = time.perf_counter() + timeout, False, W.DWORD()
+        while Wait(pi.hProcess, 50) == 0x102:
+            if while_running and while_running(job):
+                break
+            if time.perf_counter() > deadline:
+                timed_out = True
+                break
+        if job:
+            acc, ext = ACCOUNTING(), EXTENDED()
+            QueryJob(job, 1, C.byref(acc), C.sizeof(acc), None)
+            QueryJob(job, 9, C.byref(ext), C.sizeof(ext), None)
+            usage = {"cpu_s": round((acc.User + acc.Kernel) / 1e7, 2), "peak_mb": ext.PeakJob >> 20, "processes": acc.Total}
+        else:
+            acc, usage = ACCOUNTING(), {}
+        time.sleep(linger)
+        ExitCode(pi.hProcess, C.byref(code))
+        t1 = time.perf_counter()
+        if job:
+            Close(job)              # the only handle: everything still in the job is killed here
+        if code.value == 259:
+            Wait(pi.hProcess, 5000)
+            ExitCode(pi.hProcess, C.byref(code))
+        reader.join(5)
+        Close(pi.hProcess)
+        Close(pi.hThread)
+        return Result(code.value, b"".join(chunks).decode("utf-8", "replace"), t1 - t0, timed_out, usage, acc.Active)

@@ -1,0 +1,59 @@
+name: Windows sandbox trial
+
+# An experiment, on its own branch only. Nothing here is part of Wardroom.
+on:
+  push:
+    branches: [sandbox-trial-windows]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-trial-windows
+  cancel-in-progress: true
+
+jobs:
+  trial:
+    name: ${{ matrix.account }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        account: [standard, admin]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Prepare a share, a folder for logs and (standard) an ordinary user
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory C:\Users\Public\trial, C:\trialshare | Out-Null
+          Copy-Item -Recurse trials\windows-sandbox C:\Users\Public\trial\src
+          Copy-Item core\wardroom\safefs.py C:\Users\Public\trial\src\
+          icacls C:\Users\Public\trial /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+          Set-Content C:\trialshare\dummy.txt 'dummy share file'
+          New-SmbShare -Name WardroomTrial -Path C:\trialshare -ReadAccess 'Everyone' | Out-Null
+          Get-ComputerInfo OsName, OsVersion, OsBuildNumber | Format-List
+      - name: Trial
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          $py = (Get-Command python).Source
+          $src = 'C:\Users\Public\trial\src'
+          if ('${{ matrix.account }}' -eq 'standard') {
+            $pw = 'T9!' + [guid]::NewGuid().ToString('N')
+            New-LocalUser wrtrial -Password (ConvertTo-SecureString $pw -AsPlainText -Force) | Out-Null
+            Add-LocalGroupMember -SID S-1-5-32-545 -Member wrtrial
+            $env:TRIAL_PASSWORD = $pw
+            python $src\as_user.py wrtrial C:\Users\Public\trial\log.txt 1200 $py -X utf8 -u $src\trial.py
+          } else {
+            python -X utf8 -u $src\trial.py
+          }
+          $code = $LASTEXITCODE
+          if (Test-Path C:\Users\Public\trial\summary.md) { Get-Content C:\Users\Public\trial\summary.md | Add-Content $env:GITHUB_STEP_SUMMARY }
+          exit $code
