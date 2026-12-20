@@ -16,7 +16,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from wardroom import api as api_module, config, sealing  # noqa: E402
+from wardroom import api as api_module, config, recovery_kit, sealing  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.crypto import DecryptError, PlaintextError, UnknownKey  # noqa: E402
 from wardroom.db import DB, now  # noqa: E402
@@ -920,7 +920,7 @@ def test_the_settings():
     with pytest.raises(ValueError, match="must be file, vault"):
         read({"WARDROOM_ENCRYPTION": "yes"}, shared=False)
     vault = {"WARDROOM_ENCRYPTION": "vault", "WARDROOM_VAULT_URL": "https://vault.example:8200", "WARDROOM_VAULT_KEY": "wardroom", "WARDROOM_VAULT_TOKEN_FILE": "/t",
-             "WARDROOM_RECOVERY_KEY": "a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s="}
+             "WARDROOM_RECOVERY_KEY": recovery_kit.setting(b"k" * 32)}
     made = read(vault, shared=True)
     assert made.kind == "vault" and made.vault_mount == "transit" and repr(made.kms(Path())) == "VaultTransit('https://vault.example:8200', 'transit/wardroom')"
     for name in ("URL", "KEY", "TOKEN_FILE"):
