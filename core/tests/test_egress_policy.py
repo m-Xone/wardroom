@@ -223,8 +223,8 @@ async def call(api, method: str, path: str, body: dict | None = None) -> tuple[i
 def make_api(tmp: Path, monkeypatch, scenario: dict, host: str):
     real = sandbox_detect.detect
 
-    async def detect_here(cfg):
-        return await real(cfg, host=host, which=lambda name: None)
+    async def detect_here(cfg, **more):
+        return await real(cfg, host=host, which=lambda name: None, **more)
 
     async def no_stoa():
         return None
@@ -242,7 +242,7 @@ def test_settings_and_thread_endpoints(tmp_path, monkeypatch):
         status, settings = await call(api, "GET", "/api/settings")
         assert status == 200 and settings["sandbox"]["mode"] == "container" and settings["sandbox"]["reduced"] is True
         assert set(settings["sandbox"]) == {"available", "runtime", "image", "detail", "mode", "configured", "engine",
-                                            "isolation", "reduced", "improve", "network_modes", "egress"}
+                                            "isolation", "reduced", "improve", "network_modes", "egress", "basic"}
         assert settings["egress"] == {"mode": "allowlist", "configured_mode": None, "default_mode": "allowlist",
                                       "direct_available": False, "defaults": list(DEFAULT_ALLOW), "use_defaults": True,
                                       "allow": [], "ports": [80, 443], "enforced_by": "proxy",

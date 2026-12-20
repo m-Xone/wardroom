@@ -23,7 +23,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .db import dumps, new_id, now, parse_ts
+from . import basic
+from .db import EVERYONE, dumps, new_id, now, parse_ts
 from .egress import INT_NETWORK, PROXY_IP, Egress, proxy_env
 from .procenv import child_env
 from .sandbox_backends import (check_image, CONTAINER_MODES, ContainerBackend, Engine, NullBackend, ProcessBackend, RunSpec,
@@ -56,6 +57,7 @@ class Sandboxes:
         self._probe_lock = asyncio.Lock()
         self._locks: dict[str, asyncio.Lock] = {}
         self._process: ProcessBackend | None = None
+        self._basic: tuple[basic.Ready, object] | None = None
         self.egress = Egress(app, self)
 
     # ------------------------------------------------------------------ what this machine offers
@@ -66,11 +68,11 @@ class Sandboxes:
                 if time.monotonic() - self._probe[0] < (60 if self._probe[1].available else 10):
                     return self._probe[1]
             try:
-                d = await detect(self.cfg)
+                d = await detect(self.cfg, basic_on=self.basic_on())
             except Exception as e:
                 self.app.log.exception("sandbox probe failed")
                 d = no_sandbox(self.cfg.sandbox_mode, "linux", f"The sandbox probe failed ({e.__class__.__name__}: {e}).", "")
-            if self.app.store.shared and d.mode == "process":       # there, commands can read what the service can under /etc
+            if self.app.store.shared and d.mode in ("process", "basic"):       # there, commands can read what the service can under /etc
                 d = no_sandbox(self.cfg.sandbox_mode, "linux", "A shared install runs code in containers only, and there is no container engine here.",
                                "Install Docker or Podman.")
             self._probe = (time.monotonic(), d)
@@ -79,6 +81,28 @@ class Sandboxes:
             except Exception:
                 self.app.log.exception("could not write the egress policy")
             return d
+
+    def basic_on(self) -> bool:
+        """Whether the person whose machine this is has turned on basic protection. Never where several people share an install."""
+        return not self.app.store.shared and self.app.db.get_setting(basic.SETTING, False) is True
+
+    def turn_basic(self, on) -> None:
+        """PATCH /api/settings {sandbox: {basic: true | false}}."""
+        if not isinstance(on, bool):
+            raise ValueError("'basic' must be true or false")
+        if on and self.app.store.shared:
+            raise ValueError("an install that several people share runs code in containers only")
+        if on == self.basic_on():
+            return
+        self.app.db.set_setting(basic.SETTING, on)
+        self._probe = None                    # looked at again before anything else runs
+        self.app.events.emit("settings.changed", {}, to=EVERYONE)
+        if not on and self._basic:
+            asyncio.get_running_loop().create_task(self.reconcile())
+        for t in self.app.db.all("SELECT lead_agent_id FROM threads WHERE archived=0"):
+            if self.app.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id=?", t["lead_agent_id"]):
+                self.app.store.add_system_note(t["lead_agent_id"], f"Operator update: the user turned basic protection {'on' if on else 'off'}, so "
+                                               + ("code can now be run on this machine if it passes its check. `sandbox_exec` says how." if on else "code may no longer run on this machine."))
 
     def cached(self) -> Detection | None:
         return self._probe[1] if self._probe else None
@@ -122,6 +146,12 @@ class Sandboxes:
                     "installed on this machine (there is no Wardroom image, so check which tools exist), see the system "
                     "read-only and can write only /workspace. Network: none at all, so installs and downloads from a "
                     "sandbox, sandbox_expose previews and other container images are unavailable.")
+        elif d.mode == "basic":
+            has = ", ".join(f"{n} {v}".strip() for n, v in d.basic.tools.items())
+            shell = "PowerShell, not bash" if d.basic.shell == "powershell" else "sh"
+            line = (f"Sandbox on this machine: basic protection, the sandbox of the operating system ({d.basic.runtime}), not a container. Write commands for {shell}. "
+                    f"Programs there: {has or 'only those of the system'}. Commands can write only /workspace, and cannot see the user's other files. {d.basic.limits} "
+                    "Network: none, so installs and downloads from a sandbox, sandbox_expose previews and container images are unavailable.")
         else:
             kind = d.engine.kind if d.engine else "engine"
             tier = (f"{kind} containers under the {d.runtime} runtime" + (" (gVisor)" if "runsc" in d.runtime else "")
@@ -154,6 +184,10 @@ class Sandboxes:
                 self._process = ProcessBackend(d.bwrap, self.cfg)
                 self._process.jobs = jobs
             return self._process
+        if d.mode == "basic" and d.basic:
+            if self._basic is None or self._basic[0] != d.basic:
+                self._basic = (d.basic, basic.SYSTEMS[d.host].backend(self.cfg, d.basic))
+            return self._basic[1]
         return NullBackend(self.cannot_run(d))
 
     def _backend_for(self, row: dict, d: Detection | None):
@@ -165,6 +199,8 @@ class Sandboxes:
             self._backend(d)          # a sandbox just created: nothing has asked for its backend yet
         if mode == "process" and self._process:
             return self._process
+        if mode == "basic" and (self._basic or d and d.mode == "basic"):
+            return self._backend(d) if d and d.mode == "basic" else self._basic[1]
         return NullBackend("this sandbox belongs to a sandbox tier that is not available on this machine any more")
 
     async def _docker(self, *args: str, timeout: float = 120) -> tuple[int, str, str]:
@@ -257,9 +293,9 @@ class Sandboxes:
                       read_only: bool = False) -> dict:
         if network not in ("egress", "none"):
             raise SandboxError("network must be 'egress' or 'none'")
-        if d.mode not in (*CONTAINER_MODES, "process"):
+        if d.mode not in (*CONTAINER_MODES, "process", "basic"):
             raise SandboxError(self.cannot_run(d))       # no tier, no sandbox: there is nothing weaker to create
-        if d.mode == "process":
+        if d.mode in ("process", "basic"):
             network, image = "none", ""              # no network and no image in this tier, whatever was asked for
         workspace = self.cfg.workspace(thread_id)
         workspace.mkdir(parents=True, exist_ok=True)
@@ -280,6 +316,8 @@ class Sandboxes:
                 await self._run_container(d, sid, name, container, image, workspace, thread_id, route, address, read_only)
             elif not read_only:
                 (workspace / ".home").mkdir(exist_ok=True)
+            if d.mode == "basic":
+                self._backend(d)                     # known from here on, so that it can be taken down whatever becomes of the tier
         except BaseException:
             try:
                 self._set(sid, status="error")       # also takes its address back out of the proxy's policy
@@ -360,6 +398,9 @@ class Sandboxes:
         policy changes and on the periodic sweep; `ensure()` rebuilds each one, on the right route, when it is
         next used. Until then it has no container, so a tightened policy does not wait for the next tool call."""
         d = await self.detection()
+        if d.mode != "basic":
+            for row in self.app.db.all("SELECT * FROM sandboxes WHERE status='running' AND mode='basic'"):      # turned off, or it no longer holds
+                await self._retire(row, d, "stopped")
         if d.mode not in CONTAINER_MODES:
             return
         for row in self.app.db.all("SELECT * FROM sandboxes WHERE status IN ('running','stopped')"):

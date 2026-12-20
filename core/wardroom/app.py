@@ -255,7 +255,7 @@ class App:
     def shared_part(patch: dict) -> list[str]:
         """What in a settings change is the install's rather than the user's own, and so for an administrator."""
         limits = patch.get("limits")
-        return [k for k in ("endpoint", "egress") if patch.get(k) is not None] + \
+        return [k for k in ("endpoint", "egress", "sandbox") if patch.get(k) is not None] + \
             [k for k in SHARED_LIMITS if isinstance(limits, dict) and limits.get(k) is not None]
 
     def apply_global_settings(self, patch: dict, user_id: str = LOCAL) -> None:
@@ -267,6 +267,8 @@ class App:
         endpoint = self.endpoint.check(patch["endpoint"]) if patch.get("endpoint") is not None else None
         if isinstance(patch.get("egress"), dict):       # the sandbox network policy; validated before anything is stored
             self.sandboxes.egress.apply(patch["egress"])
+        if isinstance(patch.get("sandbox"), dict) and "basic" in patch["sandbox"]:
+            self.sandboxes.turn_basic(patch["sandbox"]["basic"])
         if isinstance(patch.get("profile"), dict):
             profile = {**self.store.profile(user_id), **{k: v for k, v in patch["profile"].items() if k in ("verbosity", "tone", "instructions")}}
             if profile["verbosity"] not in VERBOSITY:

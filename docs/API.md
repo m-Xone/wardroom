@@ -412,7 +412,7 @@ hold a few more than `limit`.
                 "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
                                                //   before it is delivered (`Mission.acceptance`); read when the report is handed in
   "sandbox":  { "available": true,              // false = no code can be run on this machine (mode "off")
-                "mode": "gvisor",               // the isolation tier in force: gvisor | container | process | off
+                "mode": "gvisor",               // the isolation tier in force: gvisor | container | process | basic | off
                 "configured": "auto",           // WARDROOM_SANDBOX_MODE: auto, or a forced tier. A forced tier that is
                                                 //   not available gives mode "off"; it never falls back to another
                 "engine": "docker",             // docker | podman | null (process and off tiers)
@@ -422,7 +422,10 @@ hold a few more than `limit`.
                 "reduced": false,               // true whenever the tier is anything but gvisor
                 "improve": "one sentence: what to install to reach a stronger tier, or ''",
                 "detail": "what was found, and why a stronger tier is not in use",
-                "network_modes": ["egress", "none"],   // sandbox network choices that work here; process: ["none"]; off: []
+                "network_modes": ["egress", "none"],   // sandbox network choices that work here; process and basic: ["none"]; off: []
+                "basic": { "possible": false,   // basic protection exists for this system and nothing stronger is in use
+                           "on": false,         // the user turned it on: PATCH {"sandbox": {"basic": true}}
+                           "problem": "" },     // it is on and not used, because of this
                 "egress": { "mode": "public", "configured_mode": null, "default_mode": "public",
                             "direct_available": true, "enforced_by": "firewall", "detail": "…" } },   // as in `egress` below
   "egress":   { "mode": "allowlist",            // the policy in force: allowlist | public
