@@ -42,8 +42,9 @@ class LocalKeyFile:
     MARK = "local:1:"
     immediate = True            # its methods never wait, so code that cannot wait may call them (keyring.py)
 
-    def __init__(self, path: Path):
-        self.path = path
+    def __init__(self, path: Path, passing: bool = False):
+        """`passing`: the key is for a try-out and need not be kept."""
+        self.path, self.passing = path, passing
 
     def __repr__(self) -> str:
         return f"LocalKeyFile({str(self.path)!r})"
@@ -109,7 +110,7 @@ class LocalKeyFile:
         write_private(made, json.dumps({"version": 1, "current": key_id, "keys": {key_id: encoded}}))
         try:
             os.link(made, self.path)
-            log.info("made an organization key: %s. Back it up; nothing encrypted can be read without it", self.path)
+            log.log(logging.DEBUG if self.passing else logging.INFO, "made an organization key: %s. Back it up; nothing encrypted can be read without it", self.path)
         except FileExistsError:
             pass
         except OSError as e:

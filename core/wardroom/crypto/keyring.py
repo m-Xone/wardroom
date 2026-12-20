@@ -91,7 +91,7 @@ class _Loaded:
         self.scopes.clear()
 
 
-def _data_key_aad(row_or: dict | sqlite3.Row, user_key_id: str) -> bytes:
+def data_key_aad(row_or: dict | sqlite3.Row, user_key_id: str) -> bytes:
     return pack("wardroom/data-key", "1", user_key_id, *(row_or[k] for k in ("key_id", "user_id", "kind", "scope_id")))
 
 
@@ -206,6 +206,10 @@ class Keyring:
         self._checked = False
         self._timer: asyncio.TimerHandle | None = None
 
+    @property
+    def store(self) -> KeyStore | None:
+        return self._store
+
     def __repr__(self) -> str:
         return f"Keyring({self.mode.value}, {self._store!r}, {self._kms!r}, {len(self._users)} users loaded)"
 
@@ -262,6 +266,20 @@ class Keyring:
         except TookTooLong:
             answer.cancel()
             raise KMSUnavailable(f"the KMS did not answer within {self.patience or NOW_SECONDS:.0f} seconds") from None
+
+    def wait_for(self, asking: Coroutine):
+        """The answer to something asked of the KMS, for tools that have no loop."""
+        return self._blocking(asking)
+
+    def cover(self) -> int:
+        """Wrap for the recovery key every user key that is not yet, because the kit is new. Returns how many were."""
+        if self._recovery is None or self._store is None:
+            return 0
+        mark = recovery.MARK + recovery.fingerprint(self._recovery)
+        left = [u for u in self._store.users() if not (self._store.user(u)["recovery"] or "").startswith(mark)]
+        for user_id in left:
+            self._blocking(self.rewrap_user(user_id))
+        return len(left)
 
     def _asking_loop(self) -> asyncio.AbstractEventLoop:
         with self.lock:
@@ -473,7 +491,13 @@ class Keyring:
             self._timer = None
         self._away = None
         if self._asker is not None:
-            self._asker.call_soon_threadsafe(self._asker.stop)
+            asker = self._asker
+
+            def end() -> None:
+                for task in asyncio.all_tasks(asker):
+                    task.cancel()
+                asker.call_soon(asker.stop)              # after they have ended
+            asker.call_soon_threadsafe(end)
             self._asker = None
 
     def release(self) -> None:
@@ -577,7 +601,7 @@ class Keyring:
 
     @staticmethod
     def _open_data_key(user_key: AESGCM, row: sqlite3.Row) -> bytes:
-        raw = values.unseal(user_key, row["wrapped"], _data_key_aad(row, row["user_key_id"]))
+        raw = values.unseal(user_key, row["wrapped"], data_key_aad(row, row["user_key_id"]))
         if raw is None or len(raw) != 32:
             raise DecryptError(f"key {row['key_id']} of {row['kind']} {row['scope_id']} does not unwrap: the key store was changed")
         return raw
@@ -585,7 +609,7 @@ class Keyring:
     def _add_data_key(self, loaded: _Loaded, kind: str, scope_id: str, *, replacing: bool) -> str | None:
         key_id = secrets.token_hex(8)
         row = {"key_id": key_id, "user_id": loaded.user_id, "kind": kind, "scope_id": scope_id}
-        wrapped = values.seal(loaded.aead, os.urandom(32), _data_key_aad(row, loaded.key_id))
+        wrapped = values.seal(loaded.aead, os.urandom(32), data_key_aad(row, loaded.key_id))
         added = self._store.add_data_key(loaded.user_id, kind, scope_id, loaded.key_id, key_id, wrapped, replacing=replacing)
         return key_id if added else None
 
@@ -629,7 +653,7 @@ class Keyring:
             wrapped, recoverable = await self._wrap_user_key(user_id, key_id, raw)
 
             def again(r: sqlite3.Row) -> str:
-                return values.seal(new, self._open_data_key(old, r), _data_key_aad(r, key_id))
+                return values.seal(new, self._open_data_key(old, r), data_key_aad(r, key_id))
             if self._store.replace_user_key(user_id, row["key_id"], key_id, wrapped, recoverable, again):
                 for loaded in self._users.get(user_id, ()):      # their thread keys are still right, so scopes stay open
                     if not loaded.dead and loaded.key_id == row["key_id"]:

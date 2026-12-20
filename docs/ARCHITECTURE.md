@@ -709,6 +709,7 @@ core/wardroom/          the control plane
   sessions.py           users who signed in, and their sessions
   crypto/               keys, the format of encrypted values, the key store, the key file and Vault
   sealing.py            which columns are encrypted and under whose key; turning it on and off
+  recovery_kit.py       five shares on paper that bring everything back if the organization key is lost
   history.py            the files of workspace versions, readable or encrypted
   usage.py              what the whole install uses, for administrators: tokens, cache and cost, never content
   search.py             `fs_search`, in a process of its own that can be ended
@@ -759,6 +760,8 @@ Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shar
 * **What cannot be read** is an error to whoever asks, never an empty value, and is not written over. The engine leaves the
   whole namespace out, so that nothing in it seems to be gone to the rest of it, and goes on with the others. People's settings are never left
   out, because code that found none would store the defaults over them. When the key service is away the engine pauses, and nothing fails.
+* **The recovery kit** (`recovery_kit.py`) is a second way to every namespace key, for the day the organization key is lost. `practise` goes through the
+  same code as `restore`, on a copy.
 * **Converting** (`_convert`) runs before anything else has the database, in batches that can be cut off at any point. No reader ever has to
   guess which form a value is in.
 * The history of a workspace (`history.py`) is encrypted as well, under names that do not give away which files are in it.

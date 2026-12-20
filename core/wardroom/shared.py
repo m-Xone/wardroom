@@ -26,6 +26,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from .oidc import ConfigError, OidcConfig, SignInError, usable_url
+from .sealing import not_practised
 from .signin import HEADERS, SignIn
 
 if TYPE_CHECKING:
@@ -98,6 +99,9 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
 
     @api.get("/auth/sign-in")
     async def sign_in(request: Request, to: str = "/"):
+        if core.db.seal and not_practised(core.db.seal, core.cfg.encryption):       # asked each time: it may just have been done
+            return answer(page("Wardroom is not ready yet", "Its recovery kit has not been tried out. Whoever set this up has to run "
+                               "“python -m wardroom.recovery_kit practise” with three of the people who hold a share.", "Try again", 503), ())
         go = await signin.begin(to, request.cookies)
         return answer(RedirectResponse(go.location, 303), go.cookies)
 

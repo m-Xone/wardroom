@@ -919,7 +919,8 @@ def test_the_settings():
         read({}, shared=True)
     with pytest.raises(ValueError, match="must be file, vault"):
         read({"WARDROOM_ENCRYPTION": "yes"}, shared=False)
-    vault = {"WARDROOM_ENCRYPTION": "vault", "WARDROOM_VAULT_URL": "https://vault.example:8200", "WARDROOM_VAULT_KEY": "wardroom", "WARDROOM_VAULT_TOKEN_FILE": "/t"}
+    vault = {"WARDROOM_ENCRYPTION": "vault", "WARDROOM_VAULT_URL": "https://vault.example:8200", "WARDROOM_VAULT_KEY": "wardroom", "WARDROOM_VAULT_TOKEN_FILE": "/t",
+             "WARDROOM_RECOVERY_KEY": "a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s="}
     made = read(vault, shared=True)
     assert made.kind == "vault" and made.vault_mount == "transit" and repr(made.kms(Path())) == "VaultTransit('https://vault.example:8200', 'transit/wardroom')"
     for name in ("URL", "KEY", "TOKEN_FILE"):

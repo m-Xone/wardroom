@@ -59,6 +59,7 @@ class Routes:
                 if access == STEWARD and not steward(self.viewers.of(user), name, value):
                     raise HTTPException(403, "Only the thread's owner or a manager of its namespace can do this." if name != "namespace_id"
                                         else "Only a manager of the namespace can do this.")
+            request.state.admitted = True           # what is not found from here on is not for lack of an id (api.py)
         return guard
 
     def _add(self, method: str, path: str, access: str) -> Callable:

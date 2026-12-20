@@ -132,6 +132,19 @@ class KeyStore:
                 "UPDATE users SET wrapped=?, recovery=coalesce(?, recovery), wrapped_at=? WHERE user_id=? AND key_id=? AND wrapped=?",
                 (wrapped, recovery, time.time(), user_id, key_id, old)).rowcount == 1
 
+    def all_data_keys(self, user_id: str) -> list[sqlite3.Row]:
+        return self._rows("SELECT * FROM data_keys WHERE user_id=? ORDER BY seq", user_id)
+
+    def replace_wrapping(self, new: list[tuple[str, str, str, str]], check: str) -> None:
+        """After a recovery: (user, key id, wrapped as it was, wrapped anew) for all of them, and the value the organization
+        key is checked with. All or nothing, or some would be under a key that is lost and some under the new one."""
+        with self._change():
+            for user_id, key_id, old, wrapped in new:
+                if self._conn.execute("UPDATE users SET wrapped=?, wrapped_at=? WHERE user_id=? AND key_id=? AND wrapped=?",
+                                      (wrapped, time.time(), user_id, key_id, old)).rowcount != 1:
+                    raise KeyStoreError("the key store was changed by something else meanwhile. Nothing was changed here")
+            self._conn.execute("INSERT INTO facts VALUES ('check', ?) ON CONFLICT (name) DO UPDATE SET value=excluded.value", (check,))
+
     def replace_user_key(self, user_id: str, old_id: str, new_id: str, wrapped: str, recovery: str | None,
                          rewrap: Callable[[sqlite3.Row], str]) -> bool:
         """A new user key, and each of the user's data keys passed through `rewrap`, all or nothing. False when the user

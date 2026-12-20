@@ -5,6 +5,7 @@
     WARDROOM_KEY_FILE           file: the organization key (default <home>/keys/organization.json)
     WARDROOM_VAULT_URL, WARDROOM_VAULT_KEY, WARDROOM_VAULT_TOKEN_FILE            vault: a Transit key (crypto/vault.py)
     WARDROOM_VAULT_MOUNT, WARDROOM_VAULT_NAMESPACE, WARDROOM_VAULT_CA_FILE       ... and what they need, if anything
+    WARDROOM_RECOVERY_KEY       the public half of a recovery kit (recovery_kit.py); a shared install with Vault needs one
     WARDROOM_KEYS_ARE_LOST      how many: go on although their keys are missing (see `_has_its_keys`)
 
 Whose keys: every namespace has one. Under it is a key for each of its threads, and one for what belongs to the namespace
@@ -36,6 +37,7 @@ from .crypto import (CryptoError, DecryptError, KeysDestroyed, KeyStore, Keyring
                      VaultTransit, values)
 from .crypto.keyring import PERSONAL, THREAD
 from .db import drop_thread, now
+from .recovery_kit import from_setting, practised
 from .upgrade import DatabaseError
 
 log = logging.getLogger("wardroom")
@@ -86,6 +88,7 @@ class Encryption:
     vault_namespace: str = ""
     vault_ca_file: Path | None = None
     keys_are_lost: str = ""
+    recovery_key: bytes | None = None      # the public half (recovery_kit.py)
 
     def kms(self, home: Path):
         if self.kind == "file":
@@ -112,13 +115,21 @@ def from_environment(env: Mapping[str, str], shared: bool) -> Encryption | None:
             raise ValueError("A shared install keeps what people write encrypted. Set WARDROOM_ENCRYPTION to vault, or to file to try it out.")
         return None
     made = Encryption(kind, path("KEY_STORE"), path("KEY_FILE"), text("VAULT_URL"), text("VAULT_KEY"), path("VAULT_TOKEN_FILE"),
-                      text("VAULT_MOUNT") or "transit", text("VAULT_NAMESPACE"), path("VAULT_CA_FILE"), text("KEYS_ARE_LOST"))
+                      text("VAULT_MOUNT") or "transit", text("VAULT_NAMESPACE"), path("VAULT_CA_FILE"), text("KEYS_ARE_LOST"), from_setting(text("RECOVERY_KEY")) if text("RECOVERY_KEY") else None)
+    if shared and kind == "vault" and made.recovery_key is None:
+        raise ValueError("A shared install needs a recovery kit, or losing the key in Vault would lose everything. Make one with "
+                         "`python -m wardroom.recovery_kit create`, and set WARDROOM_RECOVERY_KEY to what it prints.")
     if kind == "vault":
         missing = [f"WARDROOM_{n}" for n in ("VAULT_URL", "VAULT_KEY", "VAULT_TOKEN_FILE") if not text(n)]
         if missing:
             raise ValueError(f"WARDROOM_ENCRYPTION=vault also needs {', '.join(missing)}")
         made.kms(Path())          # looks at the address
     return made
+
+
+def not_practised(seal: "Seal", wanted: Encryption) -> bool:
+    """Whether the kit that everything depends on, should Vault's key be lost, has never been tried."""
+    return wanted.kind == "vault" and not (wanted.recovery_key and practised(seal.ring.store, wanted.recovery_key))
 
 
 class Seal:
@@ -384,9 +395,12 @@ def _missing(have: dict) -> dict[str, list[str]]:
 def _keyring(home: Path, wanted: Encryption, create: bool) -> Keyring:
     ring = None
     try:
-        ring = Keyring(Mode.REQUIRED, KeyStore(wanted.store_path(home), create=create), wanted.kms(home))
+        ring = Keyring(Mode.REQUIRED, KeyStore(wanted.store_path(home), create=create), wanted.kms(home), recovery_key=wanted.recovery_key)
         ring.patience = 30.0                                              # nothing else is waiting yet
         ring.open_now(INSTALL, PERSONAL, INSTALL, create=create)          # asks the KMS once: a wrong key shows now
+        covered = ring.cover()
+        if covered:
+            log.info("%d keys that were not in the recovery kit yet are now", covered)
     except CryptoError as e:
         if ring:
             ring.release()
@@ -496,7 +510,7 @@ def _namespaces(conn: sqlite3.Connection) -> set[str]:
     return {i for i in found if i and i[0] not in "*@"}
 
 
-def _damaged(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, done: dict) -> tuple[dict, list[Path], list[str]]:
+def damaged(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, done: dict) -> tuple[dict, list[Path], list[str]]:
     """What does not open: {table: {row: [columns]}}, files, and the same for people to read. `encrypted` are the
     columns that are, which may not be all of COLUMNS yet: the others hold text that is not to be taken for damage. `done` is
     how far decrypting got."""
@@ -525,7 +539,7 @@ JSON_COLUMNS = {"settings": "{}", "meta": "{}", "state": "{}", "data": "{}", "va
 def repair(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, done: dict) -> int:
     """Set aside what cannot be read, as it is, and put something valid in its place, so that everything around it can be
     used again. An agent with a gap in its transcript could not be understood by the model, so it starts a new one."""
-    rows_of, files, said = _damaged(conn, seal, home, encrypted, done)
+    rows_of, files, said = damaged(conn, seal, home, encrypted, done)
     if not said:
         return 0
     folder = home / "unreadable"
@@ -567,7 +581,7 @@ def repair(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, do
         raise
     for path in files:
         path.replace(folder / f"{path.relative_to(home / 'threads').parts[0]}-{path.name}")
-    log.warning("%d things could not be read. They were set aside in %s, and replaced:\n  %s", len(said), folder, _some(said))
+    log.warning("%d things could not be read. They were set aside in %s, and replaced:\n  %s", len(said), folder, some(said))
     return len(said)
 
 
@@ -575,7 +589,7 @@ def _row(conn: sqlite3.Connection, table: str, rid: int) -> dict:
     return dict(conn.execute(f"SELECT * FROM main.{table} WHERE rowid=?", (rid,)).fetchone())
 
 
-def _some(said: list[str]) -> str:
+def some(said: list[str]) -> str:
     return "\n  ".join(said[:20]) + (f"\n  ... and {len(said) - 20} more" if len(said) > 20 else "")
 
 
@@ -610,9 +624,9 @@ def main(argv: list[str]) -> int:
                 if not repair(db.conn, seal, cfg.home, encrypted, reached):
                     log.info("Everything can be read. There is nothing to repair.")
                 return 0
-            _, _, said = _damaged(db.conn, seal, cfg.home, encrypted, reached)
+            _, _, said = damaged(db.conn, seal, cfg.home, encrypted, reached)
             if said:
-                raise DatabaseError(f"Nothing was changed, because some of it cannot be read:\n  {_some(said)}\nIf there is no better copy of the database or the key "
+                raise DatabaseError(f"Nothing was changed, because some of it cannot be read:\n  {some(said)}\nIf there is no better copy of the database or the key "
                                     "store, run `python -m wardroom.sealing repair` first: it sets these aside and puts placeholders in their place.")
             _convert(db.conn, seal, cfg.home, state, "decrypting", encrypted)
         finally:
