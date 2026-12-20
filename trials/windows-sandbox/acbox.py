@@ -8,6 +8,7 @@ import ctypes as C
 import ctypes.wintypes as W
 import msvcrt
 import os
+import sys
 import subprocess
 import threading
 import time
@@ -254,7 +255,7 @@ class Box:
         return job
 
     def run(self, argv, cwd, env: dict, timeout=30, container=True, linger=0.0, while_running=None, in_job=True,
-            desktop=None, no_win32k=False, child_restrict=False, monitor_allow=None, monitor_log=None, **limits) -> Result:
+            desktop=None, no_win32k=False, child_restrict=False, monitor_allow=None, monitor_log=None, stream=False, **limits) -> Result:
         """container=False starts the same command, in the same way, without the sandbox: the control."""
         t0 = time.perf_counter()
         job = self.job(**limits) if in_job else None
@@ -310,6 +311,9 @@ class Box:
             with os.fdopen(r_fd, "rb", 0) as f:
                 while b := f.read(65536):
                     chunks.append(b)
+                    if stream:
+                        sys.stdout.buffer.write(b)
+                        sys.stdout.buffer.flush()
 
         reader = threading.Thread(target=read, daemon=True)
         reader.start()

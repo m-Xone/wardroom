@@ -281,45 +281,51 @@ def subst_q():
         "powershell /workspace/x": ["powershell", "-NoProfile", "-Command", "Get-Content /workspace/x"],
     }
     for label, argv in checks.items():
-        show(f"{label} (cwd W:/workspace)", try_run(boxes["ac"], argv, cwd=WS, timeout=20))
+        show(f"{label} (cwd W:/workspace)", try_run(boxes["ac"], argv, cwd=WS, timeout=50))
 
 
 def helper_q():
-    head("(b) an asyncio helper that starts and is killed")
+    head("(b) an asyncio helper that starts the container and is killed")
     hp = WS / "runner.py"
+    worker = "import os,sys,time\nprint('WORKERPID', os.getpid(), flush=True)\nfor i in range(200):\n print('tick', i, flush=True)\n time.sleep(0.4)\n"
     hp.write_text(
-        "import sys, time\n"
+        "import sys, json\n"
         "sys.path.insert(0, r'%s')\n" % str(SRC) +
         "from acbox import Box\n"
         "b = Box('wardroom.trial2.ac')\n"
-        "import json\n"
-        "r = b.run([r'%s','-u','-c','import time\\nfor i in range(100):\\n print(\"tick\",i,flush=True); time.sleep(0.5)'], r'%s', json.loads(sys.argv[1]), timeout=60)\n" % (str(PY), str(seen(WS))) +
-        "print('HELPER DONE', r.code)\n")
+        "r = b.run([r'%s','-u','-c', %r], r'%s', json.loads(sys.argv[1]), timeout=60, stream=True)\n" % (str(PY), worker, str(seen(WS))) +
+        "print('HELPER DONE', r.code, flush=True)\n")
 
     async def go():
         proc = await asyncio.create_subprocess_exec(
             sys.executable, str(hp), json.dumps(env()), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        ticks = []
+        ticks, wpid = [], None
         try:
             while len(ticks) < 4:
-                line = await asyncio.wait_for(proc.stdout.readline(), 20)
+                line = await asyncio.wait_for(proc.stdout.readline(), 25)
                 if not line:
                     break
-                ticks.append(line.decode().strip())
+                t = line.decode(errors="replace").strip()
+                if t.startswith("WORKERPID"):
+                    wpid = t.split()[1]
+                elif t.startswith("tick"):
+                    ticks.append(t)
         except asyncio.TimeoutError:
-            ticks.append("(timed out waiting)")
-        # names of python processes before the kill, then after
-        def pys():
-            return subprocess.run(["powershell", "-NoProfile", "-Command",
-                "(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Measure-Object).Count"], capture_output=True, text=True).stdout.strip()
-        before = pys()
+            ticks.append("(timed out)")
+
+        def alive(pid):
+            if not pid:
+                return "no pid captured"
+            out = subprocess.run(["tasklist", "/fi", f"PID eq {pid}", "/nh"], capture_output=True, text=True).stdout
+            return "running" if pid in out else "gone"
+        before = alive(wpid)
         proc.kill()
         await proc.wait()
         time.sleep(2)
-        return ticks, before, pys()
-    ticks, before, after = asyncio.run(go())
-    note("output streamed before the kill", "; ".join(ticks))
-    note("python.exe processes before kill / after killing the helper", f"{before} / {after} (the sandboxed worker should be gone)")
+        return wpid, ticks, before, alive(wpid)
+    wpid, ticks, before, after = asyncio.run(go())
+    note("worker pid / output streamed live before the kill", f"{wpid}: " + "; ".join(ticks))
+    note("the sandboxed worker, before killing the helper / after", f"{before} / {after}")
 
 
 def moved_file_q():
