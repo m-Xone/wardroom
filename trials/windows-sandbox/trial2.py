@@ -20,7 +20,7 @@ from acbox import Box, Result, capability, grant, icacls, k32, private_desktop, 
 SRC = Path(__file__).resolve().parent
 LOCAL = Path(os.environ["LOCALAPPDATA"])
 BASE = LOCAL / "WardroomTrial2"
-WS = BASE / "ws"
+WS = BASE / "workspace"
 PYDIR = LOCAL / "Programs" / "Py2"
 PY = PYDIR / "python.exe"
 NODEDIR = BASE / "node"
@@ -189,6 +189,10 @@ def egress():
 def desktop():
     head("2. The desktop")
     # dummy green window + clipboard on the interactive station, same as round 1
+    import ctypes as _c
+    _u = _c.WinDLL("user32"); _u.GetProcessWindowStation.restype=_c.c_void_p; _b=_c.create_unicode_buffer(256)
+    _u.GetUserObjectInformationW(_u.GetProcessWindowStation(),2,_b,256,None)
+    note("the launcher's own window station (is the session interactive?)", _b.value)
     helper = subprocess.Popen([sys.executable, str(SRC / "helper.py"), "window"], stdout=subprocess.PIPE, text=True)
     note("dummy window", helper.stdout.readline().strip() or "none")
     set_clipboard()
@@ -210,6 +214,11 @@ def desktop():
         note(f"{b}: private station", desk)
         for name in ("where", "screen", "clip", "enum", "open_winsta0"):
             run_probe(f"{b} {name}, private station", boxes[b], name, desktop=desk)
+    note("--- fallback: a private desktop on the ordinary station (round-1 mechanism), can the container switch back?", "")
+    desk = private_desktop("wrtrial2d", USER_SID, [boxes["ac"].sid_str, boxes["lpac"].sid_str])
+    for b in ("ac", "lpac"):
+        for name in ("where", "screen", "open_winsta0", "enum"):
+            run_probe(f"{b} {name}, private desktop", boxes[b], name, desktop=desk)
     note("--- with the window-system calls switched off (win32k lockdown)", "")
     for label, argv in (("cmd", ["cmd", "/c", "ver"]), ("python", [str(PY), "-c", "print(1)"]),
                         ("node", ["node", "-e", "console.log(1)"]), ("powershell", ["powershell", "-NoProfile", "-Command", "1"])):
@@ -261,19 +270,18 @@ def subst_q():
     note("drive letters free, then how many subst accepted at once", f"{len(free)} free; {len(made)} mapped: {' '.join(made)}")
     for d in made:
         subprocess.run(["subst", d, "/d"], capture_output=True)
-    # does /workspace/x resolve when the current directory is on the drive?
+    # The drive points at BASE and the workspace folder is BASE/workspace, so cwd is W:/workspace and /workspace/x,
+    # \\workspace\\x and the relative name all mean the same file.
     (WS / "x").write_text("marker-in-workspace")
-    # present the workspace as the drive root's \workspace
-    (BASE / "workspace").mkdir(exist_ok=True)
-    (BASE / "workspace" / "x").write_text("marker-at-drive-root-workspace")
     checks = {
-        "python": [str(PY), "-c", "print(open('/workspace/x').read())"],
-        "node": ["node", "-e", "console.log(require('fs').readFileSync('/workspace/x','utf8'))"],
-        "cmd": ["cmd", "/c", "type \\workspace\\x"],
-        "powershell": ["powershell", "-NoProfile", "-Command", "Get-Content /workspace/x"],
+        "python /workspace/x": [str(PY), "-c", "print(open('/workspace/x').read())"],
+        "python relative x": [str(PY), "-c", "print(open('x').read())"],
+        "node /workspace/x": ["node", "-e", "console.log(require('fs').readFileSync('/workspace/x','utf8'))"],
+        "cmd \\workspace\\x": ["cmd", "/c", "type \\workspace\\x"],
+        "powershell /workspace/x": ["powershell", "-NoProfile", "-Command", "Get-Content /workspace/x"],
     }
-    for tool, argv in checks.items():
-        show(f"/workspace/x from {tool} (cwd on the drive)", try_run(boxes["ac"], argv, cwd=BASE, timeout=20))
+    for label, argv in checks.items():
+        show(f"{label} (cwd W:/workspace)", try_run(boxes["ac"], argv, cwd=WS, timeout=20))
 
 
 def helper_q():
@@ -319,7 +327,7 @@ def moved_file_q():
     src = BASE / "locked.txt"
     src.write_text("dummy moved-in secret")
     # give it an owner-only, non-inherited ACL like a file lifted from the user's profile, then move it in
-    icacls(src, "/inheritance:r", "/grant:r", f"{USER_SID}:F", "/q")
+    icacls(src, "/inheritance:r", "/grant:r", f"*{USER_SID}:F", "/q")
     dest = WS / "moved.txt"
     shutil.move(str(src), str(dest))
     note("moved file ACL", subprocess.run(["icacls", str(dest)], capture_output=True, text=True).stdout.split("\n")[0])

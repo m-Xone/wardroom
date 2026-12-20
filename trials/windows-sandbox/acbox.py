@@ -154,7 +154,7 @@ def private_station(name: str, user_sid: str, sids: list) -> tuple[str, object]:
         getattr(u32, fn).restype = res
     grants = f"(A;;GA;;;{user_sid})(A;;GA;;;SY)" + "".join(f"(A;;GA;;;{s})" for s in sids)
     prev = u32.GetProcessWindowStation()
-    winsta = u32.CreateWindowStationW(name, 0, 0x10000000, None)      # MAXIMUM_ALLOWED; inherits caller's by default
+    winsta = u32.CreateWindowStationW(name, 0, 0x02000000, None)      # MAXIMUM_ALLOWED; inherits caller's by default
     check(winsta, "CreateWindowStation")
     check(u32.SetUserObjectSecurity(P(winsta), C.byref(W.DWORD(4 | 0x10)), _sd("D:" + grants)), "winsta access list")
     check(u32.SetProcessWindowStation(P(winsta)), "SetProcessWindowStation(private)")

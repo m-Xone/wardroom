@@ -18,8 +18,17 @@ try:
     try:
         os.close(os.open("NUL", os.O_RDWR))
     except OSError:
-        os.devnull = os.path.devnull = os.path.join(os.environ["TEMP"], "null-device")
-        open(os.devnull, "ab").close()
+        # A real file stands in for NUL. The AppContainer's TEMP (its AC\Temp) may not exist yet at startup, so fall
+        # back to the current directory, which is always the workspace and always writable.
+        for base in (os.environ.get("TEMP", ""), os.getcwd()):
+            try:
+                os.makedirs(base, exist_ok=True)
+                stand = os.path.join(base, "null-device")
+                open(stand, "ab").close()
+                os.devnull = os.path.devnull = stand
+                break
+            except OSError:
+                continue
 
     def local(f):
         def g(name, *a):
