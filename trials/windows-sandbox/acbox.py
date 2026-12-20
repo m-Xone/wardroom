@@ -126,18 +126,86 @@ def revoke(path, sid: str) -> None:
     icacls(path, "/remove:g", f"*{sid}", "/q")
 
 
+u32 = C.WinDLL("user32", use_last_error=True)
+
+
+def _sd(sddl: str):
+    sd = P()
+    check(adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(C.c_wchar_p(sddl), 1, C.byref(sd), None), "SDDL " + sddl)
+    return sd
+
+
 def private_desktop(name: str, user_sid: str, sids: list) -> str:
-    """A desktop of its own on this window station; what runs there cannot see the windows of the ordinary one."""
-    u32 = C.WinDLL("user32", use_last_error=True)
+    """A desktop of its own on the ordinary window station."""
     u32.CreateDesktopW.restype = P
     h = u32.CreateDesktopW(name, None, None, 0, 0x10000000, None)
     check(h, "CreateDesktop")
-    sd = P()
     sddl = f"D:(A;;GA;;;{user_sid})(A;;GA;;;SY)" + "".join(f"(A;;GA;;;{s})" for s in sids) + "S:(ML;;NW;;;LW)"
-    check(adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(C.c_wchar_p(sddl), 1, C.byref(sd), None), "desktop access list")
-    what = W.DWORD(4 | 0x10)
-    check(u32.SetUserObjectSecurity(P(h), C.byref(what), sd), "SetUserObjectSecurity")
+    check(u32.SetUserObjectSecurity(P(h), C.byref(W.DWORD(4 | 0x10)), _sd(sddl)), "SetUserObjectSecurity")
     return "winsta0\\" + name
+
+
+def private_station(name: str, user_sid: str, sids: list) -> tuple[str, object]:
+    """A window station of this process's own, with one desktop on it. A process started on it cannot name the
+    interactive WinSta0 or its Default desktop unless it is given access to them, which this grant does not. Returns
+    (\"station\\\\desktop\", keep-alive handles). Creating the desktop needs the thread to be on the station briefly."""
+    for fn, res in (("CreateWindowStationW", P), ("OpenWindowStationW", P), ("GetProcessWindowStation", P),
+                    ("CreateDesktopW", P)):
+        getattr(u32, fn).restype = res
+    grants = f"(A;;GA;;;{user_sid})(A;;GA;;;SY)" + "".join(f"(A;;GA;;;{s})" for s in sids)
+    prev = u32.GetProcessWindowStation()
+    winsta = u32.CreateWindowStationW(name, 0, 0x10000000, None)      # MAXIMUM_ALLOWED; inherits caller's by default
+    check(winsta, "CreateWindowStation")
+    check(u32.SetUserObjectSecurity(P(winsta), C.byref(W.DWORD(4 | 0x10)), _sd("D:" + grants)), "winsta access list")
+    check(u32.SetProcessWindowStation(P(winsta)), "SetProcessWindowStation(private)")
+    try:
+        desk = u32.CreateDesktopW("d", None, None, 0, 0x10000000, None)
+        check(desk, "CreateDesktop on private station")
+        check(u32.SetUserObjectSecurity(P(desk), C.byref(W.DWORD(4 | 0x10)), _sd("D:" + grants + "S:(ML;;NW;;;LW)")), "desktop access list")
+    finally:
+        u32.SetProcessWindowStation(P(prev))      # put our own process back on the interactive station
+    return f"{name}\\d", (winsta, desk)
+
+
+CreateIoCompletionPort = _sig(k32, "CreateIoCompletionPort", W.HANDLE, W.HANDLE, W.HANDLE, P, W.DWORD)
+GetQueued = _sig(k32, "GetQueuedCompletionStatus", W.BOOL, W.HANDLE, C.POINTER(W.DWORD), C.POINTER(P), C.POINTER(P), W.DWORD)
+QueryImage = _sig(kbase, "QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD))
+
+
+class JOB_PORT(C.Structure):
+    _fields_ = [("key", P), ("port", W.HANDLE)]
+
+
+def watch_job(job, allow: set, log: list):
+    """Associate the job with a completion port and, on a thread, kill the whole job the instant a process whose image
+    is not in `allow` starts in it. Records (image, ms-from-first-sight-to-kill) so the race can be measured."""
+    k32.OpenProcess.restype = P
+    port = CreateIoCompletionPort(C.c_void_p(-1).value, None, 1234, 1)
+    check(port, "CreateIoCompletionPort")
+    check(SetJob(job, 7, C.byref(JOB_PORT(C.c_void_p(1234), port)), C.sizeof(JOB_PORT)), "associate completion port")
+
+    def loop():
+        msg, key, ov = W.DWORD(), P(), P()
+        while GetQueued(port, C.byref(msg), C.byref(key), C.byref(ov), 60000):
+            if msg.value == 6:          # JOB_OBJECT_MSG_NEW_PROCESS; the pid is in the overlapped slot
+                t = time.perf_counter()
+                pid = ov.value or 0
+                h = k32.OpenProcess(0x1000, False, pid)
+                name, size = C.create_unicode_buffer(260), W.DWORD(260)
+                image = (C.wstring_at(name) if h and QueryImage(P(h), 0, name, C.byref(size)) else "?").lower()
+                if h:
+                    Close(h)
+                base = image.rsplit("\\", 1)[-1]
+                if base and base not in allow:
+                    TerminateJob(job, 1)
+                    log.append((base, round((time.perf_counter() - t) * 1000, 1)))
+            elif msg.value == 7:        # JOB_OBJECT_MSG_EXIT_PROCESS
+                pass
+            elif msg.value in (4, 8, 9, 10):   # job idle / limits; stop watching when the port is closed
+                break
+
+    threading.Thread(target=loop, daemon=True).start()
+    return port
 
 
 @dataclass
@@ -185,16 +253,18 @@ class Box:
             check(SetJob(job, 15, C.byref(r), C.sizeof(r)), "job CPU rate")
         return job
 
-    def run(self, argv, cwd, env: dict, timeout=30, container=True, linger=0.0, while_running=None, in_job=True, desktop=None, no_win32k=False, **limits) -> Result:
+    def run(self, argv, cwd, env: dict, timeout=30, container=True, linger=0.0, while_running=None, in_job=True,
+            desktop=None, no_win32k=False, child_restrict=False, monitor_allow=None, monitor_log=None, **limits) -> Result:
         """container=False starts the same command, in the same way, without the sandbox: the control."""
         t0 = time.perf_counter()
         job = self.job(**limits) if in_job else None
+        port = watch_job(job, monitor_allow, monitor_log if monitor_log is not None else []) if job and monitor_allow else None
         r_fd, w_fd = os.pipe()
         nul = os.open("NUL", os.O_RDWR)
         hout, hin = msvcrt.get_osfhandle(w_fd), msvcrt.get_osfhandle(nul)
         os.set_handle_inheritable(hout, True)
         os.set_handle_inheritable(hin, True)
-        n = 1 + bool(job) + no_win32k + (2 if container and self.lpac else 1 if container else 0)
+        n = 1 + bool(job) + no_win32k + child_restrict + (2 if container and self.lpac else 1 if container else 0)
         size = SIZE()
         InitAttrs(None, n, 0, C.byref(size))
         buf = C.create_string_buffer(size.value)
@@ -215,6 +285,8 @@ class Box:
                 attr(AAP_POLICY, W.DWORD(1))
         if no_win32k:
             attr(MITIGATION, C.c_uint64(1 << 28))
+        if child_restrict:
+            attr(0x2000E, W.DWORD(1))       # CHILD_PROCESS_POLICY = RESTRICTED: the process may start no child at all
         si = STARTUPINFOEX()
         si.si.desktop = desktop
         si.si.cb, si.si.flags = C.sizeof(si), 0x100
@@ -260,6 +332,8 @@ class Box:
         t1 = time.perf_counter()
         if job:
             Close(job)              # the only handle: everything still in the job is killed here
+        if port:
+            Close(port)
         if code.value == 259:
             Wait(pi.hProcess, 5000)
             ExitCode(pi.hProcess, C.byref(code))
