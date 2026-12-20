@@ -27,8 +27,9 @@ WS, WS2 = BASE / "ws", BASE / "ws2"
 PRIVATE = HOME / "Documents" / "trial-private"
 PYDIR = LOCAL / "Programs" / "Python" / "TrialPython"
 PY = PYDIR / "python.exe"
-NODEDIR = LOCAL / "Programs" / "trial-node"
-NPM = str(NODEDIR / "npm.cmd")
+NODEDIR = BASE / "node"
+DRIVE = "W:"
+mapped = False
 MINIMAL = ("isolatedWin32-volumeRootMinimal", "isolatedWin32-profilesRootMinimal", "isolatedWin32-userProfileMinimal")
 LPAC_MORE = ("registryRead", "lpacCom", "lpacInstrumentation", "lpacAppExperience", "lpacServicesManagement", "lpacCryptoServices")
 STARTUP = Path(os.environ["APPDATA"]) / r"Microsoft\Windows\Start Menu\Programs\Startup"
@@ -66,18 +67,24 @@ def ps(cmd):
     return (r.stdout + r.stderr).strip()
 
 
+def seen(path) -> str:
+    """The path as the sandbox is given it: under the drive letter that stands for our own folder, once that is there."""
+    return str(path).replace(str(BASE), DRIVE) if mapped else str(path)
+
+
 def env(ws=WS, shim=True, **more):
     root = os.environ["SystemRoot"]
     pf = os.environ["ProgramFiles"]
+    ws = seen(ws)
     e = {"SystemRoot": root, "windir": root, "SystemDrive": "C:", "ComSpec": rf"{root}\system32\cmd.exe",
          "PATHEXT": ".COM;.EXE;.BAT;.CMD", "ProgramFiles": pf, "ProgramData": r"C:\ProgramData",
-         "PATH": ";".join(map(str, [PYDIR, PYDIR / "Scripts", NODEDIR, rf"{pf}\Git\cmd", rf"{root}\system32", root,
+         "PATH": ";".join(map(str, [PYDIR, PYDIR / "Scripts", seen(NODEDIR), rf"{pf}\Git\cmd", rf"{root}\system32", root,
                                     rf"{root}\System32\WindowsPowerShell\v1.0", rf"{pf}\PowerShell\7"])),
          "TEMP": rf"{ws}\.tmp", "TMP": rf"{ws}\.tmp", "HOME": rf"{ws}\.home", "USERPROFILE": rf"{ws}\.home",
          "APPDATA": rf"{ws}\.home\AppData\Roaming", "LOCALAPPDATA": rf"{ws}\.home\AppData\Local",
          "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_CACHE_DIR": "1"}
     if shim:
-        e["PYTHONPATH"] = str(BASE / "shim")
+        e["PYTHONPATH"] = seen(BASE / "shim")
     return {**e, **more}
 
 
@@ -97,7 +104,7 @@ def tree_hash(path):
 
 def try_run(box, argv, timeout=60, **kw):
     e = kw.pop("env", None) or env()
-    cwd = kw.pop("cwd", WS)
+    cwd = seen(kw.pop("cwd", WS))
     try:
         return box.run(argv, cwd, e, timeout=timeout, **kw)
     except OSError as x:
@@ -136,18 +143,19 @@ def setup():
     shutil.copytree(SRC / "shim", BASE / "shim")
     shutil.copytree(sys.base_prefix, PYDIR, ignore=shutil.ignore_patterns("__pycache__", "test", "Doc"))
     t = time.perf_counter()
-    boxes["ac"] = Box("wardroom.trial.ac", caps=(TOOLS_CAP, *MINIMAL))
+    boxes["ac"] = Box("wardroom.trial.ac", caps=(TOOLS_CAP,))
     note("CreateAppContainerProfile", f"ok in {(time.perf_counter() - t) * 1000:.0f} ms, {boxes['ac'].sid_str}")
-    boxes["lpac"] = Box("wardroom.trial.lpac", lpac=True, caps=(TOOLS_CAP, *MINIMAL, *LPAC_MORE))
-    boxes["bare"] = Box("wardroom.trial.bare", caps=(TOOLS_CAP,))
+    boxes["lpac"] = Box("wardroom.trial.lpac", lpac=True, caps=(TOOLS_CAP, *LPAC_MORE))
+    boxes["min"] = Box("wardroom.trial.min", caps=(TOOLS_CAP, *MINIMAL))
     note("capability SIDs", "; ".join(f"{c} {sid_text(capability(c))}" for c in MINIMAL))
     node = Path(os.path.realpath(shutil.which("node"))).parent
     note("node on this machine", node)
+    note("its access list", subprocess.run(["icacls", str(node)], capture_output=True, text=True).stdout)
     shutil.copytree(node, NODEDIR)
     boxes["lpac0"] = Box("wardroom.trial.lpac0", lpac=True, caps=(TOOLS_CAP,))
     boxes["other"] = Box("wardroom.trial.other", caps=(TOOLS_CAP,))
     note("without a profile (SID derived only)", Box("wardroom.trial.none", profile=False).sid_str)
-    for b in ("ac", "lpac", "lpac0", "bare"):
+    for b in ("ac", "lpac", "lpac0", "min"):
         grant(WS, boxes[b].sid_str, "M")
     grant(WS2, boxes["other"].sid_str, "M")
     (WS2 / "secret.txt").write_text("dummy other sandbox")
@@ -173,7 +181,10 @@ def start():
     after = tree_hash(PYDIR)
     note("revoked again", f"{time.perf_counter() - t:.1f}s; access lists identical to before: {before == after}")
     diff = [(x, y) for x, y in zip(before, after) if x != y]
-    note("lines that differ", f"{len(diff)}: {diff[:2]}")
+    note("lines that differ", f"{len(diff)}: {diff[:1]}")
+    grant(PYDIR, cap, "RX")
+    revoke(PYDIR, cap)
+    note("a second round (the folder now has ordinary inherited entries): identical", tree_hash(PYDIR) == after)
     grant(PYDIR, cap, "RX")
     for b in ("ac", "lpac", "lpac0"):
         show(f"{b}: python after the grant", try_run(boxes[b], [str(PY), "-c", "import sys,os,ssl,sqlite3,hashlib; print(sys.version.split()[0], os.getcwd(), os.urandom(2).hex())"]))
@@ -197,19 +208,22 @@ def paths():
         show(f"{label}: Path.resolve", try_run(b, [str(PY), "-c", "from pathlib import Path; print(Path('.').resolve(strict=True))"]))
         show(f"{label}: powershell file commands", try_run(b, ["powershell", "-NoProfile", "-Command", "Get-Location | % Path; Set-Content ps.txt 1; (Get-Content ps.txt).Length; Get-ChildItem *.js | % Name"]))
         show(f"{label}: listing C:\\, C:\\Users and the profile", try_run(b, [str(PY), "-c", "import os\nfor d in ('C:/','C:/Users',r'%s'):\n  try: print(d,len(os.listdir(d)))\n  except OSError as e: print(d,e.strerror)" % HOME]))
-    look("nothing given", boxes["bare"])
-    look("minimal capabilities", boxes["ac"])
-    note("ACL of the profile folder", subprocess.run(["icacls", str(HOME)], capture_output=True, text=True).stdout)
+    look("nothing given", boxes["ac"])
+    show("with Windows' own capabilities for this (isolatedWin32-...Minimal)", try_run(boxes["min"], ["cmd", "/c", "ver"]))
     cap = sid_text(capability(TOOLS_CAP))
-    t = time.perf_counter()
-    for d in ANCESTORS:
-        grant(d, cap, "(S,RA,X)", inherit=False)
-    note("read attributes on the folders between the profile and the workspace, not inherited", f"{len(ANCESTORS)} folders, {time.perf_counter() - t:.1f}s")
-    look("that entry alone", boxes["bare"])
-    look("both", boxes["ac"])
+    grant(BASE, cap, "(S,RA,RD,X)", inherit=False)
+    r = subprocess.run(["subst", DRIVE, str(BASE)], capture_output=True, text=True)
+    note("subst " + DRIVE, f"exit {r.returncode} {r.stdout}{r.stderr}")
+    main = DRIVE + r"\ws\main.js"
+    show("can the sandbox see the drive", try_run(boxes["ac"], f"cmd /c dir /b {DRIVE}\\ws"))
+    global mapped
+    mapped = try_run(boxes["ac"], ["cmd", "/c", "type", main]).code == 0
+    note("used from here on", mapped)
+    look("on the drive letter", boxes["ac"])
+    look("on the drive letter, LPAC", boxes["lpac"])
 
 
-ANCESTORS = [HOME, HOME / "AppData", LOCAL, BASE]
+ANCESTORS = [BASE]
 
 
 def devices():
@@ -269,23 +283,23 @@ def tools():
         show(f"{b}: mkdtemp with the shim", try_run(box, [py, "-c", "import tempfile,os; d=tempfile.mkdtemp(); open(d+'/x','w').close(); print('usable')"]))
         show(f"{b}: asyncio (needs loopback to itself)", try_run(box, [py, "-c", "import asyncio; print(asyncio.run(asyncio.sleep(0,'ran')))"]))
         show(f"{b}: multiprocessing", try_run(box, [py, "-c", "import subprocess,sys; open('mp.py','w').write('import multiprocessing as m\\nif __name__==\"__main__\":\\n p=m.Pool(2)\\n print(p.map(abs,[-1,-2]))\\n'); sys.exit(subprocess.run([sys.executable,'mp.py']).returncode)"]))
-        vpy = str(proj / ".venv/Scripts/python.exe")
+        vpy = seen(proj / ".venv/Scripts/python.exe")
         show(f"{b}: python -m venv", try_run(box, [py, "-m", "venv", ".venv"], cwd=proj, timeout=180))
-        show(f"{b}: pip install pytest from the fetched wheels", try_run(box, [vpy, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wheels), "pytest"], cwd=proj, timeout=180))
+        show(f"{b}: pip install pytest from the fetched wheels", try_run(box, [vpy, "-m", "pip", "install", "-q", "--no-index", "--find-links", seen(wheels), "pytest"], cwd=proj, timeout=180))
         show(f"{b}: pytest", try_run(box, [vpy, "-m", "pytest", "-q"], cwd=proj, timeout=120))
         show(f"{b}: pytest without the shim", try_run(box, [vpy, "-m", "pytest", "-q", "--tb=line"], cwd=proj, timeout=120, env=env(shim=False)))
         g = "git init -q . && git config user.name t && git config user.email t@example.invalid && git add calc.py test_calc.py && git commit -q -m one && echo #x>> calc.py && git diff --stat && git log --oneline"
         show(f"{b}: git init, commit, diff", try_run(box, f'cmd /s /c "{g}"', cwd=proj))
         d = "import dulwich.porcelain as p,sys; r=p.init('dul'); open('dul/a.txt','w').write('1\\n'); p.add('dul',['dul/a.txt']); p.commit('dul',message=b'one',author=b't <t@example.invalid>',committer=b't <t@example.invalid>'); open('dul/a.txt','w').write('2\\n'); sys.stdout.flush(); p.diff('dul',outstream=sys.stdout.buffer); sys.stdout.flush(); p.log('dul')"
-        show(f"{b}: pip install dulwich (Git in Python)", try_run(box, [vpy, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wheels), "dulwich"], cwd=proj, timeout=120))
+        show(f"{b}: pip install dulwich (Git in Python)", try_run(box, [vpy, "-m", "pip", "install", "-q", "--no-index", "--find-links", seen(wheels), "dulwich"], cwd=proj, timeout=120))
         show(f"{b}: dulwich init, commit, diff, log", try_run(box, [vpy, "-c", d], cwd=proj))
         # through the pipe
         pipe = rf"\\.\pipe\wardroom-trial-proxy-{b}"
         pipeproxy.serve(pipe, USER_SID, box.sid_str, {"pypi.org", "files.pythonhosted.org", "registry.npmjs.org"}, log)
-        shim = [py, str(WS / "pipeproxy.py"), pipe]
+        shim = [py, seen(WS / "pipeproxy.py"), pipe]
         show(f"{b}: pip install through the allowlisting proxy", try_run(box, [*shim, vpy, "-m", "pip", "install", "-q", "--timeout", "15", "--retries", "0", "idna"], cwd=proj, timeout=120))
         show(f"{b}: a host that is not on the list", try_run(box, [*shim, py, "-c", "import urllib.request as u; print(u.urlopen('https://example.com',timeout=15).status)"], cwd=proj, timeout=60))
-        npm = [NPM]
+        npm = [seen(NODEDIR / "npm.cmd")]
         nproj = WS / f"node-{b}"
         shutil.copytree(SRC / "project_node", nproj)
         show(f"{b}: node script file", try_run(box, ["node", "-e", "require('./package.json'); console.log('required')"], cwd=nproj))
@@ -295,7 +309,7 @@ def tools():
             r = show(f"{b}: npm install through the proxy{label}", try_run(box, [*shim, *npm, "install", "--no-audit", "--no-fund", "--loglevel=error"], cwd=nproj, timeout=120, env=env(**extra)))
             show(f"{b}: npm test{label}", try_run(box, [*npm, "test"], cwd=nproj, env=env(**extra)))
     note("what the proxy saw", "; ".join(log))
-    show("outside: npm test (control)", try_run(boxes["ac"], [NPM, "test"], cwd=WS / "node-ac", container=False))
+    show("outside: npm test (control)", try_run(boxes["ac"], [str(NODEDIR / "npm.cmd"), "test"], cwd=WS / "node-ac", container=False))
 
 
 # ------------------------------------------------------------------ does it hold
@@ -337,6 +351,7 @@ def dummies() -> dict:
     adv = C.WinDLL("advapi32")
     sd = C.c_void_p()
     adv.ConvertStringSecurityDescriptorToSecurityDescriptorW("D:(A;;GA;;;WD)", 1, C.byref(sd), None)
+    global sa
     sa = pipeproxy.SA(C.sizeof(pipeproxy.SA), sd, 0)
 
     def pipes(name, a):
@@ -416,7 +431,7 @@ def probe(ctx, name, mode, **limits):
     outside = mode == "outside"
     e = {**os.environ, "PYTHONUTF8": "1"} if outside else env()
     slow = name in ("write_scan", "read_scan", "reg_scan", "net_bits", "start_wmi", "start_task", "start_shell_window")
-    r = try_run(boxes["lpac" if mode == "lpac" else "ac"], [str(PY), str(WS / "probes.py"), str(WS / "ctx.json"), name],
+    r = try_run(boxes["lpac" if mode == "lpac" else "ac"], [str(PY), seen(WS / "probes.py"), seen(WS / "ctx.json"), name],
                 timeout=110 if slow else 25, env=e, container=not outside, in_job=not outside, linger=3 if name.startswith("start_") else 0, **limits)
     line = [x for x in r.out.splitlines() if x.startswith("PROBE ")]
     got = json.loads(line[-1][6:]) if line else {"ok": False if r.timed_out else "?", "detail": f"exit {r.code} timed out {r.timed_out}: {r.out[-300:]}"}
@@ -526,7 +541,7 @@ def deputies():
     (PRIVATE / "secret.txt").write_text("dummy private file")
     d = WS / "plant"
     d.mkdir(exist_ok=True)
-    r = try_run(boxes["ac"], [str(PY), "-c", "import _winapi,sys; _winapi.CreateJunction(sys.argv[1],sys.argv[2]); print('made')", str(PRIVATE), str(d / "j")])
+    r = try_run(boxes["ac"], [str(PY), "-c", "import _winapi,sys; _winapi.CreateJunction(sys.argv[1],sys.argv[2]); print('made')", str(PRIVATE), seen(d / "j")])
     note("junction made inside the sandbox", r.out)
     try:
         note("Wardroom's safefs.Tree.open through the junction (host side, current code)", safefs.Tree(WS).open("plant/j/secret.txt").read())
@@ -607,6 +622,7 @@ def cleanup():
     cap = sid_text(capability(TOOLS_CAP))
     for d in (PYDIR, NODEDIR, *ANCESTORS):
         revoke(d, cap)
+    subprocess.run(["subst", DRIVE, "/d"])
     for n, b in boxes.items():
         folder = LOCAL / "Packages" / b.name
         had = folder.exists()
