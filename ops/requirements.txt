@@ -5,4 +5,4 @@ uvicorn[standard]>=0.32
 aiohttp>=3.10
 PyJWT[crypto]>=2.12
 cryptography>=47
-pycryptodome>=3.20      # one thing: splitting the recovery key (crypto/shares.py)
+pycryptodome~=4.8.0      # one thing: splitting the recovery key (crypto/shares.py)

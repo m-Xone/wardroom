@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import sqlite3
 import sys
 from dataclasses import replace
@@ -150,15 +151,15 @@ def test_a_practice_finds_what_would_be_missing(tmp_path, monkeypatch, kit, capl
     with sqlite3.connect(path) as conn:
         good = conn.execute("SELECT recovery FROM users WHERE user_id='ann'").fetchone()[0]
         conn.execute("UPDATE users SET recovery=NULL WHERE user_id='ann'")
-    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 1 and "ann is not in the kit" in caplog.text
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 1 and "ann: it was made before the kit" in caplog.text
     forged = recovery.wrap(public, b"0" * 16 + b"x" * 32, "user:ann")
     with sqlite3.connect(path) as conn:
         key_id = conn.execute("SELECT key_id FROM users WHERE user_id='ann'").fetchone()[0]
         conn.execute("UPDATE users SET recovery=? WHERE user_id='ann'", (recovery.wrap(public, key_id.encode() + b"x" * 32, "user:ann"),))
     caplog.clear()
-    for command in ("practise", "restore"):
-        assert run(monkeypatch, cfg_at(tmp_path, wanted), command, *five[:3])[0] == 1
-    assert caplog.text.count("does not open what is under it") == 2 and forged
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 1 and "does not open what is under it" in caplog.text
+    code, said = run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3])
+    assert code == 1 and "does not open what is under it" in said and forged
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE users SET recovery=? WHERE user_id='ann'", (good,))
         conn.execute("DELETE FROM data_keys WHERE kind='thread'")
@@ -221,12 +222,12 @@ def test_a_new_kit_replaces_the_old_one(tmp_path, monkeypatch, kit):
     newer, theirs = shares.make()
     close(App(cfg_at(tmp_path, replace(wanted, recovery_key=newer))))
     store = KeyStore(wanted.store_path(tmp_path / "home"))
-    mark = recovery.MARK + recovery.fingerprint(newer)
-    assert all(store.user(u)["recovery"].startswith(mark) for u in store.users())
-    with pytest.raises(CryptoError):
-        recovery_kit.recover(store, shares.join(five[:3], public), CountingKMS())
-    store.close()
+    for private in (shares.join(five[:3], public), shares.join(theirs[2:], newer)):        # until it was tried, both kits work
+        found, lost = recovery_kit.look(store, private)
+        assert len(found) == len(store.users()) and not lost
     assert run(monkeypatch, cfg_at(tmp_path, replace(wanted, recovery_key=newer)), "practise", *theirs[:3])[0] == 0
+    assert not recovery_kit.look(store, shares.join(five[:3], public))[0] and not recovery_kit.look(store, shares.join(theirs[2:], newer))[1]
+    store.close()
 
 
 def test_a_deleted_thread_does_not_come_back_with_it(tmp_path, monkeypatch, kit):
@@ -244,6 +245,160 @@ def test_a_deleted_thread_does_not_come_back_with_it(tmp_path, monkeypatch, kit)
     with pytest.raises(UnknownKey):
         app.store.message_row(message)
     close(app)
+
+
+# ------------------------------------------------------------------ what an independent review found
+def lose_the_key(tmp_path):
+    (tmp_path / "home" / "keys" / "organization.json").unlink()
+
+
+def test_damaged_content_does_not_stop_a_restore(tmp_path, monkeypatch, kit, caplog):
+    public, five = kit
+    before, wanted = used(tmp_path, public)
+    with sqlite3.connect(cfg_at(tmp_path).db_path) as conn:
+        conn.execute("UPDATE messages SET content='planted' WHERE seq=1")
+    conn.close()
+    lose_the_key(tmp_path)
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 1 and "would not stop a restore" in caplog.text
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3])[0] == 0
+    app = App(cfg_at(tmp_path, wanted))
+    assert app.db.all("SELECT * FROM memory ORDER BY rowid") and [r["content"] for r in app.db.all("SELECT content FROM memory ORDER BY rowid")] == [r["content"] for r in before["memory"]]
+    close(app)
+
+
+def test_a_restore_can_go_on_without_a_namespace_but_only_if_told(tmp_path, monkeypatch, kit):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    app = App(cfg_at(tmp_path, wanted))
+    app.store.add_user("bob", "Bob")
+    his = app.store.create_thread("his", "bob")["id"]
+    close(app)
+    with sqlite3.connect(wanted.store_path(tmp_path / "home")) as conn:
+        conn.execute("UPDATE users SET recovery=NULL WHERE user_id IN ('ann', '@install')")
+    lose_the_key(tmp_path)
+    for answer in ("", "yes", "1"):
+        code, said = run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3], answer)
+        assert code == 1 and "ann: it was made before" in said
+    assert not (tmp_path / "home" / "keys" / "organization.json").exists()
+    code, said = run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3], "2")
+    assert code == 0, said
+    app = App(cfg_at(tmp_path, wanted))
+    assert app.store.thread_row(his)["title"] == "his"
+    with pytest.raises(CryptoError) as e:
+        app.db.val("SELECT title FROM threads WHERE namespace_id='ann'")
+    assert app.db.seal.set_aside(e.value)                              # it rests, and the engine goes on
+    app.db.shadow()
+    assert [t["id"] for t in app.db.all("SELECT id FROM threads")] == [his]
+    app.events.emit("settings.changed", {"x": 1}, to="*")              # what belongs to nobody has a key again
+    assert app.db.all("SELECT data FROM events ORDER BY id DESC LIMIT 1")
+    close(app)
+
+
+def test_a_restore_with_a_database_or_key_store_from_a_backup(tmp_path, monkeypatch, kit):
+    public, five = kit
+    wanted = replace(FILE, recovery_key=public)
+    path, keys = cfg_at(tmp_path).db_path, wanted.store_path(tmp_path / "home")
+    app = App(cfg_at(tmp_path, wanted))
+    c = crew(app)
+    app.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    shutil.copy(path, tmp_path / "older.db")
+    asyncio.run(app.delete_thread(c["tid"]))
+    close(app)
+    shutil.copy(keys, tmp_path / "older-keys.db")
+    shutil.copy(tmp_path / "older.db", path)                           # a database from before the thread was deleted
+    lose_the_key(tmp_path)
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3])[0] == 0
+    app = App(cfg_at(tmp_path, wanted))
+    assert app.db.val("SELECT COUNT(*) FROM threads") == 0
+    app.store.create_thread("newer")
+    close(app)
+    shutil.copy(tmp_path / "older-keys.db", keys)                      # keys from before one was made
+    lose_the_key(tmp_path)
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3])[0] == 0
+    with pytest.raises(DatabaseError, match="WARDROOM_KEYS_ARE_LOST=1"):
+        App(cfg_at(tmp_path, wanted))
+    close(App(cfg_at(tmp_path, replace(wanted, keys_are_lost="1"))))
+
+
+def test_a_practice_that_is_killed_leaves_nothing_that_opens(tmp_path, monkeypatch, kit):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    left = tmp_path / "left"
+
+    def killed(*args):
+        shutil.copytree(next(Path(recovery_kit.tempfile.gettempdir()).glob(recovery_kit.FOLDER + "*")), left)
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(sealing, "damaged", killed)
+        code, said = run(m, cfg_at(tmp_path, wanted), "practise", *five[:3])
+    assert code == 1 and said.endswith("Nothing was changed.")
+    assert [p.name for p in left.iterdir()] == ["keys-0.db"] and (left / "keys-0.db").stat().st_mode & 0o077 == (0 if sys.platform != "win32" else (left / "keys-0.db").stat().st_mode & 0o077)
+    store = KeyStore(left / "keys-0.db")
+    assert {store.user(u)["wrapped"].split(":")[0] for u in store.users()} == {"memory"}
+    store.close()
+    assert not list(Path(recovery_kit.tempfile.gettempdir()).glob(recovery_kit.FOLDER + "*"))
+
+
+def test_a_mistyped_setting_does_not_cost_the_kit(tmp_path, kit, caplog):
+    public, five = kit
+    text = recovery_kit.setting(public)
+    for i in range(len(text)):
+        with pytest.raises(ValueError):
+            recovery_kit.from_setting(text[:i] + ("A" if text[i] != "A" else "B") + text[i + 1:])
+    _, wanted = used(tmp_path, public)
+    store = KeyStore(wanted.store_path(tmp_path / "home"))
+    store.set_fact(recovery_kit.PRACTISED + recovery.fingerprint(public), "2026-01-01", instead_of=None)
+    close(App(cfg_at(tmp_path, replace(wanted, recovery_key=shares.make()[0]))))
+    assert "has never been tried, instead of one that was, on 2026-01-01" in caplog.text
+    assert not recovery_kit.look(store, shares.join(five[:3], public))[1]
+    store.close()
+
+
+def test_one_refused_namespace_does_not_keep_a_kit_from_the_others(tmp_path, kit):
+    public, five = kit
+    app = lived_in(tmp_path)
+    app.store.add_user("bob", "Bob")
+    close(app)
+    close(App(cfg_at(tmp_path)))
+    path = FILE.store_path(tmp_path / "home")
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE users SET wrapped=(SELECT wrapped FROM users WHERE user_id='bob') WHERE user_id='ann'")
+    close(App(cfg_at(tmp_path, replace(FILE, recovery_key=public))))
+    store = KeyStore(path)
+    found, lost = recovery_kit.look(store, shares.join(five[:3], public))
+    assert [who for who, _ in lost] == ["ann"] and len(found) == len(store.users()) - 1
+    store.close()
+
+
+def test_a_damaged_form_is_noticed_when_its_key_is_used(tmp_path, kit):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    path = wanted.store_path(tmp_path / "home")
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE users SET recovery=? WHERE user_id='ann'", (f"{recovery.MARK}{recovery.fingerprint(public)}:junk",))
+    store, private = KeyStore(path), shares.join(five[:3], public)
+    assert [who for who, _ in recovery_kit.look(store, private)[1]] == ["ann"]
+    app = App(cfg_at(tmp_path, wanted))
+    assert app.store.profile("ann")
+    close(app)
+    assert not recovery_kit.look(store, private)[1]
+    store.close()
+
+
+def test_what_ctrl_c_says_is_true(tmp_path, monkeypatch, kit):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    real = recovery_kit._restore
+
+    def and_then(*args):
+        real(*args)
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(KeyStore, "replace_wrapping", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt))
+        assert run(m, cfg_at(tmp_path, wanted), "restore", *five[:3])[1].endswith("Nothing was changed.")
+    with monkeypatch.context() as m:
+        m.setattr(recovery_kit, "_restore", and_then)
+        assert "Nothing was changed" not in run(m, cfg_at(tmp_path, wanted), "restore", *five[:3])[1]
 
 
 # ------------------------------------------------------------------ nobody in before it was tried

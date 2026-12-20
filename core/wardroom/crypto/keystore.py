@@ -135,6 +135,16 @@ class KeyStore:
     def all_data_keys(self, user_id: str) -> list[sqlite3.Row]:
         return self._rows("SELECT * FROM data_keys WHERE user_id=? ORDER BY seq", user_id)
 
+    def set_recovery(self, user_id: str, key_id: str, kept: str | None) -> None:
+        with self._change():
+            self._conn.execute("UPDATE users SET recovery=? WHERE user_id=? AND key_id=?", (kept, user_id, key_id))
+
+    def forget_user(self, user_id: str) -> None:
+        """Its keys are lost, and it is to get new ones. Not `destroy_user`, after which it never would."""
+        with self._change():
+            self._conn.execute("DELETE FROM data_keys WHERE user_id=?", (user_id,))
+            self._conn.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+
     def replace_wrapping(self, new: list[tuple[str, str, str, str]], check: str) -> None:
         """After a recovery: (user, key id, wrapped as it was, wrapped anew) for all of them, and the value the organization
         key is checked with. All or nothing, or some would be under a key that is lost and some under the new one."""
@@ -209,6 +219,9 @@ class KeyStore:
     def fact(self, name: str) -> str | None:
         rows = self._rows("SELECT value FROM facts WHERE name=?", name)
         return rows[0]["value"] if rows else None
+
+    def facts(self, prefix: str) -> dict[str, str]:
+        return {r["name"]: r["value"] for r in self._rows("SELECT name, value FROM facts") if r["name"].startswith(prefix)}
 
     def set_fact(self, name: str, value: str, *, instead_of: str | None) -> bool:
         """Set it if it still is `instead_of` (None: if it is not there)."""

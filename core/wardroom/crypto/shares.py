@@ -57,7 +57,7 @@ def join(shares: list[str], public: bytes) -> bytes:
         raise BadShare(f"{NEEDED} different shares are needed, and these are {len(parts)}")
     private = key_of(Shamir.combine(sorted(parts.items())[:NEEDED]))
     if X25519PrivateKey.from_private_bytes(private).public_key().public_bytes_raw() != public:
-        raise BadShare("these shares do not make the recovery key")
+        raise BadShare("these shares do not make the recovery key: one of them is false, though correctly written. If more holders are there, try another three")
     return private
 
 

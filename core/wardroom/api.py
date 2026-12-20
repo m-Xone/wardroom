@@ -152,7 +152,9 @@ def create_app(cfg: Config) -> FastAPI:
     @api.exception_handler(NotFound)
     async def not_found(request: Request, exc: NotFound):
         # The caller was let through to it, and the engine does not find it: it rests (sealing.py).
-        if core.db.seal and getattr(request.state, "admitted", False) and viewers.of(request.state.user).resting():
+        records = getattr(request.state, "admitted", None)
+        if core.db.seal and records is not None and viewers.of(request.state.user).resting() and (
+                not records or any(core.db.val(f"SELECT 1 FROM {t} WHERE id=?", i) is None for t, i in records)):
             return JSONResponse({"error": "Something in this namespace cannot be read, because it was damaged or its key is refused. Until that is put right its agents "
                                           "rest, and nothing new can be started there. Nothing was changed."}, 503)
         return JSONResponse({"error": str(exc)}, 404)

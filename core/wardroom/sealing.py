@@ -37,7 +37,7 @@ from .crypto import (CryptoError, DecryptError, KeysDestroyed, KeyStore, Keyring
                      VaultTransit, values)
 from .crypto.keyring import PERSONAL, THREAD
 from .db import drop_thread, now
-from .recovery_kit import from_setting, practised
+from .recovery_kit import from_setting, older_kit, practised
 from .upgrade import DatabaseError
 
 log = logging.getLogger("wardroom")
@@ -398,6 +398,10 @@ def _keyring(home: Path, wanted: Encryption, create: bool) -> Keyring:
         ring = Keyring(Mode.REQUIRED, KeyStore(wanted.store_path(home), create=create), wanted.kms(home), recovery_key=wanted.recovery_key)
         ring.patience = 30.0                                              # nothing else is waiting yet
         ring.open_now(INSTALL, PERSONAL, INSTALL, create=create)          # asks the KMS once: a wrong key shows now
+        tried = older_kit(ring.store, wanted.recovery_key) if wanted.recovery_key else None
+        if tried:
+            log.warning("WARDROOM_RECOVERY_KEY names a recovery kit that has never been tried, instead of one that was, on %s. If that is not meant, set it back. "
+                        "Both work until somebody practises with the new one", tried)
         covered = ring.cover()
         if covered:
             log.info("%d keys that were not in the recovery kit yet are now", covered)

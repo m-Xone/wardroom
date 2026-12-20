@@ -272,14 +272,40 @@ class Keyring:
         return self._blocking(asking)
 
     def cover(self) -> int:
-        """Wrap for the recovery key every user key that is not yet, because the kit is new. Returns how many were."""
+        """Have every user key in the kit, if there is a new one. Returns how many were not. One that is refused does not
+        stop the rest: it cannot be used anyhow, and is covered when it can."""
         if self._recovery is None or self._store is None:
             return 0
-        mark = recovery.MARK + recovery.fingerprint(self._recovery)
-        left = [u for u in self._store.users() if not (self._store.user(u)["recovery"] or "").startswith(mark)]
+        left = [u for u in self._store.users() if recovery.for_kit(self._store.user(u)["recovery"], self._recovery) is None]
+        done = 0
         for user_id in left:
-            self._blocking(self.rewrap_user(user_id))
-        return len(left)
+            try:
+                self._blocking(self._cover(user_id))
+                done += 1
+            except (KMSRefused, KeysDestroyed, NoKeys) as e:
+                log.error("the key of namespace %s is not in the recovery kit, because it cannot be opened: %s", user_id, e)
+        return done
+
+    async def _cover(self, user_id: str) -> None:
+        row = self._user_row(user_id)
+        if row is not None:
+            self._keep_covered(row, await self._unwrap_user_key(row))
+
+    def _keep_covered(self, row: sqlite3.Row, raw: bytes) -> None:
+        """Whenever a user key is opened: see that the kit has it, unharmed. Needs only the key itself, not the KMS."""
+        if self._recovery is None or (recovery.for_kit(row["recovery"], self._recovery) and recovery.intact(row["recovery"], raw)):
+            return
+        self._store.set_recovery(row["user_id"], row["key_id"], recovery.cover(row["recovery"], self._recovery, row["key_id"].encode() + raw, raw, f"user:{row['user_id']}"))
+
+    def drop_older_kits(self) -> None:
+        """The one that is configured has been practised with: what was made for others is not needed any more."""
+        for user_id in self._store.users():
+            row = self._user_row(user_id)
+            try:
+                raw = self._blocking(self._unwrap_user_key(row))
+            except KMSRefused:
+                continue                     # it stays as it is
+            self._store.set_recovery(user_id, row["key_id"], recovery.only(row["recovery"], self._recovery, raw))
 
     def _asking_loop(self) -> asyncio.AbstractEventLoop:
         with self.lock:
@@ -438,7 +464,9 @@ class Keyring:
                 await self._add_user(user_id)
             return None
         try:
-            return row, await self._unwrap_user_key(row)
+            raw = await self._unwrap_user_key(row)
+            self._keep_covered(row, raw)
+            return row, raw
         except KMSRefused as e:
             await self._refused_altogether(e)
             self.evict(user_id)              # also what is still in memory: the KMS no longer allows it
@@ -560,7 +588,7 @@ class Keyring:
         wrapped = await self._kms.wrap(inner, context)
         if await self._kms.unwrap(wrapped, context) != inner:
             raise KMSUnavailable("the KMS did not give back the key it had just wrapped")
-        return wrapped, recovery.wrap(self._recovery, inner, context) if self._recovery else None
+        return wrapped, recovery.cover(None, self._recovery, inner, raw, context) if self._recovery else None
 
     async def _check_kms(self) -> None:
         """Before anything new is wrapped: is this the organization key that the store was started with? A wrong key file
@@ -668,8 +696,10 @@ class Keyring:
             row = self._user_row(user_id)
             if row is None:
                 raise NoKeys(f"user {user_id} has no key to wrap again")
-            wrapped, recoverable = await self._wrap_user_key(user_id, row["key_id"], await self._unwrap_user_key(row))
-            if self._store.rewrap_user(user_id, row["key_id"], row["wrapped"], wrapped, recoverable):
+            raw = await self._unwrap_user_key(row)
+            wrapped, _ = await self._wrap_user_key(user_id, row["key_id"], raw)
+            if self._store.rewrap_user(user_id, row["key_id"], row["wrapped"], wrapped, None):
+                self._keep_covered(row, raw)
                 return
         raise self._unsettled(user_id)
 

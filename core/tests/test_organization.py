@@ -64,6 +64,12 @@ class Organization:
             api = api_module.create_app(cfg)
             it, self.core = Install(api, fake), api.state.core
             self.core.provider.delay = 0.0005
+            complete, self.sent = self.core.provider.complete, []
+
+            async def noting(req, *args, **kwargs):                    # everything a model is sent, and for which agent
+                self.sent.append((set(MARK.findall(json.dumps([req.system, req.messages], default=str))), req))
+                return await complete(req, *args, **kwargs)
+            self.core.provider.complete = noting
             self.core.db.run("UPDATE users SET issuer=? WHERE issuer LIKE ?", fake.issuer, fake_issuer + "%")
             try:
                 for n, name in enumerate(self.names):
@@ -210,6 +216,17 @@ class Organization:
                 assert wrong and set(MARK.findall(text)) <= {word}, (name, args, text[:300])
             assert rows == {t: db.val(f"SELECT COUNT(*) FROM {t}") for t in rows}
 
+    def every_value_is_under_its_own_key(self) -> int:
+        db, ring, count = self.core.db, self.core.db.seal.ring, 0
+        for table, (columns, _, _) in sealing.COLUMNS.items():
+            for r in db.conn.execute(f"SELECT * FROM main.{table}").fetchall():
+                for c in columns:
+                    if r[c] not in (None, *sealing.EMPTY):
+                        key = ring.store.data_key(r[c].split(":")[2])
+                        assert (key["user_id"], key["kind"]) == self.core.db.seal.scope_of(table, dict(r))[:2], (table, c)
+                        count += 1
+        return count
+
     def every_row_is_where_it_belongs(self) -> int:
         """Of everything in the database: whose words are in it. Returns how many rows had any."""
         db, count = self.core.db, 0
@@ -260,7 +277,8 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             assert payers == {org.ids[n] for n in org.names[:4]}       # each part counted against whoever's thread did it; the lead added some of its own
             assert count("bus WHERE other_thread_id IS NOT NULL") > 0
             # Nothing is in the wrong place, and everybody sees all of theirs and nothing else.
-            assert org.every_row_is_where_it_belongs() > 1000
+            assert org.every_row_is_where_it_belongs() > 1000 and org.every_value_is_under_its_own_key() > 5000
+            assert len(org.sent) > 200 and all(len(words) <= 1 for words, _ in org.sent)       # no model is told of two namespaces at once
             for name in org.names:
                 words, _ = await org.look(name)
                 assert words == org.of(name), name

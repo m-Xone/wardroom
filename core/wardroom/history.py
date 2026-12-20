@@ -84,6 +84,8 @@ def damaged_history(conn: sqlite3.Connection, seal: "Seal", home: Path) -> list[
             if not path.name.endswith(".tmp"):
                 try:
                     files._read(path, path.name)
+                except FileNotFoundError:
+                    pass                 # deleted since the folder was read
                 except (DecryptError, NoKeys):
                     bad.append(path)
     return bad

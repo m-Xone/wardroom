@@ -42,9 +42,8 @@ class LocalKeyFile:
     MARK = "local:1:"
     immediate = True            # its methods never wait, so code that cannot wait may call them (keyring.py)
 
-    def __init__(self, path: Path, passing: bool = False):
-        """`passing`: the key is for a try-out and need not be kept."""
-        self.path, self.passing = path, passing
+    def __init__(self, path: Path):
+        self.path = path
 
     def __repr__(self) -> str:
         return f"LocalKeyFile({str(self.path)!r})"
@@ -110,7 +109,7 @@ class LocalKeyFile:
         write_private(made, json.dumps({"version": 1, "current": key_id, "keys": {key_id: encoded}}))
         try:
             os.link(made, self.path)
-            log.log(logging.DEBUG if self.passing else logging.INFO, "made an organization key: %s. Back it up; nothing encrypted can be read without it", self.path)
+            log.info("made an organization key: %s. Back it up; nothing encrypted can be read without it", self.path)
         except FileExistsError:
             pass
         except OSError as e:
@@ -141,3 +140,24 @@ class LocalKeyFile:
         if not ok:               # raised out here: a JSON error carries the text it was given
             raise KMSRefused(f"the organization key file {self.path} is damaged. Put it back from a backup")
         return found
+
+
+class InMemory:
+    """An organization key that is gone when the object is: for trying something out without leaving a way in behind."""
+    MARK = "memory:1:"
+    immediate = True
+
+    def __init__(self) -> None:
+        self._aead = AESGCM(os.urandom(32))
+
+    def recognizes(self, wrapped: str) -> bool:
+        return wrapped.startswith(self.MARK)
+
+    async def wrap(self, key: bytes, context: str) -> str:
+        return self.MARK + seal(self._aead, key, pack("wardroom/in-memory", context))
+
+    async def unwrap(self, wrapped: str, context: str) -> bytes:
+        key = unseal(self._aead, wrapped[len(self.MARK):], pack("wardroom/in-memory", context)) if self.recognizes(wrapped) else None
+        if key is None:
+            raise KMSRefused("this was not wrapped here")
+        return key

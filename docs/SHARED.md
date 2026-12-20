@@ -86,15 +86,18 @@ five shares on paper, of which any three together make it. All commands are run 
 
 1. **Make it:** `python -m wardroom.recovery_kit create`, with the five holders present. Each is shown one share, alone, writes it down and types it
    in again. Then set `WARDROOM_RECOVERY_KEY` to what it prints, and start Wardroom.
-2. **Practise:** `python -m wardroom.recovery_kit practise`, with three holders. It goes through a whole recovery on a copy, opens everything, and
-   changes nothing in use. Wardroom can be running. Repeat it every year, and when a holder changes.
+2. **Practise:** `python -m wardroom.recovery_kit practise`, with three holders. It goes through a whole recovery on a copy of the keys, opens everything
+   with them, and changes nothing in use. Wardroom can be running. Repeat it every year, and when a holder changes.
 3. **Restore,** when it has to be: set up a new key in Vault, point the settings at it, stop Wardroom, and run
-   `python -m wardroom.recovery_kit restore` with three holders.
+   `python -m wardroom.recovery_kit restore` with three holders. It brings back every key the kit has, whatever state the content is in. If there are
+   some it does not have, it names them, and asks before it goes on without them.
 
 * **Three holders together can open everything,** and nobody would be told. Choose people who are not Wardroom administrators and do not run
   Vault. Shares belong on paper, in different places.
 * **The kit does not replace backups.** The database and the key store are needed too.
-* **For a new kit,** because a share was lost or a holder left, repeat steps 1 and 2. The old shares then open nothing that is in use. With an old
+* **Use a plain terminal** on the machine itself. Sessions that are recorded, or kept by `screen` or a container's log, would keep the shares.
+* **For a new kit,** because a share was lost or a holder left, repeat steps 1 and 2. Both kits work until the new one was practised with. From then on
+  the old shares open nothing that is in use. With an old
   copy of the key store they still would, so delete those copies.
 * An install with `WARDROOM_ENCRYPTION=file` can have a kit as well, and need not.
 
