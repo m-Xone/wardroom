@@ -139,21 +139,35 @@ class KeyStore:
         with self._change():
             self._conn.execute("UPDATE users SET recovery=? WHERE user_id=? AND key_id=?", (kept, user_id, key_id))
 
-    def forget_user(self, user_id: str) -> None:
-        """Its keys are lost, and it is to get new ones. Not `destroy_user`, after which it never would."""
+    def forget_users(self, user_ids: list[str]) -> None:
+        """Their keys are lost, and they are to get new ones. Not `destroy_user`, after which they never would."""
         with self._change():
+            self._forget(user_ids)
+
+    def _forget(self, user_ids: list[str]) -> None:
+        for user_id in user_ids:
             self._conn.execute("DELETE FROM data_keys WHERE user_id=?", (user_id,))
             self._conn.execute("DELETE FROM users WHERE user_id=?", (user_id,))
 
-    def replace_wrapping(self, new: list[tuple[str, str, str, str]], check: str) -> None:
+    def drop_fact(self, name: str) -> None:
+        with self._change():
+            self._conn.execute("DELETE FROM facts WHERE name=?", (name,))
+
+    def replace_wrapping(self, new: list[tuple[str, str, str, str]], check: str, lost: list[str], made: tuple[dict, dict] | None, gone: list[str]) -> None:
         """After a recovery: (user, key id, wrapped as it was, wrapped anew) for all of them, and the value the organization
-        key is checked with. All or nothing, or some would be under a key that is lost and some under the new one."""
+        key is checked with. `lost` are forgotten, `made` is a user and a data key to add, and `gone` the ids of data keys whose
+        content is to be cleared away. All or nothing, or some would be under a key that is lost and some under the new one."""
         with self._change():
             for user_id, key_id, old, wrapped in new:
                 if self._conn.execute("UPDATE users SET wrapped=?, wrapped_at=? WHERE user_id=? AND key_id=? AND wrapped=?",
                                       (wrapped, time.time(), user_id, key_id, old)).rowcount != 1:
                     raise KeyStoreError("the key store was changed by something else meanwhile. Nothing was changed here")
             self._conn.execute("INSERT INTO facts VALUES ('check', ?) ON CONFLICT (name) DO UPDATE SET value=excluded.value", (check,))
+            self._forget(lost)
+            for table, row in zip(("users", "data_keys"), made or ()):
+                self._conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+            for key_id in gone:
+                self._conn.execute("INSERT INTO facts VALUES (?, '') ON CONFLICT DO NOTHING", (f"gone:{key_id}",))
 
     def replace_user_key(self, user_id: str, old_id: str, new_id: str, wrapped: str, recovery: str | None,
                          rewrap: Callable[[sqlite3.Row], str]) -> bool:

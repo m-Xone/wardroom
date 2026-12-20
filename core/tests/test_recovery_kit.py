@@ -144,28 +144,23 @@ def test_a_practice_changes_nothing_in_use(tmp_path, monkeypatch, kit):
     assert not list(Path(recovery_kit.tempfile.gettempdir()).glob("wardroom-practice-*"))
 
 
-def test_a_practice_finds_what_would_be_missing(tmp_path, monkeypatch, kit, caplog):
+def test_a_practice_mends_the_kit_and_finds_what_is_damaged(tmp_path, monkeypatch, kit, caplog):
     public, five = kit
     _, wanted = used(tmp_path, public)
     path = wanted.store_path(tmp_path / "home")
+    store, private = KeyStore(path), shares.join(five[:3], public)
+    key_id = store.user("ann")["key_id"]
+    for bad in (None, recovery.wrap(public, key_id.encode() + b"x" * 32, "user:ann")):       # left out, or exchanged
+        store.set_recovery("ann", key_id, bad)
+        code, said = run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3], "")
+        assert code == 1 and "ann: " in said                           # a restore could not know it, but the organization key does
+        assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 0 and not recovery_kit.look(store, private)[1]
+    store.drop_fact(recovery_kit.PRACTISED + recovery.fingerprint(public))
     with sqlite3.connect(path) as conn:
-        good = conn.execute("SELECT recovery FROM users WHERE user_id='ann'").fetchone()[0]
-        conn.execute("UPDATE users SET recovery=NULL WHERE user_id='ann'")
-    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 1 and "ann: it was made before the kit" in caplog.text
-    forged = recovery.wrap(public, b"0" * 16 + b"x" * 32, "user:ann")
-    with sqlite3.connect(path) as conn:
-        key_id = conn.execute("SELECT key_id FROM users WHERE user_id='ann'").fetchone()[0]
-        conn.execute("UPDATE users SET recovery=? WHERE user_id='ann'", (recovery.wrap(public, key_id.encode() + b"x" * 32, "user:ann"),))
-    caplog.clear()
-    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 1 and "does not open what is under it" in caplog.text
-    code, said = run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3])
-    assert code == 1 and "does not open what is under it" in said and forged
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE users SET recovery=? WHERE user_id='ann'", (good,))
         conn.execute("DELETE FROM data_keys WHERE kind='thread'")
+    conn.close()
     caplog.clear()
     assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 1 and "not everything opens" in caplog.text
-    store = KeyStore(path)
     assert recovery_kit.practised(store, public) is None
     store.close()
 
@@ -227,6 +222,7 @@ def test_a_new_kit_replaces_the_old_one(tmp_path, monkeypatch, kit):
         assert len(found) == len(store.users()) and not lost
     assert run(monkeypatch, cfg_at(tmp_path, replace(wanted, recovery_key=newer)), "practise", *theirs[:3])[0] == 0
     assert not recovery_kit.look(store, shares.join(five[:3], public))[0] and not recovery_kit.look(store, shares.join(theirs[2:], newer))[1]
+    assert list(store.facts(recovery_kit.PRACTISED)) == [recovery_kit.PRACTISED + recovery.fingerprint(newer)]
     store.close()
 
 
@@ -282,16 +278,83 @@ def test_a_restore_can_go_on_without_a_namespace_but_only_if_told(tmp_path, monk
     assert not (tmp_path / "home" / "keys" / "organization.json").exists()
     code, said = run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3], "2")
     assert code == 0, said
-    app = App(cfg_at(tmp_path, wanted))
-    assert app.store.thread_row(his)["title"] == "his"
-    with pytest.raises(CryptoError) as e:
-        app.db.val("SELECT title FROM threads WHERE namespace_id='ann'")
-    assert app.db.seal.set_aside(e.value)                              # it rests, and the engine goes on
-    app.db.shadow()
-    assert [t["id"] for t in app.db.all("SELECT id FROM threads")] == [his]
-    app.events.emit("settings.changed", {"x": 1}, to="*")              # what belongs to nobody has a key again
-    assert app.db.all("SELECT data FROM events ORDER BY id DESC LIMIT 1")
+    with pytest.raises(DatabaseError, match="WARDROOM_KEYS_ARE_LOST=") as e:     # the usual way for keys that are lost
+        App(cfg_at(tmp_path, wanted))
+    app = App(cfg_at(tmp_path, replace(wanted, keys_are_lost=re.search(r"ARE_LOST=(\d+)", str(e.value))[1])))
+    assert app.store.thread_row(his)["title"] == "his" and app.store.add_message(his, "user", "goes on")
+    app.events.emit("settings.changed", {"x": 1}, to="*")              # what belongs to nobody has a key again, and what it had is gone
+    assert app.db.all("SELECT data FROM events ORDER BY id")
+    app.store.create_thread("anew", "ann")
     close(app)
+    code, said = run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])        # and nobody is shut out for it
+    assert code == 0, said
+
+
+def test_a_restore_without_the_installs_key_is_one_step(tmp_path, monkeypatch, kit):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    store = KeyStore(wanted.store_path(tmp_path / "home"))
+    store.set_recovery("@install", store.user("@install")["key_id"], None)
+    was, private = [tuple(r) for r in store._rows("SELECT * FROM users ORDER BY user_id")], shares.join(five[:3], public)
+    asked = CountingKMS()
+    recovery_kit.recover(KeyStore(shutil.copy(store.path, tmp_path / "copy.db")), private, asked, 1)
+    for n in range(asked.wraps + asked.unwraps):                                       # the KMS goes away at any point
+        kms = CountingKMS()
+        kms.away_after = n
+        with pytest.raises(CryptoError):
+            recovery_kit.recover(store, private, kms, 1)
+        assert [tuple(r) for r in store._rows("SELECT * FROM users ORDER BY user_id")] == was
+    store.close()
+
+
+def test_a_namespace_that_is_refused_shuts_nobody_out(tmp_path, monkeypatch, kit, caplog):
+    public, five = kit
+    app = lived_in(tmp_path)
+    app.store.add_user("bob", "Bob")
+    close(app)
+    close(App(cfg_at(tmp_path)))
+    wanted, home = replace(FILE, recovery_key=public), tmp_path / "home"
+    with sqlite3.connect(FILE.store_path(home)) as conn:
+        conn.execute("UPDATE users SET wrapped=(SELECT wrapped FROM users WHERE user_id='bob') WHERE user_id='ann'")
+    conn.close()
+    close(App(cfg_at(tmp_path, wanted)))
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3], "no")[0] == 1 and "give-up" in caplog.text
+    code, said = run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3], "1")
+    assert code == 0 and "you left out" in said
+    cfg = cfg_at(tmp_path, wanted)
+    with monkeypatch.context() as m:
+        m.setattr(config, "load", lambda: cfg)
+        assert sealing.main(["repair"]) == 0 and "left alone: ann" in caplog.text
+        assert sealing.main(["give-up", "bob"]) == 1 and sealing.main(["give-up", "nobody"]) == 1 and sealing.main(["give-up", "@install"]) == 1
+        assert sealing.main(["give-up", "ann"]) == 0
+    with pytest.raises(DatabaseError) as e:
+        App(cfg_at(tmp_path, wanted))
+    app = App(cfg_at(tmp_path, replace(wanted, keys_are_lost=re.search(r"ARE_LOST=(\d+)", str(e.value))[1])))
+    app.store.create_thread("anew", "ann")
+    close(app)
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 0
+
+
+def test_one_damaged_thread_key_does_not_give_up_a_namespace(tmp_path, kit):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    store = KeyStore(wanted.store_path(tmp_path / "home"))
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE data_keys SET wrapped='enc:1:x:x' WHERE kind='thread'")
+    conn.close()
+    assert not recovery_kit.look(store, shares.join(five[:3], public))[1]
+    store.close()
+
+
+def test_a_missing_database_is_not_made(tmp_path, monkeypatch, kit, caplog):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    cfg = cfg_at(tmp_path, wanted)
+    for f in cfg.home.glob("wardroom.db*"):
+        f.unlink()
+    for command in ("practise", "restore"):
+        assert run(monkeypatch, cfg, command, *five[:3])[0] == 1 and not cfg.db_path.exists()
+    assert caplog.text.count("There is no database") == 2
 
 
 def test_a_restore_with_a_database_or_key_store_from_a_backup(tmp_path, monkeypatch, kit):
@@ -325,7 +388,7 @@ def test_a_practice_that_is_killed_leaves_nothing_that_opens(tmp_path, monkeypat
     _, wanted = used(tmp_path, public)
     left = tmp_path / "left"
 
-    def killed(*args):
+    def killed(*args, **kw):
         shutil.copytree(next(Path(recovery_kit.tempfile.gettempdir()).glob(recovery_kit.FOLDER + "*")), left)
         raise KeyboardInterrupt
     with monkeypatch.context() as m:

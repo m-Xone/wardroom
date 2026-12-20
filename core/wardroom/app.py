@@ -375,6 +375,11 @@ class App:
                 self.log.exception("could not stop sandbox %s", r["id"])
 
     # ------------------------------------------------------------------ deletion
+    def leaves_out(self, records: list[tuple[str, str]]) -> bool:
+        """Whether the engine passes over one of these (table, id), because its namespace rests (sealing.py). For records that
+        the caller was let through to; with none given, what was asked for is something new."""
+        return self.db.seal is not None and (not records or any(self.db.val(f"SELECT 1 FROM {t} WHERE id=?", i) is None for t, i in records))
+
     async def delete_thread(self, thread_id: str) -> None:
         # From the tables themselves: a thread that cannot be read can still be deleted, which may be what cures its namespace.
         namespace = self.db.val("SELECT namespace_id FROM main.threads WHERE id=?", thread_id)

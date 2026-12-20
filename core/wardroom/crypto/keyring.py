@@ -307,6 +307,16 @@ class Keyring:
                 continue                     # it stays as it is
             self._store.set_recovery(user_id, row["key_id"], recovery.only(row["recovery"], self._recovery, raw))
 
+    def refuses(self, user_id: str) -> bool:
+        """Whether the organization key does not open this user's key, and that is about this user alone. If it does open it,
+        the kit has it afterwards."""
+        try:
+            self._blocking(self._cover(user_id))
+            return False
+        except KMSRefused as e:
+            self._blocking(self._refused_altogether(e))
+            return True
+
     def _asking_loop(self) -> asyncio.AbstractEventLoop:
         with self.lock:
             if self._asker is None:

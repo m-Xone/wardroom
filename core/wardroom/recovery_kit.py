@@ -28,6 +28,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Callable
 
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
 from .crypto import CryptoError, DecryptError, KeyStore, Keyring, Mode, recovery, shares, values
 from .crypto.keyring import CHECK, PERSONAL, data_key_aad
 from .crypto.kms import InMemory
@@ -73,13 +75,14 @@ class NotAll(CryptoError):
     """Some namespaces cannot be brought back. `lost` says which, and why."""
 
     def __init__(self, lost: list[tuple[str, str]]):
-        super().__init__(f"{len(lost)} namespaces cannot be brought back with this kit:\n  " + "\n  ".join(f"{who}: {why}" for who, why in lost[:20]))
+        super().__init__(f"{len(lost)} namespaces cannot be brought back with this kit:\n  " + "\n  ".join(f"{who}: {why}" for who, why in lost))
         self.lost = lost
 
 
 def look(store: KeyStore, private: bytes) -> tuple[list[tuple[sqlite3.Row, bytes]], list[tuple[str, str]]]:
-    """What the kit opens, and what it does not. Each key is tried on the data keys below it, since anybody can wrap something
-    for a public key."""
+    """What the kit opens, and what it does not. A key counts if it is known to be the right one: by the code that only it can
+    have made, or because it opens something, since anybody can wrap something for a public key. One thread key below it that is
+    damaged does not count against it."""
     found, lost = [], []
     for user_id in store.users():
         row = store.user(user_id)
@@ -92,8 +95,10 @@ def look(store: KeyStore, private: bytes) -> tuple[list[tuple[sqlite3.Row, bytes
             prefix = row["key_id"].encode()
             if len(inner) != len(prefix) + 32 or not inner.startswith(prefix):
                 raise DecryptError("what the kit has is not its key")
-            key = values.AESGCM(inner[len(prefix):])
-            if any(values.unseal(key, k["wrapped"], data_key_aad(k, k["user_key_id"])) is None for k in store.all_data_keys(user_id)):
+            raw = inner[len(prefix):]
+            key = values.AESGCM(raw)
+            if not recovery.intact(row["recovery"], raw) and all(values.unseal(key, k["wrapped"], data_key_aad(k, k["user_key_id"])) is None
+                                                                 for k in store.all_data_keys(user_id)):
                 raise DecryptError("what the kit has does not open what is under it")
             found.append((row, inner))
         except DecryptError as e:
@@ -102,9 +107,9 @@ def look(store: KeyStore, private: bytes) -> tuple[list[tuple[sqlite3.Row, bytes
 
 
 def recover(store: KeyStore, private: bytes, kms, without: int = 0) -> int:
-    """Every namespace key that the kit opens, under `kms`: all at once or none. `without` is how many may be left behind, and
-    has to be exactly how many are. They stay under the key that was lost, so they rest and everything else can be used.
-    Returns how many namespaces came back."""
+    """Every namespace key that the kit opens, under `kms`: all at once or none. `without` is how many may be given up, and
+    has to be exactly how many cannot be opened. Their keys are forgotten, so that they are treated like any that were lost
+    (`sealing._has_its_keys`), and get new ones. Returns how many namespaces came back."""
     found, lost = look(store, private)
     if len(lost) != without or not found:
         raise NotAll(lost)
@@ -119,21 +124,32 @@ def recover(store: KeyStore, private: bytes, kms, without: int = 0) -> int:
                 return wrapped
             return ring.wait_for(both())
         new = [(row["user_id"], row["key_id"], row["wrapped"], wrap(inner, f"user:{row['user_id']}")) for row, inner in found]
-        store.replace_wrapping(new, wrap(os.urandom(32), CHECK))
-        if any(who == INSTALL for who, _ in lost):       # events for everybody were under it, and nothing starts without one
-            store.forget_user(INSTALL)
-            ring.open_now(INSTALL, PERSONAL, INSTALL, create=True)
+        made, gone = None, []
+        if not any(row["user_id"] == INSTALL for row, _ in found):       # nothing starts without it, and all it has are events for everybody
+            gone = [k["key_id"] for k in store.all_data_keys(INSTALL)]
+            made = _new_install_key(private, wrap)
+        store.replace_wrapping(new, wrap(os.urandom(32), CHECK), [who for who, _ in lost], made, gone)
     finally:
         ring.close()
     return sum(not row["user_id"].startswith("@") for row, _ in found)         # one is the install's own
 
 
-def try_out(home: Path, store_path: Path, private: bytes) -> int:
+def _new_install_key(private: bytes, wrap: Callable[[bytes, str], str]) -> tuple[dict, dict]:
+    public = X25519PrivateKey.from_private_bytes(private).public_key().public_bytes_raw()
+    key_id, raw, context, now = secrets.token_hex(8), os.urandom(32), f"user:{INSTALL}", time.time()
+    inner = key_id.encode() + raw
+    data_key = {"key_id": secrets.token_hex(8), "user_id": INSTALL, "kind": PERSONAL, "scope_id": INSTALL}
+    return ({"user_id": INSTALL, "state": "active", "key_id": key_id, "wrapped": wrap(inner, context), "recovery": recovery.cover(None, public, inner, raw, context),
+             "wrapped_at": now, "created_at": now},
+            {**data_key, "user_key_id": key_id, "wrapped": values.seal(values.AESGCM(raw), os.urandom(32), data_key_aad(data_key, key_id)), "current": 1, "created_at": now})
+
+
+def try_out(home: Path, store_path: Path, private: bytes, without: frozenset[str] = frozenset()) -> int:
     """A recovery from beginning to end: the keys are brought back in a copy of the key store, and every value of the database
     and the history is opened with them. The organization key of the copy is in memory only, so if this is killed, what is
-    left behind opens nothing. Returns how many namespaces there are."""
+    left behind opens nothing. `without` are namespaces that do not open now either. Returns how many there are besides."""
     from . import sealing
-    with tempfile.TemporaryDirectory(prefix=FOLDER) as folder, closing(sqlite3.connect(home / "wardroom.db", isolation_level=None)) as conn:
+    with tempfile.TemporaryDirectory(prefix=FOLDER) as folder, closing(_open(home / "wardroom.db")) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         for again in (False, True):
@@ -145,11 +161,11 @@ def try_out(home: Path, store_path: Path, private: bytes) -> int:
                 copy = Path(folder) / f"keys-{int(again)}.db"
                 _copy(store_path, copy)
                 with closing(KeyStore(copy, create=False)) as store:
-                    kms = InMemory()
-                    count = recover(store, private, kms)
+                    kms, theirs = InMemory(), {k["key_id"] for who in without for k in store.all_data_keys(who)}
+                    count = recover(store, private, kms, len(without))
                     ring = Keyring(Mode.REQUIRED, store, kms)
                     try:
-                        _, _, said = sealing.damaged(conn, sealing.Seal(conn, ring), home, state["columns"], {})
+                        _, _, said = sealing.damaged(conn, sealing.Seal(conn, ring), home, state["columns"], {}, apart=theirs)
                     finally:
                         ring.close()
             finally:
@@ -158,6 +174,13 @@ def try_out(home: Path, store_path: Path, private: bytes) -> int:
                 return count             # (else a thread may just have been deleted, and its key with it)
         raise DatabaseError("The keys came back, but not everything opens with them:\n  " + sealing.some(said) + "\nIf that is damage, `python -m wardroom.sealing repair` "
                             "sets it aside. Then practise again. It would not stop a restore.")
+
+
+def _open(path: Path) -> sqlite3.Connection:
+    """The database, which is not made if it is missing."""
+    if not path.exists():
+        raise DatabaseError(f"There is no database at {path}. Put its newest copy there first.")
+    return sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, isolation_level=None, timeout=1)
 
 
 def _copy(source: Path, target: Path) -> None:
@@ -226,7 +249,7 @@ def main(argv: list[str], ask: Callable[[str], str] = input, say: Callable[[str]
             shutil.rmtree(left, ignore_errors=True)          # of a practice that was killed
         private = gather(wanted.recovery_key, ask, say)
         if argv == ["practise"]:
-            _practise(cfg, path, private, say)
+            _practise(cfg, path, private, ask, say)
         else:
             was = _wrapping(path)
             try:
@@ -234,7 +257,7 @@ def main(argv: list[str], ask: Callable[[str], str] = input, say: Callable[[str]
             finally:
                 changed = _wrapping(path) != was
     except (CryptoError, DatabaseError, ValueError, sqlite3.Error, OSError) as e:
-        log.error("%s", e)
+        log.error("%s%s", e, " (The keys had been restored by then, and are under the organization key that is configured now.)" if changed else "")
         return 1
     except (KeyboardInterrupt, EOFError):
         say(CLEAR + "Stopped. " + ("The keys had been restored already, so they are under the organization key that is configured now." if changed else "Nothing was changed."))
@@ -242,26 +265,35 @@ def main(argv: list[str], ask: Callable[[str], str] = input, say: Callable[[str]
     return 0
 
 
-def _practise(cfg, path: Path, private: bytes, say: Callable[[str], None]) -> None:
+def _practise(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: Callable[[str], None]) -> None:
     wanted = cfg.encryption
-    count = try_out(cfg.home, path, private)
     with closing(KeyStore(path, create=False)) as store:
-        store.set_fact(PRACTISED + recovery.fingerprint(wanted.recovery_key), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), instead_of=practised(store, wanted.recovery_key))
         ring = Keyring(Mode.REQUIRED, store, wanted.kms(cfg.home), recovery_key=wanted.recovery_key)
         ring.patience = 30.0
         try:
+            # What the kit lacks although the organization key opens it is put right. What neither opens is no fault of the kit's.
+            apart = [who for who, _ in look(store, private)[1] if ring.refuses(who)]
+            if apart:
+                typed = ask(f"The organization key does not open these {len(apart)} namespaces, with or without the kit:\n  " + "\n  ".join(apart) +
+                            f"\nType {len(apart)} to practise with the others: ")
+                if typed.strip() != str(len(apart)):
+                    raise DatabaseError("Nothing was changed. `python -m wardroom.sealing give-up <namespace>` gives one a new key if its old one is lost for good.")
+            count = try_out(cfg.home, path, private, frozenset(apart))
+            mine = PRACTISED + recovery.fingerprint(wanted.recovery_key)
+            store.set_fact(mine, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), instead_of=practised(store, wanted.recovery_key))
             ring.drop_older_kits()
-        except CryptoError as e:
-            log.warning("The kit before this one still works as well, because the organization key could not be used just now: %s", e)
+            for other in store.facts(PRACTISED):
+                if other != mine:                    # it opens nothing any more, so it is not one that was tried either
+                    store.drop_fact(other)
         finally:
             ring.close()
-    say(f"It works: with these three shares and the key store alone, the keys of {count} namespaces came back and everything in the database opened. "
-        "Nothing in use was changed. Practise again in a year, or when a holder changes.")
+    say(f"It works: with these three shares and the key store alone, the keys of {count} namespaces came back and everything in the database opened"
+        f"{' but what those have that you left out' if apart else ''}. Nothing in use was changed. Practise again in a year, or when a holder changes.")
 
 
 def _restore(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: Callable[[str], None]) -> None:
     """What is in the database is not looked at: whatever state it is in, the keys are what is needed first."""
-    with closing(KeyStore(path, create=False)) as store, closing(sqlite3.connect(cfg.db_path, isolation_level=None, timeout=1)) as conn:
+    with closing(KeyStore(path, create=False)) as store, closing(_open(cfg.db_path)) as conn:
         try:
             conn.execute("PRAGMA locking_mode=EXCLUSIVE")
             conn.execute("BEGIN EXCLUSIVE")
@@ -270,16 +302,16 @@ def _restore(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: Ca
         found, lost = look(store, private)
         if lost and found:
             say(str(NotAll(lost)))
-            typed = ask(f"\nThe other {len(found)} can be. If there is no better copy of the key store, type {len(lost)} to go on without the ones above: ")
+            typed = ask(f"\nThe other {len(found)} can be. If there is no better copy of the key store, type {len(lost)} to give up what the ones above had written: ")
             if typed.strip() != str(len(lost)):
                 raise DatabaseError("Nothing was changed.")
         before = path.with_name(f"{path.name}.before-restore-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}")
         _copy(path, before)
         count = recover(store, private, cfg.encryption.kms(cfg.home), len(lost))
         conn.execute("ROLLBACK")
-    say(f"The keys of {count} namespaces are under the organization key that is configured now, and Wardroom can be started. If it finds that something cannot be read, it "
-        f"says so and what to do. The key store as it was is {before}: delete it once everything works.\nThree people have now seen that they can open everything. If that is "
-        "not wanted for the future, make a new kit.")
+    say(f"The keys of {count} namespaces are under the organization key that is configured now, and Wardroom can be started. If it finds that keys are missing or something "
+        f"cannot be read, it says so and what to do. The key store as it was is {before}: delete it once everything works.\nThree people have now seen that they can open "
+        "everything. If that is not wanted for the future, make a new kit.")
 
 
 def _wrapping(path: Path) -> list:

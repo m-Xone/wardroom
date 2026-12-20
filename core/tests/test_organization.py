@@ -64,12 +64,12 @@ class Organization:
             api = api_module.create_app(cfg)
             it, self.core = Install(api, fake), api.state.core
             self.core.provider.delay = 0.0005
-            complete, self.sent = self.core.provider.complete, []
+            ask_model, self.sent = self.core.runtime._call_model, []
 
-            async def noting(req, *args, **kwargs):                    # everything a model is sent, and for which agent
-                self.sent.append((set(MARK.findall(json.dumps([req.system, req.messages], default=str))), req))
-                return await complete(req, *args, **kwargs)
-            self.core.provider.complete = noting
+            async def noting(agent, req, *args):                       # everything a model is sent, and for whom
+                self.sent.append((self.core.store.namespace_of(agent["thread_id"]), set(MARK.findall(json.dumps([req.system, req.tools, req.messages], default=str)))))
+                return await ask_model(agent, req, *args)
+            self.core.runtime._call_model = noting
             self.core.db.run("UPDATE users SET issuer=? WHERE issuer LIKE ?", fake.issuer, fake_issuer + "%")
             try:
                 for n, name in enumerate(self.names):
@@ -278,7 +278,7 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             assert count("bus WHERE other_thread_id IS NOT NULL") > 0
             # Nothing is in the wrong place, and everybody sees all of theirs and nothing else.
             assert org.every_row_is_where_it_belongs() > 1000 and org.every_value_is_under_its_own_key() > 5000
-            assert len(org.sent) > 200 and all(len(words) <= 1 for words, _ in org.sent)       # no model is told of two namespaces at once
+            assert len(org.sent) > 200 and all(words <= {org.word[space]} for space, words in org.sent)       # no model is told of another namespace
             for name in org.names:
                 words, _ = await org.look(name)
                 assert words == org.of(name), name

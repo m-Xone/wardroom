@@ -16,7 +16,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .crypto import DecryptError, NoKeys
+from .crypto import DecryptError, KMSRefused, NoKeys, values
 
 if TYPE_CHECKING:
     from .sealing import Seal
@@ -75,15 +75,22 @@ class Files:
         (self.root / f"base-{task_id}.json").unlink(missing_ok=True)
 
 
-def damaged_history(conn: sqlite3.Connection, seal: "Seal", home: Path) -> list[Path]:
-    """The encrypted files that do not open."""
+def damaged_history(conn: sqlite3.Connection, seal: "Seal", home: Path, apart: set[str] | None = None) -> list[Path]:
+    """The encrypted files that do not open. `apart` as in `sealing.damaged`."""
     bad = []
     for (thread_id,) in conn.execute("SELECT id FROM main.threads").fetchall():
         files = Files(home / "threads" / thread_id / "history", thread_id, seal)
         for path in [*(files.root / "blobs").glob("*/*"), *files.root.glob("base-*.json")]:
             if not path.name.endswith(".tmp"):
                 try:
+                    key_id = values.blob_key_id(path.read_bytes()[:200])
+                    if apart is not None and key_id in apart:
+                        continue
                     files._read(path, path.name)
+                except KMSRefused:
+                    if apart is None:
+                        raise
+                    apart.add(key_id)
                 except FileNotFoundError:
                     pass                 # deleted since the folder was read
                 except (DecryptError, NoKeys):

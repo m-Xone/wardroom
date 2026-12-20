@@ -66,7 +66,8 @@ opens the namespaces', stays in HashiCorp Vault.
 * **The people who run Vault should not be Wardroom administrators.** Somebody who is both can read everything.
 * **If a stored value is damaged**, whoever opens it is told, and the agents of that namespace rest until it is put right or the thread is
   deleted. Everybody else goes on. If there is no better copy, stop Wardroom and run `python -m wardroom.sealing repair` in `core/`. It moves what
-  cannot be read to the folder `unreadable`, as it is, and puts placeholders in its place.
+  cannot be read to the folder `unreadable`, as it is, and puts placeholders in its place. A namespace whose key is refused is left alone. If that key is
+  lost for good, `python -m wardroom.sealing give-up <namespace>` gives it a new one.
 * **If you put back an older key store**, Wardroom notices that keys are missing and does not start. Put the newest one back. If it is lost,
   start once with the setting that the message names: it goes on without what those keys open.
 * **If Vault is away**, people can work for up to an hour with what is open. Then pages say so and agents pause, and both go on by
@@ -90,14 +91,14 @@ five shares on paper, of which any three together make it. All commands are run 
    with them, and changes nothing in use. Wardroom can be running. Repeat it every year, and when a holder changes.
 3. **Restore,** when it has to be: set up a new key in Vault, point the settings at it, stop Wardroom, and run
    `python -m wardroom.recovery_kit restore` with three holders. It brings back every key the kit has, whatever state the content is in. If there are
-   some it does not have, it names them, and asks before it goes on without them.
+   some it does not have, it names them, and asks before it gives up what they had written.
 
 * **Three holders together can open everything,** and nobody would be told. Choose people who are not Wardroom administrators and do not run
   Vault. Shares belong on paper, in different places.
 * **The kit does not replace backups.** The database and the key store are needed too.
 * **Use a plain terminal** on the machine itself. Sessions that are recorded, or kept by `screen` or a container's log, would keep the shares.
-* **For a new kit,** because a share was lost or a holder left, repeat steps 1 and 2. Both kits work until the new one was practised with. From then on
-  the old shares open nothing that is in use. With an old
+* **For a new kit,** because a share was lost or a holder left, repeat steps 1 and 2. Until the new one was practised with, the old one opens
+  everything from before the setting was changed. From then on its shares open nothing that is in use. With an old
   copy of the key store they still would, so delete those copies.
 * An install with `WARDROOM_ENCRYPTION=file` can have a kit as well, and need not.
 
