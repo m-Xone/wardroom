@@ -149,7 +149,15 @@ def create_app(cfg: Config) -> FastAPI:
             return JSONResponse({"error": str(exc)}, status)
         return handler
 
-    api.add_exception_handler(NotFound, fail(404))
+    @api.exception_handler(NotFound)
+    async def not_found(request: Request, exc: NotFound):
+        # The caller was let through to it, and the engine does not find it: it rests (sealing.py).
+        records = getattr(request.state, "admitted", None)
+        if records is not None and viewers.of(request.state.user).resting() and core.leaves_out(records):
+            return JSONResponse({"error": "Something in this namespace cannot be read, because it was damaged or its key is refused. Until that is put right its agents "
+                                          "rest, and nothing new can be started there. Nothing was changed."}, 503)
+        return JSONResponse({"error": str(exc)}, 404)
+
     api.add_exception_handler(Conflict, fail(409))
     @api.exception_handler(HTTPException)
     async def refused(_: Request, exc: HTTPException):

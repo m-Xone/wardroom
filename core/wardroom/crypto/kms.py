@@ -140,3 +140,24 @@ class LocalKeyFile:
         if not ok:               # raised out here: a JSON error carries the text it was given
             raise KMSRefused(f"the organization key file {self.path} is damaged. Put it back from a backup")
         return found
+
+
+class InMemory:
+    """An organization key that is gone when the object is: for trying something out without leaving a way in behind."""
+    MARK = "memory:1:"
+    immediate = True
+
+    def __init__(self) -> None:
+        self._aead = AESGCM(os.urandom(32))
+
+    def recognizes(self, wrapped: str) -> bool:
+        return wrapped.startswith(self.MARK)
+
+    async def wrap(self, key: bytes, context: str) -> str:
+        return self.MARK + seal(self._aead, key, pack("wardroom/in-memory", context))
+
+    async def unwrap(self, wrapped: str, context: str) -> bytes:
+        key = unseal(self._aead, wrapped[len(self.MARK):], pack("wardroom/in-memory", context)) if self.recognizes(wrapped) else None
+        if key is None:
+            raise KMSRefused("this was not wrapped here")
+        return key

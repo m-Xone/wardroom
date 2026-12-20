@@ -6,7 +6,6 @@ and is not changed by it.
 
 ## Not ready for real use yet
 
-* **There is no recovery kit yet.** Whoever loses the organization key or the key store loses everything. That is the next step.
 * **Everybody's agents use one model credential**, the one an administrator saves in Settings.
 * **No app hosting or previews.** Apps have no owners yet.
 * **Little tried.** Signing in was tried by hand with Keycloak 26.8 and encryption with Vault 2.2, each on one machine; no other provider, and no
@@ -37,7 +36,8 @@ If a setting is wrong, Wardroom says which one and does not start. If somebody i
 their sign-in says what the provider sent about groups.
 
 5. Choose where the organization key is, as described under [Encryption](#encryption). Wardroom does not start without.
-6. Give it Docker or Podman, and run `ops/firewall.sh` on the host: without that, the sandboxes of different people can reach each other.
+6. Make a [recovery kit](#the-recovery-kit) with five people, and practise with three of them. Nobody can sign in before that.
+7. Give it Docker or Podman, and run `ops/firewall.sh` on the host: without that, the sandboxes of different people can reach each other.
    On a shared install code runs in containers only.
 
 | Also | |
@@ -57,6 +57,7 @@ opens the namespaces', stays in HashiCorp Vault.
 | `WARDROOM_VAULT_URL`, `WARDROOM_VAULT_KEY` | Where Vault is, and the name of a Transit key made with `type=aes256-gcm96 derived=true`. |
 | `WARDROOM_VAULT_TOKEN_FILE` | A file with a token that may `update` `transit/encrypt/<key>` and `transit/decrypt/<key>`, and nothing else. It is read again for every request, so it can be renewed. |
 | `WARDROOM_VAULT_MOUNT`, `WARDROOM_VAULT_NAMESPACE`, `WARDROOM_VAULT_CA_FILE` | If they are not the usual. |
+| `WARDROOM_RECOVERY_KEY` | What making the [recovery kit](#the-recovery-kit) printed. It is not a secret. |
 | `WARDROOM_KEY_STORE` | The file with the encrypted keys (default `keys/keys.db` in the data directory). |
 | `WARDROOM_KEY_FILE` | With `file`: the organization key (default `keys/organization.json` in the data directory). |
 
@@ -65,7 +66,9 @@ opens the namespaces', stays in HashiCorp Vault.
 * **The people who run Vault should not be Wardroom administrators.** Somebody who is both can read everything.
 * **If a stored value is damaged**, whoever opens it is told, and the agents of that namespace rest until it is put right or the thread is
   deleted. Everybody else goes on. If there is no better copy, stop Wardroom and run `python -m wardroom.sealing repair` in `core/`. It moves what
-  cannot be read to the folder `unreadable`, as it is, and puts placeholders in its place.
+  cannot be read to the folder `unreadable`, as it is, and puts placeholders in its place. A namespace whose key is refused is left alone. First see
+  whether Vault still has every version of the key, then try a restore with the recovery kit. Only if neither helps,
+  `python -m wardroom.sealing give-up <namespace>` gives it a new key, and what it had written is lost.
 * **If you put back an older key store**, Wardroom notices that keys are missing and does not start. Put the newest one back. If it is lost,
   start once with the setting that the message names: it goes on without what those keys open.
 * **If Vault is away**, people can work for up to an hour with what is open. Then pages say so and agents pause, and both go on by
@@ -77,6 +80,28 @@ opens the namespaces', stays in HashiCorp Vault.
 A local install can use the same settings. Turning encryption on converts what is there at the next start; copies from before remain in
 `backups` for 30 days. To go back, stop Wardroom and run `python -m wardroom.sealing decrypt` in `core/`, then remove the settings.
 If something is damaged, it says what before changing anything, and `repair` has to come first.
+
+### The recovery kit
+
+If the key in Vault is lost, nothing in Wardroom could be read again. The kit is the way back. It is a second key to everything, split into
+five shares on paper, of which any three together make it. All commands are run in `core/`, in a terminal, with Wardroom's settings.
+
+1. **Make it:** `python -m wardroom.recovery_kit create`, with the five holders present. Each is shown one share, alone, writes it down and types it
+   in again. Then set `WARDROOM_RECOVERY_KEY` to what it prints, and start Wardroom.
+2. **Practise:** `python -m wardroom.recovery_kit practise`, with three holders. It goes through a whole recovery on a copy of the keys, opens everything
+   with them, and changes nothing in use. Wardroom can be running. Repeat it every year, and when a holder changes.
+3. **Restore,** when it has to be: set up a new key in Vault, point the settings at it, stop Wardroom, and run
+   `python -m wardroom.recovery_kit restore` with three holders. It brings back every key the kit has, whatever state the content is in. If there are
+   some it does not have, it names them, and asks before it gives up what they had written.
+
+* **Three holders together can open everything,** and nobody would be told. Choose people who are not Wardroom administrators and do not run
+  Vault. Shares belong on paper, in different places.
+* **The kit does not replace backups.** The database and the key store are needed too.
+* **Use a plain terminal** on the machine itself. Sessions that are recorded, or kept by `screen` or a container's log, would keep the shares.
+* **For a new kit,** because a share was lost or a holder left, repeat steps 1 and 2. Until the new one was practised with, the old one opens
+  everything from before the setting was changed. From then on its shares open nothing that is in use. With an old
+  copy of the key store they still would, so delete those copies.
+* An install with `WARDROOM_ENCRYPTION=file` can have a kit as well, and need not.
 
 ## What to expect
 

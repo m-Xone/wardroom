@@ -132,6 +132,40 @@ class KeyStore:
                 "UPDATE users SET wrapped=?, recovery=coalesce(?, recovery), wrapped_at=? WHERE user_id=? AND key_id=? AND wrapped=?",
                 (wrapped, recovery, time.time(), user_id, key_id, old)).rowcount == 1
 
+    def all_data_keys(self, user_id: str) -> list[sqlite3.Row]:
+        return self._rows("SELECT * FROM data_keys WHERE user_id=? ORDER BY seq", user_id)
+
+    def set_recovery(self, user_id: str, key_id: str, kept: str | None) -> None:
+        with self._change():
+            self._conn.execute("UPDATE users SET recovery=? WHERE user_id=? AND key_id=?", (kept, user_id, key_id))
+
+    def forget_users(self, user_ids: list[str]) -> None:
+        """Their keys are lost, and they are to get new ones. Not `destroy_user`, after which they never would."""
+        with self._change():
+            self._forget(user_ids)
+
+    def _forget(self, user_ids: list[str]) -> None:
+        for user_id in user_ids:
+            self._conn.execute("DELETE FROM data_keys WHERE user_id=?", (user_id,))
+            self._conn.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+
+    def drop_fact(self, name: str) -> None:
+        with self._change():
+            self._conn.execute("DELETE FROM facts WHERE name=?", (name,))
+
+    def replace_wrapping(self, new: list[tuple[str, str, str, str]], check: str, lost: list[str], made: tuple[dict, dict] | None) -> None:
+        """After a recovery: (user, key id, wrapped as it was, wrapped anew) for all of them, and the value the organization
+        key is checked with. `lost` are forgotten, and `made` is a user and a data key to add. All or nothing, or some would be under a key that is lost and some under the new one."""
+        with self._change():
+            for user_id, key_id, old, wrapped in new:
+                if self._conn.execute("UPDATE users SET wrapped=?, wrapped_at=? WHERE user_id=? AND key_id=? AND wrapped=?",
+                                      (wrapped, time.time(), user_id, key_id, old)).rowcount != 1:
+                    raise KeyStoreError("the key store was changed by something else meanwhile. Nothing was changed here")
+            self._conn.execute("INSERT INTO facts VALUES ('check', ?) ON CONFLICT (name) DO UPDATE SET value=excluded.value", (check,))
+            self._forget(lost)
+            for table, row in zip(("users", "data_keys"), made or ()):
+                self._conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+
     def replace_user_key(self, user_id: str, old_id: str, new_id: str, wrapped: str, recovery: str | None,
                          rewrap: Callable[[sqlite3.Row], str]) -> bool:
         """A new user key, and each of the user's data keys passed through `rewrap`, all or nothing. False when the user
@@ -196,6 +230,9 @@ class KeyStore:
     def fact(self, name: str) -> str | None:
         rows = self._rows("SELECT value FROM facts WHERE name=?", name)
         return rows[0]["value"] if rows else None
+
+    def facts(self, prefix: str) -> dict[str, str]:
+        return {r["name"]: r["value"] for r in self._rows("SELECT name, value FROM facts") if r["name"].startswith(prefix)}
 
     def set_fact(self, name: str, value: str, *, instead_of: str | None) -> bool:
         """Set it if it still is `instead_of` (None: if it is not there)."""

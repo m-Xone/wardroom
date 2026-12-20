@@ -1,0 +1,364 @@
+"""An organization at work, all of it at once: many people who sign in, their private namespaces and several shared ones,
+crews that work in them and for one another, and goals that take several people's threads. It is made as people would make
+it, through signing in, the API and the engine; nothing is put into the database by hand. It runs encrypted.
+
+Every namespace has a word that is in everything written there. A word in the wrong place is a leak, wherever it comes from.
+
+WARDROOM_TEST_PEOPLE sets how many people there are (12)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import secrets
+import sys
+import time
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from wardroom import api as api_module, config, recovery_kit, sealing, tools  # noqa: E402
+
+from helpers_oidc import provider  # noqa: E402
+from test_pipeline import until  # noqa: E402
+from test_recovery_kit import People, run  # noqa: E402
+from test_sealing import FILE, holds, told  # noqa: E402
+from test_shared import PUBLIC, Browser, Install  # noqa: E402
+
+PEOPLE = max(6, int(os.environ.get("WARDROOM_TEST_PEOPLE", "12")))
+TEAMS = {"Payments": 0.34, "Research": 0.34, "Website": 0.34, "Everybody": 1.0}         # and the share of people in each
+MARK = re.compile(r"zq[0-9a-f]{10}")
+IDS = {"thread_id": "threads", "agent_id": "agents", "mission_id": "missions", "task_id": "tasks", "memory_id": "memory", "goal_id": "goals", "request_id": "requests",
+       "namespace_id": "namespaces", "message_id": "messages"}
+
+
+class Organization:
+    def __init__(self, tmp_path: Path):
+        people = People()
+        self.public = recovery_kit.create(people.ask, people.say)
+        self.shares = people.shown
+        self.tmp, self.dice = tmp_path, random.Random(7)
+        self.names = [f"Person {n:02d}" for n in range(PEOPLE)]
+        self.browsers: dict[str, Browser] = {}
+        self.ids: dict[str, str] = {}                 # name -> user id
+        self.members: dict[str, set[str]] = {}        # namespace id -> names
+        self.word: dict[str, str] = {}                # namespace id -> its word
+        self.team: dict[str, str] = {}                # name of a shared namespace -> its id
+        self.settings = replace(FILE, recovery_key=self.public)
+
+    @asynccontextmanager
+    async def open(self, running: bool = True):
+        """The service, with everybody signed in."""
+        async with provider(self.tmp, time.time) as (fake, oidc):
+            fake_issuer = "http://127.0.0.1"                       # the provider has another port each time, and people are its subjects
+            cfg = replace(config.load(), home=self.tmp / "home", llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off",
+                          public_url=PUBLIC, oidc=oidc, encryption=self.settings)
+            self.cfg = cfg
+            api = api_module.create_app(cfg)
+            it, self.core = Install(api, fake), api.state.core
+            self.core.provider.delay = 0.0005
+            ask_model, self.sent = self.core.runtime._call_model, []
+
+            async def noting(agent, req, *args):                       # everything a model is sent, and for whom
+                self.sent.append((self.core.store.namespace_of(agent["thread_id"]), set(MARK.findall(json.dumps([req.system, req.tools, req.messages], default=str)))))
+                return await ask_model(agent, req, *args)
+            self.core.runtime._call_model = noting
+            self.core.db.run("UPDATE users SET issuer=? WHERE issuer LIKE ?", fake.issuer, fake_issuer + "%")
+            try:
+                for n, name in enumerate(self.names):
+                    self.browsers[name] = await it.sign_in({"sub": f"p{n}", "name": name, "email": f"p{n}@example.com", "groups": ["wardroom-admins"] if n == 0 else []})
+                self.declared = api.state.routes.declared
+                if running:
+                    await self.core.start()
+                yield self
+                if running:
+                    await self.core.runtime.shutdown()
+            finally:
+                api.state.routes.viewers.close()                       # each person's own connection, as when the service stops
+                await self.core.stoa.close()
+                self.core.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                self.core.db.conn.close()
+                self.core.db.seal.ring.release()
+
+    async def do(self, name: str, method: str, path: str, body: dict | None = None):
+        status, answer = await self.browsers[name].change(method, path, body)
+        assert status == 200, (name, method, path, answer)
+        return answer
+
+    def of(self, name: str) -> set[str]:
+        return {self.word[n] for n, names in self.members.items() if name in names}
+
+    # ------------------------------------------------------------------ people at work
+    async def found(self) -> None:
+        boss = self.names[0]
+        await self.do(boss, "PATCH", "/api/settings", {"limits": {"max_concurrent_agents": 60, "max_concurrent_missions": 50, "max_agents_per_user": 20}})
+        for name in self.names:
+            self.ids[name] = (await self.browsers[name].get("/api/settings"))[1]["user"]["id"]
+            self.members[self.ids[name]], self.word[self.ids[name]] = {name}, f"zq{secrets.token_hex(5)}"
+            await self.do(name, "PATCH", "/api/settings", {"profile": {"instructions": f"Always mind {self.word[self.ids[name]]}."}})
+        for n, (team, share) in enumerate(TEAMS.items()):
+            chosen = self.names if share == 1 else self.dice.sample(self.names, max(3, round(PEOPLE * share)))
+            space = (await self.do(chosen[0], "POST", "/api/namespaces", {"name": team}))["id"]
+            self.team[team], self.word[space], self.members[space] = space, f"zq{secrets.token_hex(5)}", set(chosen)
+            await self.do(chosen[0], "PATCH", f"/api/namespaces/{space}", {"name": f"{team} {self.word[space]}"})
+            for m, other in enumerate(chosen[1:]):
+                await self.do(chosen[0], "PUT", f"/api/namespaces/{space}/members/{self.ids[other]}", {"role": "manager" if m == 0 else "member"})
+
+    async def work(self) -> None:
+        """Everybody at once, on their own things and on those of their teams."""
+        async def alone(name: str, n: int) -> None:
+            word = self.word[self.ids[name]]
+            thread = await self.do(name, "POST", "/api/threads", {"message": f"remember {word} is what I care about"})
+            await self.do(name, "POST", f"/api/threads/{thread['id']}/messages", {"content": f"quick: write a note on {word}"})
+            await self.do(name, "POST", "/api/memory", {"kind": "note", "scope": "global", "title": f"Note {word}", "content": f"{word} in full"})
+            if n % 3 == 0:
+                await self.do(name, "POST", "/api/threads", {"message": f"Research {word} and build a prototype of it"})
+
+        async def together(team: str, space: str) -> None:
+            word, names = self.word[space], sorted(self.members[space])
+            threads = [(await self.do(name, "POST", "/api/threads", {"namespace_id": space, "title": f"{team} {word} {name[-2:]}"}))["id"] for name in names[:4]]
+            await self.do(names[0], "POST", f"/api/threads/{threads[0]}/messages", {"content": f"Research {word} and build a prototype of it"})
+            await self.do(names[1], "POST", f"/api/threads/{threads[0]}/messages", {"content": f"remember {word} belongs to all of us"})
+            await self.do(names[1], "POST", f"/api/threads/{threads[1]}/messages", {"content": f"ask another crew: check {word} for us"})
+            await self.do(names[2], "POST", "/api/goals", {"namespace_id": space, "title": f"Reach {word}", "brief": f"All of {word}, done.", "done_when": f"{word} works."})
+        await asyncio.gather(*(alone(name, n) for n, name in enumerate(self.names)), *(together(t, s) for t, s in self.team.items()))
+        await self.quiet()
+
+    async def goal_of_several_people(self) -> str:
+        """One whose parts go to threads that other people started, and that their limits pay for."""
+        space = self.team["Everybody"]
+        word, names = self.word[space], self.names[:4]
+        db = self.core.db
+        started = [(await self.do(name, "POST", "/api/threads", {"namespace_id": space, "title": f"{word} by {name}"}))["id"] for name in names[1:]]
+        goal = await self.do(names[0], "POST", "/api/goals", {"namespace_id": space, "title": f"Together {word}", "brief": f"{word} by all of us", "show_plan": True})
+        await self.quiet()
+        lead = db.one("SELECT a.* FROM agents a JOIN goals g ON g.thread_id=a.thread_id WHERE g.id=? AND a.role='lead'", goal["id"])
+        text, wrong = await tools.execute(self.core, lead, "goal_plan", {"parts": [
+            {"key": f"p{n}", "title": f"Part {n} {word}", "brief": word, "done_when": word, "thread": t, "depends_on": [f"p{n - 1}"] if n else []} for n, t in enumerate(started)]})
+        assert not wrong, text
+        await self.do(names[0], "POST", f"/api/goals/{goal['id']}/start")
+        await until(lambda: db.val("SELECT status FROM goals WHERE id=?", goal["id"]) == "done", timeout=120, what="the goal of several people")
+        await self.quiet()
+        return goal["id"]
+
+    async def quiet(self) -> None:
+        db = self.core.db
+
+        def done() -> bool:
+            return not self.core.runtime.turns and not self.core.store.wakeable_agents() and not db.val(
+                "SELECT COUNT(*) FROM missions WHERE status IN ('queued','running')") and not db.val("SELECT COUNT(*) FROM goals WHERE status='active'") and not db.val(
+                "SELECT COUNT(*) FROM requests WHERE status IN ('open','accepted')")
+        try:
+            await until(done, timeout=300, what="everybody's work to be done")
+        except AssertionError as e:                    # what it was that did not end
+            open_ = {"turns": len(self.core.runtime.turns), "wakeable": self.core.store.wakeable_agents()[:10],
+                     "missions": db.all("SELECT id, thread_id, status, hold_reason, acceptance_state, created_at, started_at FROM missions WHERE status IN ('queued','running')")[:8],
+                     "tasks": db.all("SELECT mission_id, key, role, status, assignee_agent_id FROM tasks WHERE status NOT IN ('done','failed','cancelled') AND mission_id IS NOT NULL")[:12],
+                     "agents": db.all("SELECT role, status, turns, error FROM agents WHERE status NOT IN ('idle','retired')")[:12], "goals": db.all("SELECT status, paused, nudges FROM goals"),
+                     "requests": db.all("SELECT status, mission_id FROM requests WHERE status IN ('open','accepted')")[:8], "resting": self.core.db.seal.broken, "now": time.time(),
+                     "count": {t: db.val(f"SELECT COUNT(*) FROM {t}") for t in ("agents", "missions", "transcript", "events")}, "last": db.all("SELECT ts, type FROM events ORDER BY id DESC LIMIT 5")}
+            raise AssertionError(f"{e}: {json.dumps(open_, default=str)}") from None
+
+    # ------------------------------------------------------------------ what they see
+    async def look(self, name: str) -> tuple[set[str], int]:
+        """Everything the API will tell somebody: all routes that read, for every record they can find. (words, answers)"""
+        browser, seen, count = self.browsers[name], {k: set() for k in IDS}, 0
+        words: set[str] = set()
+        for t, table in IDS.items():
+            seen[t] = {r["id"] for r in self.core.db.all(f"SELECT id FROM {table} WHERE " + self._theirs(table), self.ids[name])}
+        for method, path in self.declared:
+            names = re.findall(r"\{(\w+)\}", path)
+            if method != "GET" or path == "/api/events" or [n for n in names if n not in IDS] or path.startswith("/api/apps") or path.endswith(("/raw", "/content")):
+                continue
+            for one in sorted(seen[names[0]]) if names else [""]:
+                status, _, text = await browser.ask("GET", path.replace("{%s}" % names[0], one) if names else path)
+                assert status in (200, 403) and (status == 200 or not names), (name, path, status, text[:200])
+                words |= set(MARK.findall(text))
+                count += 1
+        return words, count
+
+    @staticmethod
+    def _theirs(table: str) -> str:
+        spaces = "(SELECT namespace_id FROM members WHERE user_id=?)"
+        if table == "namespaces":
+            return f"id IN {spaces}"
+        return f"namespace_id IN {spaces}" if table in ("threads", "memory", "goals", "requests") else f"thread_id IN (SELECT id FROM threads WHERE namespace_id IN {spaces})"
+
+    async def try_others(self, name: str, count: int = 40) -> None:
+        """Records of namespaces they are not in are like none at all, by whatever route."""
+        for t, table in IDS.items():
+            all_of_it = {r["id"] for r in self.core.db.all(f"SELECT id FROM {table}")}
+            others = sorted(all_of_it - {r["id"] for r in self.core.db.all(f"SELECT id FROM {table} WHERE " + self._theirs(table), self.ids[name])})
+            routes = [(m, p) for m, p in self.declared if re.findall(r"\{(\w+)\}", p)[:1] == [t] and len(re.findall(r"\{", p)) == 1]
+            for one in self.dice.sample(others, min(len(others), max(1, count // max(1, len(routes))))):
+                for method, path in routes:
+                    status, _, text = await self.browsers[name].ask(method, path.replace("{%s}" % t, one), {"title": "x", "content": "x", "name": "x"})
+                    assert status == 404 and not MARK.search(text), (name, method, path, status, text[:200])
+
+    async def agents_try_to_reach_out(self) -> None:
+        """What an agent is told and can do, with ids of other namespaces in its hands."""
+        db, core = self.core.db, self.core
+        for space, word in self.word.items():
+            lead = db.one("SELECT a.* FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.namespace_id=? AND a.role='lead' AND a.status != 'retired'", space)
+            if not lead:
+                continue
+            for name, args in (("find_agents", {}), ("memory_search", {"query": "zq"}), ("list_missions", {}), ("read_messages", {}), ("list_tasks", {})):
+                text, _ = await tools.execute(core, lead, name, args)
+                assert set(MARK.findall(text)) <= {word}, (name, text[:300])
+            outside = {t: self.dice.choice([r["id"] for r in db.all(f"SELECT id FROM {t} WHERE " + ("namespace_id != ?" if t in ("threads", "memory", "requests") else
+                                                                                                  "thread_id IN (SELECT id FROM threads WHERE namespace_id != ?)"), space)])
+                       for t in ("threads", "agents", "missions", "memory", "requests", "tasks")}
+            rows = {t: db.val(f"SELECT COUNT(*) FROM {t}") for t in ("inbox", "bus", "requests", "missions")}
+            for name, args in (("send_message", {"to": outside["agents"], "body": "x"}), ("send_message", {"to": "director", "body": "x", "mission_id": outside["missions"]}),
+                               ("request_work", {"to": outside["threads"], "title": "x", "brief": "x", "done_when": "x"}), ("request_work", {"to": outside["agents"], "title": "x", "brief": "x", "done_when": "x"}),
+                               ("fs_import", {"thread": outside["threads"]}), ("answer_request", {"request_id": outside["requests"], "accept": True}), ("get_mission", {"mission_id": outside["missions"]}),
+                               ("cancel_mission", {"mission_id": outside["missions"]}), ("get_task", {"task": outside["tasks"]}), ("memory_update", {"id": outside["memory"], "content": "x"}),
+                               ("memory_delete", {"id": outside["memory"]}), ("ask_user", {"question": "x", "mission_id": outside["missions"]})):
+                text, wrong = await tools.execute(core, lead, name, args)
+                assert wrong and set(MARK.findall(text)) <= {word}, (name, args, text[:300])
+            assert rows == {t: db.val(f"SELECT COUNT(*) FROM {t}") for t in rows}
+
+    def every_value_is_under_its_own_key(self) -> int:
+        db, ring, count = self.core.db, self.core.db.seal.ring, 0
+        for table, (columns, _, _) in sealing.COLUMNS.items():
+            for r in db.conn.execute(f"SELECT * FROM main.{table}").fetchall():
+                for c in columns:
+                    if r[c] not in (None, *sealing.EMPTY):
+                        key = ring.store.data_key(r[c].split(":")[2])
+                        assert (key["user_id"], key["kind"]) == self.core.db.seal.scope_of(table, dict(r))[:2], (table, c)
+                        count += 1
+        return count
+
+    def every_row_is_where_it_belongs(self) -> int:
+        """Of everything in the database: whose words are in it. Returns how many rows had any."""
+        db, count = self.core.db, 0
+        space = {r["id"]: r["namespace_id"] for r in db.all("SELECT id, namespace_id FROM threads")}
+        thread = {r["id"]: r["thread_id"] for r in db.all("SELECT id, thread_id FROM agents")}
+        item = {r["id"]: r["namespace_id"] for r in db.all("SELECT id, namespace_id FROM memory")}
+        for table in sealing.COLUMNS:
+            for r in db.all(f"SELECT * FROM {table}"):
+                words = set(MARK.findall(json.dumps(r)))
+                if not words:
+                    continue
+                count += 1
+                where = {"threads": lambda: r["namespace_id"], "namespaces": lambda: r["id"], "transcript": lambda: space[thread[r["agent_id"]]], "user_settings": lambda: r["user_id"],
+                         "memory_events": lambda: item[r["memory_id"]], "events": lambda: space.get(r["thread_id"]) or r["owner_id"]}.get(
+                    table, lambda: r.get("namespace_id") or space[r["thread_id"]])()
+                assert words == {self.word[where]}, (table, r["id"] if "id" in r else r, where)
+        return count
+
+
+@pytest.fixture
+def organization(tmp_path):
+    return Organization(tmp_path)
+
+
+def test_an_organization_at_work(organization, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    org = organization
+    size: dict = {}
+
+    async def first_day():
+        async with org.open():
+            await org.found()
+            watching = [org.names[0], *org.names[-3:]]                 # an administrator, and three others, with the app open all day
+            async with AsyncExitStack() as open_pages:
+                pages = {name: (await open_pages.enter_async_context(org.browsers[name].stream()))[0] for name in watching}
+                await org.work()
+                for name, said in pages.items():
+                    words = set(MARK.findall("".join(said)))
+                    assert len(said) > 50 and org.word[org.ids[name]] in words and words <= org.of(name), name
+            goal = await org.goal_of_several_people()
+            db = org.core.db
+            count = lambda what: db.val(f"SELECT COUNT(*) FROM {what}")  # noqa: E731
+            size.update({t: count(t) for t in ("users", "namespaces", "threads", "agents", "missions", "tasks", "messages", "transcript", "memory", "requests", "goals", "events")})
+            # The work was really done, by crews and across threads.
+            assert count("missions WHERE status != 'done'") == 0 and count("agents WHERE status='error'") == 0 and count("goals WHERE status='done'") == len(TEAMS) + 1
+            assert count("requests WHERE status='done' AND from_thread_id != to_thread_id") >= 3 * len(TEAMS)
+            payers = {r["owner_id"] for r in db.all("SELECT t.owner_id FROM requests r JOIN goal_parts p ON p.id=r.part_id JOIN threads t ON t.id=r.to_thread_id WHERE p.goal_id=?", goal)}
+            assert payers == {org.ids[n] for n in org.names[:4]}       # each part counted against whoever's thread did it; the lead added some of its own
+            assert count("bus WHERE other_thread_id IS NOT NULL") > 0
+            # Nothing is in the wrong place, and everybody sees all of theirs and nothing else.
+            assert org.every_row_is_where_it_belongs() > 1000 and org.every_value_is_under_its_own_key() > 5000
+            assert len(org.sent) > 200 and all(words <= {org.word[space]} for space, words in org.sent)       # no model is told of another namespace
+            for name in org.names:
+                words, _ = await org.look(name)
+                assert words == org.of(name), name
+                await org.try_others(name)
+            await org.agents_try_to_reach_out()
+            total = (await org.browsers[org.names[0]].get("/api/usage/fleet"))[1]
+            assert len(total["people"]) == PEOPLE and sum(p["cost_usd"] for p in total["people"]) == pytest.approx(total["total"]["cost_usd"], abs=0.01)
+            assert not MARK.search(json.dumps(total))
+            # Somebody leaves a team, and it is gone for them.
+            space = org.team["Payments"]
+            boss = next(n for n in org.names if (db.val("SELECT role FROM members WHERE namespace_id=? AND user_id=?", space, org.ids[n]) == "manager"))
+            leaver = next(n for n in sorted(org.members[space]) if n != boss)
+            await org.do(boss, "DELETE", f"/api/namespaces/{space}/members/{org.ids[leaver]}")
+            org.members[space].discard(leaver)
+            assert (await org.look(leaver))[0] == org.of(leaver) and org.word[space] not in org.of(leaver)
+            size["leaver"] = leaver
+            return told(org.core)
+    before = asyncio.run(first_day())
+    print({k: v for k, v in size.items() if k != "leaver"})
+    for word in org.word.values():                                     # and on disk there is nothing of it, nor in the log
+        assert holds(org.tmp, word) == [] and word not in caplog.text
+
+    # The organization key is lost. Three people bring everything back.
+    (org.tmp / "home" / "keys" / "organization.json").unlink()
+    code, said = run(monkeypatch, org.cfg, "restore", *[s for i, s in enumerate(org.shares) if i in (0, 2, 4)])
+    assert code == 0 and f"{len(org.word) + 1} namespaces" in said, said
+
+    async def second_day():
+        async with org.open():
+            after = told(org.core)
+            for table in sealing.COLUMNS:
+                if table != "events":
+                    key = lambda r: json.dumps(r, sort_keys=True)  # noqa: E731
+                    assert sorted(map(key, before[table])) == sorted(map(key, after[table])), table
+            for name in org.names[:4] + [size["leaver"]]:
+                assert (await org.look(name))[0] == org.of(name), name
+            # A value in one team is damaged. That team rests, and everybody else's work goes on.
+            hurt, db = org.team["Research"], org.core.db
+            org.core.provider.delay = 0.05                             # so that the job is not over before anything is damaged
+            asked = {hurt: (await org.do(sorted(org.members[hurt])[0], "POST", "/api/threads", {"namespace_id": hurt, "message": f"quick: look at {org.word[hurt]} again"}))["id"]}
+            # (Once it is handed on: a scripted lead does not go back to what it was asked, as a model does that reads its history.)
+            await until(lambda: db.val("SELECT 1 FROM missions WHERE thread_id=?", asked[hurt]), timeout=30, what="the job to be handed on")
+            message = db.val("SELECT m.id FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.namespace_id=? AND m.role='user'", hurt)
+            good = db.conn.execute("SELECT content FROM main.messages WHERE id=?", (message,)).fetchone()[0]
+            db.conn.execute("UPDATE main.messages SET content='planted' WHERE id=?", (message,))
+            try:
+                org.core.store.message_row(message)
+            except Exception as e:
+                org.core.runtime._cannot_read(e)
+            org.core.provider.delay = 0.0005
+            for space, names in org.members.items():
+                name = sorted(names)[0]
+                if space == hurt:                                      # nothing new there, and that is said
+                    for path, body in (("/api/threads", {"namespace_id": space, "message": "x"}), (f"/api/threads/{asked[hurt]}/messages", {"content": "x"}),
+                                       ("/api/goals", {"namespace_id": space, "title": "x", "brief": "x"})):
+                        status, answer = await org.browsers[name].change("POST", path, body)
+                        assert status == 503 and "Nothing was changed" in answer["error"], (path, status, answer)
+                    assert (await org.browsers[name].change("POST", "/api/threads/th_none/messages", {"content": "x"}))[0] == 404
+                    continue
+                thread = (await org.do(name, "POST", "/api/threads", {"namespace_id": space, "message": f"quick: look at {org.word[space]} again"}))["id"]
+                asked[space] = thread
+
+            def missions(space):
+                return db.conn.execute("SELECT COUNT(*) FROM main.missions WHERE thread_id=? AND status='done'", (asked[space],)).fetchone()[0]
+            await until(lambda: all(missions(s) for s in asked if s != hurt), timeout=120, what="everybody else's work")
+            assert missions(hurt) == 0
+            member = sorted(org.members[hurt])[0]
+            assert (await org.browsers[member].get("/api/attention"))[1]["count"] >= 1
+            db.conn.execute("UPDATE main.messages SET content=? WHERE id=?", (good, message))
+            org.core.db.seal._looked -= 1000
+            await until(lambda: missions(hurt), timeout=120, what="the team to go on once it is put right")
+            await org.quiet()
+            org.every_row_is_where_it_belongs()
+    asyncio.run(second_day())

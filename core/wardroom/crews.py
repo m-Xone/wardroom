@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 
 from .db import NotFound, new_id, now
-from .orch_common import OrchestrationError, excerpt
+from .orch_common import STALL_SECONDS, OrchestrationError, excerpt
 from .recall import matches
 from .store import OPEN_MISSION
 
@@ -242,6 +242,29 @@ class CrewsMixin:
     def awaits_request(self, mission_id: str) -> bool:
         return bool(self.db.val("SELECT COUNT(*) FROM requests WHERE from_mission_id=? AND (status='accepted' OR (status='open' AND created_at > ?))",
                                 mission_id, now(-UNANSWERED)))
+
+    def _unanswered_requests(self) -> None:
+        """A request that its lead has read and passed over: remind them once. If a day goes by without an answer, a lead who asked is
+        told, once; a mission that asked is no longer held back by it (`awaits_request`) and its director is prompted like any other."""
+        for r in self.db.all("SELECT * FROM requests WHERE status='open' AND from_thread_id != to_thread_id AND created_at < ?", now(-STALL_SECONDS)):
+            there = self.store.thread_row(r["to_thread_id"])
+            lead = self.store.agent_row(there["lead_agent_id"])
+            if self._idle(lead) and not there["archived"] and not self.store.open_questions(there["id"]) and not self._told(lead, "request_reminder", r):
+                self.store.push(lead["id"], "request_reminder", f"The work request {r['id']} \"{r['title']}\" from another thread has no answer yet, and they are waiting "
+                                f"for one.\n\n{r['brief']}\n\n## Done when\n{r['done_when']}\n\nAccept or decline it with `answer_request`. If only the user can decide, "
+                                "ask them with `ask_user`.", sender="mission control", data={"request_id": r["id"]})
+            asker = self._asker(r)
+            if r["created_at"] < now(-UNANSWERED) and asker["role"] == "lead" and self._idle(asker) and not self._told(asker, "request_unanswered", r):
+                self.store.push(asker["id"], "request_unanswered", f"Nobody has answered your work request {r['id']} \"{r['title']}\" to \"{there['title']}\" for a day. "
+                                "Do not count on it: do it here, ask another thread, or tell the user what is missing.", sender="mission control", data={"request_id": r["id"]})
+
+    def _idle(self, agent: dict) -> bool:
+        return agent["status"] not in ("running", "queued", "error", "retired") and not self._waiting_on_something(agent["id"]) and not self.spending_hold(agent)
+
+    def _told(self, agent: dict, kind: str, r: dict) -> bool:
+        """Whether this was said since the request was made. By kind and time, because what an item says is not looked into."""
+        since = self.db.all("SELECT data FROM inbox WHERE agent_id=? AND kind=? AND created_at >= ?", agent["id"], kind, r["created_at"])
+        return any(json.loads(i["data"] or "{}").get("request_id") == r["id"] for i in since)
 
     def _requests_of_deleted(self, thread_id: str) -> None:
         """A thread is being deleted. Whoever was waiting for it is told; what it had asked for is withdrawn."""

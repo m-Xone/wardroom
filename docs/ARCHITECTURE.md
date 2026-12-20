@@ -709,6 +709,7 @@ core/wardroom/          the control plane
   sessions.py           users who signed in, and their sessions
   crypto/               keys, the format of encrypted values, the key store, the key file and Vault
   sealing.py            which columns are encrypted and under whose key; turning it on and off
+  recovery_kit.py       five shares on paper that bring everything back if the organization key is lost
   history.py            the files of workspace versions, readable or encrypted
   usage.py              what the whole install uses, for administrators: tokens, cache and cost, never content
   search.py             `fs_search`, in a process of its own that can be ended
@@ -759,6 +760,8 @@ Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shar
 * **What cannot be read** is an error to whoever asks, never an empty value, and is not written over. The engine leaves the
   whole namespace out, so that nothing in it seems to be gone to the rest of it, and goes on with the others. People's settings are never left
   out, because code that found none would store the defaults over them. When the key service is away the engine pauses, and nothing fails.
+* **The recovery kit** (`recovery_kit.py`) is a second way to every namespace key, for the day the organization key is lost. `practise` goes through the
+  same code as `restore`, on a copy.
 * **Converting** (`_convert`) runs before anything else has the database, in batches that can be cut off at any point. No reader ever has to
   guess which form a value is in.
 * The history of a workspace (`history.py`) is encrypted as well, under names that do not give away which files are in it.
@@ -786,7 +789,8 @@ without a namespace is seen by nobody.
   is at work elsewhere in the namespace, `send_message` reaches an agent by id, `fs_import` copies files, and `request_work`
   asks another thread to take on a piece of work, which its lead accepts as a mission or declines. What comes from another
   thread is marked as information, never an instruction. Such messages wake a thread only so often in an hour, and requests
-  cannot form a loop or a chain of more than three. The conversation with people never shows this talk; the feed does.
+  cannot form a loop or a chain of more than three. The watchdog reminds a lead, once, of a request it has passed over, and tells a
+  lead who asked when a day goes by without an answer. The conversation with people never shows this talk; the feed does.
 * **Fair use.** A free place goes to the user with the fewest agents running, and a queued mission to the one with the
   fewest missions. An administrator can also cap the agents and the daily cost of each user (`SHARED_LIMITS` in `db.py`).
   `usage_daily` adds up requests, tokens and cost by user, day and model; it is what the daily limit counts, and it stays
