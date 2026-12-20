@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import sqlite3
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,6 +25,11 @@ from helpers_crypto import CountingKMS  # noqa: E402
 from helpers_lineage import crew  # noqa: E402
 from helpers_oidc import provider, sync  # noqa: E402
 from test_sealing import FILE, cfg_at, close, holds, lived_in, told  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def own_temporary_folder(tmp_path_factory, monkeypatch):
+    monkeypatch.setattr(recovery_kit.tempfile, "tempdir", str(tmp_path_factory.mktemp("tmp")))
 
 
 class People:
@@ -363,8 +370,40 @@ def test_accepting_a_loss_can_be_cut_off(tmp_path, monkeypatch, kit):
         m.setattr(sealing, "repair", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt))
         with pytest.raises(KeyboardInterrupt):
             App(cfg_at(tmp_path, agreed))
+    keys = wanted.store_path(tmp_path / "home")
+    KeyStore(keys).close()
+    with sqlite3.connect(keys) as a, sqlite3.connect(tmp_path / "meanwhile.db") as b:
+        a.backup(b)
+    a.close()
+    b.close()
     app = App(cfg_at(tmp_path, wanted))
     assert app.db.all("SELECT * FROM memory") and app.db.all("SELECT * FROM threads") and app.db.seal.ring.store.fact(sealing.ACCEPTED) is None
+    assert app.db.val("SELECT COUNT(*) FROM settings WHERE key=?", sealing.ACCEPTED) == 0
+    newer = app.store.create_thread("newer", "ann")["id"]
+    app.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    close(app)
+    for f in keys.parent.glob("keys.db-*"):
+        f.unlink()
+    now = shutil.copy(keys, tmp_path / "now.db")
+    shutil.copy(tmp_path / "meanwhile.db", keys)                       # a copy from while it was going on agrees to nothing later
+    with pytest.raises(DatabaseError, match="put the newest one back"):
+        App(cfg_at(tmp_path, wanted))
+    for f in keys.parent.glob("keys.db-*"):
+        f.unlink()
+    shutil.copy(now, keys)
+    app = App(cfg_at(tmp_path, wanted))
+    assert app.store.thread_row(newer)["title"] == "newer"
+    close(app)
+
+
+def test_clearing_events_leaves_what_has_a_key(tmp_path, kit):
+    _, wanted = used(tmp_path, kit[0])
+    app = App(cfg_at(tmp_path, wanted))
+    thread = app.store.create_thread("t", "ann")["id"]
+    app.db.insert("events", {"ts": time.time(), "thread_id": thread, "agent_id": None, "type": "kept", "data": '{"kept": 1}', "owner_id": "*"})
+    close(app)
+    app = App(cfg_at(tmp_path, wanted))
+    assert app.db.val("SELECT data FROM events WHERE type='kept'") == '{"kept": 1}'
     close(app)
 
 
@@ -469,6 +508,17 @@ def test_a_practice_that_is_killed_leaves_nothing_that_opens(tmp_path, monkeypat
     assert not list(Path(recovery_kit.tempfile.gettempdir()).glob(recovery_kit.FOLDER + "*"))
 
 
+def test_only_what_an_earlier_practice_left_is_tidied_away(tmp_path, monkeypatch, kit):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    left, going_on = (Path(recovery_kit.tempfile.gettempdir()) / f"{recovery_kit.FOLDER}{n}" for n in "ab")
+    left.mkdir()
+    going_on.mkdir()
+    os.utime(left, (1, 1))
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 0
+    assert not left.exists() and going_on.exists()
+
+
 def test_a_mistyped_setting_does_not_cost_the_kit(tmp_path, kit, caplog):
     public, five = kit
     text = recovery_kit.setting(public)
@@ -534,7 +584,6 @@ def test_what_ctrl_c_says_is_true(tmp_path, monkeypatch, kit):
 # ------------------------------------------------------------------ nobody in before it was tried
 @sync
 async def test_nobody_signs_in_before_the_kit_was_practised(tmp_path, monkeypatch, kit):
-    import time
     from test_shared import PUBLIC, Browser, Install
     from wardroom import api as api_module
     public, five = kit

@@ -436,28 +436,43 @@ def _has_its_keys(conn: sqlite3.Connection, seal: Seal, home: Path, wanted: Encr
     count = len(missing) + len(spaces)
     if not count:
         _clear_events(conn, seal)
-        if store.fact(ACCEPTED):                      # it was stopped after the new keys were made, and before the rest
+        if _agreed(conn, store):                      # it was stopped after the new keys were made, and before the rest
             repair(conn, seal, home, encrypted, done or {})
-            store.drop_fact(ACCEPTED)
+            _settle(conn, store)
         return
     said = f"the key store has no keys for {len(missing)} threads and {len(spaces)} namespaces that are in the database"
-    if wanted.keys_are_lost != str(count) and not store.fact(ACCEPTED):            # the number, so that the setting, forgotten, does not agree to the next loss
+    if wanted.keys_are_lost != str(count) and not _agreed(conn, store):            # the number, so that the setting, forgotten, does not agree to the next loss
         raise DatabaseError(f"The database cannot be opened: {said}. It is probably an older copy of the key store; put the newest one back. If there is "
                             f"no better one, start with WARDROOM_KEYS_ARE_LOST={count}: what those keys open cannot be read again, and the rest can be used.")
     log.warning("%s. They get new ones, and what cannot be read is set aside", said)
-    store.set_fact(ACCEPTED, str(count), instead_of=store.fact(ACCEPTED))
+    mark = secrets.token_hex(8)
+    conn.execute("INSERT INTO main.settings VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value", (ACCEPTED, json.dumps(mark)))
+    store.set_fact(ACCEPTED, mark, instead_of=store.fact(ACCEPTED))
     for namespace in spaces:
         seal.new_namespace(namespace)
     _clear_events(conn, seal)
     repair(conn, seal, home, encrypted, done or {})
+    _settle(conn, store)
+
+
+def _agreed(conn: sqlite3.Connection, store: KeyStore) -> bool:
+    """Whether a loss was accepted and not dealt with to the end. The mark is in both files, so a copy of one of them that was made
+    meanwhile, and put beside the other later, does not agree to what is missing then."""
+    mark = store.fact(ACCEPTED)
+    row = conn.execute("SELECT value FROM main.settings WHERE key=?", (ACCEPTED,)).fetchone()
+    return bool(mark and row and json.loads(row[0]) == mark)
+
+
+def _settle(conn: sqlite3.Connection, store: KeyStore) -> None:
+    conn.execute("DELETE FROM main.settings WHERE key=?", (ACCEPTED,))
     store.drop_fact(ACCEPTED)
 
 
 def _clear_events(conn: sqlite3.Connection, seal: Seal) -> None:
-    """Events for everybody that are under an earlier key of the install's own, which a recovery may have had to replace."""
-    known = {k["key_id"] for k in seal.ring.store.all_data_keys(INSTALL)}
+    """Events for everybody that are under an earlier key of the install's own, which a recovery may have had to replace. With a
+    better key store, put back later, they are gone all the same: notices such as "settings changed", which nobody wrote."""
     rows = conn.execute("SELECT rowid, data FROM main.events WHERE COALESCE(owner_id, '')='' OR substr(owner_id, 1, 1) IN ('*', '@')").fetchall()
-    gone = [(i,) for i, data in rows if isinstance(data, str) and data.startswith(values.ENC_1) and data[len(values.ENC_1):].split(":")[0] not in known]
+    gone = [(i,) for i, data in rows if isinstance(data, str) and data.startswith(values.ENC_1) and seal.ring.store.data_key(data[len(values.ENC_1):].split(":")[0]) is None]
     if gone:
         conn.executemany("DELETE FROM main.events WHERE rowid=?", gone)
 

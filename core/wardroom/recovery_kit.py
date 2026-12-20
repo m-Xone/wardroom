@@ -24,7 +24,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Callable
 
@@ -252,7 +252,9 @@ def main(argv: list[str], ask: Callable[[str], str] = input, say: Callable[[str]
             raise DatabaseError(f"There is no key store at {path}. If it was lost, put its newest backup there: the kit opens it, and does not replace it. "
                                 "If this is a new install, start Wardroom once first.")
         for left in Path(tempfile.gettempdir()).glob(f"{FOLDER}*"):
-            shutil.rmtree(left, ignore_errors=True)          # of a practice that was killed
+            with suppress(OSError):
+                if left.stat().st_mtime < time.time() - 3600:            # of a practice that was killed, and not one going on
+                    shutil.rmtree(left, ignore_errors=True)
         private = gather(wanted.recovery_key, ask, say)
         if argv == ["practise"]:
             _practise(cfg, path, private, ask, say)
