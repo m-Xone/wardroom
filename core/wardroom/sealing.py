@@ -31,13 +31,13 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .crypto import (CryptoError, DecryptError, KeysDestroyed, KeyStore, Keyring, KMSRefused, KMSUnavailable, LocalKeyFile, Mode, NoKeys, PlaintextError,
-                     VaultTransit, values)
+                     VaultTransit, recovery, values)
 from .crypto.keyring import PERSONAL, THREAD
 from .db import drop_thread, now
-from .recovery_kit import from_setting, older_kit, practised
+from .recovery_kit import copy_beside, from_setting, older_kit, practised
 from .upgrade import DatabaseError
 
 log = logging.getLogger("wardroom")
@@ -130,6 +130,10 @@ def from_environment(env: Mapping[str, str], shared: bool) -> Encryption | None:
 def not_practised(seal: "Seal", wanted: Encryption) -> bool:
     """Whether the kit that everything depends on, should Vault's key be lost, has never been tried."""
     return wanted.kind == "vault" and not (wanted.recovery_key and practised(seal.ring.store, wanted.recovery_key))
+
+
+ACCEPTED = "accepted-loss"      # a fact of the key store, while keys that are lost are being replaced
+SURE = "although-the-kit-has-it"
 
 
 class Seal:
@@ -415,11 +419,7 @@ def _keyring(home: Path, wanted: Encryption, create: bool) -> Keyring:
 def _has_its_keys(conn: sqlite3.Connection, seal: Seal, home: Path, wanted: Encryption, encrypted: dict, done: dict | None = None) -> None:
     """An older key store, put back, lacks the keys of what is newer. Going on would make new ones beside those that are
     still in the right store somewhere, and what is written under them would be lost when that one returns."""
-    for name in seal.ring.store.facts("gone:"):        # after a recovery without it: what the install's own key had, which is events for everybody
-        start = f"{values.ENC_1}{name[5:]}:"
-        for table, (columns, _, _) in COLUMNS.items():
-            conn.execute(f"DELETE FROM main.{table} WHERE {' OR '.join(f'substr({c}, 1, ?)=?' for c in columns)}", [len(start), start] * len(columns))
-        seal.ring.store.drop_fact(name)
+    store = seal.ring.store
     have, destroyed = seal.ring.scopes(), seal.ring.destroyed_threads()
     threads = [i for (i,) in conn.execute("SELECT id FROM main.threads").fetchall() if (THREAD, i) not in have]
     deleted = [i for i in threads if i in destroyed]
@@ -435,15 +435,31 @@ def _has_its_keys(conn: sqlite3.Connection, seal: Seal, home: Path, wanted: Encr
     spaces = [i for (i,) in conn.execute("SELECT id FROM main.namespaces").fetchall() if (PERSONAL, i) not in have]
     count = len(missing) + len(spaces)
     if not count:
+        _clear_events(conn, seal)
+        if store.fact(ACCEPTED):                      # it was stopped after the new keys were made, and before the rest
+            repair(conn, seal, home, encrypted, done or {})
+            store.drop_fact(ACCEPTED)
         return
     said = f"the key store has no keys for {len(missing)} threads and {len(spaces)} namespaces that are in the database"
-    if wanted.keys_are_lost != str(count):            # the number, so that the setting, forgotten, does not agree to the next loss
+    if wanted.keys_are_lost != str(count) and not store.fact(ACCEPTED):            # the number, so that the setting, forgotten, does not agree to the next loss
         raise DatabaseError(f"The database cannot be opened: {said}. It is probably an older copy of the key store; put the newest one back. If there is "
                             f"no better one, start with WARDROOM_KEYS_ARE_LOST={count}: what those keys open cannot be read again, and the rest can be used.")
     log.warning("%s. They get new ones, and what cannot be read is set aside", said)
+    store.set_fact(ACCEPTED, str(count), instead_of=store.fact(ACCEPTED))
     for namespace in spaces:
         seal.new_namespace(namespace)
+    _clear_events(conn, seal)
     repair(conn, seal, home, encrypted, done or {})
+    store.drop_fact(ACCEPTED)
+
+
+def _clear_events(conn: sqlite3.Connection, seal: Seal) -> None:
+    """Events for everybody that are under an earlier key of the install's own, which a recovery may have had to replace."""
+    known = {k["key_id"] for k in seal.ring.store.all_data_keys(INSTALL)}
+    rows = conn.execute("SELECT rowid, data FROM main.events WHERE COALESCE(owner_id, '')='' OR substr(owner_id, 1, 1) IN ('*', '@')").fetchall()
+    gone = [(i,) for i, data in rows if isinstance(data, str) and data.startswith(values.ENC_1) and data[len(values.ENC_1):].split(":")[0] not in known]
+    if gone:
+        conn.executemany("DELETE FROM main.events WHERE rowid=?", gone)
 
 
 def _rows(conn: sqlite3.Connection, table: str, after: int):
@@ -560,8 +576,8 @@ def repair(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, do
     rows_of, files, said = damaged(conn, seal, home, encrypted, done, refused)
     if refused:
         whose = sorted({k["user_id"] for k in map(seal.ring.store.data_key, refused) if k})
-        log.warning("The keys of %d namespaces are refused, so what is in them was left alone: %s. If one is lost for good, `python -m wardroom.sealing give-up <namespace>` "
-                    "gives it a new one", len(whose), ", ".join(whose))
+        log.warning("The keys of %d namespaces are refused, so what is in them was left alone: %s. See whether Vault still has every version of the "
+                    "key, then try a restore with the recovery kit. Only if neither helps, `python -m wardroom.sealing give-up <namespace>` gives one a new key", len(whose), ", ".join(whose))
     if not said:
         return 0
     folder = home / "unreadable"
@@ -615,23 +631,32 @@ def some(said: list[str]) -> str:
     return "\n  ".join(said[:20]) + (f"\n  ... and {len(said) - 20} more" if len(said) > 20 else "")
 
 
-def _give_up(seal: Seal, namespace_id: str) -> None:
+def _give_up(seal: Seal, path: Path, namespace_id: str, sure: bool, ask: Callable[[str], str]) -> None:
     """A namespace whose key is refused for good gets a new one at the next start, and what it has is set aside there."""
-    if namespace_id == INSTALL or seal.ring.store.user(namespace_id) is None:
+    row = seal.ring.store.user(namespace_id)
+    if namespace_id == INSTALL or row is None:
         raise DatabaseError(f"There is no namespace {namespace_id} with a key.")
     if not seal.ring.refuses(namespace_id):
         raise DatabaseError(f"The key of {namespace_id} can be used. Nothing was changed.")
+    if recovery.forms(row["recovery"]) and not sure:
+        raise DatabaseError(f"The recovery kit has a key for {namespace_id}, so what is in it can probably be saved: run `python -m wardroom.recovery_kit restore` with three "
+                            f"holders. Nothing was changed. If that did not bring it back, `give-up {namespace_id} {SURE}` goes on.")
+    if ask(f"What {namespace_id} has written cannot be read again after this. It may only be refused for now: see first whether Vault still has every version of its key.\n"
+           f"Type {namespace_id} to give it up: ").strip() != namespace_id:
+        raise DatabaseError("Nothing was changed.")
+    before = copy_beside(path, "give-up")
     seal.ring.store.forget_users([namespace_id])
+    log.info("The key store as it was is %s", before)
     log.info("The key of %s is forgotten. Start Wardroom: it says how to go on without it. What the namespace had written cannot be read again.", namespace_id)
 
 
-def main(argv: list[str]) -> int:
-    """`python -m wardroom.sealing decrypt | repair`, with the service stopped."""
+def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
+    """`python -m wardroom.sealing decrypt | repair | give-up`, with the service stopped."""
     from . import config
     from .db import DB
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if argv not in (["decrypt"], ["repair"]) and not (len(argv) == 2 and argv[0] == "give-up"):
-        print("usage: python -m wardroom.sealing decrypt | repair | give-up <namespace>")
+    if argv not in (["decrypt"], ["repair"]) and not (argv[:1] == ["give-up"] and (len(argv) == 2 or argv[2:] == [SURE])):
+        print(f"usage: python -m wardroom.sealing decrypt | repair | give-up <namespace> [{SURE}]")
         return 2
     try:
         cfg = config.load()
@@ -653,7 +678,7 @@ def main(argv: list[str]) -> int:
             encrypted, reached = (state["todo"], state["done"]) if state["state"] == "decrypting" else (state["columns"], {})
             _has_its_keys(db.conn, seal, cfg.home, cfg.encryption, encrypted, reached)       # with an older key store, good content looks damaged
             if argv[0] == "give-up":
-                _give_up(seal, argv[1])
+                _give_up(seal, cfg.encryption.store_path(cfg.home), argv[1], len(argv) == 3, ask)
                 return 0
             if argv == ["repair"]:
                 if not repair(db.conn, seal, cfg.home, encrypted, reached):

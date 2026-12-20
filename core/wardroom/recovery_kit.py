@@ -124,11 +124,11 @@ def recover(store: KeyStore, private: bytes, kms, without: int = 0) -> int:
                 return wrapped
             return ring.wait_for(both())
         new = [(row["user_id"], row["key_id"], row["wrapped"], wrap(inner, f"user:{row['user_id']}")) for row, inner in found]
-        made, gone = None, []
+        made, forget = None, [who for who, _ in lost]
         if not any(row["user_id"] == INSTALL for row, _ in found):       # nothing starts without it, and all it has are events for everybody
-            gone = [k["key_id"] for k in store.all_data_keys(INSTALL)]
+            forget.append(INSTALL)
             made = _new_install_key(private, wrap)
-        store.replace_wrapping(new, wrap(os.urandom(32), CHECK), [who for who, _ in lost], made, gone)
+        store.replace_wrapping(new, wrap(os.urandom(32), CHECK), forget, made)
     finally:
         ring.close()
     return sum(not row["user_id"].startswith("@") for row, _ in found)         # one is the install's own
@@ -174,6 +174,12 @@ def try_out(home: Path, store_path: Path, private: bytes, without: frozenset[str
                 return count             # (else a thread may just have been deleted, and its key with it)
         raise DatabaseError("The keys came back, but not everything opens with them:\n  " + sealing.some(said) + "\nIf that is damage, `python -m wardroom.sealing repair` "
                             "sets it aside. Then practise again. It would not stop a restore.")
+
+
+def copy_beside(path: Path, doing: str) -> Path:
+    before = path.with_name(f"{path.name}.before-{doing}-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}")
+    _copy(path, before)
+    return before
 
 
 def _open(path: Path) -> sqlite3.Connection:
@@ -277,14 +283,21 @@ def _practise(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: C
                 typed = ask(f"The organization key does not open these {len(apart)} namespaces, with or without the kit:\n  " + "\n  ".join(apart) +
                             f"\nType {len(apart)} to practise with the others: ")
                 if typed.strip() != str(len(apart)):
-                    raise DatabaseError("Nothing was changed. `python -m wardroom.sealing give-up <namespace>` gives one a new key if its old one is lost for good.")
+                    raise DatabaseError("Nothing was changed. See whether Vault still has every version of the key. If it is lost for good, `python -m wardroom.sealing give-up "
+                                        "<namespace>` gives one a new key.")
             count = try_out(cfg.home, path, private, frozenset(apart))
             mine = PRACTISED + recovery.fingerprint(wanted.recovery_key)
             store.set_fact(mine, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), instead_of=practised(store, wanted.recovery_key))
-            ring.drop_older_kits()
-            for other in store.facts(PRACTISED):
-                if other != mine:                    # it opens nothing any more, so it is not one that was tried either
-                    store.drop_fact(other)
+            try:
+                whole = ring.drop_older_kits()
+            except CryptoError as e:
+                log.warning("The organization key could not be used just now: %s", e)
+                whole = False
+            others = [f for f in store.facts(PRACTISED) if f != mine]
+            for other in others if whole else ():    # it opens nothing any more, so it is not one that was tried either
+                store.drop_fact(other)
+            if others and not whole:
+                say("The shares of the kit before this one still open some of what is in use. Practise again once every key can be used, to end that.")
         finally:
             ring.close()
     say(f"It works: with these three shares and the key store alone, the keys of {count} namespaces came back and everything in the database opened"
@@ -305,8 +318,7 @@ def _restore(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: Ca
             typed = ask(f"\nThe other {len(found)} can be. If there is no better copy of the key store, type {len(lost)} to give up what the ones above had written: ")
             if typed.strip() != str(len(lost)):
                 raise DatabaseError("Nothing was changed.")
-        before = path.with_name(f"{path.name}.before-restore-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}")
-        _copy(path, before)
+        before = copy_beside(path, "restore")
         count = recover(store, private, cfg.encryption.kms(cfg.home), len(lost))
         conn.execute("ROLLBACK")
     say(f"The keys of {count} namespaces are under the organization key that is configured now, and Wardroom can be started. If it finds that keys are missing or something "

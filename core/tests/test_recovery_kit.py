@@ -326,13 +326,80 @@ def test_a_namespace_that_is_refused_shuts_nobody_out(tmp_path, monkeypatch, kit
         m.setattr(config, "load", lambda: cfg)
         assert sealing.main(["repair"]) == 0 and "left alone: ann" in caplog.text
         assert sealing.main(["give-up", "bob"]) == 1 and sealing.main(["give-up", "nobody"]) == 1 and sealing.main(["give-up", "@install"]) == 1
-        assert sealing.main(["give-up", "ann"]) == 0
+        assert sealing.main(["give-up", "ann"], lambda t: "yes") == 1
+        assert sealing.main(["give-up", "ann"], lambda t: "ann") == 0 and len(list((home / "keys").glob("keys.db.before-give-up-*"))) == 1
     with pytest.raises(DatabaseError) as e:
         App(cfg_at(tmp_path, wanted))
     app = App(cfg_at(tmp_path, replace(wanted, keys_are_lost=re.search(r"ARE_LOST=(\d+)", str(e.value))[1])))
     app.store.create_thread("anew", "ann")
     close(app)
     assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 0
+
+
+def test_what_the_kit_can_save_is_not_given_up(tmp_path, monkeypatch, kit, caplog):
+    public, five = kit
+    before, wanted = used(tmp_path, public)
+    cfg = cfg_at(tmp_path, wanted)
+    with sqlite3.connect(wanted.store_path(cfg.home)) as conn:
+        conn.execute("UPDATE users SET wrapped=(SELECT wrapped FROM users WHERE user_id='@install') WHERE user_id='ann'")
+    conn.close()
+    with monkeypatch.context() as m:
+        m.setattr(config, "load", lambda: cfg)
+        assert sealing.main(["give-up", "ann"], lambda t: "ann") == 1 and "can probably be saved" in caplog.text
+        assert sealing.main(["give-up", "ann", "please"]) == 2
+    assert run(monkeypatch, cfg, "restore", *five[:3])[0] == 0
+    app = App(cfg)
+    assert [r["content"] for r in app.db.all("SELECT content FROM memory ORDER BY rowid")] == [r["content"] for r in before["memory"]]
+    close(app)
+
+
+def test_accepting_a_loss_can_be_cut_off(tmp_path, monkeypatch, kit):
+    _, wanted = used(tmp_path, kit[0])
+    KeyStore(wanted.store_path(tmp_path / "home")).forget_users(["ann"])
+    with pytest.raises(DatabaseError) as e:
+        App(cfg_at(tmp_path, wanted))
+    agreed = replace(wanted, keys_are_lost=re.search(r"ARE_LOST=(\d+)", str(e.value))[1])
+    with monkeypatch.context() as m:
+        m.setattr(sealing, "repair", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            App(cfg_at(tmp_path, agreed))
+    app = App(cfg_at(tmp_path, wanted))
+    assert app.db.all("SELECT * FROM memory") and app.db.all("SELECT * FROM threads") and app.db.seal.ring.store.fact(sealing.ACCEPTED) is None
+    close(app)
+
+
+def test_the_older_kit_stays_known_while_it_still_opens_something(tmp_path, monkeypatch, kit):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    assert run(monkeypatch, cfg_at(tmp_path, wanted), "practise", *five[:3])[0] == 0
+    newer, theirs = shares.make()
+    after = cfg_at(tmp_path, replace(wanted, recovery_key=newer))
+    close(App(after))
+    with monkeypatch.context() as m:
+        m.setattr(recovery_kit.Keyring, "drop_older_kits", lambda self: (_ for _ in ()).throw(CryptoError("away")))
+        code, said = run(m, after, "practise", *theirs[:3])
+    store = KeyStore(wanted.store_path(tmp_path / "home"))
+    assert code == 0 and "still open some" in said and len(store.facts(recovery_kit.PRACTISED)) == 2
+    assert run(monkeypatch, after, "practise", *theirs[:3])[0] == 0 and len(store.facts(recovery_kit.PRACTISED)) == 1
+    store.close()
+
+
+def test_a_restore_when_only_half_of_the_installs_key_is_there(tmp_path, monkeypatch, kit):
+    public, five = kit
+    _, wanted = used(tmp_path, public)
+    for what in ("DELETE FROM users WHERE user_id='@install'", "DELETE FROM data_keys WHERE user_id='@install'"):
+        with sqlite3.connect(wanted.store_path(tmp_path / "home")) as conn:
+            conn.execute(what)
+        conn.close()
+        if "data_keys" in what:
+            with sqlite3.connect(wanted.store_path(tmp_path / "home")) as conn:
+                conn.execute("DELETE FROM users WHERE user_id='@install'")
+            conn.close()
+        assert run(monkeypatch, cfg_at(tmp_path, wanted), "restore", *five[:3])[0] == 0
+        app = App(cfg_at(tmp_path, wanted))
+        app.events.emit("settings.changed", {"x": 1}, to="*")
+        assert app.db.all("SELECT data FROM events ORDER BY id")
+        close(app)
 
 
 def test_one_damaged_thread_key_does_not_give_up_a_namespace(tmp_path, kit):

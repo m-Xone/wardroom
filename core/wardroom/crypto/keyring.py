@@ -297,15 +297,19 @@ class Keyring:
             return
         self._store.set_recovery(row["user_id"], row["key_id"], recovery.cover(row["recovery"], self._recovery, row["key_id"].encode() + raw, raw, f"user:{row['user_id']}"))
 
-    def drop_older_kits(self) -> None:
-        """The one that is configured has been practised with: what was made for others is not needed any more."""
+    def drop_older_kits(self) -> bool:
+        """The one that is configured has been practised with: what was made for others is not needed any more. False if some of
+        it had to stay, because the key it goes with is refused."""
+        whole = True
         for user_id in self._store.users():
             row = self._user_row(user_id)
             try:
                 raw = self._blocking(self._unwrap_user_key(row))
             except KMSRefused:
-                continue                     # it stays as it is
+                whole = False
+                continue
             self._store.set_recovery(user_id, row["key_id"], recovery.only(row["recovery"], self._recovery, raw))
+        return whole
 
     def refuses(self, user_id: str) -> bool:
         """Whether the organization key does not open this user's key, and that is about this user alone. If it does open it,

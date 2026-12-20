@@ -66,8 +66,9 @@ opens the namespaces', stays in HashiCorp Vault.
 * **The people who run Vault should not be Wardroom administrators.** Somebody who is both can read everything.
 * **If a stored value is damaged**, whoever opens it is told, and the agents of that namespace rest until it is put right or the thread is
   deleted. Everybody else goes on. If there is no better copy, stop Wardroom and run `python -m wardroom.sealing repair` in `core/`. It moves what
-  cannot be read to the folder `unreadable`, as it is, and puts placeholders in its place. A namespace whose key is refused is left alone. If that key is
-  lost for good, `python -m wardroom.sealing give-up <namespace>` gives it a new one.
+  cannot be read to the folder `unreadable`, as it is, and puts placeholders in its place. A namespace whose key is refused is left alone. First see
+  whether Vault still has every version of the key, then try a restore with the recovery kit. Only if neither helps,
+  `python -m wardroom.sealing give-up <namespace>` gives it a new key, and what it had written is lost.
 * **If you put back an older key store**, Wardroom notices that keys are missing and does not start. Put the newest one back. If it is lost,
   start once with the setting that the message names: it goes on without what those keys open.
 * **If Vault is away**, people can work for up to an hour with what is open. Then pages say so and agents pause, and both go on by
