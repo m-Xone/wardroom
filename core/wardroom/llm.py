@@ -440,24 +440,25 @@ class MockProvider:
 
     def _lead(self, h: dict):
         done = self._done(h)
-        if "bequeath" in done:
-            return SILENT, []
-        if self._lineage(h):                  # asked to hand the seat over: the lead does that before anything else
-            return self._lineage(h)
+        if any(i["kind"] == "succession" for i in h.get("inbox", [])):      # asked to hand the seat over: before anything else
+            return (SILENT, []) if "bequeath" in done else self._lineage(h)
+        if "find_agents" in done and "request_work" not in done:           # "ask another crew: ...", second step: put it to the first thread found
+            try:
+                found = json.loads(next(r["content"] for r in h["tool_results"] if r["name"] == "find_agents"))
+            except ValueError:
+                return "There is no other thread to ask.", []
+            return "", [("request_work", {"to": found[0]["thread_id"], "title": "Help from another crew", "done_when": "A short result is written.",
+                                          "brief": "Do the part of this work that belongs with your crew."})]
         if done:
+            joined = [i for i in h.get("inbox", []) if i["kind"] in ("work_request", "request_reminder")]
+            if joined and "answer_request" not in done:                    # it came while the lead was at something else
+                return "", [c for i in joined for c in self._lead_item(i, h)[1]]
             if "submit_work_order" in done:
                 return self._order_filed(h), []
             if "answer_request" in done or "goal_plan" in done:
                 return SILENT, []
             if "goal_finish" in done:
                 return "The goal is reached. Every part is done.", []
-            if "find_agents" in done:           # "ask another crew: ...", second step: put it to the first thread found
-                try:
-                    found = json.loads(next(r["content"] for r in h["tool_results"] if r["name"] == "find_agents"))
-                except ValueError:
-                    return "There is no other thread to ask.", []
-                return "", [("request_work", {"to": found[0]["thread_id"], "title": "Help from another crew", "done_when": "A short result is written.",
-                                              "brief": "Do the part of this work that belongs with your crew."})]
             if "request_work" in done:
                 return "I've asked another crew for that. I'll tell you when their result is in.", []
             if "memory_save" in done:
@@ -466,56 +467,64 @@ class MockProvider:
                 return "Done. Settings updated.", []
             if "schedule_wakeup" in done:
                 return "Scheduled. I'll come back to this.", []
-            if "ask_user" in done:
+            if "ask_user" in done or "bequeath" in done:
                 return SILENT, []
             return "Done.", []
-        if any(i["kind"] == "goal" for i in h.get("inbox", [])):
+        # Everything that came in, one after the other.
+        said, calls = [], list((self._lineage(h) or ("", []))[1])
+        for item in h.get("inbox", []):
+            text, more = self._lead_item(item, h)
+            calls += more
+            if text and text != SILENT:
+                said.append(text)
+        return ("" if calls else "\n\n".join(said) or SILENT), calls
+
+    def _lead_item(self, item: dict, h: dict):
+        if item["kind"] == "goal":
             return "", [("goal_plan", {"parts": [
                 {"key": "api", "title": "Build the service", "brief": "Build and test the service.", "done_when": "It answers requests."},
                 {"key": "web", "title": "Build the web page", "brief": "Build and test the page.", "done_when": "The page loads."},
                 {"key": "launch", "title": "Put them together", "brief": "Connect the page to the service and test it.", "done_when": "It works end to end.",
                  "depends_on": ["api", "web"], "thread": "here"}]})]
-        for item in h.get("inbox", []):
-            kind, body = item["kind"], item.get("body", "")
-            low = body.lower()
-            if kind == "goal_ready":
-                return "", [("goal_finish", {"report": "All parts were built and fit together."})]
-            if kind == "mission_report":
-                return "The mission finished. Summary:\n\n" + body[:2000], []
-            if kind == "work_request":
-                return "", [("answer_request", {"request_id": (item.get("data") or {}).get("request_id"), "accept": True, "mode": "solo", "role": "engineer"})]
-            if kind == "request_result":
-                return "The other crew has finished. Their result:\n\n" + body[:2000], []
-            if kind == "wakeup":
-                return f"Scheduled follow-up: {body}", []
-            if kind != "user_message":
-                continue
-            if low.startswith("ask another crew"):
-                return "", [("find_agents", {})]
-            if low.startswith("quick:"):          # a single well-defined job: one specialist, no director
-                work = body.split(":", 1)[1].strip() or body
-                return "", [("submit_work_order", {"title": work[:70], "brief": work, "mode": "solo", "role": "engineer"})]
-            if low.startswith("remember "):
-                return "", [("memory_save", {"kind": "memory", "scope": "global", "title": body[9:70], "content": body[9:]})]
-            if "switch to" in low or low.startswith("use "):
-                for alias in ("fable", "sonnet", "haiku", "opus"):
-                    if alias in low:
-                        return "", [("update_settings", {"model": alias})]
-            if "terse" in low or "more verbose" in low or "detailed" in low:
-                return "", [("update_settings", {"verbosity": "terse" if "terse" in low else "detailed"})]
-            if low.startswith("in answer to your question"):
-                return "Thanks, that settles it: " + body.split("\n\n", 1)[-1], []
-            if "ask me" in low:
-                return "", [("ask_user", {"question": "Which database should the prototype use? The schema work waits on this.",
-                                          "options": [{"label": "SQLite", "description": "One file, nothing to run. Recommended for a prototype."},
-                                                      {"label": "Postgres", "description": "Closer to production, needs a server."},
-                                                      {"label": "No database", "description": "Keep everything in memory for now."}]})]
-            if "remind me" in low:
-                return "", [("schedule_wakeup", {"delay_seconds": 5, "note": body})]
-            if any(w in low for w in WORK_WORDS):
-                return "", [("submit_work_order", {"title": body[:70], "brief": body})]
-            return f"(mock model) You said: {body}", []
-        return SILENT, []
+        kind, body = item["kind"], item.get("body", "")
+        low = body.lower()
+        if kind == "goal_ready":
+            return "", [("goal_finish", {"report": "All parts were built and fit together."})]
+        if kind == "mission_report":
+            return "The mission finished. Summary:\n\n" + body[:2000], []
+        if kind in ("work_request", "request_reminder"):
+            return "", [("answer_request", {"request_id": (item.get("data") or {}).get("request_id"), "accept": True, "mode": "solo", "role": "engineer"})]
+        if kind == "request_result":
+            return "The other crew has finished. Their result:\n\n" + body[:2000], []
+        if kind == "wakeup":
+            return f"Scheduled follow-up: {body}", []
+        if kind != "user_message":
+            return SILENT, []
+        if low.startswith("ask another crew"):
+            return "", [("find_agents", {})]
+        if low.startswith("quick:"):          # a single well-defined job: one specialist, no director
+            work = body.split(":", 1)[1].strip() or body
+            return "", [("submit_work_order", {"title": work[:70], "brief": work, "mode": "solo", "role": "engineer"})]
+        if low.startswith("remember "):
+            return "", [("memory_save", {"kind": "memory", "scope": "global", "title": body[9:70], "content": body[9:]})]
+        if "switch to" in low or low.startswith("use "):
+            for alias in ("fable", "sonnet", "haiku", "opus"):
+                if alias in low:
+                    return "", [("update_settings", {"model": alias})]
+        if "terse" in low or "more verbose" in low or "detailed" in low:
+            return "", [("update_settings", {"verbosity": "terse" if "terse" in low else "detailed"})]
+        if low.startswith("in answer to your question"):
+            return "Thanks, that settles it: " + body.split("\n\n", 1)[-1], []
+        if "ask me" in low:
+            return "", [("ask_user", {"question": "Which database should the prototype use? The schema work waits on this.",
+                                      "options": [{"label": "SQLite", "description": "One file, nothing to run. Recommended for a prototype."},
+                                                  {"label": "Postgres", "description": "Closer to production, needs a server."},
+                                                  {"label": "No database", "description": "Keep everything in memory for now."}]})]
+        if "remind me" in low:
+            return "", [("schedule_wakeup", {"delay_seconds": 5, "note": body})]
+        if any(w in low for w in WORK_WORDS):
+            return "", [("submit_work_order", {"title": body[:70], "brief": body})]
+        return f"(mock model) You said: {body}", []
 
     def _director(self, h: dict):
         done = self._done(h)

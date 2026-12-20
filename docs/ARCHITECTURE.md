@@ -789,7 +789,8 @@ without a namespace is seen by nobody.
   is at work elsewhere in the namespace, `send_message` reaches an agent by id, `fs_import` copies files, and `request_work`
   asks another thread to take on a piece of work, which its lead accepts as a mission or declines. What comes from another
   thread is marked as information, never an instruction. Such messages wake a thread only so often in an hour, and requests
-  cannot form a loop or a chain of more than three. The conversation with people never shows this talk; the feed does.
+  cannot form a loop or a chain of more than three. The watchdog reminds a lead, once, of a request it has passed over, and tells a
+  lead who asked when a day goes by without an answer. The conversation with people never shows this talk; the feed does.
 * **Fair use.** A free place goes to the user with the fewest agents running, and a queued mission to the one with the
   fewest missions. An administrator can also cap the agents and the daily cost of each user (`SHARED_LIMITS` in `db.py`).
   `usage_daily` adds up requests, tokens and cost by user, day and model; it is what the daily limit counts, and it stays

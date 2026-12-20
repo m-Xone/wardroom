@@ -155,7 +155,16 @@ class Organization:
             return not self.core.runtime.turns and not self.core.store.wakeable_agents() and not db.val(
                 "SELECT COUNT(*) FROM missions WHERE status IN ('queued','running')") and not db.val("SELECT COUNT(*) FROM goals WHERE status='active'") and not db.val(
                 "SELECT COUNT(*) FROM requests WHERE status IN ('open','accepted')")
-        await until(done, timeout=300, what="everybody's work to be done")
+        try:
+            await until(done, timeout=300, what="everybody's work to be done")
+        except AssertionError as e:                    # what it was that did not end
+            open_ = {"turns": len(self.core.runtime.turns), "wakeable": self.core.store.wakeable_agents()[:10],
+                     "missions": db.all("SELECT id, thread_id, status, hold_reason, acceptance_state, created_at, started_at FROM missions WHERE status IN ('queued','running')")[:8],
+                     "tasks": db.all("SELECT mission_id, key, role, status, assignee_agent_id FROM tasks WHERE status NOT IN ('done','failed','cancelled') AND mission_id IS NOT NULL")[:12],
+                     "agents": db.all("SELECT role, status, turns, error FROM agents WHERE status NOT IN ('idle','retired')")[:12], "goals": db.all("SELECT status, paused, nudges FROM goals"),
+                     "requests": db.all("SELECT status, mission_id FROM requests WHERE status IN ('open','accepted')")[:8], "resting": self.core.db.seal.broken, "now": time.time(),
+                     "count": {t: db.val(f"SELECT COUNT(*) FROM {t}") for t in ("agents", "missions", "transcript", "events")}, "last": db.all("SELECT ts, type FROM events ORDER BY id DESC LIMIT 5")}
+            raise AssertionError(f"{e}: {json.dumps(open_, default=str)}") from None
 
     # ------------------------------------------------------------------ what they see
     async def look(self, name: str) -> tuple[set[str], int]:
@@ -317,6 +326,7 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
                 assert (await org.look(name))[0] == org.of(name), name
             # A value in one team is damaged. That team rests, and everybody else's work goes on.
             hurt, db = org.team["Research"], org.core.db
+            org.core.provider.delay = 0.05                             # so that the job is not over before anything is damaged
             asked = {hurt: (await org.do(sorted(org.members[hurt])[0], "POST", "/api/threads", {"namespace_id": hurt, "message": f"quick: look at {org.word[hurt]} again"}))["id"]}
             # (Once it is handed on: a scripted lead does not go back to what it was asked, as a model does that reads its history.)
             await until(lambda: db.val("SELECT 1 FROM missions WHERE thread_id=?", asked[hurt]), timeout=30, what="the job to be handed on")
@@ -327,6 +337,7 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
                 org.core.store.message_row(message)
             except Exception as e:
                 org.core.runtime._cannot_read(e)
+            org.core.provider.delay = 0.0005
             for space, names in org.members.items():
                 name = sorted(names)[0]
                 if space == hurt:                                      # nothing new there, and that is said

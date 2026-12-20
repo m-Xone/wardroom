@@ -312,6 +312,40 @@ def test_a_mission_waiting_for_another_crew_is_not_stuck(pair):
     assert not app.orch.awaits_request(a["mid"])
 
 
+def test_a_request_that_was_passed_over_is_not_left_lying(pair):
+    app, here, there = pair
+    r = call(app, here["lead"], "request_work", to=there["tid"], title="Refunds", brief="Add refunds.", done_when="They work.")
+    assert not r[1]
+    request = app.db.one("SELECT * FROM requests")
+    kinds = lambda agent: [i["kind"] for i in app.db.all("SELECT kind FROM inbox WHERE agent_id=? ORDER BY id", agent)]  # noqa: E731
+
+    def later(seconds):
+        app.db.update("requests", request["id"], created_at=now(-seconds))
+        app.orch._unanswered_requests()
+    later(600)                                                          # its lead has not read it yet
+    assert "request_reminder" not in kinds(there["lead"])
+    app.db.run("UPDATE inbox SET delivered_at=?, created_at=?", now(), now(-600))
+    q = app.ask_user(agent(app, there["lead"]), "Shall we?", ["Yes", "No"])      # it is waiting for its user
+    later(600)
+    assert "request_reminder" not in kinds(there["lead"])
+    app.answer_question(q["id"], "Yes")
+    app.db.run("UPDATE inbox SET delivered_at=?", now())                # it has run since, and said nothing of the request
+    app.db.update("agents", there["lead"], status="idle")
+    app.orch.watchdog()
+    app.db.run("UPDATE inbox SET delivered_at=? WHERE delivered_at IS NULL", now())
+    app.orch.watchdog()
+    assert kinds(there["lead"]).count("request_reminder") == 1 and "request_unanswered" not in kinds(here["lead"])
+    app.db.run("UPDATE inbox SET delivered_at=?", now())
+    for _ in range(2):
+        app.db.run("UPDATE agents SET status='idle' WHERE role='lead'")
+        later(25 * 3600)
+        app.db.run("UPDATE inbox SET delivered_at=? WHERE delivered_at IS NULL", now())
+    assert kinds(here["lead"]).count("request_unanswered") == 1 and kinds(there["lead"]).count("request_reminder") == 1
+    assert not call(app, there["lead"], "answer_request", request_id=request["id"], accept=False, note="No time.")[1]
+    later(26 * 3600)
+    assert kinds(here["lead"]).count("request_unanswered") == 1
+
+
 def test_deleting_a_thread_tells_whoever_was_waiting_for_it(pair):
     app, a, b = pair
     rid = call(app, a["director"], "request_work", to=b["lead"], **ASK)[0]["request_id"]
