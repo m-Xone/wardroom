@@ -19,10 +19,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from .crypto import CryptoError, KMSUnavailable
 from .db import ADMINS, EVERYONE, LOCAL, user_setting
 
 if TYPE_CHECKING:
     from .app import App
+    from .sealing import Seal
 
 USER_ID = re.compile(r"[a-z0-9_]{1,64}")
 MAX_OPEN = 64                  # users whose connection is kept open; the longest unused one is let go
@@ -59,20 +61,24 @@ def audiences(user: dict) -> tuple[str, ...]:
 class ReadDB:
     """The reading half of `db.DB`, over one user's rows. It has no way to write, and SQLite refuses to as well."""
 
-    def __init__(self, path: Path, user: dict):
+    def __init__(self, path: Path, user: dict, seal: Seal | None = None):
         if not USER_ID.fullmatch(user["id"]):         # it becomes part of the views' text
             raise ValueError("not a user id")
         self.conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.execute("PRAGMA temp_store=MEMORY")
+        self.seal = seal
+        if seal:
+            self.conn.create_function("wr_open", -1, seal.read)
         words = {"me": user["id"], "audiences": ",".join(f"'{a}'" for a in audiences(user))}
         for (table,) in self.conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'").fetchall():
             if table.startswith("sqlite_"):
                 continue
             # `rowid` is spelled out because a view has none of its own, and readers order by it.
-            self.conn.execute(f"CREATE TEMP VIEW {table} AS SELECT rowid AS rowid, * FROM main.{table} "
-                              f"WHERE {RULES.get(table, '0').format(table=table, **words)}")
+            have = [r["name"] for r in self.conn.execute(f"PRAGMA main.table_info({table})").fetchall()] if seal else []
+            rule = RULES.get(table, "0").format(table=table, **words)
+            self.conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {seal.columns(table, have, rule) if seal else 'rowid AS rowid, *'} FROM main.{table} WHERE {rule}")
         self.conn.execute("PRAGMA query_only=ON")
 
     @staticmethod
@@ -81,15 +87,21 @@ class ReadDB:
         out.pop("rowid", None)          # there only because of the view
         return out
 
+    def _ask(self, sql: str, params: tuple, fetch: str) -> Any:
+        try:
+            return getattr(self.conn.execute(sql, params), fetch)()
+        except sqlite3.OperationalError as e:
+            raise (self.seal.explain(e) if self.seal else e) from None
+
     def all(self, sql: str, *params: Any) -> list[dict]:
-        return [self._dict(r) for r in self.conn.execute(sql, params).fetchall()]
+        return [self._dict(r) for r in self._ask(sql, params, "fetchall")]
 
     def one(self, sql: str, *params: Any) -> dict | None:
-        row = self.conn.execute(sql, params).fetchone()
+        row = self._ask(sql, params, "fetchone")
         return self._dict(row) if row else None
 
     def val(self, sql: str, *params: Any) -> Any:
-        row = self.conn.execute(sql, params).fetchone()
+        row = self._ask(sql, params, "fetchone")
         return row[0] if row else None
 
     def get_setting(self, key: str, default: Any = None) -> Any:
@@ -109,13 +121,14 @@ class Viewer:
         from .store import Store
         self.user = user
         self.id = user["id"]
-        self.db = ReadDB(core.cfg.db_path, user)
+        self.db = ReadDB(core.cfg.db_path, user, core.db.seal)
         self.store = Store(self.db, None)
         self.store.shared = core.store.shared
         egress = core.sandboxes.egress
         self.sandboxes = SimpleNamespace(egress=SimpleNamespace(
             blocked=lambda thread_id=None: egress.blocked(thread_id, db=self.db),
             log_rows=lambda *args: egress.log_rows(*args, db=self.db)))
+        self.resting = lambda: core.db.seal.resting_of(self.db) if core.db.seal else []
         self.lineage = Lineage(self)
         self.feed = Feed(self)
 
@@ -135,6 +148,18 @@ class Viewers:
         while len(self._open) > MAX_OPEN:
             self._open.popitem(last=False)          # not closed: a request may still be reading through it
         return viewer
+
+    async def ready(self, user: dict) -> Viewer:
+        """`of`, with the keys of the user's namespaces in memory, so that reading does not have to stop and fetch them."""
+        if self.core.db.seal:
+            for r in self.core.db.all("SELECT namespace_id FROM members WHERE user_id=?", user["id"]):
+                try:
+                    await self.core.db.seal.warm([r["namespace_id"]])
+                except KMSUnavailable:
+                    raise
+                except CryptoError:
+                    pass                 # whoever reads something in there is told; the user's other namespaces are none the worse
+        return self.of(user)
 
     def close(self) -> None:
         while self._open:

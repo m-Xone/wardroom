@@ -74,7 +74,8 @@ def busy(tmp_path):
 
 
 # ------------------------------------------------------------------ the upgrade
-def test_an_old_database_is_copied_upgraded_and_reads_the_same(tmp_path):
+def test_an_old_database_is_copied_upgraded_and_reads_the_same(tmp_path, monkeypatch):
+    monkeypatch.setenv("WARDROOM_ENCRYPTION", "off")                  # it compares what is in the file; test_sealing.py has the other case
     app, _ = busy(tmp_path)
     path = app.cfg.db_path
     app.db.conn.close()

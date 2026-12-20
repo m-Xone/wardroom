@@ -9,7 +9,8 @@ import time
 
 from . import models
 from .config import Config
-from .db import DB, EVERYONE, LOCAL, SHARED_LIMITS, NotFound, dumps, now
+from .crypto import CryptoError
+from .db import DB, EVERYONE, LOCAL, NotFound, SHARED_LIMITS, drop_thread, dumps, now
 from .endpoint import Endpoint
 from .events import Events
 from .decisions import Decisions
@@ -21,6 +22,7 @@ from .namespaces import Namespaces
 from .runtime import Runtime
 from .sandbox import Sandboxes
 from .stoa_client import Stoa
+from .sealing import open_seal
 from .store import Store
 from .upgrade import DatabaseError
 from .workspaces import Workspaces
@@ -37,6 +39,13 @@ class App:
         cfg.home.mkdir(parents=True, exist_ok=True)
         cfg.threads_dir.mkdir(parents=True, exist_ok=True)
         self.db = DB(cfg.db_path)
+        try:
+            seal = open_seal(self.db.conn, cfg.home, cfg.encryption)
+        except BaseException:
+            self.db.conn.close()
+            raise
+        if seal:
+            self.db.use(seal)
         self.events = Events(self.db)
         self.store = Store(self.db, self.events)
         self.store.shared = cfg.oidc is not None
@@ -190,6 +199,8 @@ class App:
         """Change model / effort / verbosity / tone / instructions for a thread. `actor` is 'user' (from the UI)
         or the id of the lead agent acting on the user's request."""
         thread = self.store.thread_row(thread_id)
+        for key in ("profile", "defaults") if make_global else ():
+            self.db.get_user_setting(thread["owner_id"], key)
         settings = json.loads(thread["settings"])
         if make_global and self.store.is_shared(thread_id):
             raise ValueError("this thread is in a shared namespace, so it changes nobody's own settings: use scope 'thread'")
@@ -249,6 +260,8 @@ class App:
 
     def apply_global_settings(self, patch: dict, user_id: str = LOCAL) -> None:
         """Settings changed by `user_id`: their own, and the install's. The API lets only administrators send the latter."""
+        for key in ("profile", "defaults", "limits"):
+            self.db.get_user_setting(user_id, key)           # an error if it cannot be read: it is about to be written again
         # The model endpoint and environment: checked in full before anything in this request is stored, and put in
         # force last, so that a request with an invalid part leaves it exactly as it was.
         endpoint = self.endpoint.check(patch["endpoint"]) if patch.get("endpoint") is not None else None
@@ -363,27 +376,28 @@ class App:
 
     # ------------------------------------------------------------------ deletion
     async def delete_thread(self, thread_id: str) -> None:
-        namespace = self.store.thread_row(thread_id)["namespace_id"]
-        agent_ids = [a["id"] for a in self.db.all("SELECT id FROM agents WHERE thread_id=?", thread_id)]
+        # From the tables themselves: a thread that cannot be read can still be deleted, which may be what cures its namespace.
+        namespace = self.db.val("SELECT namespace_id FROM main.threads WHERE id=?", thread_id)
+        if not self.db.val("SELECT 1 FROM main.threads WHERE id=?", thread_id):
+            raise NotFound(f"thread {thread_id} not found")
+        if self.db.seal and self.db.seal.wake(namespace):
+            self.db.shadow()
+        agent_ids = [a["id"] for a in self.db.all("SELECT id FROM main.agents WHERE thread_id=?", thread_id)]
         running = [self.runtime.turns[aid] for aid in agent_ids if aid in self.runtime.turns]
         for task in running:
             task.cancel()
         if running:      # let every turn unwind completely before its rows disappear
             await asyncio.gather(*running, return_exceptions=True)
         await self.sandboxes.destroy_thread(thread_id)
-        self.orch._goals_of_deleted(thread_id)
-        self.orch._requests_of_deleted(thread_id)
+        for tell in (self.orch._goals_of_deleted, self.orch._requests_of_deleted):
+            try:
+                tell(thread_id)
+            except (CryptoError, NotFound) as e:
+                self.log.error("deleting %s, whoever waited for it could not be told: %s", thread_id, e)
         with self.db.tx():
-            if agent_ids:
-                marks = ",".join("?" * len(agent_ids))
-                self.db.run(f"DELETE FROM transcript WHERE agent_id IN ({marks})", *agent_ids)
-            for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "decisions", "workspace_versions", "usage_log", "events"):
-                self.db.run(f"DELETE FROM {table} WHERE thread_id=?", thread_id)
-            # Thread- and mission-scope memory goes with the thread, and its history with it. Family lessons and
-            # global memory stay: they belong to a role and to the user, not to this thread.
-            doomed = "scope IN ('thread','mission') AND thread_id=?"
-            self.db.run(f"DELETE FROM memory_events WHERE memory_id IN (SELECT id FROM memory WHERE {doomed})", thread_id)
-            self.db.run(f"DELETE FROM memory WHERE {doomed}", thread_id)
-            self.db.run("DELETE FROM threads WHERE id=?", thread_id)
+            drop_thread(self.db.conn, thread_id)
+        if self.db.seal:                 # at once: whatever is still said about it belongs to nobody, and is under no key of its own
+            self.db.seal.forget_thread(namespace, thread_id)
+            self.db.run("DELETE FROM events WHERE thread_id=?", thread_id)
         await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
         self.events.emit("thread.deleted", {"thread_id": thread_id}, to=namespace)

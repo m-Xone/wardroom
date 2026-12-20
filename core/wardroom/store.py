@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 from . import feed, models, prompts
+from .crypto import CryptoError, KMSUnavailable
 from .db import LOCAL, SHARED_LIMITS, DB, Conflict, NotFound, dumps, new_id, now, today  # noqa: F401  (NotFound and Conflict are re-exported)
 from .events import Events
 from .memory import MemoryMixin
@@ -112,7 +113,8 @@ class Store(MemoryMixin):
         return found
 
     def is_shared(self, thread_id: str) -> bool:
-        return self.db.val("SELECT kind FROM namespaces WHERE id=?", self.namespace_of(thread_id)) == "shared"
+        """Nobody's own profile goes into a shared thread, so a namespace that is not known to be private counts as shared."""
+        return self.db.val("SELECT kind FROM namespaces WHERE id=?", self.namespace_of(thread_id)) != "private"
 
     def add_user(self, user_id: str, name: str, role: str = "member", email: str | None = None) -> None:
         with self.db.tx():
@@ -131,11 +133,24 @@ class Store(MemoryMixin):
     def several_users(self) -> bool:
         return self.shared or self.db.val("SELECT COUNT(*) FROM users WHERE status='active'") > 1
 
+    def _own(self, user_id: str | None, key: str) -> dict:
+        """The engine is given the defaults for somebody whose settings cannot be read: their agents rest (`owner_rests`), and
+        its rounds must not stop there. People get the error, and so does whoever is about to change them."""
+        try:
+            return self.db.get_user_setting(user_id, key, {})
+        except CryptoError:
+            if self.events is not None and user_id in self.db.seal.broken.get("namespace", ()):
+                return {}
+            raise
+
+    def owner_rests(self, thread_id: str) -> bool:
+        return self.db.seal is not None and self.owner_of(thread_id) in self.db.seal.broken.get("namespace", ())
+
     def profile(self, user_id: str | None) -> dict:
-        return {**DEFAULT_PROFILE, **self.db.get_user_setting(user_id, "profile", {})}
+        return {**DEFAULT_PROFILE, **self._own(user_id, "profile")}
 
     def defaults(self, user_id: str | None) -> dict:
-        return {**DEFAULT_DEFAULTS, **self.db.get_user_setting(user_id, "defaults", {})}
+        return {**DEFAULT_DEFAULTS, **self._own(user_id, "defaults")}
 
     def shared_limits(self) -> dict:
         """The limits that hold for the whole install."""
@@ -144,7 +159,7 @@ class Store(MemoryMixin):
         return {k: saved.get(k, standard[k]) for k in SHARED_LIMITS}
 
     def limits(self, user_id: str | None) -> dict:
-        return {**DEFAULT_LIMITS, **self.db.get_user_setting(user_id, "limits", {}), **self.shared_limits()}
+        return {**DEFAULT_LIMITS, **self._own(user_id, "limits"), **self.shared_limits()}
 
     def daily_cap(self, user_id: str | None) -> tuple[float, bool]:
         """What this user's agents may cost today (0 = no limit), and whether that is the install's rule for everyone
@@ -168,6 +183,18 @@ class Store(MemoryMixin):
         if not row:
             raise NotFound(f"thread {thread_id} not found")
         return row
+
+    def thread_line(self, thread_id: str) -> dict:
+        """`thread_obj` for the list of threads, which one that is damaged must not take from everybody."""
+        try:
+            return self.thread_obj(thread_id)
+        except KMSUnavailable:
+            raise
+        except CryptoError:
+            row = self.db.one("SELECT id, namespace_id, owner_id, created_at, updated_at, archived, lead_agent_id, unread FROM threads WHERE id=?", thread_id) or {}
+            return {**row, "owner": {"id": row["owner_id"], "name": self.user_name(row["owner_id"]), "left": self.ownerless(thread_id)}, "archived": bool(row["archived"]),
+                    "title": "This thread cannot be read", "unreadable": True, "settings": {}, "state": "idle", "open_missions": 0, "active_agents": 0, "open_questions": 0,
+                    "last_message": None}
 
     def thread_obj(self, row: dict | str) -> dict:
         if isinstance(row, str):

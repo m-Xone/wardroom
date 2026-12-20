@@ -24,6 +24,7 @@ from .attention import attention
 from .crews import request_list
 from .goals import goal_obj
 from .config import Config
+from .crypto import CryptoError, KMSUnavailable
 from .db import ADMINS, EVERYONE, SHARED_LIMITS, day_start, dumps
 from .memory_outline import memory_outline
 from .namespaces import listing
@@ -154,6 +155,16 @@ def create_app(cfg: Config) -> FastAPI:
     async def refused(_: Request, exc: HTTPException):
         return JSONResponse({"error": str(exc.detail)}, exc.status_code)
 
+    @api.exception_handler(CryptoError)
+    async def unreadable(request: Request, exc: CryptoError):
+        away = isinstance(exc, KMSUnavailable)
+        core.log.error("%s %s: %s", request.method, request.url.path, exc)
+        said = ("What is kept here cannot be opened right now, because the key service cannot be reached. Nothing is lost. Try again in a minute."
+                if away else f"Something here cannot be read, and it was left as it is: {exc}")
+        if request.url.path.startswith("/auth/"):
+            return shared.page("You were not signed in", said, "Try again", 503 if away else 500)
+        return JSONResponse({"error": said}, 503 if away else 500)
+
     for exc_type in (ValueError, OrchestrationError, SandboxError, KeyError):
         api.add_exception_handler(exc_type, fail(400))
 
@@ -170,8 +181,8 @@ def create_app(cfg: Config) -> FastAPI:
     # ---------------------------------------------------------------- threads & conversation
     @routes.get("/threads", USER)
     async def threads(archived: int = 0, v: Viewer = Depends(routes.viewer)):
-        rows = v.db.all("SELECT * FROM threads WHERE archived=? ORDER BY updated_at DESC", 1 if archived else 0)
-        return [v.store.thread_obj(row) for row in rows]
+        ids = [r["id"] for r in v.db.all("SELECT id FROM threads WHERE archived=? ORDER BY updated_at DESC", 1 if archived else 0)]
+        return [v.store.thread_line(i) for i in ids]
 
     @routes.post("/threads", USER)
     async def create_thread(body: dict = Body(default={}), v: Viewer = Depends(routes.viewer)):

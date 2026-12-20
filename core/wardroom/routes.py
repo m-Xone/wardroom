@@ -38,7 +38,7 @@ class Routes:
     async def viewer(self, request: Request) -> Viewer:
         """For handlers: `v: Viewer = Depends(routes.viewer)`, everything the caller may read. (`async` keeps it on the
         event loop; FastAPI would run a plain function on another thread.)"""
-        return self.viewers.of(request.state.user)
+        return await self.viewers.ready(request.state.user)
 
     def _guard(self, access: str, names: list[str]) -> Callable:
         async def guard(request: Request) -> None:
@@ -49,6 +49,8 @@ class Routes:
                 raise HTTPException(401, "Not signed in.")
             if access == ADMIN and user["role"] != "admin":
                 raise HTTPException(403, "Only an administrator can do this.")
+            if names:
+                await self.viewers.ready(user)
             for name in names:
                 table, what = RECORDS[name]
                 value = request.path_params[name]

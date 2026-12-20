@@ -190,6 +190,10 @@ launcher run the services with this interpreter instead of the virtualenv it wou
 variables are in [stoa/README.md](stoa/README.md). Everything else (models per role, effort, concurrency limits,
 how agents address you) is in the Settings page.
 
+`WARDROOM_ENCRYPTION=file` encrypts what is in the database, with a key kept in the data directory (`keys`); see
+[docs/SHARED.md](docs/SHARED.md#encryption). It protects a database that is copied or backed up without that folder. Lose the folder, and
+nothing can be read again.
+
 To send model calls through a gateway or to another deployment, use **Settings → Model endpoint and environment**
 rather than the service's start-up environment: a base URL, the name each model goes by there, and named variables
 for the service (`ANTHROPIC_AUTH_TOKEN`, `HTTPS_PROXY`, `ANTHROPIC_CUSTOM_HEADERS`, …), all in force from the next

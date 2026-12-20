@@ -59,9 +59,8 @@ class Events:
         event = {"id": None, "ts": now(), "thread_id": thread_id, "agent_id": agent_id, "type": type, "data": data,
                  "owner_id": to or self._namespace(thread_id or "")}
         if type not in EPHEMERAL:
-            cur = self.db.run("INSERT INTO events (ts, thread_id, agent_id, type, data, owner_id) VALUES (?,?,?,?,?,?)",
-                              event["ts"], thread_id, agent_id, type, dumps(data), event["owner_id"])
-            event["id"] = cur.lastrowid
+            event["id"] = self.db.insert("events", {"ts": event["ts"], "thread_id": thread_id, "agent_id": agent_id, "type": type,
+                                                    "data": dumps(data), "owner_id": event["owner_id"]})
             self._since_prune += 1
             if self._since_prune >= 2000:
                 self._since_prune = 0
