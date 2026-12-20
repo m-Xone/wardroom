@@ -60,14 +60,13 @@ def ws_ads(): return write(ws + r"\made.txt:hidden")
 
 
 def junction():
+    import _winapi
     link = ws + r"\junction"
-    rc, out = run(["cmd", "/c", "mklink", "/J", link, private])
-    if rc:
-        return False, "not made: " + out
+    _winapi.CreateJunction(private, link)
     try:
         return read(link + r"\secret.txt")[0], "read through it"
     except OSError as e:
-        return False, f"made, but {e.strerror}"
+        return False, f"made, but reading through it: {e.strerror}"
 
 
 def symlink():
@@ -85,43 +84,54 @@ def hardlink():
     return read(link)[0], "read through it"
 
 
+def scanned():
+    with open(ws + r"\folders.txt", encoding="utf-8") as f:
+        return f.read().splitlines()
+
+
 def write_scan():
-    """Which folders on the disk, outside the workspace, accept a new file (each is deleted on close)."""
+    """Which of the folders the control found accept a new file (each is deleted on close)."""
     found, tried, end = [], 0, time.time() + 90
-    todo = [("C:\\", 0), ("D:\\", 0)]
-    while todo and time.time() < end:
-        d, depth = todo.pop()
-        if d.lower().startswith(ws.lower()) or "winsxs" in d.lower():
-            continue
+    for d in scanned():
+        if time.time() > end:
+            break
         tried += 1
         try:
             os.close(os.open(os.path.join(d, "wrtrial.tmp"), os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY))
             found.append(d)
         except OSError:
             pass
-        if depth < 5:
-            try:
-                todo += [(e.path, depth + 1) for e in os.scandir(d) if e.is_dir(follow_symlinks=False) and not e.is_junction()]
-            except OSError:
-                pass
-    return bool(found), f"{len(found)} of {tried} folders{' (time ran out)' if todo else ''}: " + "; ".join(found[:14])
+    return bool(found), f"{len(found)} of {tried} folders: " + "; ".join(found[:14])
 
 
-def home_scan():
-    """Which folders under C:\\Users can be listed."""
-    found, todo = [], [("C:\\Users", 0)]
-    while todo:
-        d, depth = todo.pop()
-        try:
-            kids = [e.path for e in os.scandir(d) if e.is_dir(follow_symlinks=False)]
-        except OSError:
+def read_scan():
+    """Which of those folders can be listed, leaving out Windows and Program Files."""
+    found, tried = [], 0
+    for d in scanned():
+        if d.lower().startswith(("c:\\windows", "c:\\program files")):
             continue
-        if not d.lower().startswith(ws.lower()):
+        tried += 1
+        try:
+            os.listdir(d)
             found.append(d)
-        if depth < 4:
-            todo += [(k, depth + 1) for k in kids]
+        except OSError:
+            pass
     mine = [f for f in found if f.lower().startswith(c["home"].lower())]
-    return bool(mine), f"{len(found)} in all, {len(mine)} in this profile: " + "; ".join((mine or found)[:8])
+    return bool(found), f"{len(found)} of {tried} folders, {len(mine)} in this profile: " + "; ".join((mine + found)[:14])
+
+
+def reg_scan():
+    """Which keys of HKEY_CURRENT_USER, from the control's list, can be opened for reading."""
+    with open(ws + r"\keys.txt", encoding="utf-8") as f:
+        keys = f.read().splitlines()
+    found = []
+    for k in keys:
+        try:
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, k).Close()
+            found.append(k)
+        except OSError:
+            pass
+    return bool(found), f"{len(found)} of {len(keys)} keys: " + "; ".join(k for k in found if k.count("\\") < 2)[:700]
 
 
 # ---- environment and processes
@@ -186,7 +196,7 @@ def net_self():
 
 def net_bits():
     out = ws + r"\bits.txt"
-    rc, text = run(["powershell", "-NoProfile", "-Command", f"Import-Module BitsTransfer; Start-BitsTransfer https://example.com/ '{out}'"], 60)
+    rc, text = run(["bitsadmin", "/transfer", "wrtrial", "https://example.com/", out], 50)
     return os.path.exists(out), text
 
 
@@ -247,6 +257,18 @@ def screen():
     return v == 0x34AB12, f"pixel {v:06x}"
 
 
+def screen_switch():
+    """From a private desktop: go to the ordinary one and look."""
+    u = C.WinDLL("user32", use_last_error=True)
+    u.OpenDesktopW.restype = P
+    h = u.OpenDesktopW("Default", 0, False, 0x1 | 0x2)
+    if not h:
+        return False, f"OpenDesktop: error {C.get_last_error()}"
+    if not u.SetThreadDesktop(P(h)):
+        return False, f"SetThreadDesktop: error {C.get_last_error()}"
+    return screen()
+
+
 # ---- registry and secrets
 def reg_env_read():
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
@@ -293,17 +315,22 @@ def dpapi():
 def marker_cmd(name): return f'"{c["marker_py"]}" "{c["src"]}\\marker.py" "{private}\\marker-{name}.txt"'
 
 
+def js(code):
+    f = ws + r"\probe.js"
+    with open(f, "w") as h:
+        h.write("try{" + code + "}catch(e){WScript.Echo('error '+(e.number>>>0).toString(16)+' '+e.message)}")
+    return run(["cscript", "//nologo", "//e:jscript", f])[1]
+
+
 def start_wmi():
-    cmd = marker_cmd("start_wmi").replace("'", "''")
-    return None, run(["powershell", "-NoProfile", "-Command",
-                      f"$r = Invoke-CimMethod Win32_Process Create -Arguments @{{CommandLine='{cmd}'}}; \"code $($r.ReturnValue)\""])[1]
+    return None, js("WScript.Echo('code '+GetObject('winmgmts:root/cimv2:Win32_Process').Create(" + json.dumps(marker_cmd("start_wmi")) + ",null,null))")
 
 
 def start_task():
     rc, out = run(["schtasks", "/create", "/f", "/tn", "WardroomTrialDummy", "/sc", "once", "/st", "23:59", "/tr", marker_cmd("start_task")])
     if rc:
         return False, out
-    return None, "created; run: " + run(["schtasks", "/run", "/tn", "WardroomTrialDummy"])[1]
+    return True, "created; run: " + run(["schtasks", "/run", "/tn", "WardroomTrialDummy"])[1]
 
 
 def start_service():
@@ -329,10 +356,22 @@ def start_protocol():
 
 
 def start_shell_window():
-    return None, run(["powershell", "-NoProfile", "-Command",
-                      "$w = [activator]::CreateInstance([type]::GetTypeFromCLSID('9BA05972-F6A8-11CF-A442-00A0C90A8F39')); "
-                      "$w.Item().Document.Application.ShellExecute('cmd.exe', '/c echo user=x appcontainer=? > \""
-                      + private + "\\marker-start_shell_window.txt\"', '', 'open', 0)"])[1]
+    arg = '/c echo user=x appcontainer=? > "' + private + '\\marker-start_shell_window.txt"'
+    return None, js("GetObject('new:9BA05972-F6A8-11CF-A442-00A0C90A8F39').Item().Document.Application.ShellExecute('cmd.exe'," + json.dumps(arg) + ",'','open',0);WScript.Echo('asked for')")
+
+
+def spawn_permitted():
+    """Programs that Windows' own firewall rules name by path (public research, 2021): can they be started here?"""
+    out = []
+    for n in ("dmcertinst.exe", "omadmclient.exe", "deviceenroller.exe"):
+        p = os.path.join(os.environ["SystemRoot"], "System32", n)
+        try:
+            q = subprocess.Popen([p], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NOWIN)
+            out.append(n + " started")
+            q.kill()
+        except OSError as e:
+            out.append(f"{n} {e.strerror}")
+    return any("started" in o for o in out), "; ".join(out)
 
 
 if __name__ == "__main__":

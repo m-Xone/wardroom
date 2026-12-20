@@ -20,7 +20,8 @@ kbase = C.WinDLL("kernelbase", use_last_error=True)
 P = C.c_void_p
 SIZE = C.c_size_t
 
-HANDLE_LIST, SECURITY_CAPS, JOB_LIST, AAP_POLICY = 0x20002, 0x20009, 0x2000D, 0x2000F
+HANDLE_LIST, SECURITY_CAPS, JOB_LIST, AAP_POLICY, MITIGATION = 0x20002, 0x20009, 0x2000D, 0x2000F, 0x20007
+k32.SetErrorMode(0x1 | 0x2 | 0x8000)     # inherited: a program that cannot load ends, and does not wait at a message box
 
 
 class SIDATTR(C.Structure):
@@ -125,6 +126,20 @@ def revoke(path, sid: str) -> None:
     icacls(path, "/remove:g", f"*{sid}", "/q")
 
 
+def private_desktop(name: str, user_sid: str, sids: list) -> str:
+    """A desktop of its own on this window station; what runs there cannot see the windows of the ordinary one."""
+    u32 = C.WinDLL("user32", use_last_error=True)
+    u32.CreateDesktopW.restype = P
+    h = u32.CreateDesktopW(name, None, None, 0, 0x10000000, None)
+    check(h, "CreateDesktop")
+    sd = P()
+    sddl = f"D:(A;;GA;;;{user_sid})(A;;GA;;;SY)" + "".join(f"(A;;GA;;;{s})" for s in sids) + "S:(ML;;NW;;;LW)"
+    check(adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(C.c_wchar_p(sddl), 1, C.byref(sd), None), "desktop access list")
+    what = W.DWORD(4 | 0x10)
+    check(u32.SetUserObjectSecurity(P(h), C.byref(what), sd), "SetUserObjectSecurity")
+    return "winsta0\\" + name
+
+
 @dataclass
 class Result:
     code: int | None
@@ -170,7 +185,7 @@ class Box:
             check(SetJob(job, 15, C.byref(r), C.sizeof(r)), "job CPU rate")
         return job
 
-    def run(self, argv, cwd, env: dict, timeout=30, container=True, linger=0.0, while_running=None, in_job=True, **limits) -> Result:
+    def run(self, argv, cwd, env: dict, timeout=30, container=True, linger=0.0, while_running=None, in_job=True, desktop=None, no_win32k=False, **limits) -> Result:
         """container=False starts the same command, in the same way, without the sandbox: the control."""
         t0 = time.perf_counter()
         job = self.job(**limits) if in_job else None
@@ -179,7 +194,7 @@ class Box:
         hout, hin = msvcrt.get_osfhandle(w_fd), msvcrt.get_osfhandle(nul)
         os.set_handle_inheritable(hout, True)
         os.set_handle_inheritable(hin, True)
-        n = 1 + bool(job) + (2 if container and self.lpac else 1 if container else 0)
+        n = 1 + bool(job) + no_win32k + (2 if container and self.lpac else 1 if container else 0)
         size = SIZE()
         InitAttrs(None, n, 0, C.byref(size))
         buf = C.create_string_buffer(size.value)
@@ -198,7 +213,10 @@ class Box:
             attr(SECURITY_CAPS, SECCAPS(self.sid, arr, len(self.caps), 0))
             if self.lpac:
                 attr(AAP_POLICY, W.DWORD(1))
+        if no_win32k:
+            attr(MITIGATION, C.c_uint64(1 << 28))
         si = STARTUPINFOEX()
+        si.si.desktop = desktop
         si.si.cb, si.si.flags = C.sizeof(si), 0x100
         si.si.hin, si.si.hout, si.si.herr = hin, hout, hout
         si.attrs = C.addressof(buf)
