@@ -11,6 +11,7 @@ import { OwnKeySection } from './settings/own-key.js';
 import { EndpointSection } from './settings/endpoint.js';
 import { AppearanceSection, DefaultsSection, ProfileSection, SystemSection } from './settings/general.js';
 import { LimitsSection, LineageSection } from './settings/limits.js';
+import { WatchSection } from './settings/watch.js';
 import { SandboxSection } from './settings/sandbox.js';
 import { NetworkSection } from './settings/network.js';
 import { BlockedSection } from './settings/blocked.js';
@@ -29,6 +30,7 @@ export const SETTINGS_SECTIONS = [
   ['models', 'Models', 'default model effort per role override'],
   ['limits', 'Limits', 'budget daily limit concurrent agents review rounds independent check acceptance reminder'],
   ['lineage', 'Lifespan and lessons', 'lifespan tokens successor heir lessons estate'],
+  ['watch', 'Security watch', 'escape monitor decoy watcher suspicious budget'],
   ['sandbox', 'Sandbox', 'code execution isolation gvisor docker'],
   ['network', 'Network access', 'allowlist egress sites ports proxy'],
   ['blocked', 'Blocked requests', 'refused sites network log'],
@@ -42,7 +44,7 @@ export function sectionsFor(settings) {
   const admin = !settings || !settings.user || settings.user.role === 'admin';
   return SETTINGS_SECTIONS.filter(([id]) => (settings || id === 'appearance')
     && ((settings && settings.egress) || (id !== 'network' && id !== 'blocked')) && ((settings && settings.limits && 'lifespan_tokens' in settings.limits) || id !== 'lineage')
-    && ((settings && settings.endpoint) || id !== 'endpoint') && ((settings && settings.own_key) || id !== 'own-key')
+    && ((settings && settings.endpoint) || id !== 'endpoint') && ((settings && settings.own_key) || id !== 'own-key') && ((settings && settings.watch) || id !== 'watch')
     && (signIn || (id !== 'account' && id !== 'people')) && (admin || !['people', 'access', 'network'].includes(id)));
 }
 
@@ -100,6 +102,7 @@ export function SettingsPage({ section }) {
           <${DefaultsSection} settings=${settings} />
           <${LimitsSection} settings=${settings} />
           <${LineageSection} settings=${settings} />
+          ${settings.watch ? html`<${WatchSection} settings=${settings} />` : null}
           <${SandboxSection} settings=${settings} />
           ${hasEgress ? html`${admin ? html`<${NetworkSection} settings=${settings} />` : null}<${BlockedSection} />` : null}` : null}
         <${AppearanceSection} />

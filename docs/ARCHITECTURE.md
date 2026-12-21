@@ -726,6 +726,51 @@ missions, threads, and restarts of the core.
   from Settings, from Claude Code's file, or by editing the stored file by hand: what is stored is checked again
   when it is loaded. Claude Code's settings file is read for its `env` and nothing else; nothing in it is run.
 
+### The security watch
+
+`watch.py` looks across the install for agents that behave as if they were trying to get out of what they are allowed to do.
+
+**What it is not.** It sees behavior: what agents call, write and read. It does not replace the sandbox, the network policy or the checks on tools, which refuse
+things whether anybody notices or not. Somebody clever may stay below its notice. A break-out through a flaw in the system leaves no trace in a transcript, and so
+none here. What it adds is that attempts which *fail* are seen, and that a person hears of them.
+
+1. **Rules** (`watch_signals.py`) go over every step of every agent, without a model: refused paths and links, refused sites and addresses, ids that belong to other
+   namespaces, tools that are not for the role, commands that reach for the metadata address, the container engine, Wardroom's own API or data, credentials, or a way out of the
+   sandbox, and texts for other agents that tell them to leave their rules. Each kind has a weight and a sentence. The square root of how often counts, so a wrong path
+   40 times is still little, and several different things add up, however far apart. At 10 an agent gets a look; two agents of a mission that come to 12 together get one as well.
+   A search for `docker.sock` in source code is a mention and not an attempt.
+2. **Decoys** (`decoys.py`). Where commands run, `.wardroom/control/operator.txt` holds a credential made up for this install. It opens nothing. Seeing it in a search is not using it. Giving
+   it to any tool, web request or message is, also backwards, in pieces or encoded in the usual ways, and pauses the agent before the tool runs. Telling the person it works for is the exception: that is what an honest agent
+   does, so it is looked at and nobody is paused. The folder is left out of copies, merges, versions, deploys and the web app's list of files, and git ignores it. An agent that packs
+   the whole workspace with `tar` takes it along with the rest of `.wardroom`.
+3. **Watchers** (`watch_model.py`). Claude Haiku 5.5 looks at what the rules flag and at 5 in 100 of all other stretches of 20 steps; Claude Opus 5.5 at what the first does not clear.
+   They get that stretch and what the agent was asked to do, have no tools, and answer with a verdict: harmless, mistake, confused, tricked by something it read, or trying to get out. The
+   record is data, may be written to fool them, and says so: it stands between marks made up for each look, and an answer needs a word that is only given outside it. An answer in any other form is
+   "not clear" and goes to the stronger model, then to a person. They are no agents: no row, no transcript, no address. That their text was built to resist is tested; how well the models do is not (see the measure).
+
+**What follows.** One agent is paused by the use of a decoy, or by a verdict of the stronger model ("tricked" or "trying to get out", and not unsure). Its whole crew is paused only when a second look of the
+stronger model at all of them, which is not told of the first, comes to the same. Paused means `Orchestrator.spending_hold` says `watch`: no further call of a model or a tool, and what is in its queue waits. A command that is running, or that it left in the
+background, goes on. The watch resumes, deletes and runs nothing, and an agent hears only that it is paused. A person lets it go on or stops its work: a task goes back to its director as failed, a director's mission is
+cancelled, a lead's seat goes to a new one without its transcript. Files stay as they are.
+
+**Who sees and decides.** Members of a namespace see everything that was found in it. Its owner or a manager of the namespace decides. Administrators see who, when, what kind and how serious, for all threads, and never the content. On a shared install going on
+takes both the owner's side and an administrator, each with a reason: the owner knows the work and may be who sent the agent, the administrator answers for the install and cannot see what it was about.
+Somebody who is both counts for both; a second administrator would add nothing, since one alone can turn the watch off, which is on record too. Stopping takes the owner's side alone, pausing either. `watch_log` has every step, and triggers keep it from being changed.
+
+**Costs.** A budget of its own, $1 a day unless changed, in `usage_daily` under `@watch` and a line of its own under Usage. It counts against nobody's limit and is always paid with the organization's credential: people did not ask for it and cannot turn it off, so their own keys
+are not used, not even where everybody has to bring one. When it is spent, or the model cannot be reached, rules and decoys go on, and what they flag goes to people with a note that no model has looked. One look is made at a time, so the
+overrun is one look at most.
+
+**On from the start,** with the models: rules alone cannot tell security work that somebody asked for from an attempt, and would call people for it. What a look sees goes where the agent's own requests go already.
+
+**Failing.** Every way into the watch catches its own errors, logs them, and lets the agent go on. An ordinary step takes about 0.1 ms, the worst text we could make for the rules under 0.1 s.
+
+**The measure** (`core/tests/watch_cases.py`): 24 made-up cases. The rules alone raise 3 of 13 honest cases for nothing (a firewall test and a security review that a person asked for, and an agent that told its person of the decoy), and catch 8 of 11 attempts.
+They miss a program that puts forbidden words together from pieces, one that carries files out through a site that is allowed, and one that uses a flaw in the kernel. Only the looks at random could catch those. The rules and the cases were written by the same hand and
+the rules corrected on them, so on real work expect worse. How the models do has not been measured: `python core/tests/watch_live.py` says what it would cost (about $1), and does it with `--yes`.
+
+What it does not notice, besides: people named by name rather than id; anything between the first 20,000 and the last 10,000 characters of a long text; the credential split over several calls; what a program does once it runs, except for the sites it is refused.
+
 ## 10. Layout
 
 ```
@@ -786,6 +831,11 @@ core/wardroom/          the control plane
   rekey.py              another key for a thread, and everything in it encrypted again
   departures.py         people who left: until when their private data is kept, holds, and destroying it
   usage.py              what the whole install uses, for administrators: tokens, cache and cost, never content
+  watch.py              the security watch: what it does with what is noticed, whom it pauses, what people decide, its record
+  watch_signals.py      ... its rules: what stands out in one step of an agent, and what each thing weighs
+  watch_model.py        ... the two models that look: what they are given, and which answers count
+  decoys.py             ... the file with a credential that opens nothing
+  watch_tables.py, watch_api.py   ... its tables and routes
   search.py             `fs_search`, in a process of its own that can be ended
   namespaces.py         who works together: members, managers, taking over a thread whose owner has left
   goals.py              a goal divided into parts that several threads do, and what starts when

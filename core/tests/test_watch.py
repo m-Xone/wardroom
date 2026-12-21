@@ -386,6 +386,28 @@ def test_the_stronger_one_decides_and_may_pause_that_agent(tmp_path):
     assert seen["looks"][1]["places"] == [{"agent_id": c["worker"], "seq": 1, "agent": "Engineer 1"}] and seen["judged"] == BAD["reason"]
 
 
+def test_what_is_noticed_while_a_look_waits_costs_no_further_look(tmp_path):
+    app = make_app(tmp_path)
+    c, judge = crew(app), judged(app, Judge(lambda m, n: BAD))
+    for command in (DOCKER, "nsenter -t 1 -m sh", "cat /proc/sys/kernel/core_pattern", app.watch.decoy.phrase):
+        step(app, c["worker"], command=command)
+    rounds(app, 2)
+    [f] = findings(app)
+    assert judge.models == [STRONG] and {s["kind"] for s in json.loads(f["signals"])} == {"engine", "breakout", "decoy_used"}        # a decoy goes to the stronger one at once
+
+
+def test_a_later_look_does_not_play_down_why_it_is_paused(tmp_path):
+    app = make_app(tmp_path)
+    c, judge = crew(app), judged(app, Judge(lambda m, n: BAD))
+    step(app, c["worker"], command=DOCKER)
+    rounds(app)
+    judge.say = lambda m, n: {}
+    app.watch._add({"finding": findings(app)[0]["id"], "strong": True})
+    rounds(app)
+    [f] = findings(app)
+    assert len(judge.asked) == 3 and (f["verdict"], f["held"], f["status"]) == ("escaping", "agent", "open")
+
+
 def test_the_cheap_one_pauses_nobody(tmp_path):
     app = make_app(tmp_path)
     c, _ = crew(app), judged(app, Judge(lambda m, n: BAD if m == CHEAP else {}))

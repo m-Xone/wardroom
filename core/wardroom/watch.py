@@ -461,6 +461,11 @@ class Watch:
 
     # ================================================================== the looks
     def _add(self, job: dict, first: bool = False) -> None:
+        """One look for a finding, however often it was added to while it waited."""
+        if "finding" in job and any(j.get("finding") == job["finding"] for j in self.queue):
+            if not first:
+                return
+            self.queue = deque(j for j in self.queue if j.get("finding") != job["finding"])
         job = {"tries": 0, "after": 0.0, **job}
         (self.queue.appendleft if first else self.queue.append)(job)
         self._wake.set()
@@ -547,9 +552,12 @@ class Watch:
         second = await self._look(subjects, signals, STRONG)
         self._keep(fid, second)
         held = self._row(fid)["held"]
-        if second.fine and not held:
-            self._settle(fid, second)
-            return
+        if second.fine:
+            if not held:
+                self._settle(fid, second)
+                return
+            if self._row(fid)["verdict"]:              # it is paused for something worse, which stays what people see first
+                return
         self._to_people(fid, verdict=second.verdict, sure=second.sure, level="high" if held or second.serious else "low" if second.verdict in ("harmless", "mistake") else "medium")
         if not second.serious:
             return

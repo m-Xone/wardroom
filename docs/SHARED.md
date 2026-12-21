@@ -170,6 +170,9 @@ five shares on paper, of which any three together make it. All commands are run 
   copies of the database from before still have it, encrypted: to be sure, delete it in the Console as well.
 * **A key that is refused or used up** stops its owner's agents and nobody else's, and is tried again now and then. They do not go over to the organization's credential by themselves.
 * **What is unread** is each person's own. Nobody is told who has read what, and somebody new in a namespace starts with nothing unread.
+* **The security watch** looks at what agents do, for signs that one is trying to get out of what it is allowed. It is on from the start and paid with the organization's credential, at most $1 a day
+  unless an administrator changes that. Members of a namespace see what was found in it. Administrators see who, when, what kind and how serious, and never what it was about.
+  They can pause an agent. One that is paused goes on when an administrator and the owner of its thread, or a manager of its namespace, both agree and say why. Every step is on record. Tell people that it is there.
 * **Threads from before**, when the install was a local one, are set aside: nobody can open them, and they come back if you make it a
   local one again.
 * **Run one copy of the service.** It keeps its database on its own disk.

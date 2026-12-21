@@ -10,8 +10,9 @@
 //   #/lineage  #/lineage/<role>   families of agents and what they have learned   (?thread=)
 //   #/all-hands            every living agent in one live 3D room
 //   #/memory  #/apps  #/usage
+//   #/watch  #/watch/<id>   what the security watch found, one of them opened
 //   #/settings  #/settings/<section>   settings, scrolled to one section (account, people, access, endpoint, profile, namespaces, models, limits,
-//                                      lineage, sandbox, network, blocked, appearance, system)
+//                                      lineage, watch, sandbox, network, blocked, appearance, system)
 import { useEffect, useState } from './lib/preact.js';
 
 export function parseHash(hash) {
@@ -33,6 +34,7 @@ export function parseHash(hash) {
   if (seg[0] === 'feed') return { page: 'feed', threadId: seg[1] || null, query };
   if (seg[0] === 'goals') return { page: 'goals', threadId: null, goalId: seg[1] || null, query };
   if (seg[0] === 'lineage') return { page: 'lineage', threadId: null, role: seg[1] || null, query };
+  if (seg[0] === 'watch') return { page: 'watch', threadId: null, findingId: seg[1] || null, query };
   if (seg[0] === 'settings') return { page: 'settings', threadId: null, section: seg[1] || null, query };
   if (seg[0] === 'all-hands') return { page: 'all-hands', threadId: null, query };
   if (seg[0] === 'memory' || seg[0] === 'apps' || seg[0] === 'usage') return { page: seg[0], threadId: null, query };
@@ -62,6 +64,7 @@ export const links = {
   memory: () => '#/memory',
   apps: () => '#/apps',
   usage: () => '#/usage',
+  watch: (id) => (id ? `#/watch/${encodeURIComponent(id)}` : '#/watch'),
   settings: (section) => (section ? `#/settings/${encodeURIComponent(section)}` : '#/settings'),
 };
 

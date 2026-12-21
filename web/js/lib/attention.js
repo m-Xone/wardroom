@@ -53,6 +53,8 @@ export function attentionWords(item) {
       return { label: 'hold released', text: item.detail, href: links.settings('people') };
     case 'leaving':
       return { label: 'private data', text: `${item.title}. ${item.detail}`, href: links.settings('people') };
+    case 'watch':
+      return { label: item.held ? 'agent paused by the watch' : 'agent to look at', text: `${item.title}. ${item.detail}`, href: item.finding_id ? links.watch(item.finding_id) : links.watch() };
     case 'daily_limit':
       return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };
