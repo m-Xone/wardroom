@@ -119,7 +119,7 @@ five shares on paper, of which any three together make it. All commands are run 
   their sandboxes stop. A namespace they alone managed gets its longest-standing member as manager. Also remove them at
   the provider; that alone lets a session they already have go on for up to a day.
 * **Agents of somebody away for 30 days** pause, and go on when that person signs in.
-* **Each person** can have 6 agents at work and spend $100 a day, unless an administrator changes that in **Settings → Limits**.
+* **Each person** can have 6 agents at work and spend $500 a day, unless an administrator changes that in **Settings → Limits**.
 * **Threads from before**, when the install was a local one, are set aside: nobody can open them, and they come back if you make it a
   local one again.
 * **Run one copy of the service.** It keeps its database on its own disk.

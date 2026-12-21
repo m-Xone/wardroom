@@ -19,6 +19,7 @@ no longer so:
 * `ownerless`    a thread's owner has left its namespace: its agents wait until a member takes the thread over
 * `unreadable`   something in a namespace cannot be decrypted, so its agents rest (sealing.py)
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
+* `daily_soon`   it is close to that, and agents are at work: a last chance to raise it before they pause
 
 Archived threads are left out: archiving a thread is the user saying they are done with it.
 """
@@ -29,7 +30,7 @@ import json
 from .crypto import CryptoError, KMSUnavailable
 from .db import now
 from .goals import stuck
-from .orch_common import MAX_NUDGES
+from .orch_common import BUDGET_WARNING, MAX_NUDGES
 
 # The hold reasons that want the user (a mission waiting for an answer, or one the user paused, is as intended).
 HOLD_KINDS = {"budget": "budget", "stalled": "stalled", "error": "error"}
@@ -142,6 +143,10 @@ def _attention(core) -> dict:
     spent = core.store.spent_today(core.id)
     if cap and spent >= cap:
         add("daily_limit", "", "The daily spending limit is reached", f"${spent:.2f} spent of ${cap:.2f}", None, key="today",
+            spent_usd=round(spent, 4), cap_usd=cap)
+    elif cap and spent >= BUDGET_WARNING * cap and core.db.val(
+            "SELECT 1 FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.owner_id=? AND a.status IN ('running','queued') LIMIT 1", core.id):
+        add("daily_soon", "", "Close to the daily spending limit", f"${spent:.2f} spent of ${cap:.2f}. Your agents pause when it is reached", None, key="today",
             spent_usd=round(spent, 4), cap_usd=cap)
 
     by_thread: dict[str, int] = {}

@@ -272,8 +272,8 @@ hold a few more than `limit`.
 ```jsonc
 // AttentionItem (GET /attention): one thing that waits on the user, or that they should know about
 { "id": "question:msg_…",       // unique within the list: "<kind>:<what it is about>"
-  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | daily_limit
-  "thread_id": "th_…", "thread_title": "string",   // null for daily_limit, and for a refusal the proxy could not place
+  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | daily_limit | daily_soon
+  "thread_id": "th_…", "thread_title": "string",   // null for daily_limit and daily_soon, and for a refusal the proxy could not place
   "mission_id": null, "agent_id": null,            // set when the item is about one
   "title": "string",            // the mission's title, the agent's name, the refused host, or a fixed phrase
   "detail": "at most 200 characters: the question, the hold's detail, the agent's error, the refusal's reason",
@@ -288,6 +288,7 @@ hold a few more than `limit`.
 | `agent_error` | a lead, or an agent of an open mission, has status `error`. Not listed when its mission is already listed as `error` | |
 | `blocked` | in the last 24 hours a sandbox was refused a site for a reason a change of policy would fix (`host not on the allowlist`, `port not allowed`, `ip address not listed`), and the site is still not allowed | `host`, `port`, `count` |
 | `daily_limit` | your spending today has reached `limits.daily_budget_usd`, or `limits.daily_budget_per_user_usd` if that is lower | `spent_usd`, `cap_usd` |
+| `daily_soon` | your spending today has reached 80% of that limit while agents are at work | `spent_usd`, `cap_usd` |
 
 ### 1.4 Memory & notes
 
@@ -398,15 +399,15 @@ hold a few more than `limit`.
                 "role_models": { "researcher": "claude-opus-5-5" } },         // per-role overrides, may be {}
   "limits":   { "max_concurrent_agents": 12, "max_agents_per_mission": 24, "max_concurrent_missions": 4,
                 "max_review_rounds": 3,
-                "mission_budget_usd": 20.0, "daily_budget_usd": 100.0,        // spending ceilings at list prices; 0 = none
+                "mission_budget_usd": 250.0, "daily_budget_usd": 1000.0,        // spending ceilings at list prices; 0 = none
                 "question_reminder_minutes": 0,                               // remind the user once of an unanswered question; 0 = never
                 "lifespan_tokens": 120000,     // 0..2000000; prompt size at which an agent is asked to hand over; 0 = never of old age
                 "estate_size": 12,             // 3..40; active lessons per bucket of the estate, and shown to a newborn per bucket
                 "legacy_reflection": 1,        // 0 | 1; 1 = an agent whose work has settled is asked what to pass on
                 "max_inspections": 2,          // 1..10; independent checks of one report (a long mission gets two more)
                 "question_defaults": 1,        // 0 | 1; a question's stated default applies when its time has passed
-                "long_mission_budget_usd": 0,  // 0 = the same as mission_budget_usd
-                "goal_budget_usd": 100,        // of a new goal: what all its missions may cost together; 0 = no limit
+                "long_mission_budget_usd": 1500,  // 0 = the same as mission_budget_usd
+                "goal_budget_usd": 2500,       // of a new goal: what all its missions may cost together; 0 = no limit
                 // only once the install has more than one user, and shared by all of them; 0 = none:
                 "max_agents_per_user": 0, "daily_budget_per_user_usd": 0,
                 "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
