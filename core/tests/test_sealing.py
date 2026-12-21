@@ -36,7 +36,7 @@ READABLE = {
     "requests": "id namespace_id from_thread_id from_agent_id from_mission_id to_thread_id status mission_id created_at answered_at finished_at part_id",
     "goals": "id namespace_id thread_id status created_by created_at finished_at",
     "goal_parts": "id goal_id namespace_id thread_id status request_id created_at updated_at finished_at",
-    "user_settings": "user_id key", "usage_daily": "user_id day model", "threads": "id created_at updated_at lead_agent_id agent_seq owner_id namespace_id",
+    "user_settings": "user_id key", "usage_daily": "user_id day model paid_by", "own_keys": "user_id version saved_at problem problem_at", "threads": "id created_at updated_at lead_agent_id agent_seq owner_id namespace_id",
     "messages": "id thread_id role agent_id created_at reply_to kind question_status answered_via question_id mission_id",
     "agents": "id thread_id mission_id task_id role name model effort status created_at last_active_at usage parent_id heir_id retired_at bequeathed_at legacy_deferred",
     "transcript": "agent_id role created_at", "inbox": "agent_id thread_id kind created_at available_at delivered_at uid",
@@ -50,7 +50,7 @@ READABLE = {
     "schedules": "id thread_id agent_id next_run_at created_at", "decisions": "id thread_id mission_id kind status supersedes superseded_by agent_id author created_at",
     "workspace_versions": "id thread_id task_id manifest created_at",
     "jobs": "id thread_id agent_id sandbox_id pid log_path status started_at finished_at keep_until expect_until",
-    "events": "ts thread_id agent_id type owner_id uid", "usage_log": "ts thread_id agent_id model"}
+    "events": "ts thread_id agent_id type owner_id uid", "usage_log": "ts thread_id agent_id model paid_by"}
 
 
 def cfg_at(tmp_path, encryption=FILE, home="home"):
@@ -187,6 +187,8 @@ def test_an_install_is_encrypted_and_decrypted_whole(tmp_path, monkeypatch, capl
     assert sealing.main(["decrypt"]) == 0
     monkeypatch.undo()
     app = App(cfg_at(tmp_path, None))
+    assert before.pop("own_keys") and told(app).pop("own_keys") == []           # people's API keys are never there to be read
+    before["own_keys"] = []
     assert app.db.seal is None and told(app) == before and files_of(app) == files
     close(app)
     monkeypatch.setattr(config, "load", lambda: there)
@@ -474,7 +476,7 @@ def test_nothing_of_others_is_decrypted_on_the_way_to_ones_own(tmp_path, monkeyp
         mine = {(table, tuple(r[b] for b in bound)) for r in db.all(f"SELECT * FROM {table}")}
         for sql in (f"SELECT * FROM {table} t WHERE {' OR '.join(f't.{c} LIKE ?' for c in columns)}", f"SELECT COUNT(*) FROM {table} WHERE {' OR '.join(f'{c} LIKE ?' for c in columns)}"):
             db.all(sql, *["%a%"] * len(columns))
-        assert mine and {s for s in seen if s[0] == table} <= mine, table
+        assert bool(mine) == (table != "own_keys") and {s for s in seen if s[0] == table} <= mine, table         # a person's API key is not opened for them either
     close(app)
 
 
@@ -735,7 +737,7 @@ def test_columns_that_are_not_encrypted_yet_are_not_damaged(tmp_path, monkeypatc
         assert sealing.main([first]) == 0                              # by the newer version, before it has ever started
     assert not (tmp_path / "home" / "unreadable").exists()
     app = App(cfg_at(tmp_path, FILE if first == "repair" else None))
-    assert told(app) == before
+    assert told(app) == {**before, **({} if first == "repair" else {"own_keys": []})}
     close(app)
 
 

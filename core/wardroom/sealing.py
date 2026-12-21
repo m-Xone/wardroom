@@ -43,7 +43,7 @@ from .upgrade import DatabaseError
 log = logging.getLogger("wardroom")
 INSTALL = "@install"           # whose keys what belongs to no namespace is under: events for everybody or for administrators
 MARK = "encryption"            # the setting that says how much of the database is encrypted
-NEVER_LEFT_OUT = ("user_settings", "namespaces")
+NEVER_LEFT_OUT = ("user_settings", "namespaces", "own_keys")
 ONE_ROW = ("memory", "memory_events", "memory_log")        # nothing else depends on one of these, so only the row is left out
 RETRY_SECONDS = 60             # before the engine looks again at what it left out
 EMPTY = ("", "{}", "[]")       # stored as they are: there is nothing in them to hide
@@ -73,6 +73,7 @@ COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "memory_log": (("title",), UID, "namespace_id"),
     "namespaces": (("name",), ID, "id"),
     "user_settings": (("value",), ("user_id", "key"), "user_id"),
+    "own_keys": (("secret", "goes_to"), ("user_id",), "user_id"),
 }
 
 
@@ -490,6 +491,8 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
         _set_state(conn, state)
     began, count, on = time.monotonic(), 0, going == "encrypting"
     log.info("%s what is in the database. This is done once, and starting again continues it", going)
+    if not on and conn.execute("DELETE FROM main.own_keys").rowcount:
+        log.warning("People's own API keys are not kept where nothing is encrypted, so they were removed")
     if on:
         for namespace in _namespaces(conn):
             seal.new_namespace(namespace)
@@ -534,7 +537,7 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
     done = {t: [*state["columns"].get(t, []), *todo.get(t, [])] for t in {**state["columns"], **todo}}
     _set_state(conn, {"state": "on", "columns": done} if on else None)
     log.info("%d rows done in %.1f s", count, time.monotonic() - began)
-    copies = list((home / "backups").glob("wardroom-v*.db")) if on else []
+    copies = list((home / "backups").glob("wardroom-v*.db")) if on and count else []          # none, where only a new and empty table was added
     if copies:
         log.warning("%d copies of the database from before encryption are in %s. They are removed 30 days after they were made; delete them sooner "
                     "if you do not need them", len(copies), home / "backups")
@@ -612,7 +615,8 @@ def repair(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, do
                 optional = {r["name"] for r in conn.execute(f"PRAGMA main.table_info({table})").fetchall() if not r["notnull"]}
                 for rid, columns in rows.items():
                     row = _row(conn, table, rid)
-                    keep(table, row)
+                    if table != "own_keys":                 # a key is gone when it is removed, and that file is not looked at then
+                        keep(table, row)
                     new = {c: JSON_COLUMNS.get(c) or (None if c in optional else f"unreadable-{rid}" if c == "key" else GONE) for c in columns}
                     seal._open(seal.scope_of(table, row), create=True)
                     closed = seal.close(table, row, new)

@@ -23,6 +23,7 @@ when it sees a new one.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -37,6 +38,9 @@ from .db import DB, now
 from .secretfile import write_private
 
 log = logging.getLogger("wardroom.endpoint")
+
+# Variables that decide who is on the way to the model API, or can read along: proxies, and what certificates are trusted.
+ON_THE_WAY = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE"}
 
 
 def _in_wsl() -> bool:
@@ -207,6 +211,25 @@ class Endpoint:
         """The host the credential and every conversation go to, when that is not the SDK's default."""
         url, source = self.base_url()
         return None if source == "default" else (rules.url_host(url) or "the address in ANTHROPIC_BASE_URL")
+
+    # ------------------------------------------------------------------ where a person's own key may go (own_keys.py)
+    def _on_the_way(self) -> list[tuple[str, str]]:
+        return sorted((name, value) for name, (value, _) in self._plan_now.items() if name.upper() in ON_THE_WAY)
+
+    def destination(self) -> str:
+        """Who gets to see what is sent, as something to compare and not to read; '' for Anthropic with nobody in between."""
+        url, way = self.base_url()[0], self._on_the_way()
+        return "" if url == rules.DEFAULT_BASE_URL and not way else hashlib.sha256(json.dumps([url, way]).encode()).hexdigest()
+
+    def shown_destination(self) -> str | None:
+        """The same for people to read; None for Anthropic with nobody in between."""
+        if not self.destination():
+            return None
+        return (self.sent_to() or "Anthropic") + (", through a proxy or with certificates that an administrator has set" if self._on_the_way() else "")
+
+    def may_send(self, agreed: str) -> bool:
+        """Whether a key that was saved to go to `agreed` may go where model calls go now. Anthropic itself may always have it."""
+        return self.destination() in ("", agreed)
 
     def client_options(self) -> dict:
         """Constructor arguments for the SDK client: `base_url` and `default_headers`, when they are set here."""

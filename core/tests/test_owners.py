@@ -66,6 +66,7 @@ def records(app, user: str) -> dict:
                        "log_path": word, "status": "done", "started_at": now(), "keep_until": now()})
     db.insert("usage_log", {"ts": now(), "thread_id": tid, "agent_id": c["worker"], "model": "m", "input_tokens": 1, "output_tokens": 1,
                             "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
+    db.insert("own_keys", {"user_id": user, "version": f"v_{user}", "secret": f"{word} key", "goes_to": word, "saved_at": now()})
     db.insert("sessions", {"id_hash": f"{word}hash", "user_id": user, "created_at": 1.0, "last_used_at": 1.0})
     store.mark_read(tid, user)
     db.set_user_setting(user, "profile", {"instructions": word})
@@ -356,7 +357,8 @@ def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
     """The views on their own, without the guard in front of them."""
     for user in (ANN, BOB):
         db, rows = viewer.ReadDB(world.app.cfg.db_path, user, world.app.db.seal), world.rows(user["id"])
-        for table in rows:
+        assert rows["own_keys"] and db.all("SELECT * FROM own_keys") == []         # not even their own
+        for table in set(rows) - {"own_keys"}:
             assert sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, rows[table])), table
 
 

@@ -223,6 +223,10 @@ export const api = {
   deleteApiKey: () => del('/settings/api-key'),
   putAuthToken: (token) => put('/settings/auth-token', { token }),
   deleteAuthToken: () => del('/settings/auth-token'),
+  // your own API key; `sentTo` is where the page said it goes (settings.own_key.sent_to)
+  putOwnKey: (key, sentTo) => put('/settings/own-key', { key, sent_to: sentTo }),
+  deleteOwnKey: () => del('/settings/own-key'),
+  tryOwnKey: (sentTo) => post('/settings/own-key/again', { sent_to: sentTo }),
   recheckCredentials: () => post('/settings/credentials/recheck'),
   // the model endpoint and environment are part of settings: patchSettings({endpoint: …}); this re-reads Claude Code's file
   reloadEndpoint: () => post('/settings/endpoint/reload'),

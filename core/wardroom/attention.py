@@ -18,6 +18,7 @@ no longer so:
 * `goal_stuck`   nothing is happening on a goal, and prompting its coordinating lead changed nothing
 * `ownerless`    a thread's owner has left its namespace: its agents wait until a member takes the thread over
 * `unreadable`   something in a namespace cannot be decrypted, so its agents rest (sealing.py)
+* `own_key`      the user's agents wait because of the credential they are to use: there is none, or it does not work (own_keys.py)
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
 
 Archived threads are left out: archiving a thread is the user saying they are done with it.
@@ -137,6 +138,11 @@ def _attention(core) -> dict:
 
     for namespace_id in core.resting():
         add("unreadable", "", "Agents are resting", UNREADABLE, None, key=namespace_id)
+
+    problem, words = core.own_key()
+    if problem:
+        add("own_key", "", "Your agents are waiting for an API key", "", None, key=problem, problem=problem)
+        items[-1]["detail"] = words           # whole: it says what to do
 
     cap, _ = core.store.daily_cap(core.id)
     spent = core.store.spent_today(core.id)

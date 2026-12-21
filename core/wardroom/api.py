@@ -29,6 +29,7 @@ from .db import ADMINS, EVERYONE, SHARED_LIMITS, day_start, dumps
 from .memory_outline import memory_outline
 from .namespaces import listing
 from .orchestrator import OrchestrationError
+from .own_keys import ORGANIZATION
 from .sandbox import SandboxError, confine
 from .secretfile import write_private
 from .routes import ADMIN, MEMBER, PUBLIC, RECORDS, STEWARD, USER, Routes, known
@@ -342,11 +343,14 @@ def create_app(cfg: Config) -> FastAPI:
         v.store.thread_row(thread_id)
         rows = v.db.all(
             "SELECT * FROM (SELECT u.id, u.ts, u.agent_id, a.name AS agent, a.role, u.model, u.input_tokens, u.output_tokens, "
-            "u.cache_read_tokens, u.cache_write_tokens, u.cost_usd FROM usage_log u LEFT JOIN agents a ON a.id = u.agent_id "
+            "u.cache_read_tokens, u.cache_write_tokens, u.cost_usd, u.paid_by FROM usage_log u LEFT JOIN agents a ON a.id = u.agent_id "
             "WHERE u.thread_id=? ORDER BY u.id DESC LIMIT ?) ORDER BY id", thread_id, max(1, min(limit, 5000)))
         for row in rows:
             prompt = (row["input_tokens"] or 0) + (row["cache_read_tokens"] or 0) + (row["cache_write_tokens"] or 0)
             row["prompt_tokens"] = prompt
+            paid_by = row.pop("paid_by")
+            if v.store.shared:           # whose credential, by name
+                row["paid_by"] = None if paid_by == ORGANIZATION else v.store.user_name(paid_by)
             row["cached_pct"] = round(100 * (row["cache_read_tokens"] or 0) / prompt, 1) if prompt else 0.0
         return rows
 
@@ -784,6 +788,8 @@ def create_app(cfg: Config) -> FastAPI:
             "stoa": {"available": bool(health), "base_url": cfg.stoa_public_url},
             "version": __version__,
         }
+        if cfg.oidc:               # one's own API key: whether there is one, and what is wrong with it (own_keys.py)
+            out["own_key"] = core.keys.status(user["id"])
         if not admin:              # how the install reaches the model is for those who run it
             del out["endpoint"], out["llm"]["stored"]
             out["llm"]["api_key"] = {k: out["llm"]["api_key"].get(k) for k in ("present", "source", "kind")}
@@ -808,7 +814,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     async def credentials_changed(user: dict) -> dict:
         core.events.emit("settings.changed", {}, to=EVERYONE)
-        core.runtime.resume_errors()         # agents that stopped for lack of credentials get another go
+        core.runtime.resume_errors(lambda owner: core.keys.whose(owner) == ORGANIZATION)         # agents that stopped for lack of credentials get another go
         return await settings_obj(user)
 
     @routes.put("/settings/api-key", ADMIN)
@@ -833,6 +839,24 @@ def create_app(cfg: Config) -> FastAPI:
     async def delete_token(v: Viewer = Depends(routes.viewer)):
         cfg.auth_token_path.unlink(missing_ok=True)
         return await credentials_changed(v.user)
+
+    @routes.put("/settings/own-key", USER)
+    async def put_own_key(body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        """`{key, sent_to}`: the caller's own API key, for agents in the threads they own. `sent_to` repeats `own_key.sent_to`,
+        which the page has to have shown."""
+        core.keys.save(v.id, str(need(body, "key")), body.get("sent_to"))
+        return await settings_obj(v.user)
+
+    @routes.delete("/settings/own-key", USER)
+    async def delete_own_key(v: Viewer = Depends(routes.viewer)):
+        core.keys.remove(v.id)
+        return await settings_obj(v.user)
+
+    @routes.post("/settings/own-key/again", USER)
+    async def try_own_key_again(body: dict = Body(default={}), v: Viewer = Depends(routes.viewer)):
+        """The account was topped up, or the key may go where model calls go now (`{sent_to}`, as above)."""
+        core.keys.again(v.id, body.get("sent_to"))
+        return await settings_obj(v.user)
 
     @routes.post("/settings/credentials/recheck", ADMIN)
     async def recheck_credentials(v: Viewer = Depends(routes.viewer)):

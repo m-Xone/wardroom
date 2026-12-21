@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from . import models
 from .db import LOCAL, today
+from .own_keys import ORGANIZATION
 
 if TYPE_CHECKING:
     from .app import App
@@ -51,6 +52,9 @@ def fleet(core: "App", days: int = 30) -> dict:
     names = {u["id"]: u for u in db.all("SELECT id, name, email FROM users")}
     people = [{"id": u, "name": names.get(u, {}).get("name") or ("You" if u == LOCAL else None), "email": names.get(u, {}).get("email"), **figures(r)}
               for u, r in by_user.items()]
+    # Whose credential paid, by name. On a local install there is only one.
+    paid = {"by_credential": sorted(({"name": "The organization" if u == ORGANIZATION else names.get(u, {}).get("name"), "organization": u == ORGANIZATION, **figures(r)}
+                                     for u, r in split("paid_by").items()), key=lambda r: (-r["cost_usd"], r["name"] or ""))} if core.store.shared else {}
     states = {r["status"]: r["n"] for r in db.all("SELECT status, COUNT(*) AS n FROM agents WHERE status IN ('running','queued') GROUP BY status")}
     return {
         "days": days, "from": first.isoformat(), "to": last.isoformat(),
@@ -58,6 +62,7 @@ def fleet(core: "App", days: int = 30) -> dict:
         "before": figures(rows("model", before, first - timedelta(days=1))),
         "by_day": [{"day": d, **figures(by_day.get(d, []))} for d in ((first + timedelta(days=n)).isoformat() for n in range(days))],
         "by_model": sorted(({"model": m, "label": models.get(m).label, **figures(r)} for m, r in by_model.items()), key=lambda r: (-r["cost_usd"], r["model"])),
+        **paid,
         "people": sorted(people, key=lambda r: (-r["cost_usd"], r["id"])),
         "now": {"running_agents": states.get("running", 0), "queued_agents": states.get("queued", 0),
                 "running_missions": db.val("SELECT COUNT(*) FROM missions WHERE status='running'"),

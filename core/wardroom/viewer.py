@@ -49,6 +49,7 @@ RULES: dict[str, str] = {
     "users": "(id='{me}' OR EXISTS (SELECT 1 FROM main.members n JOIN main.members k ON k.namespace_id=n.namespace_id "
              "WHERE n.user_id='{me}' AND k.user_id={table}.id))",
     "user_settings": "user_id='{me}'", "thread_reads": "user_id='{me}'", "sessions": "user_id='{me}'", "usage_daily": "user_id='{me}'",
+    "own_keys": "0",               # not even one's own: whether there is one is all that anybody is told (own_keys.py)
     # The install's settings, which reading code needs (limits, for one). What of them a user is shown is up to the route.
     "settings": "1"}
 
@@ -129,6 +130,7 @@ class Viewer:
         self.sandboxes = SimpleNamespace(egress=SimpleNamespace(
             blocked=lambda thread_id=None: egress.blocked(thread_id, db=self.db),
             log_rows=lambda *args: egress.log_rows(*args, db=self.db)))
+        self.own_key = lambda: (core.keys.trouble(self.id), core.keys.words(self.id))
         self.resting = lambda: core.db.seal.resting_of(self.db) if core.db.seal else []
         self.lineage = Lineage(self)
         self.feed = Feed(self)

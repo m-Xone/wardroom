@@ -391,7 +391,7 @@ class GoalsMixin:
         """A goal on which nothing is happening, with a lead that is not doing anything about it: prompt the lead, MAX_NUDGES times at most.
         After that it is on the list of what needs the user (attention.py)."""
         for g in self.db.all("SELECT * FROM goals WHERE status='active' OR (status='planning' AND show_plan=0)"):
-            if g["nudges"] >= MAX_NUDGES or self.daily_hold(g["thread_id"]) or self.store.ownerless(g["thread_id"]) or not stuck(self.db, g):
+            if g["nudges"] >= MAX_NUDGES or self.daily_hold(g["thread_id"]) or self.model_away(g["thread_id"]) or self.store.ownerless(g["thread_id"]) or not stuck(self.db, g):
                 continue
             lead = self.store.agent_row(self.store.thread_row(g["thread_id"])["lead_agent_id"])
             if lead["status"] in ("running", "queued", "error") or self._waiting_on_something(lead["id"]) or self.store.open_questions(g["thread_id"]) \

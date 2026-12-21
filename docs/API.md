@@ -227,7 +227,7 @@ exist. `403` means that only an administrator may do this: everything under `/ap
 |---|---|
 | `GET /threads/{id}/activity` | `{thread: Thread, agents: Agent[], missions: Mission[], tasks: Task[], bus: BusMessage[] (latest 300, ascending), sandboxes: Sandbox[], usage: Usage}` |
 | `GET /activity` | `{agents: Agent[] (status running/queued/waiting, all threads), missions: Mission[] (queued/running), threads: {id,title}[], usage_today: Usage, queue_depth: int}` |
-| `GET /threads/{id}/usage/requests?limit=500` | every model request for the thread, oldest first: `[{id, ts, agent_id, agent, role, model, input_tokens (uncached), cache_write_tokens, cache_read_tokens, prompt_tokens (the three summed), cached_pct, output_tokens, cost_usd}]` |
+| `GET /threads/{id}/usage/requests?limit=500` | every model request for the thread, oldest first: `[{id, ts, agent_id, agent, role, model, input_tokens (uncached), cache_write_tokens, cache_read_tokens, prompt_tokens (the three summed), cached_pct, output_tokens, cost_usd}]`; on a shared install also `paid_by`: the name of the person whose own API key paid, or null for the organization's credential |
 | `GET /agents?living=1&limit=500` | `[{id, name, role, status, generation, thread_id, thread_title, mission_id}]` — agents of every thread that is not archived, most recently active first, in brief (what a "jump to an agent" list needs; `GET /agents/{id}` has the whole `Agent`). `living=0` includes retired agents; `limit` is 1..2000 |
 | `GET /agents/{id}` | `Agent` |
 | `GET /agents/{id}/transcript?after_seq=0&limit=200` | `{items: TranscriptItem[], last_seq: int}` ascending; use `before_seq` instead of `after_seq` to page backwards (returns the `limit` items below it) |
@@ -273,8 +273,8 @@ hold a few more than `limit`.
 ```jsonc
 // AttentionItem (GET /attention): one thing that waits on the user, or that they should know about
 { "id": "question:msg_…",       // unique within the list: "<kind>:<what it is about>"
-  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | daily_limit
-  "thread_id": "th_…", "thread_title": "string",   // null for daily_limit, and for a refusal the proxy could not place
+  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | own_key | daily_limit
+  "thread_id": "th_…", "thread_title": "string",   // null for daily_limit and own_key, and for a refusal the proxy could not place
   "mission_id": null, "agent_id": null,            // set when the item is about one
   "title": "string",            // the mission's title, the agent's name, the refused host, or a fixed phrase
   "detail": "at most 200 characters: the question, the hold's detail, the agent's error, the refusal's reason",
@@ -288,6 +288,7 @@ hold a few more than `limit`.
 | `unchecked` | a crew mission is `done` with `acceptance.state` `skipped` or `unavailable` (its report was delivered without passing the independent check) and the user has not opened the thread since it finished: it has messages they have not read, and the newest one they have read is older than the mission's end | `state` |
 | `agent_error` | a lead, or an agent of an open mission, has status `error`. Not listed when its mission is already listed as `error` | |
 | `blocked` | in the last 24 hours a sandbox was refused a site for a reason a change of policy would fix (`host not on the allowlist`, `port not allowed`, `ip address not listed`), and the site is still not allowed | `host`, `port`, `count` |
+| `own_key` | on a shared install, your agents wait because of the credential they are to use (`Settings.own_key.problem`). Only its owner is told; `detail` says what to do | `problem` |
 | `daily_limit` | your spending today has reached `limits.daily_budget_usd`, or `limits.daily_budget_per_user_usd` if that is lower | `spent_usd`, `cap_usd` |
 
 ### 1.4 Memory & notes
@@ -360,14 +361,17 @@ hold a few more than `limit`.
 | Method & path | Body | Returns |
 |---|---|---|
 | `GET /settings` | | `Settings` |
-| `PATCH /settings` | partial `Settings` (only `profile`, `defaults`, `limits`, `egress` and `endpoint` are writable; `egress` as in §1.7, `endpoint` as below). `403` when someone who is not an administrator sends `egress`, `endpoint` or one of `shared_limits`; nothing is stored then | `Settings` |
+| `PATCH /settings` | partial `Settings` (only `profile`, `defaults`, `limits`, `egress`, `endpoint` and, on a shared install, `own_key_required` are writable; `egress` as in §1.7, `endpoint` as below). `403` when someone who is not an administrator sends `egress`, `endpoint`, `own_key_required` or one of `shared_limits`; nothing is stored then | `Settings` |
 | `PUT /settings/api-key` | `{key}` | `Settings` |
 | `DELETE /settings/api-key` | | `Settings` |
 | `PUT /settings/auth-token` | `{token}` | `Settings` (saves an OAuth bearer token; used when no API key is saved) |
 | `DELETE /settings/auth-token` | | `Settings` |
+| `PUT /settings/own-key` | `{key, sent_to}` | `Settings`. The caller's own API key, for agents in the threads they own; `404` on a local install, as the next two. `sent_to` has to repeat `own_key.sent_to`, so that nobody enters a key without having been told where it goes: `400` if it does not, and for a sign-in token or anything else that is not an API key |
+| `DELETE /settings/own-key` | | `Settings` |
+| `POST /settings/own-key/again` | `{sent_to}` | `Settings`. Use the saved key again after it was refused or used up, or agree to where it would go now |
 | `POST /settings/credentials/recheck` | | `Settings` (call after signing in outside Wardroom with `ant auth login`; wakes agents that stopped for lack of credentials) |
 | `POST /settings/endpoint/reload` | | `Settings` (reads Claude Code's settings file again; see "Model endpoint and environment" below) |
-| `GET /usage/fleet?days=30` | | administrators only: what everybody's agents used in the last `days` days, today included. `{days, from, to, total, before, by_day: [{day, …}], by_model: [{model, label, …}], people: [{id, name, email, …}], now: {running_agents, queued_agents, running_missions, queued_missions}}`, where `total`, `before` (as many days before) and each `…` are `{requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, prompt_tokens, cached_pct, cost_usd, uncached_cost_usd}`. `cached_pct` is null when nothing was read; `uncached_cost_usd` is the same tokens at full price |
+| `GET /usage/fleet?days=30` | | administrators only: what everybody's agents used in the last `days` days, today included. `{days, from, to, total, before, by_day: [{day, …}], by_model: [{model, label, …}], people: [{id, name, email, …}], by_credential?: [{name, organization, …}], now: {running_agents, queued_agents, running_missions, queued_missions}}`, where `total`, `before` (as many days before) and each `…` are `{requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, prompt_tokens, cached_pct, cost_usd, uncached_cost_usd}`. `cached_pct` is null when nothing was read; `uncached_cost_usd` is the same tokens at full price. `by_credential`, on a shared install, is whose credential paid, by name; `organization` is true for the organization's |
 | `GET /people` | | administrators only: everybody who has signed in, `[{id, name, email, email_verified, role, status, created_at, last_seen_at, running_agents, spent_today_usd}]` |
 | `PATCH /people/{id}` | `{status: "active" \| "disabled"}` | administrators only, and not for yourself: that person. Disabling ends their sessions and live pages and pauses their agents |
 | `GET /health` | | `{ok:true, version, uptime_s, sign_in}`; `sign_in` is where to sign in, or null on a local install |
@@ -387,6 +391,11 @@ hold a few more than `limit`.
                         // Anthropic's own address it ends "This credential and every conversation are sent to <host>."
                         "detail": "human-readable" },
            "stored": { "api_key": false, "auth_token": false } },   // which secrets are saved in Wardroom itself
+  // On a shared install only: the caller's own API key. The key itself is in no answer, event or message.
+  "own_key": { "saved": true, "saved_at": "…", "required": false,       // required: the organization's credential is used for nobody
+               "uses": "own",                  // own | organization | null (there is none that they may use)
+               "problem": null, "detail": null,        // missing | refused | used_up | moved | unreadable, and what to do about it
+               "sent_to": null },              // where a key goes if that is not Anthropic directly, in words
   "endpoint": { "…": "where model calls go and the service's variables: see Model endpoint and environment, below" },
   "models": [ { "id": "claude-opus-5-5", "label": "Claude Opus 5.5", "input_per_mtok": 4.0, "output_per_mtok": 20.0 } ],
   "efforts": ["low","medium","high","xhigh","max"],

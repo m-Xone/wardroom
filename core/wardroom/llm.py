@@ -20,7 +20,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
@@ -30,6 +32,7 @@ from .config import Config
 
 if TYPE_CHECKING:
     from .endpoint import Endpoint
+    from .own_keys import Credential
 
 DeltaFn = Callable[[int, str, str, "str | None"], None]   # (block index, kind, text, tool name)
 
@@ -42,7 +45,7 @@ SIGN_IN_HINT = (f"To fix: run {LOGIN_COMMAND} to sign in with OAuth (no API key 
 class LLMError(Exception):
     def __init__(self, kind: str, message: str, retryable: bool = False, retry_after: float | None = None):
         super().__init__(message)
-        self.kind = kind            # auth | rate_limit | overloaded | connection | bad_request | other
+        self.kind = kind            # auth | rate_limit | overloaded | connection | bad_request | other; of a person's own key also used_up | moved
         self.retryable = retryable
         self.retry_after = retry_after
 
@@ -56,6 +59,7 @@ class LLMRequest:
     messages: list[dict]
     max_tokens: int = 64000
     tail_ttl: str = "5m"            # cache TTL for the conversation tail: "5m" | "1h"
+    credential: "Credential | None" = field(default=None, repr=False)      # a person's own (own_keys.py); None: the organization's
     hints: dict = field(default_factory=dict)   # structured context for MockProvider; ignored by LiveProvider
 
 
@@ -73,6 +77,7 @@ class Provider(Protocol):
 
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult: ...
     def credentials(self) -> dict: ...
+    def forget(self, user_id: str) -> None: ...          # this person's own key has changed
 
 
 # ------------------------------------------------------------------------------------------------ live
@@ -93,6 +98,25 @@ CULPRITS = [
 ]
 
 
+MAX_OWN_CLIENTS = 32            # people whose client is kept; the longest unused one is let go
+USED_UP = ("credit balance", "usage limit", "billing")      # in what the API says to a key whose account cannot pay
+
+
+class OwnClient:
+    """The connection that one person's key is used on, and what the API turned down for it. Neither is shared: what an account
+    may use, and the prompt cache, are the account's."""
+
+    def __init__(self, marker: tuple, client):
+        self.marker, self.client = marker, client
+        self.dropped: dict[str, set[str]] = {}
+
+
+def without_secrets(text: str, secret: str) -> str:
+    """What an endpoint said, for others to read: it may have repeated the key, whole or in part, or name the account."""
+    text = re.sub(r"sk-ant-\S+", "[key]", text.replace(secret, "[key]"))
+    return re.sub(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", "[id]", text)
+
+
 class LiveProvider:
     mode = "live"
 
@@ -102,6 +126,7 @@ class LiveProvider:
         self._client = None
         self._client_key: tuple | None = None
         self._dropped: dict[str, set[str]] = {}
+        self._own: OrderedDict[str, OwnClient] = OrderedDict()        # user -> theirs
 
     # -- credentials -----------------------------------------------------------------------------
     # Resolution order (first match wins). Nothing here ever returns, logs or copies a secret.
@@ -187,8 +212,31 @@ class LiveProvider:
             self._client_key = marker
         return self._client
 
+    def _own_client(self, c: "Credential") -> OwnClient:
+        import anthropic
+
+        # Asked again for every request: between the start of a call and one more try an administrator may have changed it.
+        if self.endpoint and not self.endpoint.may_send(c.goes_to):
+            raise LLMError("moved", "Where model calls go has changed since this key was saved.")
+        marker = (c.version, self.endpoint.version if self.endpoint else 0)
+        kept = self._own.pop(c.id, None)
+        if kept is None or kept.marker != marker:
+            try:
+                client = anthropic.AsyncAnthropic(api_key=c.secret, max_retries=4, **(self.endpoint.client_options() if self.endpoint else {}))
+            except Exception as e:                 # a proxy address that cannot be used, for one: not the key's fault
+                raise LLMError("connection", f"The model endpoint's settings cannot be used ({type(e).__name__})", retryable=True) from None
+            client.auth_token = None               # some versions of the SDK add the service's own from the environment
+            kept = OwnClient(marker, client)
+        self._own[c.id] = kept
+        while len(self._own) > MAX_OWN_CLIENTS:
+            self._own.popitem(last=False)          # not closed: a call may still be using it
+        return kept
+
+    def forget(self, user_id: str) -> None:
+        self._own.pop(user_id, None)
+
     # -- request shaping -------------------------------------------------------------------------
-    def _features(self, model_id: str) -> set[str]:
+    def _features(self, model_id: str, dropped: dict[str, set[str]]) -> set[str]:
         m = models.get(model_id)
         feats = set(ALL_FEATURES)
         if not m.fallbacks:
@@ -197,7 +245,7 @@ class LiveProvider:
             feats.discard("compaction")
         if not m.mid_system:
             feats.discard("mid_system")
-        return feats - self._dropped.get(model_id, set())
+        return feats - dropped.get(model_id, set())
 
     @staticmethod
     def _messages(messages: list[dict], mid_system: bool) -> list[dict]:
@@ -261,8 +309,7 @@ class LiveProvider:
             d["input"] = block.input if isinstance(block.input, dict) else {}
         return d
 
-    async def _stream(self, kw: dict, on_delta: DeltaFn) -> LLMResult:
-        client = self._get_client()
+    async def _stream(self, client, kw: dict, on_delta: DeltaFn) -> LLMResult:
         async with client.beta.messages.stream(**kw) as stream:
             async for event in stream:
                 if event.type == "content_block_start":
@@ -288,30 +335,51 @@ class LiveProvider:
         )
 
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
+        if req.credential is None:
+            return await self._complete(req, on_delta)
+        # What goes wrong with a person's key is shown to everybody in their threads and written to the log. So it is said in
+        # words of our own where it is about the key or the account, and without either where it is about the request; and the
+        # original error, which is logged with whatever refers to it, is let go.
+        try:
+            return await self._complete(req, on_delta)
+        except LLMError as e:
+            status = getattr(e.__cause__, "status_code", None)
+            said = {"auth": "The API refused this key.", "used_up": "The account of this key cannot pay for more.", "rate_limit": "The API limits how fast this key may be used.",
+                    "overloaded": f"Claude API error {status}"}.get(e.kind) or without_secrets(str(e), req.credential.secret)
+            failure = LLMError(e.kind, said, e.retryable, e.retry_after)
+        except Exception as e:
+            failure = LLMError("other", without_secrets(f"{type(e).__name__}: {e}", req.credential.secret))
+        raise failure
+
+    async def _complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
         import anthropic
 
+        own = req.credential
         # Error text ends up on the agent and in its thread, so it names the kind of credential and says that a
         # custom endpoint is in use, but not the address or anything else the user set for it (that is in Settings).
-        creds = self._credential()
+        creds = {"present": True, "detail": "a person's own API key"} if own else self._credential()
         if not creds["present"]:
             raise LLMError("auth", f"No usable Claude credentials. {creds['detail']}")
         custom = (". Model calls are going to a custom endpoint: check the base URL, model names and variables under "
                   "Settings, Model endpoint and environment.") if self.endpoint and self.endpoint.sent_to() else ""
-        feats = self._features(req.model)
+        dropped = self._own_client(own).dropped if own else self._dropped
+        feats = self._features(req.model, dropped)
         json_retries = 0
         while True:
             try:
-                return await self._stream(self._kwargs(req, feats), on_delta)
+                return await self._stream(self._own_client(own).client if own else self._get_client(), self._kwargs(req, feats), on_delta)
             except anthropic.BadRequestError as e:
                 text = str(e).lower()
+                if own and any(w in text for w in USED_UP):
+                    raise LLMError("used_up", str(e)) from e
                 culprit = next((f for needle, f in CULPRITS if needle in text and f in feats), None)
                 if culprit is None:
                     raise LLMError("bad_request", f"The API rejected the request: {e}") from e
                 feats.discard(culprit)
-                self._dropped.setdefault(req.model, set()).add(culprit)
+                dropped.setdefault(req.model, set()).add(culprit)
                 # Worth knowing: dropping `ttl1h` or `compaction` changes cost and behaviour for every later call.
                 logging.getLogger("wardroom.llm").warning("API rejected optional feature %r for %s; continuing without it: %s",
-                                                        culprit, req.model, str(e)[:300])
+                                                        culprit, req.model, (without_secrets(str(e), own.secret) if own else str(e))[:300])
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
                 raise LLMError("auth", f"The Claude API refused the credential in use ({creds['detail']}): {e}. "
                                        f"{SIGN_IN_HINT.rstrip('.') if custom else SIGN_IN_HINT}{custom}") from e
@@ -327,6 +395,8 @@ class LiveProvider:
             except anthropic.APIStatusError as e:
                 if e.status_code >= 500:
                     raise LLMError("overloaded", f"Claude API error {e.status_code}: {e}", retryable=True) from e
+                if own and e.status_code == 402:
+                    raise LLMError("used_up", str(e)) from e
                 raise LLMError("other", f"Claude API error {e.status_code}: {e}") from e
             except anthropic.APIConnectionError as e:
                 raise LLMError("connection", f"Could not reach the Claude API: {e}{custom}", retryable=True) from e
@@ -363,6 +433,9 @@ class MockProvider:
 
     def credentials(self) -> dict:
         return {"present": True, "source": "mock", "kind": "none", "detail": "Scripted offline model; no credentials are used"}
+
+    def forget(self, user_id: str) -> None:
+        pass
 
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
         h = req.hints

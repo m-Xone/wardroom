@@ -6,7 +6,6 @@ and is not changed by it.
 
 ## Not ready for real use yet
 
-* **Everybody's agents use one model credential**, the one an administrator saves in Settings.
 * **No app hosting or previews.** Apps have no owners yet.
 * **Little tried.** Signing in was tried by hand with Keycloak 26.8 and encryption with Vault 2.2, each on one machine; no other provider, and no
   organization's own setup.
@@ -115,6 +114,14 @@ five shares on paper, of which any three together make it. All commands are run 
   the provider; that alone lets a session they already have go on for up to a day.
 * **Agents of somebody away for 30 days** pause, and go on when that person signs in.
 * **Each person** can have 6 agents at work and spend $100 a day, unless an administrator changes that in **Settings → Limits**.
+* **Whose credential pays** follows the owner of a thread. An administrator saves the organization's in **Settings → Model access**. Anybody can save an
+  Anthropic API key of their own in **Settings → Your API key**, which is then used for the threads they own. An administrator can also have
+  everybody bring their own; agents of people without one wait, and those people are told what to do. Limits hold whoever pays.
+* **A person's key** is encrypted under a key of theirs, and no administrator can see it in Wardroom. It goes to the model endpoint. If an administrator
+  changes that, or puts a proxy in between, it is not used until its owner agrees. Whoever runs the machine could still get at it, as at everything
+  else in the memory of the service, so give it a spending limit in the Claude Console. When a key is removed here,
+  copies of the database from before still have it, encrypted: to be sure, delete it in the Console as well.
+* **A key that is refused or used up** stops its owner's agents and nobody else's. They do not go over to the organization's credential by themselves.
 * **What is unread** is each person's own. Nobody is told who has read what, and somebody new in a namespace starts with nothing unread.
 * **Threads from before**, when the install was a local one, are set aside: nobody can open them, and they come back if you make it a
   local one again.

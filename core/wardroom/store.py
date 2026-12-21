@@ -616,7 +616,7 @@ class Store(MemoryMixin):
     # Memory and notes (the four-level hierarchy, lessons and their track records) live in memory.py.
 
     # ------------------------------------------------------------------ usage
-    def add_usage(self, agent_id: str, model: str, usage: dict) -> None:
+    def add_usage(self, agent_id: str, model: str, usage: dict, paid_by: str = "") -> None:
         agent = self.agent_row(agent_id)
         cost = models.cost_usd(model, usage)
         delta = {"input_tokens": usage.get("input_tokens") or 0, "output_tokens": usage.get("output_tokens") or 0,
@@ -628,13 +628,13 @@ class Store(MemoryMixin):
         self.db.update("agents", agent_id, usage=dumps(total))
         owner = self.owner_of(agent["thread_id"])
         if owner:
-            self.db.add_usage(owner, model, delta)
+            self.db.add_usage(owner, model, delta, paid_by)
         if agent["mission_id"]:            # kept on the goal, so that neither a retry nor a deleted thread gives any of it back
             self.db.run("UPDATE goals SET spent_usd = spent_usd + ? WHERE id=(SELECT goal_id FROM missions WHERE id=?)", cost, agent["mission_id"])
         self.db.insert("usage_log", {"ts": now(), "thread_id": agent["thread_id"], "agent_id": agent_id, "model": model,
                                      "input_tokens": delta["input_tokens"], "output_tokens": delta["output_tokens"],
                                      "cache_read_tokens": delta["cache_read_tokens"],
-                                     "cache_write_tokens": delta["cache_write_tokens"], "cost_usd": cost})
+                                     "cache_write_tokens": delta["cache_write_tokens"], "cost_usd": cost, "paid_by": paid_by})
 
     def usage_sum(self, thread_id: str | None = None, since: str | None = None) -> dict:
         sql = ("SELECT COALESCE(SUM(input_tokens),0) AS input_tokens, COALESCE(SUM(output_tokens),0) AS output_tokens, "

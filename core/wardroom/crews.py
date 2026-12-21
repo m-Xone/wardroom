@@ -259,7 +259,8 @@ class CrewsMixin:
                                 "Do not count on it: do it here, ask another thread, or tell the user what is missing.", sender="mission control", data={"request_id": r["id"]})
 
     def _idle(self, agent: dict) -> bool:
-        return agent["status"] not in ("running", "queued", "error", "retired") and not self._waiting_on_something(agent["id"]) and not self.spending_hold(agent)
+        return agent["status"] not in ("running", "queued", "error", "retired") and not self._waiting_on_something(agent["id"]) \
+            and not self.spending_hold(agent) and not self.model_away(agent["thread_id"])
 
     def _told(self, agent: dict, kind: str, r: dict) -> bool:
         """Whether this was said since the request was made. By kind and time, because what an item says is not looked into."""

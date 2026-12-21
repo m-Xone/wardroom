@@ -65,12 +65,17 @@ CREATE INDEX IF NOT EXISTS goal_parts_thread ON goal_parts (thread_id);
 
 CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, key));
 
+-- A person's own API key (own_keys.py). `problem`: why it is not used at the moment. No view of viewer.py shows any of it.
+CREATE TABLE IF NOT EXISTS own_keys (
+  user_id TEXT PRIMARY KEY, version TEXT NOT NULL, secret TEXT, goes_to TEXT, saved_at TEXT NOT NULL, problem TEXT, problem_at TEXT);
+
 -- What each user's agents have used on each (local) day. Kept apart from usage_log, whose rows go with their thread:
 -- deleting a thread must not give back what it spent. Numbers only, nothing about what the work was.
 CREATE TABLE IF NOT EXISTS usage_daily (
   user_id TEXT NOT NULL, day TEXT NOT NULL, model TEXT NOT NULL, requests INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
   output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL,
-  PRIMARY KEY (user_id, day, model));
+  paid_by TEXT NOT NULL DEFAULT '',             -- the user whose own API key paid; '' for the organization's credential
+  PRIMARY KEY (user_id, day, model, paid_by));
 
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -303,6 +308,8 @@ class DB:
             self._add_up_goals()
         if found < 9:
             self._make_unread_personal()
+        if found < 10:
+            self._say_who_paid()
 
     def _fill_state_columns(self) -> None:
         """State that so far was only in the JSON of rows already there (state_columns.py)."""
@@ -344,6 +351,16 @@ class DB:
             if read_to:
                 self.run("INSERT INTO thread_reads (user_id, thread_id, seq) SELECT user_id, ?, ? FROM members WHERE namespace_id=?", t["id"], read_to, t["namespace_id"])
         self.run("ALTER TABLE threads DROP COLUMN unread")
+
+    def _say_who_paid(self) -> None:
+        """Until now it was always the organization's credential. A primary key is changed by making the table again."""
+        if "paid_by" in {r["name"] for r in self.conn.execute("PRAGMA table_info(usage_daily)").fetchall()}:
+            return
+        self.run("ALTER TABLE usage_daily RENAME TO usage_daily_before")
+        self.run(re.search(r"CREATE TABLE IF NOT EXISTS usage_daily .*?\)\);", SCHEMA, re.DOTALL)[0])
+        columns = "user_id, day, model, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd"
+        self.run(f"INSERT INTO usage_daily ({columns}) SELECT {columns} FROM usage_daily_before")
+        self.run("DROP TABLE usage_daily_before")
 
     def private_namespace(self, user_id: str) -> None:
         if not self.val("SELECT 1 FROM namespaces WHERE id=?", user_id):
@@ -402,6 +419,7 @@ class DB:
             added[table] = added.get(table, []) + [("uid", "TEXT")]
         added["goals"] = [("budget_usd", "REAL NOT NULL DEFAULT 0"), ("spent_usd", "REAL NOT NULL DEFAULT 0"),
                           ("paused", "INTEGER NOT NULL DEFAULT 0"), ("warned", "INTEGER NOT NULL DEFAULT 0")]
+        added["usage_log"] = [("paid_by", "TEXT NOT NULL DEFAULT ''")]          # as in usage_daily
         added["requests"] = [("part_id", "TEXT")]           # the part of a goal it is for
         added["bus"] = added.get("bus", []) + [("other_thread_id", "TEXT")]        # a message to an agent of another thread
         for table, cols in state_columns.DECLARED.items():
@@ -523,9 +541,9 @@ class DB:
         self.run("INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?) ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value",
                  user_id, key, row["value"])
 
-    def add_usage(self, user_id: str, model: str, used: dict) -> None:
-        """One model request, added to the user's day."""
+    def add_usage(self, user_id: str, model: str, used: dict, paid_by: str = "") -> None:
+        """One model request, added to the user's day. `paid_by`: whose own API key it was made with, if any."""
         columns = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd")
-        self.run(f"INSERT INTO usage_daily (user_id, day, model, requests, {', '.join(columns)}) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?) "
-                 "ON CONFLICT(user_id, day, model) DO UPDATE SET requests = requests + 1, "
-                 + ", ".join(f"{c} = {c} + excluded.{c}" for c in columns), user_id, today(), model, *(used[c] for c in columns))
+        self.run(f"INSERT INTO usage_daily (user_id, day, model, paid_by, requests, {', '.join(columns)}) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?) "
+                 "ON CONFLICT(user_id, day, model, paid_by) DO UPDATE SET requests = requests + 1, "
+                 + ", ".join(f"{c} = {c} + excluded.{c}" for c in columns), user_id, today(), model, paid_by, *(used[c] for c in columns))

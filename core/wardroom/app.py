@@ -19,6 +19,7 @@ from .lineage import Lineage
 from .llm import make_provider
 from .orchestrator import Orchestrator
 from .namespaces import Namespaces
+from .own_keys import REQUIRED, OwnKeys
 from .runtime import Runtime
 from .sandbox import Sandboxes
 from .stoa_client import Stoa
@@ -56,6 +57,7 @@ class App:
         # client must already see them.
         self.endpoint = Endpoint(cfg, self.db)
         self.provider = make_provider(cfg, self.endpoint)
+        self.keys = OwnKeys(self)
         self.stoa = Stoa(cfg)
         self.sandboxes = Sandboxes(self)
         self.orch = Orchestrator(self)
@@ -255,7 +257,7 @@ class App:
     def shared_part(patch: dict) -> list[str]:
         """What in a settings change is the install's rather than the user's own, and so for an administrator."""
         limits = patch.get("limits")
-        return [k for k in ("endpoint", "egress") if patch.get(k) is not None] + \
+        return [k for k in ("endpoint", "egress", REQUIRED) if patch.get(k) is not None] + \
             [k for k in SHARED_LIMITS if isinstance(limits, dict) and limits.get(k) is not None]
 
     def apply_global_settings(self, patch: dict, user_id: str = LOCAL) -> None:
@@ -265,6 +267,8 @@ class App:
         # The model endpoint and environment: checked in full before anything in this request is stored, and put in
         # force last, so that a request with an invalid part leaves it exactly as it was.
         endpoint = self.endpoint.check(patch["endpoint"]) if patch.get("endpoint") is not None else None
+        if patch.get(REQUIRED) is not None:
+            self.keys.require(patch[REQUIRED])
         if isinstance(patch.get("egress"), dict):       # the sandbox network policy; validated before anything is stored
             self.sandboxes.egress.apply(patch["egress"])
         if isinstance(patch.get("profile"), dict):
@@ -362,6 +366,7 @@ class App:
         if status == "disabled":
             self.namespaces.keep_managed(user_id)
             self.events.cut(user_id)
+            self.provider.forget(user_id)
             for a in self.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.owner_id=? AND a.status='running'", user_id):
                 self.runtime.interrupt(a["id"])
         self.runtime.poke()

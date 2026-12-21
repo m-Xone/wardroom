@@ -45,6 +45,8 @@ export function attentionWords(item) {
         href: links.thread(item.thread_id) };
     case 'unreadable':
       return { label: 'cannot be read', text: item.detail, href: links.home() };
+    case 'own_key':
+      return { label: 'waiting for an API key', text: item.detail, href: links.settings('own-key') };
     case 'daily_limit':
       return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };

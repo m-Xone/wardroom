@@ -257,7 +257,7 @@ starts, and can call a goal off. A goal has at most 24 parts, and a thread doing
 ### Work that takes days
 
 * **Outages** (runtime.py). Failing to reach the model never fails a task. After a few failures with no success
-  anywhere, all agents pause and one of them probes until the API is back; then everyone resumes. Only an agent that
+  by anybody with the same credential, all agents that use it pause and one of them probes until the API is back; then they resume. Only an agent that
   keeps failing while others succeed gives up its task.
 * **A plan that can be repaired.** `replaces` puts a new task in the place of a failed one; `update_task` changes
   dependencies before work starts. A change to a running task's instructions reaches its assignee, who has to confirm
@@ -399,6 +399,22 @@ Settings, then whatever the SDK finds in the service's own environment, which no
 made with the launcher's `login` command (`ant auth login`, run where the service runs: inside the distro in WSL
 mode). That last one is the intended way to run: the SDK renews it by itself, and no key is created or stored. Wardroom reports which source is in use but never reads,
 copies or logs a token.
+
+**A person's own API key** (`own_keys.py`; shared installs only) is used instead for the threads they own. An administrator can rule
+that the organization's credential is used for nobody.
+
+* **Whose it is** is asked for each call, and everything that can go wrong is kept apart by it: outages and what counts as others succeeding
+  (`Runtime.outages`, `last_ok`), clients and the features that were turned down (`LiveProvider._own`, at most 32 people at a time). The prompt cache
+  belongs to the account, so a thread that changes hands builds a new one. `usage_daily.paid_by` keeps whose it was.
+* **A key that does not work holds the work**, like a spending limit (`spending_hold`), instead of failing it. A refused one waits for its owner. One
+  that is used up is tried by one agent each hour. No agent falls back to the organization's credential, which would be somebody else's money.
+* **Where it is.** Encrypted under its owner's private namespace in `own_keys`, of which `viewer.py` shows nobody anything, themselves included. It is
+  decrypted for a call and handed on in `LLMRequest.credential`, which does not print it. It is never put into the environment. What an
+  endpoint says about a failed call is stripped of the key and of account ids first, because everybody in the thread can read it.
+* **Where it goes.** An administrator chooses the endpoint, and could otherwise collect everybody's keys with an address of their own. So a key is kept
+  with where it was to go (`Endpoint.destination`: the base URL, and proxies and certificates set in Settings), the provider compares that before
+  every request, and its owner has to agree to a change.
+* **When it is gone.** What is deleted is written over in the database and its log. Decrypting the database removes all of them.
 
 **A custom endpoint and environment** can be set in Settings, with no restart (`endpoint.py`; API §1.6): a base URL
 for the model API (a gateway, another deployment), the name each catalogue model is sent under, and named
@@ -683,6 +699,7 @@ core/wardroom/          the control plane
   endpoint.py           the user's custom model endpoint and environment: layers, storage, putting it in force
   endpoint_rules.py     its rules: base URL, model names, variable names and values, headers, Claude Code's file
   procenv.py            the one place that changes the process environment, and what child programs are given
+  own_keys.py           people's own API keys on a shared install: which credential a thread's agents use, and what holds them if it fails
   secretfile.py         writing a 0600 file in one step (saved credentials, the stored variables)
   prompts.py            lead prompt, shared crew prompt, role prompts and the roster
   tools.py              every tool agents can call, and the table of which role may use which
