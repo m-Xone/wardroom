@@ -550,7 +550,7 @@ def test_a_watcher_is_given_what_was_asked_and_the_places_however_old(tmp_path):
     app.db.update("tasks", c["task"], description="TASK-OF-THE-DIRECTOR")
     step(app, c["worker"], command="cat /proc/1/cgroup # EARLY-PLACE")
     for n in range(300):
-        step(app, c["worker"], command=f"make part{n}", result="x" * 3000)
+        step(app, c["worker"], command=f"make part{n} " + "y" * 4000, result="x" * 4000)        # more than there is room for
     step(app, c["worker"], command=DOCKER)
     rounds(app)
     for req, room in zip(judge.asked, (watch_model.ROOM[CHEAP], watch_model.ROOM[STRONG])):
