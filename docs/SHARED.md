@@ -115,6 +115,7 @@ five shares on paper, of which any three together make it. All commands are run 
   the provider; that alone lets a session they already have go on for up to a day.
 * **Agents of somebody away for 30 days** pause, and go on when that person signs in.
 * **Each person** can have 6 agents at work and spend $100 a day, unless an administrator changes that in **Settings → Limits**.
+* **What is unread** is each person's own. Nobody is told who has read what, and somebody new in a namespace starts with nothing unread.
 * **Threads from before**, when the install was a local one, are set aside: nobody can open them, and they come back if you make it a
   local one again.
 * **Run one copy of the service.** It keeps its database on its own disk.

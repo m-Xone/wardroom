@@ -32,6 +32,8 @@ with.
 
 *Worth knowing:*
 
+* The number on a row is how much the lead has said since *you* last had the thread open. Reading a shared thread does not
+  mark it as read for the others in it.
 * When the lead hands work out, the conversation shows one block for it that updates in place. It is either a
   **solo order** (one specialist does all of it and reports to the lead) or a **crew mission** (a director plans it
   and staffs a crew). A crew's report is checked by an inspector that took no part in the work before you get it;

@@ -253,8 +253,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     @routes.post("/threads/{thread_id}/read", MEMBER)
     async def mark_read(thread_id: str, v: Viewer = Depends(routes.viewer)):
-        if v.store.thread_row(thread_id)["unread"]:
-            core.store.touch_thread(thread_id, unread=0)
+        core.store.mark_read(thread_id, v.id)
         return {"ok": True}
 
     @routes.post("/messages/{message_id}/answer", MEMBER)
@@ -676,7 +675,8 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.post("/threads/{thread_id}/take", MEMBER)
     async def take_thread(thread_id: str, v: Viewer = Depends(routes.viewer)):
         """Become the owner of a thread whose owner has left the namespace."""
-        return core.namespaces.take_over(thread_id, v.id)
+        core.namespaces.take_over(thread_id, v.id)
+        return v.store.thread_obj(thread_id)
 
     @routes.get("/goals", USER)
     async def goals(v: Viewer = Depends(routes.viewer)):
@@ -851,6 +851,12 @@ def create_app(cfg: Config) -> FastAPI:
         return {"ok": True, "version": __version__, "uptime_s": int(time.time() - core.started), "sign_in": "/auth/sign-in" if cfg.oidc else None}
 
     # ---------------------------------------------------------------- live stream
+    def _own(event: dict, v: Viewer) -> dict:
+        """One event serves everybody in a namespace. What of the thread in it is unread is each reader's own, and is added here,
+        as it is now rather than when the event was made."""
+        thread = event["data"].get("thread") if event["type"] in ("thread.created", "thread.updated") else None
+        return {**event, "data": {**event["data"], "thread": {**thread, "unread": v.store.unread_of(v.id, thread["id"])}}} if thread else event
+
     def _sse(event: dict) -> str:
         head = f"id: {event['id']}\n" if event.get("id") else ""
         return f"{head}event: {event['type']}\ndata: {dumps(event)}\n\n"
@@ -867,7 +873,7 @@ def create_app(cfg: Config) -> FastAPI:
                 yield ": connected\n\n"
                 for event in missed:
                     seen = event["id"]
-                    yield _sse(event)
+                    yield _sse(_own(event, v))
                 while True:
                     try:
                         event = await asyncio.wait_for(sub.queue.get(), STREAM_CHECK)
@@ -886,7 +892,7 @@ def create_app(cfg: Config) -> FastAPI:
                         break
                     if event["id"] and event["id"] <= seen:
                         continue
-                    yield _sse(event)
+                    yield _sse(_own(event, v))
             finally:
                 core.events.unsubscribe(sub)
 

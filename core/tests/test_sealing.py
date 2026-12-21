@@ -31,7 +31,7 @@ FILE = sealing.Encryption("file")
 WORD = "zebrafinch"
 # Text columns that are left readable, and hold nothing anybody wrote: ids, times, states, models, names the system gives.
 READABLE = {
-    "settings": "key value", "users": "id issuer subject email name role status created_at last_seen_at", "sessions": "id_hash user_id",
+    "settings": "key value", "users": "id issuer subject email name role status created_at last_seen_at", "sessions": "id_hash user_id", "thread_reads": "user_id thread_id",
     "namespaces": "id kind created_by created_at", "members": "user_id namespace_id role added_at",
     "requests": "id namespace_id from_thread_id from_agent_id from_mission_id to_thread_id status mission_id created_at answered_at finished_at part_id",
     "goals": "id namespace_id thread_id status created_by created_at finished_at",

@@ -780,6 +780,9 @@ without a namespace is seen by nobody.
   route that names a record, the record is looked up in the caller's view before anything else happens. Somebody else's
   is answered exactly like one that does not exist.
 * **Events.** An event of a thread goes to everybody in its namespace. Any other has to say who it is for, or `emit` raises.
+* **What is unread is each person's own.** `thread_reads` keeps how far each of them has read, and `Store.reader` is whose count a thread is
+  shown with. The engine reads for nobody, so its events carry none, and the stream adds each reader's as it sends them. Who joins a
+  namespace starts with everything read; who leaves takes the record with them.
 * **The engine** sees everything, since it runs everybody's agents. Limits and default models are the owner's
   (`Store.owner_of`); memory, lessons and descent are the namespace's (`Store.namespace_of`). Both are always asked for by
   id, with no default. An agent that names anything outside its namespace gets the answer for an id that does not exist.

@@ -282,6 +282,8 @@ function upsertWatched(slice, obj) {
 const handlers = {
   'thread.created': (d) => upsert('threads', d.thread),
   'thread.updated': (d) => upsertWatched('threads', d.thread),
+  // Read on one of your pages: the others follow. Nobody else is told.
+  'thread.read': (d) => { const t = state.threads[d.thread_id]; if (t) upsertWatched('threads', { ...t, unread: 0 }); },
   'thread.deleted': (d) => { removeThread(d.thread_id); touchAttention(); },
   'message.created': (d) => addMessage(d.message),
   'message.updated': (d) => { updateMessage(d.message); touchAttention(); },

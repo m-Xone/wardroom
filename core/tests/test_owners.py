@@ -67,6 +67,7 @@ def records(app, user: str) -> dict:
     db.insert("usage_log", {"ts": now(), "thread_id": tid, "agent_id": c["worker"], "model": "m", "input_tokens": 1, "output_tokens": 1,
                             "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
     db.insert("sessions", {"id_hash": f"{word}hash", "user_id": user, "created_at": 1.0, "last_used_at": 1.0})
+    store.mark_read(tid, user)
     db.set_user_setting(user, "profile", {"instructions": word})
     db.add_usage(user, "m", {"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
     for scope, kind in (("global", "memory"), ("family", "lesson"), ("thread", "lesson"), ("mission", "memory")):
@@ -389,7 +390,7 @@ def test_a_route_that_does_not_say_who_may_call_it_stops_the_service(world):
 
 def test_the_api_reads_through_the_caller_alone():
     """`core.db` and `core.store` see everybody. The API may write with them; the settings are the install's."""
-    writes = re.compile(r"core\.db\.(update|run)\(|core\.store\.(create_\w+|touch_thread|set_task|memory_create|memory_update|memory_delete)\(")
+    writes = re.compile(r"core\.db\.(update|run)\(|core\.store\.(create_\w+|mark_read|touch_thread|set_task|memory_create|memory_update|memory_delete)\(")
     for n, line in enumerate((CORE / "api.py").read_text(encoding="utf-8").splitlines(), 1):
         for use in re.finditer(r"core\.(db|store|lineage|feed)\.\w+\(", line):
             assert writes.match(use[0]) or use[0] in ("core.store.profile(", "core.store.defaults(", "core.store.limits(", "core.store.several_users(", "core.store.directory(", "core.store.identity(", "core.lineage.retire_by_user("), \

@@ -42,7 +42,8 @@ exist. `403` means that only an administrator may do this: everything under `/ap
                 "egress_allow": ["api.example.com"] },               // optional: extra hosts this thread's sandboxes may
                                                                      //   reach (§1.7); absent or [] = none
   "state": "idle",            // idle | working (any agent running/queued) | waiting (open mission, nobody running)
-  "unread": 0, "open_missions": 0, "active_agents": 0,
+  "unread": 0,                // the lead's messages since the caller last had it open: each person's own, in events too
+  "open_missions": 0, "active_agents": 0,
   "open_questions": 0,        // questions from the lead (ask_user) that the user has not answered
   "last_message": { "role": "agent", "preview": "first 160 chars", "created_at": "…" } }   // or null
 
@@ -211,7 +212,7 @@ exist. `403` means that only an administrator may do this: everything under `/ap
 | `GET /threads/{id}/messages?after_seq=0&limit=500` | | `Message[]` ascending |
 | `POST /threads/{id}/messages` | `{content, reply_to?}` | `Message` (also enqueues it for the lead agent). `reply_to` is the id of the feed post being answered (§1.9): it changes where the feed files the message and nothing else; `400` if it is not a post of this thread |
 | `POST /messages/{id}/answer` | `{option: "<label>"}` or `{text}` | `{question: Message, message: Message}` — answers an open question: closes it, posts the answer as a user message and wakes the lead with it. A message typed with `POST /threads/{id}/messages` also closes the thread's open questions |
-| `POST /threads/{id}/read` | | `{ok:true}` — zeroes `unread` |
+| `POST /threads/{id}/read` | | `{ok:true}` — zeroes the caller's own `unread`, and sends their other pages `thread.read` |
 | `POST /threads/{id}/interrupt` | | `{ok:true}` — asks every running agent in the thread to stop at the next step |
 | `GET /threads/{id}/todos` | | `Task[]` with `kind:"todo"` |
 | `POST /threads/{id}/todos` | `{title, description?}` | `Task` |
@@ -284,7 +285,7 @@ hold a few more than `limit`.
 |---|---|---|
 | `question` | a question from the lead (`ask_user`) has no answer | `message_id` |
 | `budget`, `stalled`, `error` | an open mission is on hold for that reason (`Mission.hold.reason`). `waiting` and `paused` holds are not listed: the first is the mission working as intended, the second the user's own doing | |
-| `unchecked` | a crew mission is `done` with `acceptance.state` `skipped` or `unavailable` (its report was delivered without passing the independent check) and the user has not opened the thread since it finished: the thread has unread messages, and the newest one they have read is older than the mission's end | `state` |
+| `unchecked` | a crew mission is `done` with `acceptance.state` `skipped` or `unavailable` (its report was delivered without passing the independent check) and the user has not opened the thread since it finished: it has messages they have not read, and the newest one they have read is older than the mission's end | `state` |
 | `agent_error` | a lead, or an agent of an open mission, has status `error`. Not listed when its mission is already listed as `error` | |
 | `blocked` | in the last 24 hours a sandbox was refused a site for a reason a change of policy would fix (`host not on the allowlist`, `port not allowed`, `ip address not listed`), and the site is still not allowed | `host`, `port`, `count` |
 | `daily_limit` | your spending today has reached `limits.daily_budget_usd`, or `limits.daily_budget_per_user_usd` if that is lower | `spent_usd`, `cap_usd` |
@@ -802,6 +803,7 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | type | data | notes |
 |---|---|---|
 | `thread.created` / `thread.updated` | `{thread: Thread}` | |
+| `thread.read` | `{thread_id}` | to the reader's own pages only: they have read the thread, so its `unread` is 0 |
 | `thread.deleted` | `{thread_id}` | |
 | `message.created` | `{message: Message}` | |
 | `message.updated` | `{message: Message}` | a question was answered or reminded; replace the message by id |

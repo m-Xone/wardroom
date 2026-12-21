@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS namespaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS members (
   user_id TEXT NOT NULL, namespace_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', added_at TEXT NOT NULL, PRIMARY KEY (user_id, namespace_id));
 
+-- How far each person has read a thread: the `seq` of its messages. No row is somebody who has never opened it.
+CREATE TABLE IF NOT EXISTS thread_reads (user_id TEXT NOT NULL, thread_id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (user_id, thread_id));
+CREATE INDEX IF NOT EXISTS thread_reads_thread ON thread_reads (thread_id);
+
 -- Work one thread asks of another (crews.py). status: open | accepted | declined | withdrawn, then done | failed | cancelled
 CREATE TABLE IF NOT EXISTS requests (
   id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, from_thread_id TEXT NOT NULL, from_agent_id TEXT NOT NULL, from_mission_id TEXT,
@@ -71,7 +75,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   archived INTEGER NOT NULL DEFAULT 0, lead_agent_id TEXT, settings TEXT NOT NULL DEFAULT '{}',
-  unread INTEGER NOT NULL DEFAULT 0, msg_seq INTEGER NOT NULL DEFAULT 0, task_seq INTEGER NOT NULL DEFAULT 0,
+  msg_seq INTEGER NOT NULL DEFAULT 0, task_seq INTEGER NOT NULL DEFAULT 0,
   agent_seq TEXT NOT NULL DEFAULT '{}');
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -223,7 +227,7 @@ SHARED_LIMITS = ("max_concurrent_agents", "max_concurrent_missions", "max_agents
 def drop_thread(conn: sqlite3.Connection, thread_id: str) -> None:
     """Every row of a thread, inside the caller's transaction. Lessons and memory of its namespace stay: they are not the thread's."""
     conn.execute("DELETE FROM main.transcript WHERE agent_id IN (SELECT id FROM main.agents WHERE thread_id=?)", (thread_id,))
-    for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "decisions", "workspace_versions", "usage_log", "events"):
+    for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "decisions", "workspace_versions", "usage_log", "events", "thread_reads"):
         conn.execute(f"DELETE FROM main.{table} WHERE thread_id=?", (thread_id,))
     doomed = "scope IN ('thread','mission') AND thread_id=?"
     conn.execute(f"DELETE FROM main.memory_events WHERE memory_id IN (SELECT id FROM main.memory WHERE {doomed})", (thread_id,))
@@ -297,6 +301,8 @@ class DB:
             self._give_everyone_a_namespace()
         if found == 5:
             self._add_up_goals()
+        if found < 9:
+            self._make_unread_personal()
 
     def _fill_state_columns(self) -> None:
         """State that so far was only in the JSON of rows already there (state_columns.py)."""
@@ -328,6 +334,16 @@ class DB:
         for g in self.all("SELECT id FROM goals"):
             rows = self.all("SELECT a.usage FROM agents a JOIN missions m ON m.id=a.mission_id WHERE m.goal_id=?", g["id"])
             self.update("goals", g["id"], spent_usd=round(sum(json.loads(r["usage"] or "{}").get("cost_usd", 0) for r in rows), 6))
+
+    def _make_unread_personal(self) -> None:
+        """How much of a thread is unread was the thread's. Everybody in its namespace starts with what that was."""
+        if "unread" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(threads)").fetchall()}:
+            return
+        for t in self.all("SELECT id, namespace_id, unread FROM threads"):
+            read_to = self.val("SELECT seq FROM messages WHERE thread_id=? AND role='agent' ORDER BY seq DESC LIMIT 1 OFFSET ?", t["id"], t["unread"])
+            if read_to:
+                self.run("INSERT INTO thread_reads (user_id, thread_id, seq) SELECT user_id, ?, ? FROM members WHERE namespace_id=?", t["id"], read_to, t["namespace_id"])
+        self.run("ALTER TABLE threads DROP COLUMN unread")
 
     def private_namespace(self, user_id: str) -> None:
         if not self.val("SELECT 1 FROM namespaces WHERE id=?", user_id):

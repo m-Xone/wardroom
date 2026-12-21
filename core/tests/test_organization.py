@@ -225,6 +225,23 @@ class Organization:
                 assert wrong and set(MARK.findall(text)) <= {word}, (name, args, text[:300])
             assert rows == {t: db.val(f"SELECT COUNT(*) FROM {t}") for t in rows}
 
+    async def unread(self, name: str) -> dict[str, int]:
+        return {t["id"]: t["unread"] for t in (await self.browsers[name].get("/api/threads"))[1]}
+
+    async def reading_is_ones_own(self) -> None:
+        """One member of a team opens a thread. It is read for them, on the pages they have open, and for nobody else."""
+        space = self.team["Everybody"]
+        reader, *others = sorted(self.members[space])
+        tid = max((await self.unread(reader)).items(), key=lambda t: (self.core.store.namespace_of(t[0]) == space, t[1]))[0]
+        before = {name: await self.unread(name) for name in (reader, *others)}
+        assert self.core.store.namespace_of(tid) == space and all(b[tid] > 0 for b in before.values())
+        async with self.browsers[reader].stream() as (mine, _), self.browsers[others[0]].stream() as (theirs, _):
+            await self.do(reader, "POST", f"/api/threads/{tid}/read")
+            await until(lambda: "thread.read" in "".join(mine), what="the reader's other page to hear of it")
+            assert "thread.read" not in "".join(theirs)
+        assert await self.unread(reader) == {**before[reader], tid: 0}
+        assert {name: await self.unread(name) for name in others} == {name: before[name] for name in others}
+
     def every_value_is_under_its_own_key(self) -> int:
         db, ring, count = self.core.db, self.core.db.seal.ring, 0
         for table, (columns, _, _) in sealing.COLUMNS.items():
@@ -293,6 +310,7 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
                 assert words == org.of(name), name
                 await org.try_others(name)
             await org.agents_try_to_reach_out()
+            await org.reading_is_ones_own()
             total = (await org.browsers[org.names[0]].get("/api/usage/fleet"))[1]
             assert len(total["people"]) == PEOPLE and sum(p["cost_usd"] for p in total["people"]) == pytest.approx(total["total"]["cost_usd"], abs=0.01)
             assert not MARK.search(json.dumps(total))
@@ -303,6 +321,12 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             await org.do(boss, "DELETE", f"/api/namespaces/{space}/members/{org.ids[leaver]}")
             org.members[space].discard(leaver)
             assert (await org.look(leaver))[0] == org.of(leaver) and org.word[space] not in org.of(leaver)
+            # Somebody else joins. What was said there before is not news to them.
+            joiner = next(n for n in org.names if n not in org.members[space] and n != leaver)
+            await org.do(boss, "PUT", f"/api/namespaces/{space}/members/{org.ids[joiner]}")
+            org.members[space].add(joiner)
+            counts = await org.unread(joiner)
+            assert [counts[r["id"]] for r in db.all("SELECT id FROM threads WHERE namespace_id=?", space)] == [0] * count(f"threads WHERE namespace_id='{space}'")
             size["leaver"] = leaver
             return told(org.core)
     before = asyncio.run(first_day())
