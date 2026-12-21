@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import json
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
-from .db import day_start, dumps, now, parse_ts
+from .crypto import CryptoError
+from .db import NotFound, day_start, dumps, now, parse_ts
 from .orch_common import (BUDGET_WARNING, MAX_NUDGES, STALL_SECONDS, TASK_QUIET_SECONDS, WAIT_REMINDER_SECONDS,
                           excerpt, finish_tool, task_data)
 from .store import OPEN_MISSION
@@ -65,7 +66,7 @@ class WatchdogMixin:
         return bool(cap) and self.store.spent_today(owner) >= cap
 
     def spending_hold(self, agent: dict) -> str | None:
-        """Why this agent may not call the model right now: 'unreadable', 'ownerless', 'away', 'daily', 'budget', or None."""
+        """Why this agent may not call the model right now: 'unreadable', 'ownerless', 'away', 'daily', 'own_key', 'budget', or None."""
         if self.store.owner_rests(agent["thread_id"]):
             return "unreadable"           # what they allow to be spent cannot be read
         if self.store.ownerless(agent["thread_id"]):
@@ -74,6 +75,8 @@ class WatchdogMixin:
             return "away"                 # it goes on when they next sign in
         if self.daily_hold(agent["thread_id"]):
             return "daily"
+        if self.app.keys.trouble(self.store.owner_of(agent["thread_id"])):
+            return "own_key"              # there is no credential that it may use: whoever it works for has to do something (own_keys.py)
         if agent["mission_id"] and self.goal_paused(agent["mission_id"]):
             return "budget"
         if agent["mission_id"] and any(self._hold_reason(m) == "budget" for m in self.lineage_of(agent["mission_id"])):
@@ -97,6 +100,28 @@ class WatchdogMixin:
                                f"Daily spending limit reached: ${self.store.spent_today(owner):.2f} of ${cap:.2f} today (estimated at "
                                "list prices). Your agents are paused until midnight, or until "
                                f"{'an administrator raises the limit for everyone' if shared else 'you raise the limit in Settings'}.", meta=meta)
+
+    def announce_own_key(self, thread_id: str) -> None:
+        """Say once for each key that agents wait for one. What is wrong with it is for its owner alone (attention.py)."""
+        owner = self.store.owner_of(thread_id)
+        meta = {"kind": "own_key", "key": self.db.val("SELECT version FROM own_keys WHERE user_id=?", owner) or "none"}
+        key = (thread_id, meta["key"])
+        if key in self._keys_announced:
+            return
+        self._keys_announced.add(key)
+        if self.db.val("SELECT COUNT(*) FROM messages WHERE thread_id=? AND role='notice' AND meta=?", thread_id, dumps(meta)):
+            return
+        who = self.store.user_name(owner)
+        self.store.add_message(thread_id, "notice", (f"The agents here use the API key of {who}, who owns this thread, and wait until there is one that works. {who} is told what to do."
+                                                     if self.store.is_shared(thread_id) else "Your agents wait for an API key. What to do is under what needs you, and in Settings, Your API key.")
+                               + " Nothing has failed or been cancelled.", meta=meta)
+
+    def model_away(self, thread_id: str) -> bool:
+        """Whether the model cannot be called for this thread for now, so that nobody there is to be prompted."""
+        if self.store.owner_rests(thread_id):
+            return True                   # nothing of theirs can be opened, their key included
+        owner = self.store.owner_of(thread_id)
+        return self.app.keys.whose(owner) in self.app.runtime.outages or bool(self.app.keys.trouble(owner))
 
     def account(self, agent: dict) -> None:
         """Called after every model call: warn whoever drives the mission (its director; the specialist of a solo
@@ -217,18 +242,18 @@ class WatchdogMixin:
     def _question_reminders(self) -> None:
         """If the user asked for it in Settings: once a question has sat unanswered for that long, have the lead
         remind them, once. The question itself stays open in the thread with its options."""
-        for q in self.store.open_questions():
+        def look(q: dict) -> None:
             minutes = int(self.store.limits(self.store.owner_of(q["thread_id"])).get("question_reminder_minutes") or 0)
-            if not minutes or self.daily_hold(q["thread_id"]):
-                continue
+            if not minutes or self.daily_hold(q["thread_id"]) or self.model_away(q["thread_id"]):
+                return
             age = time.time() - parse_ts(q["created_at"]).timestamp()
             if q["meta"].get("reminded_at") or age < minutes * 60:
-                continue
+                return
             thread = self.db.one("SELECT lead_agent_id, archived FROM threads WHERE id=?", q["thread_id"])
             if not thread or thread["archived"]:
-                continue
+                return
             if self.store.agent_row(thread["lead_agent_id"])["status"] in ("running", "queued"):
-                continue          # it is mid-turn, possibly on this very thing; look again on the next round
+                return            # it is mid-turn, possibly on this very thing; look again on the next round
             self.store.set_message_meta(q["id"], {**q["meta"], "reminded_at": now()})
             self.store.push(thread["lead_agent_id"], "question_reminder",
                             f"The user has not answered the question you put to them {int(age // 60)} minutes ago, and has "
@@ -237,15 +262,16 @@ class WatchdogMixin:
                             "Remind them now in a sentence or two: what you need from them and what is waiting on it. The "
                             "question and its options are still open in the thread, so do not call `ask_user` again.",
                             sender="mission control", data={"question_id": q["id"]})
+        self._each(self.store.open_questions(), look)
 
     def _question_defaults(self) -> None:
         """A question may say what the lead will assume if it is not answered by a certain time. That time has come."""
-        for q in self.store.open_questions():
+        def look(q: dict) -> None:
             default = q["meta"].get("default") or {}
             if not default.get("at") or default["at"] > now():
-                continue
-            if not int(self.store.limits(self.store.owner_of(q["thread_id"])).get("question_defaults", 1) or 0) or self.daily_hold(q["thread_id"]):
-                continue
+                return
+            if not int(self.store.limits(self.store.owner_of(q["thread_id"])).get("question_defaults", 1) or 0) or self.daily_hold(q["thread_id"]) or self.model_away(q["thread_id"]):
+                return
             self.app._close_question(q, default["option"], "default", default["option"])
             self.store.add_message(q["thread_id"], "notice", f"No answer by the time given, so the lead goes on with: {default['option']}. "
                                    "Write in the thread to change that.", meta={"kind": "question_default", "question_id": q["id"]})
@@ -254,6 +280,7 @@ class WatchdogMixin:
                                             f"gave, so the default you named applies: \"{default['option']}\". This is not the user's decision: tell "
                                             "whoever was waiting, and keep what is done because of it easy to undo.", sender="mission control",
                             data={"question_id": q["id"]})
+        self._each(self.store.open_questions(), look)
 
     def _progress_marker(self, mission_id: str) -> str:
         """Changes whenever the mission's tasks or conversation change. A prompt that produces no change leaves it alone,
@@ -262,6 +289,19 @@ class WatchdogMixin:
         return f"{row['n']}:{row['u']}:{self.db.val('SELECT COUNT(*) FROM bus WHERE mission_id=?', mission_id)}"
 
     # ================================================================== watchdog
+    def _each(self, rows: list[dict], look: Callable[[dict], None]) -> None:
+        """Look at each on its own: what cannot be opened of one person must not keep the rest from being looked at."""
+        for row in rows:
+            try:
+                look(row)
+            except NotFound:
+                if not (self.db.seal and self.db.seal.broken):      # left out since the list was made
+                    raise
+            except CryptoError as e:
+                if self.db.seal.concerns(e) is None:
+                    raise
+                self.app.runtime.leave_out(e)
+
     def watchdog(self) -> None:
         """Missions must not silently stall, and must not be pushed or closed while they are legitimately waiting.
 
@@ -270,36 +310,36 @@ class WatchdogMixin:
         one reminder to the lead), or stuck (its assignees, then its director, are prompted; if that changes nothing
         it is parked and the lead is told). Nothing here cancels work: a held mission carries on the moment any of
         its agents is woken."""
-        if self.app.runtime.outage:
-            return
         self._question_reminders()
         self._question_defaults()
         self._quiet_goals()
         self._unanswered_requests()
-        for m in self.db.all("SELECT * FROM missions WHERE status='running'"):
+
+        def look(m: dict) -> None:
             data = json.loads(m["data"] or "{}")
             hold = data.get("hold") or {}
-            if hold.get("reason") == "budget" or self.daily_hold(m["thread_id"]) or self.store.ownerless(m["thread_id"]) or self.store.owner_away(m["thread_id"]) or self.goal_paused(m["id"]):
-                continue
+            if hold.get("reason") == "budget" or self.daily_hold(m["thread_id"]) or self.model_away(m["thread_id"]) or self.store.ownerless(m["thread_id"]) or self.store.owner_away(m["thread_id"]) or self.goal_paused(m["id"]):
+                return
             agents = self.db.all("SELECT * FROM agents WHERE mission_id=?", m["id"])
             if not agents:
                 self.schedule(m["id"])      # a mission with tasks and nobody on them yet: staff what is ready
-                continue
+                return
             if any(a["status"] in ("running", "queued") for a in agents) or self.children_of(m["id"]) or self.awaits_request(m["id"]):
                 if hold:
                     self.store.patch_mission_data(m["id"], hold=None)
                 else:
                     self._quiet_tasks(m)    # others are busy, which must not hide one that has stopped
-                continue
+                return
             # Only items that will wake someone count as pending work. A broadcast (wake=0) is read whenever its
             # recipient next runs, so it must not make a quiet mission look busy.
             if self.db.val("SELECT COUNT(*) FROM inbox WHERE delivered_at IS NULL AND wake=1 AND agent_id IN "
                            "(SELECT id FROM agents WHERE mission_id=?)", m["id"]):
-                continue
+                return
             newest = max(parse_ts(a["last_active_at"]).timestamp() for a in agents)
             if time.time() - newest < STALL_SECONDS:
-                continue
+                return
             self._sort_quiet(m, data, hold, agents)
+        self._each(self.db.all("SELECT * FROM missions WHERE status='running'"), look)
 
     def _nudges(self, t: dict, agent_id: str) -> tuple[dict, int]:
         """(task data, prompts so far). The count starts again once the agent has done something since the last

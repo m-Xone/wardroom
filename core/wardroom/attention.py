@@ -18,6 +18,7 @@ no longer so:
 * `goal_stuck`   nothing is happening on a goal, and prompting its coordinating lead changed nothing
 * `ownerless`    a thread's owner has left its namespace: its agents wait until a member takes the thread over
 * `unreadable`   something in a namespace cannot be decrypted, so its agents rest (sealing.py)
+* `own_key`      the user's agents wait because of the credential they are to use: there is none, or it does not work (own_keys.py)
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
 * `daily_soon`   it is close to that, and agents are at work: a last chance to raise it before they pause
 
@@ -45,13 +46,13 @@ def _clip(text: str, n: int = 200) -> str:
     return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 
 
-def _seen_after(db, thread: dict, ts: str | None) -> bool:
-    """Whether the user has opened the thread since `ts`. A thread keeps no "last read" time, only how many of the
-    lead's messages are unread, so: the newest message they HAVE read was written at or after `ts`."""
-    if not thread["unread"]:
+def _seen_after(core, thread_id: str, ts: str | None) -> bool:
+    """Whether the user has opened the thread since `ts`. No time is kept of that, only how far they have read, so: the newest message they HAVE read was written at or after `ts`."""
+    unread = core.store.unread_of(core.id, thread_id)
+    if not unread:
         return True
-    last_read = db.val("SELECT created_at FROM messages WHERE thread_id=? AND role='agent' ORDER BY seq DESC LIMIT 1 OFFSET ?",
-                       thread["id"], thread["unread"])
+    last_read = core.db.val("SELECT created_at FROM messages WHERE thread_id=? AND role='agent' ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                       thread_id, unread)
     return bool(ts and last_read and last_read >= ts)
 
 
@@ -71,7 +72,7 @@ def attention(core) -> dict:
 
 def _attention(core) -> dict:
     db = core.db
-    threads = {t["id"]: t for t in db.all("SELECT id, title, unread FROM threads WHERE archived=0")}
+    threads = {t["id"]: t for t in db.all("SELECT id, title FROM threads WHERE archived=0")}
     items: list[dict] = []
 
     def add(kind: str, thread_id: str, title: str, detail: str, since: str | None, *, key: str,
@@ -99,8 +100,8 @@ def _attention(core) -> dict:
         add(kind, m["thread_id"], m["title"], hold.get("detail") or "", hold.get("since"), key=m["id"], mission_id=m["id"])
 
     for m in db.all("SELECT * FROM missions WHERE status='done' AND acceptance_state IS NOT NULL ORDER BY finished_at"):
-        thread, state = threads.get(m["thread_id"]), m["acceptance_state"]
-        if thread and state in UNCHECKED and not _seen_after(db, thread, m["finished_at"]):
+        state = m["acceptance_state"]
+        if m["thread_id"] in threads and state in UNCHECKED and not _seen_after(core, m["thread_id"], m["finished_at"]):
             add("unchecked", m["thread_id"], m["title"], state, m["finished_at"], key=m["id"], mission_id=m["id"], state=state)
 
     for a in db.all("SELECT a.id, a.thread_id, a.mission_id, a.name, a.role, a.error, a.last_active_at, m.status AS mission_status "
@@ -138,6 +139,11 @@ def _attention(core) -> dict:
 
     for namespace_id in core.resting():
         add("unreadable", "", "Agents are resting", UNREADABLE, None, key=namespace_id)
+
+    problem, words = core.own_key()
+    if problem:
+        add("own_key", "", "Your agents are waiting for an API key", "", None, key=problem, problem=problem)
+        items[-1]["detail"] = words           # whole: it says what to do
 
     cap, _ = core.store.daily_cap(core.id)
     spent = core.store.spent_today(core.id)

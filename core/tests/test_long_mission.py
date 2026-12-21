@@ -18,6 +18,7 @@ from wardroom import config, runtime as rt  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.db import LOCAL, now  # noqa: E402
 from wardroom.llm import LLMError, LLMResult  # noqa: E402
+from wardroom.own_keys import ORGANIZATION  # noqa: E402
 from wardroom.orchestrator import OrchestrationError  # noqa: E402
 
 from helpers_lineage import call, crew  # noqa: E402
@@ -88,21 +89,21 @@ def test_an_outage_of_any_length_fails_nothing_and_everyone_resumes(tmp_path):
             await app.runtime._guarded_turn(c["worker"])
             app.orch.watchdog()
         assert agent(app, c["worker"])["status"] == "waiting" and task(app, "w0")["status"] == "running"
-        assert app.runtime.outage and app.store.mission_row(c["mid"])["status"] == "running"
+        assert app.runtime.outages and app.store.mission_row(c["mid"])["status"] == "running"
         assert not app.store.mission_data(c["mid"]).get("hold")
 
         app.runtime.step()                      # down: nobody is started before the next probe is due
         assert not app.runtime.turns
-        app.runtime.outage["next_probe"] = 0
+        app.runtime.outages[ORGANIZATION]["next_probe"] = 0
         app.runtime.step()                      # one agent looks, not the whole crew
         assert len(app.runtime.turns) == 1
         await asyncio.gather(*app.runtime.turns.values())
 
         up = True
-        app.runtime.outage["next_probe"] = 0
+        app.runtime.outages[ORGANIZATION]["next_probe"] = 0
         app.runtime.step()
         await asyncio.gather(*app.runtime.turns.values())
-        assert app.runtime.outage is None
+        assert not app.runtime.outages
         assert not app.db.val("SELECT COUNT(*) FROM inbox WHERE delivered_at IS NULL AND available_at > ? AND data LIKE '%retry%'", now())
     asyncio.run(scenario())
 
@@ -117,7 +118,7 @@ def test_one_agent_whose_own_request_is_the_trouble_still_gives_up(tmp_path):
             app.db.run("UPDATE inbox SET available_at=?", LONG_AGO)
             await app.runtime._guarded_turn(c["worker"])
             app.runtime._api_ok()               # others are getting through
-            app.runtime.last_ok = time.time() + 1
+            app.runtime.last_ok[ORGANIZATION] = time.time() + 1
         assert agent(app, c["worker"])["status"] == "error" and task(app, "w0")["status"] == "failed"
     asyncio.run(scenario())
 
