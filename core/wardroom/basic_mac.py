@@ -682,16 +682,21 @@ class MacBackend:
 
     async def remove(self, row: dict) -> None:
         await self.stop(row)
-        await asyncio.to_thread(_remove, self._own(row))
+        alive = await asyncio.to_thread(guard.find, self.marker(row))       # normally none; what lives could put a link where a folder was
+        await asyncio.to_thread(_remove, self._own(row), not alive)
         _unlink(row["id"])
 
 
-def _remove(folder: Path) -> None:
-    """Commands can lock what they made, so that it cannot be deleted. Their links are never followed."""
+NOFOLLOW_ANY = 0x20000000              # of open(2) on macOS: no part of the path may be a link
+
+
+def _remove(folder: Path, unlock: bool = True) -> None:
+    """Commands can lock what they made, so that it cannot be deleted. Their links are never followed. `unlock` only when
+    nothing runs there any more."""
     shutil.rmtree(folder, ignore_errors=True)
     if not os.path.lexists(folder):
         return
-    lib, waiting = ctypes.CDLL("/usr/lib/libSystem.dylib"), [str(folder)]
+    lib, waiting = ctypes.CDLL("/usr/lib/libSystem.dylib"), [os.path.join(os.path.realpath(folder.parent), folder.name)] if unlock else []
     lib.acl_init.restype, lib.acl_set_link_np.argtypes = ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
     lib.acl_free.argtypes, none = [ctypes.c_void_p], lib.acl_init(1)
     while waiting:
@@ -701,7 +706,11 @@ def _remove(folder: Path) -> None:
             lib.acl_set_link_np(os.fsencode(path), 0x100, none)
             if stat.S_ISDIR(os.lstat(path).st_mode):
                 os.chmod(path, 0o700, follow_symlinks=False)
-                waiting += [e.path for e in os.scandir(path)]
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW_ANY)
+                try:
+                    waiting += [os.path.join(path, name) for name in os.listdir(fd)]
+                finally:
+                    os.close(fd)
         except OSError:
             pass
     lib.acl_free(none)

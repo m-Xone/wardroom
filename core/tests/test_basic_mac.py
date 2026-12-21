@@ -509,6 +509,38 @@ def test_locked_files_are_removed_with_the_sandbox(box, tmp_path, caplog):
 
 
 @on_mac
+def test_a_folder_that_becomes_a_link_while_it_is_removed_leads_nowhere(box, tmp_path, monkeypatch, caplog):
+    """Nothing should be running there any more that could do that."""
+    base = Path(os.path.realpath(tmp_path))
+    kept, own = tree(base / "kept", "in/file"), box.backend._own(box.row())
+    box.run("mkdir -p $TMPDIR/a/in; touch $TMPDIR/a/in/file; chmod 000 $TMPDIR/a")
+    (kept / "in").chmod(0o750)
+    real, swapped = os.chmod, []
+
+    def chmod(path, *a, **k):
+        real(path, *a, **k)
+        if str(path).endswith("/tmp/a") and not swapped:
+            os.rename(path, base / "moved")
+            os.symlink(kept, path)
+            swapped.append(path)
+    monkeypatch.setattr(mac.os, "chmod", chmod)
+    mac._remove(own)
+    assert swapped and (kept / "in").stat().st_mode & 0o777 == 0o750 and (kept / "in/file").exists()
+
+
+@on_mac
+def test_nothing_is_unlocked_while_something_still_runs_there(box, monkeypatch, caplog):
+    box.run("mkdir $TMPDIR/a; touch $TMPDIR/a/b; chmod 000 $TMPDIR/a")
+    own = box.backend._own(box.row())
+    with monkeypatch.context() as m:
+        m.setattr(mac.guard, "find", lambda marker: {1})
+        asyncio.run(box.backend.remove(box.row()))
+    assert (own / "tmp/a").stat().st_mode & 0o777 == 0 and "could not be deleted" in caplog.text
+    asyncio.run(box.backend.remove(box.row()))
+    assert not own.exists()
+
+
+@on_mac
 def test_only_a_process_that_is_still_ours_is_told_that_time_is_up(monkeypatch):
     stranger = subprocess.Popen(["/bin/sleep", "30"])               # has the number that one of ours had at the last look
     try:
