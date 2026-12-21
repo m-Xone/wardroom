@@ -61,8 +61,9 @@ opens the namespaces', stays in HashiCorp Vault.
 | `WARDROOM_KEY_STORE` | The file with the encrypted keys (default `keys/keys.db` in the data directory). |
 | `WARDROOM_KEY_FILE` | With `file`: the organization key (default `keys/organization.json` in the data directory). |
 
-* **Back up the key store, separately from the database.** Neither is of use without the other. Keep its copies for a short time only: they
-  are what would bring back a thread that was deleted.
+* **Back up the key store, separately from the database.** Neither is of use without the other. Delete its copies after 30 days: they
+  are what would bring back a thread that was deleted, or the data of somebody who left. That includes copies Wardroom made beside it
+  (`keys.db.before-…`).
 * **The people who run Vault should not be Wardroom administrators.** Somebody who is both can read everything.
 * **If a stored value is damaged**, whoever opens it is told, and the agents of that namespace rest until it is put right or the thread is
   deleted. Everybody else goes on. If there is no better copy, stop Wardroom and run `python -m wardroom.sealing repair` in `core/`. It moves what
@@ -81,6 +82,25 @@ A local install can use the same settings. Turning encryption on converts what i
 `backups` for 30 days. To go back, stop Wardroom and run `python -m wardroom.sealing decrypt` in `core/`, then remove the settings.
 If something is damaged, it says what before changing anything, and `repair` has to come first.
 
+### Rotating and replacing keys
+
+The commands are `python -m wardroom.key_care …`, run in `core/` with Wardroom's settings. `list` prints the ids of all namespaces. The id
+of a thread is in the address of its page.
+
+* **The organization key, every year.** Have Vault do it: `vault write transit/keys/<key>/config auto_rotate_period=8760h`. Or do it by hand with
+  `vault write -f transit/keys/<key>/rotate`. Wardroom notices within the hour, wraps every namespace key again in the background, and
+  says in the log when it is done. `rewrap` does it at once. Do not raise `min_decryption_version` in Vault before the log says that, and not
+  before your backups of the key store from earlier are deleted: they need the earlier version.
+* **With `file`,** stop Wardroom and run `new-organization-key`. It makes a new key and moves everything under it. The earlier one is
+  kept until that is done, and then only in a copy beside the file, which you delete together with the last backup of the key store from before.
+  If it is cut off, run it again.
+* **The key of a namespace:** `replace <namespace>`. Wardroom can be running. The threads in it keep their keys. If you have set up a new
+  recovery kit, practise with it first: until then this is refused, because the old kit could not open the new key.
+* **The key of a thread,** if somebody may have got hold of it: stop Wardroom and run `replace-thread <thread>`. Everything in the thread is
+  encrypted again, the history of its workspace too. If it is cut off, nothing is lost, and the next start goes on with it. Copies of the
+  database and the data directory from before can still be opened with the earlier key, so delete those you do not need. For the others the
+  key store keeps the earlier key.
+
 ### The recovery kit
 
 If the key in Vault is lost, nothing in Wardroom could be read again. The kit is the way back. It is a second key to everything, split into
@@ -89,7 +109,8 @@ five shares on paper, of which any three together make it. All commands are run 
 1. **Make it:** `python -m wardroom.recovery_kit create`, with the five holders present. Each is shown one share, alone, writes it down and types it
    in again. Then set `WARDROOM_RECOVERY_KEY` to what it prints, and start Wardroom.
 2. **Practise:** `python -m wardroom.recovery_kit practise`, with three holders. It goes through a whole recovery on a copy of the keys, opens everything
-   with them, and changes nothing in use. Wardroom can be running. Repeat it every year, and when a holder changes.
+   with them, and changes nothing in use. Wardroom can be running. Repeat it every year, and when a holder changes. Administrators
+   find a reminder under what needs them once the last practice is more than a year old. Nobody is locked out for that.
 3. **Restore,** when it has to be: set up a new key in Vault, point the settings at it, stop Wardroom, and run
    `python -m wardroom.recovery_kit restore` with three holders. It brings back every key the kit has, whatever state the content is in. If there are
    some it does not have, it names them, and asks before it gives up what they had written.
@@ -113,6 +134,17 @@ five shares on paper, of which any three together make it. All commands are run 
 * **To remove somebody**, disable them in **Settings → People**. They are signed out at once, their agents pause and
   their sandboxes stop. A namespace they alone managed gets its longest-standing member as manager. Also remove them at
   the provider; that alone lets a session they already have go on for up to a day.
+* **90 days after that, their private data is destroyed:** the key of their private namespace, and with it their private threads, files, memory and
+  settings. What they did in shared namespaces stays, with their name on it, and so do the figures of what they used. **People** shows the
+  date, and administrators are reminded in the last week. Enabling the person again cancels it. People who were disabled before this version
+  of Wardroom are counted from its first start.
+  * **To keep it longer,** for a legal case, choose **Keep data** and say why. Nothing is destroyed until somebody releases the hold, and then not
+    for another week.
+  * **Only days on which Wardroom was running count.** If it was off for more than two days, if its clock jumped, or if you put back a backup, the date
+    moves on. If anything is unclear, nothing is destroyed, and the log says why.
+  * **It is final once your backups of the key store from before are deleted,** so keep those for 30 days. To undo it until then, put back the database, the key store
+    and the data directory from one backup. Then put on a hold or enable the person within an hour of the start.
+  * **If they come back later,** enable them. They get a new, empty account when they next sign in.
 * **Agents of somebody away for 30 days** pause, and go on when that person signs in.
 * **Each person** can have 6 agents at work and spend $500 a day, unless an administrator changes that in **Settings → Limits**.
 * **Threads from before**, when the install was a local one, are set aside: nobody can open them, and they come back if you make it a

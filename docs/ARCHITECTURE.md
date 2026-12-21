@@ -711,6 +711,9 @@ core/wardroom/          the control plane
   sealing.py            which columns are encrypted and under whose key; turning it on and off
   recovery_kit.py       five shares on paper that bring everything back if the organization key is lost
   history.py            the files of workspace versions, readable or encrypted
+  key_care.py           looks after the keys once an hour, and the commands that rotate and replace them
+  rekey.py              another key for a thread, and everything in it encrypted again
+  departures.py         people who left: until when their private data is kept, holds, and destroying it
   usage.py              what the whole install uses, for administrators: tokens, cache and cost, never content
   search.py             `fs_search`, in a process of its own that can be ended
   namespaces.py         who works together: members, managers, taking over a thread whose owner has left
@@ -765,6 +768,17 @@ Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shar
 * **Converting** (`_convert`) runs before anything else has the database, in batches that can be cut off at any point. No reader ever has to
   guess which form a value is in.
 * The history of a workspace (`history.py`) is encrypted as well, under names that do not give away which files are in it.
+* **Rotating the organization key** (`Keyring.wrap_again`). Once an hour the service has something wrapped and compares its version with those of
+  the namespace keys. Wardroom's token may not ask Vault about the key itself. Each key is moved in a transaction of its own, and read back first.
+* **Another key for a thread** (`rekey.py`). Its id is noted in the database before it is made, so that a start can tell what was begun. Rows and files say which key
+  they are under, and both are in the key store, so all of it can be read at any point. The earlier key stays, for older copies of the database. So does
+  the note: an older key store has *a* key for the thread, and without the note what is under the newer one would look damaged.
+* **People who left** (`departures.py`). The date and the hold are in the database and in the key store, because either file may be an older copy. If the
+  dates differ, the days are counted anew; a hold in either one holds. All conditions are asked again inside the transaction in which the key is destroyed. The
+  key goes first, then the rows, in one go; folders and sandboxes are noted and cleared after that, until they are gone. A key that is recorded
+  as destroyed is never missing: what an older database still has under it is deleted at the start.
+* **What is committed while the key store or files change along with it** goes inside `sealing.on_disk`. Otherwise the database may lose its last moments when the
+  power goes, and the others not.
 
 ### Namespaces and owners
 
