@@ -11,12 +11,13 @@ import logging
 import os
 import secrets
 import sys
+import time
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Callable, Protocol
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..secretfile import write_private
+from ..secretfile import settle, write_private
 from .errors import KMSRefused
 from .values import pack, seal, unseal
 
@@ -31,6 +32,12 @@ class KMS(Protocol):
 
     async def unwrap(self, wrapped: str, context: str) -> bytes:
         """Raises KMSUnavailable when asking again may help, KMSRefused when it will not."""
+
+    def older(self, wrapped: str, newest: str) -> bool:
+        """Whether `wrapped` is under an earlier version of the organization key than `newest`, which was wrapped just now.
+        False if that cannot be told."""
+
+    # One whose key can be replaced on this machine also has `still(wrapped)`, which does not wait: see `Keyring._still`.
 
 
 class LocalKeyFile:
@@ -69,9 +76,50 @@ class LocalKeyFile:
             raise KMSRefused("a wrapped user key does not unwrap: it was changed, or belongs to somebody else")
         return key
 
+    def older(self, wrapped: str, newest: str) -> bool:
+        return self.recognizes(wrapped) and wrapped.split(":")[2] != newest.split(":")[2]
+
+    def still(self, wrapped: str) -> bool:
+        """Whether this was wrapped with the version that is current now."""
+        found = self._read()
+        return found is not None and self.recognizes(wrapped) and wrapped.split(":")[2] == found["current"]
+
+    def versions(self) -> int:
+        return len((self._read() or {"keys": {}})["keys"])
+
     def rotate(self) -> str:
         """Add a new version of the key and make it current; returns its id. Old versions stay, for what is still wrapped
-        with them (`Keyring.rewrap_all` moves it over) and for backups of the key store."""
+        with them (`Keyring.wrap_again` moves it over) and for backups of the key store."""
+        def add(found: dict) -> str:
+            key_id, encoded = self._new()
+            found["keys"][key_id], found["current"] = encoded, key_id
+            return key_id
+        return self._change(add)
+
+    def forget_older(self) -> list[Path]:
+        """Keep the current version only. Nothing in use may be under another any more, which is for the caller to know. A copy
+        with all of them, for backups of the key store, stays beside the file. Returns every file here that has an earlier one:
+        one that was killed while it wrote may have left more than that copy."""
+        def keys_in(path: Path) -> dict:
+            try:
+                return dict(json.loads(path.read_text(encoding="utf-8"))["keys"])
+            except (OSError, ValueError, KeyError, TypeError):
+                return {}
+        there: list[Path] = []
+
+        def drop(found: dict) -> None:
+            older = {k: v for k, v in found["keys"].items() if k != found["current"]}
+            beside = [*self.path.parent.glob(f"{self.path.name}.before-*"), *self.path.parent.glob(f".{self.path.name}.*")]
+            there.extend(p for p in beside if set(keys_in(p)) & set(older))
+            if not any(older.items() <= keys_in(p).items() for p in there if not p.name.startswith(".")):
+                before = self.path.with_name(f"{self.path.name}.before-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}")
+                write_private(before, json.dumps(found))
+                there.append(before)
+            found["keys"] = {found["current"]: found["keys"][found["current"]]}
+        self._change(drop)
+        return sorted(there)
+
+    def _change(self, change: Callable[[dict], Any]) -> Any:
         lock = self.path.with_name(f".{self.path.name}.lock")
         try:
             os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -81,10 +129,9 @@ class LocalKeyFile:
             found = self._read()
             if found is None:
                 raise KMSRefused(f"there is no organization key at {self.path} to rotate")
-            key_id, encoded = self._new()
-            found["keys"][key_id], found["current"] = encoded, key_id
+            done = change(found)
             write_private(self.path, json.dumps(found))
-            return key_id
+            return done
         finally:
             lock.unlink(missing_ok=True)
 
@@ -109,6 +156,7 @@ class LocalKeyFile:
         write_private(made, json.dumps({"version": 1, "current": key_id, "keys": {key_id: encoded}}))
         try:
             os.link(made, self.path)
+            settle(self.path.parent)
             log.info("made an organization key: %s. Back it up; nothing encrypted can be read without it", self.path)
         except FileExistsError:
             pass

@@ -21,6 +21,7 @@ import binascii
 import ipaddress
 import json
 import os
+import re
 import ssl
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -64,6 +65,11 @@ class VaultTransit:
 
     def recognizes(self, wrapped: str) -> bool:
         return wrapped.startswith("vault:v")
+
+    def older(self, wrapped: str, newest: str) -> bool:
+        """The version is in what Vault makes: vault:v<number>:<the rest>."""
+        was, is_now = (re.match(r"vault:v(\d{1,9}):", w) for w in (wrapped, newest))
+        return bool(was and is_now) and int(was[1]) < int(is_now[1])
 
     async def wrap(self, key: bytes, context: str) -> str:
         await self._check_binding()

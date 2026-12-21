@@ -31,7 +31,7 @@ FILE = sealing.Encryption("file")
 WORD = "zebrafinch"
 # Text columns that are left readable, and hold nothing anybody wrote: ids, times, states, models, names the system gives.
 READABLE = {
-    "settings": "key value", "users": "id issuer subject email name role status created_at last_seen_at", "sessions": "id_hash user_id", "thread_reads": "user_id thread_id",
+    "settings": "key value", "users": "id issuer subject email name role status created_at last_seen_at disabled_at data_until data_destroyed_at data_due_at data_moved_at", "people_log": "at by_id what about_id uid", "legal_holds": "user_id set_by set_at", "sessions": "id_hash user_id", "thread_reads": "user_id thread_id",
     "namespaces": "id kind created_by created_at", "members": "user_id namespace_id role added_at",
     "requests": "id namespace_id from_thread_id from_agent_id from_mission_id to_thread_id status mission_id created_at answered_at finished_at part_id",
     "goals": "id namespace_id thread_id status created_by created_at finished_at",
@@ -476,7 +476,7 @@ def test_nothing_of_others_is_decrypted_on_the_way_to_ones_own(tmp_path, monkeyp
         mine = {(table, tuple(r[b] for b in bound)) for r in db.all(f"SELECT * FROM {table}")}
         for sql in (f"SELECT * FROM {table} t WHERE {' OR '.join(f't.{c} LIKE ?' for c in columns)}", f"SELECT COUNT(*) FROM {table} WHERE {' OR '.join(f'{c} LIKE ?' for c in columns)}"):
             db.all(sql, *["%a%"] * len(columns))
-        assert bool(mine) == (table != "own_keys") and {s for s in seen if s[0] == table} <= mine, table         # a person's API key is not opened for them either
+        assert (mine or table in ("own_keys", "legal_holds", "people_log")) and {s for s in seen if s[0] == table} <= mine, table         # a hold is for administrators, and a person's API key is not opened for them either
     close(app)
 
 

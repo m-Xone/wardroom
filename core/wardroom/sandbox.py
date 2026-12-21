@@ -389,6 +389,10 @@ class Sandboxes:
     async def destroy(self, sandbox_id: str) -> dict:
         return await self._retire(self.row(sandbox_id), self.cached(), "destroyed")
 
+    async def remove_left(self, row: dict) -> bool:
+        """One whose thread is gone from the database already. Whether there is nothing left of it."""
+        return await self._backend_for(row, self.cached()).remove(row) is not False
+
     async def destroy_thread(self, thread_id: str) -> None:
         for row in self.list(thread_id):
             try:

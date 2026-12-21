@@ -125,7 +125,7 @@ def recover(store: KeyStore, private: bytes, kms, without: int = 0) -> int:
             return ring.wait_for(both())
         new = [(row["user_id"], row["key_id"], row["wrapped"], wrap(inner, f"user:{row['user_id']}")) for row, inner in found]
         made, forget = None, [who for who, _ in lost]
-        if not any(row["user_id"] == INSTALL for row, _ in found):       # nothing starts without it, and all it has are events for everybody
+        if not any(row["user_id"] == INSTALL for row, _ in found):       # nothing starts without it; it has events for everybody, and the reasons in the record about people
             forget.append(INSTALL)
             made = _new_install_key(private, wrap)
         store.replace_wrapping(new, wrap(os.urandom(32), CHECK), forget, made)
@@ -322,8 +322,11 @@ def _restore(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: Ca
             typed = ask(f"\nThe other {len(found)} can be. If there is no better copy of the key store, type {len(lost)} to give up what the ones above had written: ")
             if typed.strip() != str(len(lost)):
                 raise DatabaseError("Nothing was changed.")
-        before = copy_beside(path, "restore")
-        count = recover(store, private, cfg.encryption.kms(cfg.home), len(lost))
+        with store.moving_keys() as mine:
+            if not mine:
+                raise DatabaseError("Something else is moving or replacing keys just now. Nothing was changed. Try again when it is done.")
+            before = copy_beside(path, "restore")
+            count = recover(store, private, cfg.encryption.kms(cfg.home), len(lost))
         conn.execute("ROLLBACK")
     say(f"The keys of {count} namespaces are under the organization key that is configured now, and Wardroom can be started. If it finds that keys are missing or something "
         f"cannot be read, it says so and what to do. The key store as it was is {before}: delete it once everything works.\nThree people have now seen that they can open "
