@@ -3,7 +3,6 @@ that it leaves nothing readable behind where what is stored is encrypted."""
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 import time
 from dataclasses import replace
@@ -269,10 +268,10 @@ def test_a_database_with_summaries_is_not_opened_by_an_older_version(tmp_path, m
     path = app.cfg.db_path
     app.db.conn.execute("PRAGMA user_version=8")                                               # as it was before
     app.db.conn.close()
-    db = DB(path)                                                                              # upgraded, with a copy from before
-    assert upgrade.version_of(db.conn) == upgrade.VERSION >= 9 and list((path.parent / "backups").glob("wardroom-v8-*.db"))
-    assert json.loads(db.val("SELECT content FROM transcript WHERE agent_id=?", w))[0]["text"] == "kept"
-    db.conn.close()
+    again = App(app.cfg)                                                                       # upgraded, with a copy from before
+    assert upgrade.version_of(again.db.conn) == upgrade.VERSION >= 9 and list((path.parent / "backups").glob("wardroom-v8-*.db"))
+    assert again.store.transcript_messages(w) == [{"role": "assistant", "content": [{"type": "text", "text": "kept"}]}]
+    again.db.conn.close()
     monkeypatch.setattr(upgrade, "VERSION", 8)
     with pytest.raises(upgrade.DatabaseError, match="newer Wardroom"):
         DB(path)
