@@ -24,6 +24,8 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   # Long sessions (compaction.py): the size at which an agent's earlier history is summarised, how much of
                   # the latest is kept word for word, and after how many summaries it hands its seat to an heir (0 = never)
                   "compact_at_tokens": 900_000, "keep_recent_tokens": 40_000, "compactions_before_handover": 3,
+                  # and the size from which that is done early for an agent at rest, before the prompt cache runs out (0 = never)
+                  "rest_compact_at_tokens": 400_000,
                   # Lineage (lineage.py). lifespan_tokens: a prompt size at which an agent is asked to hand over whatever
                   # it was summarised (0 = none). estate_size: active lessons kept per bucket.
                   # legacy_reflection: 1 = an agent whose work has settled is asked once what to pass on; 0 = never.

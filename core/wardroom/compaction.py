@@ -12,7 +12,8 @@ from its result, and the prompt cache has an entry that ends there.
 
 At rest. A large session costs little per step while it is in the prompt cache, and at one price or the other all of it
 has to be read again once that has run out. So a session that will probably be woken again is summarised shortly before,
-from the size at which that is the cheaper way (`rest_gain`).
+from `rest_compact_at_tokens` on, if that is the cheaper way (`rest_gain`). It is so from much smaller sizes too, but a summary
+loses detail, and that is worth more than a dollar or two.
 
 An endpoint that does not know the parameter is left to summarise at a threshold of its own, as it always was (llm.py).
 """
@@ -232,6 +233,9 @@ class Compaction:
         if not now(-end) <= last_call <= now(-begin):
             return False
         size, (at, keep), state = self.size(agent["id"]), self.limits(agent), self.store.agent_state(agent["id"])
+        early = int(self.store.limits(self.store.owner_of(agent["thread_id"]))["rest_compact_at_tokens"])
+        if not early or size < early:
+            return False
         after = int(state.get("birth_tokens") or 0) + USUAL_SUMMARY + keep
         if size < int(state.get("compact_again") or 0) or rest_gain(agent["model"], size, after, ttl) <= 0:
             return False

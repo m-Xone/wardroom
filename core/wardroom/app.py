@@ -321,7 +321,7 @@ class App:
                       "max_concurrent_missions": (1, 50), "max_agents_per_user": (0, 200), "max_review_rounds": (1, 10),
                       "question_reminder_minutes": (0, 43_200),
                       # long sessions (compaction.py): the top is what a window of a million has room for
-                      "compact_at_tokens": (100_000, 900_000), "keep_recent_tokens": (5_000, 200_000), "compactions_before_handover": (0, 50),
+                      "compact_at_tokens": (100_000, 900_000), "keep_recent_tokens": (5_000, 200_000), "compactions_before_handover": (0, 50), "rest_compact_at_tokens": (0, 900_000),
                       # lineage: prompt size at which an agent hands over (0 = never of old age), lessons kept per
                       # bucket of the estate, and whether settled agents are asked for a legacy (0 | 1)
                       "lifespan_tokens": (0, 2_000_000), "estate_size": (3, 40), "legacy_reflection": (0, 1),

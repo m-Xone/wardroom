@@ -24,7 +24,7 @@ const LIMITS = [
 const MONEY = ['mission_budget_usd', 'long_mission_budget_usd', 'goal_budget_usd', 'daily_budget_usd', 'daily_budget_per_user_usd'];
 const ZERO_OK = [...MONEY, 'question_reminder_minutes', 'max_agents_per_user'];
 // These have a section of their own (below).
-const LINEAGE = ['compact_at_tokens', 'keep_recent_tokens', 'compactions_before_handover', 'lifespan_tokens', 'estate_size', 'legacy_reflection'];
+const LINEAGE = ['compact_at_tokens', 'rest_compact_at_tokens', 'keep_recent_tokens', 'compactions_before_handover', 'lifespan_tokens', 'estate_size', 'legacy_reflection'];
 // 0 | 1 limits are switches, not number fields.
 const SWITCHES = ['acceptance', 'question_defaults'];
 
@@ -74,6 +74,8 @@ const COUNTS = [
   ['compact_at_tokens', 'Summarise a session at (tokens)', 100000, 900000, 10000,
     'When an agent’s session grows past this, its earlier part is replaced by a summary. The full history is kept, and agents can search it. '
     + 'Each step costs little while a large session is in the model’s cache, but waking an agent after an hour or more reads all of it again at full price: about $7 at 900,000 tokens with Opus.'],
+  ['rest_compact_at_tokens', 'Summarise early at rest at (tokens)', 0, 900000, 10000,
+    'An agent that has been quiet for most of an hour is summarised from this size on, so that waking it later costs little. Lower saves money and loses detail. 0 for never.'],
   ['keep_recent_tokens', 'Kept word for word (tokens)', 5000, 200000, 5000,
     'How much of the latest part stays as it is when the rest is summarised. At most a quarter of the size above.'],
   ['compactions_before_handover', 'Summaries before handing over', 0, 50, 1,

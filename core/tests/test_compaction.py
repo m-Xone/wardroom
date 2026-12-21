@@ -515,10 +515,12 @@ def test_who_is_left_alone_at_rest(tmp_path, monkeypatch):
         assert due() == [c["director"]]
         app.db.update("missions", c["mid"], status="done")
         assert due() == []
-        # And one that is too small for it to pay.
-        app.db.run("DELETE FROM usage_log")
-        grown(app, lead, 52, tokens=60_000)
-        assert due() == []
+        # One below the size the user chose, although it would pay; and one that is too small for it to pay.
+        for tokens, chosen, expected in ((390_000, 400_000, []), (390_000, 300_000, [lead]), (390_000, 0, []), (60_000, 1, [])):
+            app.db.run("DELETE FROM usage_log")
+            app.apply_global_settings({"limits": {"rest_compact_at_tokens": chosen}})
+            grown(app, lead, 52, tokens=tokens)
+            assert due() == expected, (tokens, chosen)
     play(tmp_path, monkeypatch, api, scenario, compact_at_tokens=900_000)
 
 

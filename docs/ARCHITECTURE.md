@@ -419,10 +419,10 @@ When a session has grown to `compact_at_tokens` (default 900,000), Wardroom asks
   summary comes of it. It is asked for again when the session has grown a little more, then twice as much more.
 * **At rest.** While a session is in the prompt cache, a step costs little however large it is: $0.18 to read 900,000 tokens
   with Opus 5.5. Once the cache has run out, waking the agent writes all of it anew: $7.20. So an agent at rest with work
-  ahead is summarised 50 to 58 minutes after its last call (3 to 4.5 for specialists, whose cache lives for five minutes), if on average that is cheaper.
+  ahead is summarised 50 to 58 minutes after its last call (3 to 4.5 for specialists, whose cache lives for five minutes), if its session has at least `rest_compact_at_tokens` (default 400,000; 0 = never) and on average that is cheaper.
   Reckoned with an even chance of being woken later, a summary of 8,000 tokens and 70,000 left afterwards (some 20,000 it starts
   with, the summary, what is kept), that is so from about 116,000 tokens with Opus 5.5 and Sonnet 5.5, 113,000 with Fable 5.2 and
-  101,000 with Haiku 5.5. It is not done for an agent
+  101,000 with Haiku 5.5. The default is far above that because a summary loses detail. It is not done for an agent
   whose work is over, whose thread is archived, that is held by a spending limit, or that will be woken before the cache runs out anyway.
 * **Elsewhere.** An endpoint that rejects the beta or the parameter, or ignores it, is used the way it was before: the API summarises
   by itself at its own threshold (`compact-2026-01-12`), and Wardroom counts that. A signed summary goes to such an endpoint as text.

@@ -407,6 +407,7 @@ hold a few more than `limit`.
                 "mission_budget_usd": 250.0, "daily_budget_usd": 1000.0,        // spending ceilings at list prices; 0 = none
                 "question_reminder_minutes": 0,                               // remind the user once of an unanswered question; 0 = never
                 "compact_at_tokens": 900000,   // 100000..900000; session size at which the earlier part is summarised (less where the model's window is smaller)
+                "rest_compact_at_tokens": 400000,   // 0..900000; the same for an agent at rest, before the prompt cache runs out; 0 = never
                 "keep_recent_tokens": 40000,   // 5000..200000; how much of the latest part stays word for word; at most a quarter of the above is used
                 "compactions_before_handover": 3,   // 0..50; summaries of a full session after which an agent hands its seat over; 0 = never
                 "lifespan_tokens": 0,          // 0..2000000; prompt size at which an agent is asked to hand over all the same; 0 = none
