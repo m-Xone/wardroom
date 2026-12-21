@@ -17,6 +17,9 @@ Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Service cont
 
 ## Quick start
 
+`install` asks two things at most: whether Wardroom is just for you or for others too, and, if this computer has no container
+program, whether agents may run code in the operating system's own sandbox. Pressing Enter gives you the usual answer each time.
+
 Wardroom is two Python services (the core on port 7700, Stoa on 7800) and a web app; the only hard requirement is
 **Python 3.11 or newer**. One launcher does everything on every OS: `.\wardroom.ps1` in PowerShell on Windows,
 `./wardroom` on macOS and Linux. Both take the same commands.
@@ -174,7 +177,8 @@ folder under the system temp directory, on port 7711.
 
 ## Sharing one install
 
-An organization can run one Wardroom for everybody, with its own sign-in: [docs/SHARED.md](docs/SHARED.md). It is not ready
+An organization can run one Wardroom for everybody, with its own sign-in: `./wardroom install --for others` asks for what it needs and
+tries each part, and [docs/SHARED.md](docs/SHARED.md) explains it. It is not ready
 for real use yet; that page says what is missing.
 
 ## Configuration

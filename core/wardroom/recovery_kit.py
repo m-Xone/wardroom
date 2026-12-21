@@ -241,7 +241,9 @@ def main(argv: list[str], ask: Callable[[str], str] = input, say: Callable[[str]
         return 2
     try:
         if argv == ["create"]:
-            create(ask, say)
+            public = create(ask, say)
+            if os.environ.get("WARDROOM_RECOVERY_KEY_OUT"):          # the launcher puts it into the settings itself
+                Path(os.environ["WARDROOM_RECOVERY_KEY_OUT"]).write_text(setting(public), encoding="utf-8")
             return 0
         cfg = config.load()
         wanted = cfg.encryption
