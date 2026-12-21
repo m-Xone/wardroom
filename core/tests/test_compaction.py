@@ -238,6 +238,25 @@ def test_a_summary_that_was_cut_off_is_asked_for_once_more_with_more_room(tmp_pa
     play(tmp_path, monkeypatch, api, scenario)
 
 
+def test_a_summary_without_a_signature_is_none(tmp_path, monkeypatch):
+    """Whoever sent it does not do this the way it is documented, so it could not be sent back."""
+    api = StrictAPI(busy(12), scale=2)
+
+    async def scenario(app, c, turn):
+        call_model = app.runtime._call_model
+
+        async def unsigned(agent, req, n):
+            res = await call_model(agent, req, n)
+            for b in res.content:
+                if b["type"] == "compaction":
+                    del b["signature"]
+            return res
+        monkeypatch.setattr(app.runtime, "_call_model", unsigned)
+        await turn(c["worker"])
+        assert api.summaries == 1 and rows(app, c["worker"], "compaction") == [] and not app.provider.compacts(OPUS)
+    play(tmp_path, monkeypatch, api, scenario)
+
+
 def test_an_overloaded_api_is_waited_for_like_at_any_other_call(tmp_path, monkeypatch):
     api = StrictAPI(busy(12), scale=2)
 
@@ -398,20 +417,23 @@ def test_haiku_costs_five_times_as_much_from_100_000_tokens_and_a_loop_of_search
 
 # ------------------------------------------------------------------ at rest
 def test_from_what_size_a_summary_at_rest_pays():
-    """Worked out by hand for Opus 5.5 at 53,000 tokens afterwards, one hour of cache: reading 0.20, writing 8, answers 20 a million.
-    At 900,000: half of (900,000 - 53,000) x 8 = 3.388; less 900,000 x 0.20 = 0.18 and 8,000 x 20 = 0.16: 3.048 dollars."""
-    assert compaction.rest_gain(OPUS, 900_000, 53_000, "1h") == pytest.approx(3.048)
-    # It pays where 0.5 x 8 x (n - 53,000) > 0.2 x n + 160,000, that is from 372,000 / 3.8 = 97,895 tokens.
-    assert compaction.rest_pays_from(OPUS, 53_000, "1h") == 98_000
-    # Five minutes of cache cost 5 a million to write: 0.5 x 5 x (n - 53,000) > 0.2 n + 160,000, from 292,500 / 2.3 = 127,174.
-    assert compaction.rest_pays_from(OPUS, 53_000, "5m") == 128_000
-    # Fable: 0.5 x 16 x (n - 53,000) > 0.2 n + 320,000, from 744,000 / 7.8 = 95,385. Sonnet has half the prices of Opus.
-    assert compaction.rest_pays_from("claude-fable-5-2", 53_000, "1h") == 96_000
-    assert compaction.rest_pays_from("claude-sonnet-5-5", 53_000, "1h") == 98_000
-    # Haiku: up to 100,000 tokens 0.5 x 0.2 x (n - 53,000) > 0.01 n + 4,000, from 9,300 / 0.09 = 103,333, where it already costs
-    # five times as much: 0.5 x (1 x n - 0.2 x 53,000) > 0.05 n + 20,000, from 25,300 / 0.45 = 56,222. So from just over 100,000.
-    assert compaction.rest_pays_from(HAIKU, 53_000, "1h") == 101_000
-    assert compaction.rest_gain(OPUS, 60_000, 53_000, "1h") < 0
+    """Worked out by hand for 70,000 tokens afterwards. Opus 5.5 a million: reading 0.20, writing for an hour 8, answers 20.
+    At 900,000: half of (900,000 - 70,000) x 8 = 3.32; less 900,000 x 0.20 = 0.18 and 8,000 x 20 = 0.16: 2.98 dollars."""
+    assert compaction.rest_gain(OPUS, 900_000, 70_000, "1h") == pytest.approx(2.98)
+    # It pays where 0.5 x 8 x (n - 70,000) > 0.2 n + 160,000, that is from 440,000 / 3.8 = 115,789 tokens.
+    assert compaction.rest_pays_from(OPUS, 70_000, "1h") == 116_000
+    # Five minutes of cache cost 5 a million to write: 0.5 x 5 x (n - 70,000) > 0.2 n + 160,000, from 335,000 / 2.3 = 145,652.
+    assert compaction.rest_pays_from(OPUS, 70_000, "5m") == 146_000
+    # Fable: 0.5 x 16 x (n - 70,000) > 0.2 n + 320,000, from 880,000 / 7.8 = 112,820. Sonnet has half the prices of Opus.
+    assert compaction.rest_pays_from("claude-fable-5-2", 70_000, "1h") == 113_000
+    assert compaction.rest_pays_from("claude-sonnet-5-5", 70_000, "1h") == 116_000
+    # Haiku: up to 100,000 tokens 0.5 x 0.2 x (n - 70,000) > 0.01 n + 4,000, from 122,222, where it already costs five times
+    # as much: 0.5 x (n - 0.2 x 70,000) > 0.05 n + 20,000, from 27,000 / 0.45 = 60,000. So from just over 100,000.
+    assert compaction.rest_pays_from(HAIKU, 70_000, "1h") == 101_000
+    assert compaction.rest_gain(OPUS, 80_000, 70_000, "1h") < 0
+    # What the documentation says.
+    text = " ".join((Path(__file__).resolve().parents[2] / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8").split())
+    assert "116,000 tokens with Opus 5.5 and Sonnet 5.5, 113,000 with Fable 5.2 and 101,000 with Haiku 5.5" in text and "$0.18" in text and "$7.20" in text
 
 
 def grown(app, agent_id: str, minutes_ago: float, tokens: int = 400_000) -> None:
@@ -449,7 +471,7 @@ def test_a_large_session_at_rest_is_summarised_shortly_before_the_cache_runs_out
         agent = app.store.agent_row(director)
         assert len(summary) == 1 and json.loads(summary[0]["meta"])["at_rest"] and (agent["status"], agent["activity"]) == ("waiting", "waiting for the crew")
         assert app.store.agent_obj(director)["session"]["tokens"] < 330_000 and due() == set() and api.refused == []
-        assert 0 < app.lineage.worn(state(app, director)) < 1 or app.lineage.worn(state(app, director)) == 1
+        assert app.lineage.worn(state(app, director)) == pytest.approx(400_010 / 900_000, abs=0.01)      # not a full session yet
         app.store.push(director, "message", "Next.")
         await app.runtime._guarded_turn(director)
         assert app.store.agent_row(director)["error"] is None and api.refused == []
@@ -557,8 +579,8 @@ def test_a_judge_is_summarised_too_and_never_succeeded(tmp_path, monkeypatch):
         await turn(judge)
         assert api.summaries >= 2 and not items(app, judge, "succession") and app.store.agent_row(judge)["status"] != "retired"
         told = [i for i in items(app, judge, "notice") if "nearly full" in i["body"]]
-        assert 1 <= len(told) <= api.summaries + 1                        # once before each summary
-    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=1)
+        assert api.summaries <= len(told) <= api.summaries + 1            # once before each summary
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
 
 
 def test_a_session_that_a_summary_cannot_make_smaller_is_not_summarised_on_every_call(tmp_path, monkeypatch):

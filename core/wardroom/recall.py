@@ -83,7 +83,11 @@ MAX_CHARS = 48_000_000         # of transcripts held in all; the longest unused 
 MAX_ONE = 24_000_000           # of one agent's, the latest
 SLICE = 0.02                   # seconds of work before the event loop gets a turn
 BATCH = 50                     # rows read at a time
-CANDIDATES = 150
+CANDIDATES = 400               # passages whose wording is looked at closely, for each agent
+WINDOW = 160                   # characters in which words count as standing together
+# Words of a question that say nothing about what is looked for.
+ASKING = frozenset("did do does done we i me my you your our us be been was were will would could should can has have had than then much many there about into "
+                   "if not no any so also just get got".split())
 READ_CHARS = 12_000            # what reading on from a place returns
 KINDS = {"wrote": "what it wrote", "command": "what it ran", "output": "the output it got", "received": "what it was sent",
          "summary": "a summary of its earlier work"}
@@ -134,6 +138,20 @@ def split(text: str) -> list[tuple[int, str]]:
     return [*out, (at, text[at:])]
 
 
+def together(text: str, rare: dict[str, float]) -> float:
+    """How much of what is looked for stands close together somewhere in the text: words of one sentence are about each other,
+    words that are merely in the same file often are not. `rare`: the words, and what each is worth."""
+    places = sorted((m.start(), w) for w in rare for m in re.finditer(r"(?<![a-z0-9])" + re.escape(w[:max(4, len(w) - 3)] if len(w) > 4 else w), text, re.IGNORECASE))
+    best, first, inside = 0.0, 0, []
+    for at, w in places:
+        inside.append(w)
+        while at - places[first][0] > WINDOW:
+            inside.pop(0)
+            first += 1
+        best = max(best, sum(rare[x] for x in set(inside)))
+    return best
+
+
 class _Index:
     """One agent's history. A connection of its own, so that letting go of it frees all of it at once."""
 
@@ -144,7 +162,7 @@ class _Index:
         self.lead = ""                                          # what the agent last said it was doing
         self.conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         self.conn.execute("PRAGMA temp_store=MEMORY")           # nothing of this in a temporary file either
-        self.conn.execute("CREATE TABLE p (id INTEGER PRIMARY KEY, seq INT, block INT, start INT, kind TEXT, at TEXT, files TEXT, text TEXT, about TEXT)")
+        self.conn.execute("CREATE TABLE p (id INTEGER PRIMARY KEY, seq INT, block INT, start INT, kind TEXT, at TEXT, files TEXT, text TEXT, about TEXT, command TEXT)")
         if use_fts:
             self.conn.execute("CREATE VIRTUAL TABLE f USING fts5(text, about, files, content='p', content_rowid='id', tokenize=\"porter unicode61 remove_diacritics 2\")")
 
@@ -152,7 +170,7 @@ class _Index:
         self.seq = row["seq"]
         content = json.loads(row["content"])
         for n, kind, text, block in pieces(row["role"], content):
-            name, about, file = "", "", ""
+            name, about, file, said = "", "", "", ""
             if kind == "command":
                 args = block.get("input") if isinstance(block.get("input"), dict) else {}
                 name, file = str(block.get("name")), str(args.get("path") or args.get("file") or args.get("source") or "")
@@ -170,8 +188,8 @@ class _Index:
                 files = " ".join(dict.fromkeys([*([file] if file else []), *FILE.findall(part)[:40]]))
                 names = " ".join(CAMEL.sub(lambda m: f"{m[0][0]} {m[0][1]}", w) for w in re.findall(r"\b\w*[a-z0-9][A-Z]\w*\b", part)[:60])
                 values = (part, f"{before} {about} {names}", files)
-                cur = self.conn.execute("INSERT INTO p (seq, block, start, kind, at, files, text, about) VALUES (?,?,?,?,?,?,?,?)",
-                                        (row["seq"], n, start, kind, row["created_at"], files, part, values[1]))
+                cur = self.conn.execute("INSERT INTO p (seq, block, start, kind, at, files, text, about, command) VALUES (?,?,?,?,?,?,?,?,?)",
+                                        (row["seq"], n, start, kind, row["created_at"], files, part, values[1], " ".join(said.split()) if kind == "output" else ""))
                 if self.fts:
                     self.conn.execute("INSERT INTO f (rowid, text, about, files) VALUES (?,?,?,?)", (cur.lastrowid, *values))
                 before = part[-OVERLAP:]
@@ -204,36 +222,40 @@ class _Index:
         return {i: idf * c * 2.2 / (c + 1.2) for i, c in counts.items()}
 
     def search(self, query: str, only: tuple[str, list]) -> list[tuple[float, dict]]:
-        """Scored passages, best first. Anything in quotation marks has to be there; of the other words, at least half."""
+        """Scored passages, best first. Anything in quotation marks has to be there. Of the other words at least half, not
+        counting those that this history does not have at all, and never fewer than a third of all."""
         phrases = [p for p in re.findall(r'"([^"]+)"', query) if words(p)]
-        loose = [w for w in terms(re.sub(r'"[^"]*"', " ", query))] if re.sub(r'"[^"]*"|\W', "", query) else []
+        rest = re.sub(r'"[^"]*"', " ", query)
+        loose = terms(rest) if words(rest) else []
+        loose = [w for w in loose if w not in ASKING] or loose
         # A name with signs in it (rate_limit.py, p99=412ms) is looked for as it stands as well as word by word.
-        named = [n for n in re.findall(r"\w+(?:[._/=:@-]+\w+)+", re.sub(r'"[^"]*"', " ", query))]
+        named = [n for n in re.findall(r"\w+(?:[._/=:@-]+\w+)+", rest)]
         must = [self._having(p) for p in phrases]
         have = {w: self._having(w) for w in loose}
         ids = set(must[0]).intersection(*must[1:]) if must else {i for found in have.values() for i in found}
         if not ids:
             return []
-        extra = [self._having(n) for n in named] + ([self._having(" ".join(words(query)))] if len(words(query)) > 1 else [])
-        need = 0 if must else math.ceil(len(loose) / 2)
+        extra = [self._having(n) for n in named] + ([self._having(" ".join(words(rest)))] if len(words(rest)) > 1 else [])
+        known = {w: found for w, found in have.items() if found}
+        need = 0 if must else max(math.ceil(len(known) / 2), math.ceil(len(loose) / 3))
         scored = []
         for i in ids:
-            hits = [found[i] for found in have.values() if i in found]
-            if len(hits) < need:
-                continue
-            share = len(hits) / len(loose) if loose else 1.0
-            scored.append(((sum(hits) + sum(found[i] for found in must)) * (0.5 + 0.5 * share) + sum(found.get(i, 0.0) for found in extra), i))
+            hits = [found[i] for found in known.values() if i in found]
+            if len(hits) >= need:
+                share = len(hits) / len(loose) if loose else 1.0
+                scored.append(((sum(hits) + sum(found[i] for found in must)) * (0.5 + 0.5 * share) + sum(found.get(i, 0.0) for found in extra), i))
         scored.sort(key=lambda x: (-x[0], -x[1]))
+        total = self.conn.execute("SELECT COUNT(*) FROM p").fetchone()[0]
+        rare = {w: math.log(1 + (total - len(found) + 0.5) / (len(found) + 0.5)) for w, found in known.items()}
         out: list[tuple[float, dict]] = []
-        self.conn.row_factory = sqlite3.Row
         for score, i in scored:
-            row = self.conn.execute(f"SELECT id, seq, block, start, kind, at, files, text FROM p WHERE id=? {only[0]}", (i, *only[1])).fetchone()
+            row = self.conn.execute(f"SELECT id, seq, block, start, kind, at, files, text, command FROM p WHERE id=? {only[0]}", (i, *only[1])).fetchone()
             if row:
-                out.append((score * WEIGHT[row["kind"]], dict(row)))
+                p = dict(zip(("id", "seq", "block", "start", "kind", "at", "files", "text", "command"), row))
+                out.append(((score + together(f"{p['command']} {p['files']} {p['text']}", rare)) * WEIGHT[p["kind"]], p))
                 if len(out) >= CANDIDATES:
                     break
-        self.conn.row_factory = None
-        return sorted(out, key=lambda x: -x[0])
+        return sorted(out, key=lambda x: (-x[0], -x[1]["id"]))
 
     def shown(self, p: dict) -> str:
         """A passage with what is around it in the same text."""
@@ -256,6 +278,7 @@ class History:
     def forget(self, agent_ids: list[str]) -> None:
         for a in agent_ids:
             self._open.pop(a, None)
+            self._busy.pop(a, None)
 
     def forget_namespace(self, namespace: str) -> None:
         """Called when its keys are dropped, which another thread may do."""
@@ -265,26 +288,21 @@ class History:
 
     async def _ready(self, agent_id: str) -> _Index:
         """The agent's index, up to date. Other work goes on while a long transcript is read."""
-        lock = self._busy.setdefault(agent_id, asyncio.Lock())
-        try:
-            async with lock:
-                index = self._open.get(agent_id)
-                if index is None:
-                    namespace = self.db.val("SELECT t.namespace_id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE a.id=?", agent_id)
-                    index = self._open[agent_id] = _Index(namespace, self.fts)
-                    index.seq, index.cut_off = self._start(agent_id)
-                self._open.move_to_end(agent_id)
-                began = time.monotonic()
-                while rows := self.db.all("SELECT seq, role, content, created_at FROM transcript WHERE agent_id=? AND seq > ? ORDER BY seq LIMIT ?",
-                                          agent_id, index.seq, BATCH):
-                    for row in rows:
-                        index.add(row)
-                        if time.monotonic() - began > SLICE:
-                            await asyncio.sleep(0)
-                            began = time.monotonic()
-        finally:
-            if not lock.locked():
-                self._busy.pop(agent_id, None)
+        async with self._busy.setdefault(agent_id, asyncio.Lock()):          # two at once would both add the same rows
+            index = self._open.get(agent_id)
+            if index is None:
+                namespace = self.db.val("SELECT t.namespace_id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE a.id=?", agent_id)
+                index = self._open[agent_id] = _Index(namespace, self.fts)
+                index.seq, index.cut_off = self._start(agent_id)
+            self._open.move_to_end(agent_id)
+            began = time.monotonic()
+            while rows := self.db.all("SELECT seq, role, content, created_at FROM transcript WHERE agent_id=? AND seq > ? ORDER BY seq LIMIT ?",
+                                      agent_id, index.seq, BATCH):
+                for row in rows:
+                    index.add(row)
+                    if time.monotonic() - began > SLICE:
+                        await asyncio.sleep(0)
+                        began = time.monotonic()
         held = sum(i.chars for i in self._open.values())
         for a in list(self._open):
             if held <= MAX_CHARS or a == agent_id:
@@ -329,6 +347,8 @@ class History:
             taken |= {(*here, p["id"]), same_text}
             hit = {"agent_id": a, "place": f"{a}:{p['seq']}.{p['block']}" + (f"+{p['start']}" if p["start"] else ""), "at": p["at"],
                    "from": KINDS[p["kind"]], "text": index.shown(p)}
+            if p["command"]:
+                hit["command"] = p["command"]
             if index.cut_off:
                 hit["note"] = "The oldest part of this agent's history is too long ago to be searched."
             out.append(hit)

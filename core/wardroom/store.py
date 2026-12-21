@@ -704,7 +704,7 @@ def _server_result_summary(block: dict) -> str:
 
 
 def _summary_line(meta: dict) -> str:
-    size = f" when the session had grown to about {meta['tokens']:,} tokens" if meta.get("tokens") else ""
+    size = f" when the session had grown to about {round(meta['tokens'], -3):,} tokens" if meta.get("tokens") else ""
     return f"Earlier work was summarised{size}{', while the agent was at rest' if meta.get('at_rest') else ''}. The full history above is kept."
 
 

@@ -12,7 +12,22 @@ import { holdText, holdTone } from '../../components/mission-hold.js';
 import { acceptanceOf } from '../../lib/missions.js';
 import { stateSentence } from './words.js';
 
-/** How far through its life the agent is: a thin meter and the number, only when ageing is switched on. */
+/** How full its session is before the earlier part is summarised, and how often it has been. */
+function Session({ session, age }) {
+  if (age && age.lifespan) return html`<${Age} age=${age} />`;
+  if (!session || !session.tokens || !session.compact_at) return null;
+  const { tokens, compact_at: at, compactions: n, handover_after: most } = session;
+  const pct = (100 * tokens) / at;
+  const title = `Its session holds ${tokens.toLocaleString()} tokens. At ${at.toLocaleString()} the earlier part is summarised.`
+    + (most ? ` After ${plural(most, 'full session')} summarised, it hands over to a successor.` : '');
+  return html`<span class=${cx('agh-age', pct >= 85 && 'is-old')} title=${title}>
+    <span class="agh-age-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.min(100, Math.round(pct))}
+      aria-label="How full its session is"><i style=${`width:${Math.min(100, Math.max(2, pct))}%`}></i></span>
+    ${`session ${pct < 1 ? 'under 1' : Math.min(100, Math.round(pct))}% full`}${n ? `, summarised ${n === 1 ? 'once' : `${n} times`}` : ''}
+  </span>`;
+}
+
+/** How far through its life the agent is, where the user has set a size at which it hands over. */
 function Age({ age }) {
   if (!age || !age.lifespan || !age.tokens) return null;
   const pct = Math.round(age.pct);
@@ -82,7 +97,7 @@ export function AgentHeader({ ctx, lineage, compact, children }) {
       <span>${cost ? `${fmtCost(cost)} spent` : 'nothing spent yet'}</span>
       <span>generation ${agent.generation || 1}${parent ? html`, ${parent.heir_id === agent.id ? 'heir of' : 'descended from'}
         ${' '}<${AgentLink} agent=${parent} />` : agent.parent_id ? ', of a parent that no longer exists' : ''}</span>
-      <${Age} age=${retired ? null : agent.age} />
+      ${retired ? null : html`<${Session} session=${agent.session} age=${agent.age} />`}
       ${!retired && agent.pending_inbox > 0 && agent.status !== 'queued' ? html`<span class="text-warn">${plural(agent.pending_inbox, 'item')} waiting in its queue</span>` : null}
     </p>
     ${notes.map((n, i) => html`<p key=${i} class=${cx('agh-alert', `is-${n.tone}`)} role=${n.tone === 'err' ? 'alert' : 'status'}>${n.text}</p>`)}
