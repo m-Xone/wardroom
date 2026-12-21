@@ -50,9 +50,9 @@ jobs:
             New-LocalUser wrtrial -Password (ConvertTo-SecureString $pw -AsPlainText -Force) | Out-Null
             Add-LocalGroupMember -SID S-1-5-32-545 -Member wrtrial
             $env:TRIAL_PASSWORD = $pw
-            python $src\as_user.py wrtrial C:\Users\Public\trial\log.txt 1200 $py -X utf8 -u $src\trial2.py
+            python $src\as_user.py wrtrial C:\Users\Public\trial\log.txt 1200 $py -X utf8 -u $src\trial3.py
           } else {
-            python -X utf8 -u $src\trial2.py
+            python -X utf8 -u $src\trial3.py
           }
           $code = $LASTEXITCODE
           if (Test-Path C:\Users\Public\trial\summary.md) { Get-Content C:\Users\Public\trial\summary.md | Add-Content $env:GITHUB_STEP_SUMMARY }

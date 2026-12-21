@@ -168,6 +168,26 @@ def private_station(name: str, user_sid: str, sids: list) -> tuple[str, object]:
     return f"{name}\\d", (winsta, desk)
 
 
+def unnamed_station(user_sid: str, sids: list) -> tuple[str, object]:
+    """A window station with NO name (names are reserved for administrators, so a named one is refused). The calling
+    process is moved onto it, and a child it starts inherits it: that child cannot name or reach the interactive
+    WinSta0 or its Default desktop. Returns (\"<auto-name>\\\\d\", keep-alive handles). Call this in the process that
+    will CreateProcess, and let it exit afterwards; it does not restore the caller's old station."""
+    for fn in ("CreateWindowStationW", "OpenWindowStationW", "GetProcessWindowStation", "CreateDesktopW"):
+        getattr(u32, fn).restype = P
+    grants = f"(A;;GA;;;{user_sid})(A;;GA;;;SY)" + "".join(f"(A;;GA;;;{s})" for s in sids)
+    sta = u32.CreateWindowStationW(None, 0, 0x02000000, None)      # NULL name, MAXIMUM_ALLOWED
+    check(sta, "CreateWindowStation(NULL)")
+    check(u32.SetUserObjectSecurity(P(sta), C.byref(W.DWORD(4 | 0x10)), _sd("D:" + grants)), "station access list")
+    check(u32.SetProcessWindowStation(P(sta)), "SetProcessWindowStation(unnamed)")
+    desk = u32.CreateDesktopW("d", None, None, 0, 0x10000000, None)
+    check(desk, "CreateDesktop on unnamed station")
+    check(u32.SetUserObjectSecurity(P(desk), C.byref(W.DWORD(4 | 0x10)), _sd("D:" + grants + "S:(ML;;NW;;;LW)")), "desktop access list")
+    name = C.create_unicode_buffer(256)
+    u32.GetUserObjectInformationW(sta, 2, name, 256, None)
+    return f"{name.value}\\d", (sta, desk)
+
+
 CreateIoCompletionPort = _sig(k32, "CreateIoCompletionPort", W.HANDLE, W.HANDLE, W.HANDLE, P, W.DWORD)
 GetQueued = _sig(k32, "GetQueuedCompletionStatus", W.BOOL, W.HANDLE, C.POINTER(W.DWORD), C.POINTER(P), C.POINTER(P), W.DWORD)
 QueryImage = _sig(kbase, "QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD))
