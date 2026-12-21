@@ -153,6 +153,34 @@ def test_archived_threads_are_left_out(tmp_path):
     assert attention(api)["items"] == []
 
 
+def test_what_a_new_install_may_spend(tmp_path):
+    """Enough for a crew at work for days; a limit that somebody has set stays as it is."""
+    api, app = make_api(tmp_path)
+    limits = app.store.limits(LOCAL)
+    assert [limits[k] for k in ("mission_budget_usd", "long_mission_budget_usd", "goal_budget_usd", "daily_budget_usd")] == [250, 1500, 2500, 1000]
+    asyncio.run(http(api, "PATCH", "/api/settings", {"limits": {"mission_budget_usd": 20}}))
+    assert app.store.limits(LOCAL)["mission_budget_usd"] == 20
+
+
+def test_close_to_the_daily_limit_is_said_while_agents_are_at_work(tmp_path):
+    api, app = make_api(tmp_path)
+    lead = app.store.create_thread("Spend")["lead_agent_id"]
+    asyncio.run(http(api, "PATCH", "/api/settings", {"limits": {"daily_budget_usd": 10}}))
+
+    def spend(cost):
+        app.db.add_usage(LOCAL, "m", {"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": cost})
+    app.db.update("agents", lead, status="running")
+    spend(7.9)
+    assert attention(api)["items"] == []
+    spend(0.2)
+    out = attention(api)
+    assert kinds(out) == ["daily_soon"] and out["items"][0]["cap_usd"] == 10 and "8.10 spent of $10.00" in out["items"][0]["detail"]
+    app.db.update("agents", lead, status="idle")
+    assert attention(api)["items"] == []                               # nothing is about to pause
+    spend(2)
+    assert kinds(attention(api)) == ["daily_limit"]
+
+
 def test_the_daily_limit_is_listed_when_reached(tmp_path):
     api, app = make_api(tmp_path)
     thread = app.store.create_thread("Spend")

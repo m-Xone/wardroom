@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from wardroom.store import DEFAULT_LIMITS  # noqa: E402
 from wardroom import config, runtime as rt  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.db import LOCAL, now  # noqa: E402
@@ -842,7 +843,7 @@ def test_a_long_mission_gets_the_users_long_budget_and_more_inspections(tmp_path
     assert json.loads(m["data"])["budget_usd"] == 250 and app.orch.max_inspections(m) == 5 and "A long mission" in app.orch.work_order(m)
     app.apply_global_settings({"limits": {"long_mission_budget_usd": 0}})
     m = app.store.mission_row(app.orch.submit(c["tid"], "t", "b", c["lead"], profile="long")["id"])
-    assert json.loads(m["data"])["budget_usd"] == 20                    # saying it is long does not raise what may be spent
+    assert json.loads(m["data"])["budget_usd"] == DEFAULT_LIMITS["mission_budget_usd"]                    # saying it is long does not raise what may be spent
 
 
 def test_a_question_s_default_applies_only_when_its_time_has_come(tmp_path):

@@ -130,6 +130,7 @@ def test_a_paused_or_errored_inspector_holds_the_mission_like_any_agent(tmp_path
 
 def test_a_budget_hold_delays_the_check_and_raising_it_starts_it(tmp_path):
     app = make_app(tmp_path)
+    app.apply_global_settings({"limits": {"mission_budget_usd": 20}})
     c = briefed_crew(app)
     finish(app, c)
     spend(app, c["worker"], 25)                                    # over the $20 budget: nothing new is staffed
