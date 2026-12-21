@@ -141,7 +141,7 @@ exist. `403` means that only an administrator may do this: everything under `/ap
 { "id": "sb_…", "thread_id": "th_…", "name": "main",
   "image": "wardroom-sandbox:latest",   // "" in the process tier, which has no image
   "runtime": "runsc",         // the container runtime (runsc, runc, crun, kata-fc, …), or "bwrap" in the process tier
-  "mode": "gvisor",           // the isolation tier it was created in: gvisor | container | process (ARCHITECTURE §7.1)
+  "mode": "gvisor",           // the isolation tier it was created in: gvisor | container | process | basic (ARCHITECTURE §7.1)
   "network": "egress",        // egress | none: what was asked for
   "egress": "proxy",          // how it is actually wired: direct (firewalled bridge, public internet) |
                               //   proxy (only the allowlist proxy is reachable) | none (no network)

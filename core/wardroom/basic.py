@@ -10,6 +10,7 @@ tries what must not work. If one attempt succeeds, or cannot be made, the tier i
 
     check() -> Ready                    made afresh; raises NotSafe
     backend(cfg, ready)                 an object with the methods described in sandbox_backends.py
+    clean(cfg)                          if it has one: called once when Wardroom starts, to end what a crash left running
 """
 from __future__ import annotations
 
@@ -38,9 +39,17 @@ class Ready:
 class System:
     check: Callable[["Config"], Awaitable[Ready]]
     backend: Callable[["Config", Ready], Any]
+    clean: Callable[["Config"], None] | None = None
 
 
-SYSTEMS: dict[str, System] = {}         # sys.platform as sandbox_detect names it -> how
+def _mac():
+    from . import basic_mac             # it imports this module
+    return basic_mac
+
+
+SYSTEMS: dict[str, System] = {          # sys.platform as sandbox_detect names it -> how
+    "darwin": System(lambda cfg: _mac().check(cfg), lambda cfg, ready: _mac().backend(cfg, ready), lambda cfg: _mac().clean(cfg)),
+}
 
 
 async def check(cfg: "Config", host: str) -> tuple[Ready | None, str]:
