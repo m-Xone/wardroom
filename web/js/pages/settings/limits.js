@@ -77,7 +77,7 @@ const COUNTS = [
   ['rest_compact_at_tokens', 'Summarise early at rest at (tokens)', 0, 900000, 10000,
     'An agent that has been quiet for most of an hour is summarised from this size on, so that waking it later costs little. Lower saves money and loses detail. 0 for never.'],
   ['keep_recent_tokens', 'Kept word for word (tokens)', 5000, 200000, 5000,
-    'How much of the latest part stays as it is when the rest is summarised. At most a quarter of the size above.'],
+    'How much of the latest part stays as it is when the rest is summarised, at most. It can be less, where that lets the summary be made from what is in the model’s cache. Never more than a quarter of the size above, but the latest answer always stays.'],
   ['compactions_before_handover', 'Summaries before handing over', 0, 50, 1,
     'After this many, the agent writes a handover note (its testament) and a successor takes over. 0 for never.'],
   ['lifespan_tokens', 'Hand over at (tokens)', 0, 2000000, 1000,

@@ -194,6 +194,24 @@ def test_what_an_account_may_not_have_and_what_a_session_cannot_are_kept_apart(t
     on_shared(tmp_path, monkeypatch, scenario)
 
 
+def test_what_the_organizations_account_may_not_have_is_no_matter_for_a_person_with_a_key(tmp_path, monkeypatch):
+    async def scenario(here, api, new, turn):
+        core, opus = here.core, "claude-opus-5-5"
+        await here.save("ann")
+        for feature in ("ondemand", "ttl1h"):
+            core.provider._down.drop(feature, opus, "", True)
+        hers, his = (core.store.agent_row(new(who)) for who in ("ann", "bob"))
+        assert [core.compaction._can(a) for a in (hers, his)] == [True, False] and [core.compaction._ttl(a) for a in (hers, his)] == ["1h", "5m"]
+        await turn(hers["id"]), await turn(his["id"])
+        assert rows(core, hers["id"], "compaction") and not rows(core, his["id"], "compaction")
+        # An answer in the place of a summary is held against the account that gave it.
+        api.ignores_compaction = True
+        for _ in range(2):
+            await turn(new("ann"))
+        assert not core.provider.compacts(opus, "ag_new", here.ids["ann"]) and [k for k in core.provider._down.sessions] == []
+    on_shared(tmp_path, monkeypatch, scenario)
+
+
 # ------------------------------------------------------------------ the prompt cache
 def test_the_cache_of_another_account_is_not_reckoned_with(tmp_path, monkeypatch):
     async def scenario(here, api, new, turn):

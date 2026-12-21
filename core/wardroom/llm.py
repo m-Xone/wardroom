@@ -83,6 +83,7 @@ class Provider(Protocol):
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult: ...
     def credentials(self) -> dict: ...
     def forget(self, user_id: str) -> None: ...          # this person's own key has changed
+    def forget_sessions(self, agent_ids: list[str]) -> None: ...          # these agents are deleted
 
 
 # ------------------------------------------------------------------------------------------------ live
@@ -145,6 +146,25 @@ def after_handover(content: list[dict]) -> list[dict]:
     answered = {b.get("tool_use_id") for b in content}
     return [b for i, b in enumerate(content) if i >= last or not (
         b.get("type") in ("thinking", "redacted_thinking", "connector_text", "tool_use") or (b.get("type") == "server_tool_use" and b.get("id") not in answered))]
+
+
+def taken_over(messages: list[dict]) -> list[dict]:
+    """`after_handover` for a whole session: answers were once stored with everything in them, and the tool calls of the first model
+    carried out. Their results go as well. No message disappears, so that the roles still take turns."""
+    if not has_handover(messages):
+        return messages
+    out, gone = [], set()
+    for m in messages:
+        if has_handover([m]):
+            content = after_handover(m["content"])
+            gone |= {b["id"] for b in m["content"] if b.get("type") == "tool_use"} - {b["id"] for b in content if b.get("type") == "tool_use"}
+            m = {**m, "content": content}
+        elif gone and m["role"] == "user" and isinstance(m["content"], list):
+            content = [b for b in m["content"] if not (b.get("type") == "tool_result" and b.get("tool_use_id") in gone)]
+            if len(content) < len(m["content"]):
+                m = {**m, "content": content or [{"type": "text", "text": "[Tool calls that another model had made here, and their results, are left out.]"}]}
+        out.append(m)
+    return out
 
 
 def quoted(text: str) -> str:
@@ -387,6 +407,11 @@ class LiveProvider:
         self._own.pop(user_id, None)
         self._own_down.pop(user_id, None)
 
+    def forget_sessions(self, agent_ids: list[str]) -> None:
+        for down in (self._down, *(d for _, d in self._own_down.values())):
+            for key in [k for k in down.sessions if k[0] in agent_ids]:
+                del down.sessions[key]
+
     # -- request shaping -------------------------------------------------------------------------
     def _features(self, model_id: str, down: TurnedDown, session: str = "") -> set[str]:
         m = models.get(model_id)
@@ -465,6 +490,7 @@ class LiveProvider:
             sent = history(sent, False, "binding" in feats, req.kept)
         if "ondemand" in feats:
             sent = history(sent, True)
+        sent = taken_over(sent)
         sent = as_named(sent) if "handovers" in feats else without_handovers(sent)
         if "earlier_thinking" not in feats:
             sent = [m for m in map(without_thinking, sent) if m["content"]]
@@ -646,6 +672,9 @@ class MockProvider:
         return {"present": True, "source": "mock", "kind": "none", "detail": "Scripted offline model; no credentials are used"}
 
     def forget(self, user_id: str) -> None:
+        pass
+
+    def forget_sessions(self, agent_ids: list[str]) -> None:
         pass
 
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:

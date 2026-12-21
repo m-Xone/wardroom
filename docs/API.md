@@ -426,7 +426,7 @@ hold a few more than `limit`.
                 "question_reminder_minutes": 0,                               // remind the user once of an unanswered question; 0 = never
                 "compact_at_tokens": 900000,   // 100000..900000; session size at which the earlier part is summarised (less where the model's window is smaller)
                 "rest_compact_at_tokens": 400000,   // 0..900000; the same for an agent at rest, before the prompt cache runs out; 0 = never
-                "keep_recent_tokens": 40000,   // 5000..200000; how much of the latest part stays word for word; at most a quarter of the above is used
+                "keep_recent_tokens": 40000,   // 5000..200000; upper limit of how much of the latest part stays word for word: less where that lets the summary be made from the prompt cache, and never more than a quarter of compact_at_tokens; the latest answer always stays
                 "compactions_before_handover": 3,   // 0..50; summaries of a full session after which an agent hands its seat over; 0 = never
                 "lifespan_tokens": 0,          // 0..2000000; prompt size at which an agent is asked to hand over all the same; 0 = none
                 "estate_size": 12,             // 3..40; active lessons per bucket of the estate, and shown to a newborn per bucket

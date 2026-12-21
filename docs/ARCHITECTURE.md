@@ -395,8 +395,8 @@ The system is built to spend tokens freely on reasoning and almost nothing on re
 
 ### Long sessions (`compaction.py`)
 
-When a session has grown to `compact_at_tokens` (default 900,000), Wardroom asks the API for a summary of all but the latest
-`keep_recent_tokens` (default 40,000) of it, with the on-demand compaction of the Messages API (beta `compact-2026-09-04`).
+When a session has grown to `compact_at_tokens` (default 900,000), Wardroom asks the API for a summary of all but the latest part, which
+is at most `keep_recent_tokens` (default 40,000), and less where that lets the summary be made from the prompt cache, with the on-demand compaction of the Messages API (beta `compact-2026-09-04`).
 
 * **What is stored.** The transcript stays append-only and complete. The summary is one more row, with the role `compaction`,
   that says up to which row it reads. What the model is sent is derived from the rows: the latest summary, exactly as the API
@@ -431,7 +431,7 @@ When a session has grown to `compact_at_tokens` (default 900,000), Wardroom asks
   whose work is over, whose thread is archived, that is held by a spending limit, or that will be woken before the cache runs out anyway.
   A session whose cut is no longer in the cache is left as it is, since writing it there first costs more than is saved. At most three run at a
   time, in places that no agent needs, and one is called off when its agent is woken. What such a call has cost by then
-  is not known and not counted, as with any call that is interrupted. Looking for candidates opens nothing that is encrypted, so it
+  is not known and not counted, as with any call that is interrupted; if the answer is there at that moment, it is counted and kept. Looking for candidates opens nothing that is encrypted, so it
   keeps no keys in memory.
 * **Whose key.** On a shared install a summary is written with the credential of the thread's owner, as every call for the thread is,
   and is recorded as paid by them. If their key is refused, used up, or may not go where calls go now, the work waits and they are told;

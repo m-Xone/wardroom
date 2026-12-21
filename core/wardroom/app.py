@@ -436,6 +436,7 @@ class App:
         with self.db.tx():
             drop_thread(self.db.conn, thread_id)
         self.history.forget(agent_ids)
+        self.provider.forget_sessions(agent_ids)
         if self.db.seal:                 # at once: whatever is still said about it belongs to nobody, and is under no key of its own
             self.db.seal.forget_thread(namespace, thread_id)
             self.db.run("DELETE FROM events WHERE thread_id=?", thread_id)

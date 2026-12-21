@@ -17,7 +17,7 @@ import re
 import time
 from datetime import datetime
 from collections import Counter, deque
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Coroutine
 
 from . import models, prompts, tools
 from .crypto import CryptoError
@@ -290,8 +290,7 @@ class Runtime:
             busy[pool] += 1
             running[owner] += 1
             leads[owner] += pool == "lead"
-            self.turn_seats[agent_id] = (agent["role"], owner)
-            self.turns[agent_id] = asyncio.create_task(self._guarded_turn(agent_id))
+            self._begin(agent, owner, self._guarded_turn(agent_id))
             if probing.get(payer):
                 probing[payer] = False          # one agent finds out whether the API is back; the others wait for its answer
         self._periodic()
@@ -314,7 +313,10 @@ class Runtime:
         """Large sessions, before the prompt cache runs out: a few at a time, and only in places that are free."""
         shared, owners = self.store.shared_limits(), Counter(owner for _, owner in self.turn_seats.values())
         each = shared["max_agents_per_user"]
+        wakeable = set(self.store.wakeable_agents())         # work that waits, for a limit to be lifted for example
         for a in self.app.compaction.due():
+            if a["id"] in wakeable:
+                continue
             if len(self.at_rest) >= REST_AT_ONCE or len(self.turns) >= shared["max_concurrent_agents"]:
                 break
             owner = self.store.owner_of(a["thread_id"])
@@ -323,8 +325,7 @@ class Runtime:
             self.app.compaction.looked_at(a)
             owners[owner] += 1
             self.at_rest.add(a["id"])
-            self.turn_seats[a["id"]] = (a["role"], owner)
-            self.turns[a["id"]] = asyncio.create_task(self._guarded_turn(a["id"], self.app.compaction.at_rest))
+            self._begin(a, owner, self._guarded_turn(a["id"], self.app.compaction.at_rest))
 
     async def _reap(self) -> None:
         try:
@@ -377,6 +378,20 @@ class Runtime:
         self.resume_errors(lambda owner: owner == user_id)
 
     # ================================================================== a turn
+    def _begin(self, agent: dict, owner: str | None, turn: Coroutine) -> None:
+        agent_id = agent["id"]
+        self.turn_seats[agent_id] = (agent["role"], owner)
+        task = self.turns[agent_id] = asyncio.create_task(turn)
+        task.add_done_callback(lambda _: self._ended(agent_id))        # a task cancelled before its first step runs none of its own code
+
+    def _ended(self, agent_id: str) -> None:
+        self.turns.pop(agent_id, None)
+        self.turn_seats.pop(agent_id, None)
+        self.claimed.pop(agent_id, None)
+        self.interrupts.discard(agent_id)
+        self.at_rest.discard(agent_id)
+        self.poke()
+
     async def _guarded_turn(self, agent_id: str, work=None) -> None:
         """`work`: what to do for a resting agent in the place of a turn; its status is not touched for that."""
         try:
@@ -404,13 +419,6 @@ class Runtime:
             except Exception:
                 pass
             self._give_up_task(agent_id, f"an internal error stopped this agent: {e}")
-        finally:
-            self.turns.pop(agent_id, None)
-            self.turn_seats.pop(agent_id, None)
-            self.claimed.pop(agent_id, None)
-            self.interrupts.discard(agent_id)
-            self.at_rest.discard(agent_id)
-            self.poke()
 
     def _repair(self, agent_id: str) -> None:
         last = self.app.db.one("SELECT role, content FROM transcript WHERE agent_id=? ORDER BY seq DESC LIMIT 1", agent_id)
@@ -568,14 +576,20 @@ class Runtime:
         call = asyncio.ensure_future(self.app.provider.complete(req, on_delta))
         self.calls[aid] = call
         try:
-            return await call
+            await asyncio.wait({call})           # `await call` would cancel it along with the turn, and lose an answer that is just there
         except asyncio.CancelledError:
-            if aid in self.interrupts and call.cancelled():
-                raise Interrupted() from None
-            call.cancel()
-            raise
+            if not call.done():
+                call.cancel()
+                await asyncio.wait({call})
+            if call.cancelled() or call.exception():
+                raise
+            # The answer came first, and is paid for: it is counted and stored, and the turn ends where it would wait next.
+            asyncio.current_task().cancel()
         finally:
             self.calls.pop(aid, None)
+        if call.cancelled():
+            raise Interrupted() if aid in self.interrupts else asyncio.CancelledError()
+        return call.result()
 
     async def _turn(self, agent_id: str) -> None:
         store = self.store

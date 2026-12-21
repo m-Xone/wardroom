@@ -468,6 +468,47 @@ def test_what_the_first_model_left_behind_is_neither_kept_nor_carried_out(tmp_pa
     assert after_handover([thought, lost]) == [thought, lost]
 
 
+@pytest.mark.parametrize("knows", [True, False], ids=["known", "unknown"])
+def test_answers_stored_whole_are_sent_without_what_the_first_model_did(tmp_path, monkeypatch, knows):
+    api = StrictAPI(lambda n, body: "Yes.")
+    if not knows:
+        api.knows = tuple(k for k in api.knows if "fallback" not in k)
+
+    def result(n: int) -> dict:
+        return {"type": "tool_result", "tool_use_id": f"toolu_{n}", "content": f"result {n}"}
+
+    async def scenario(app, c, turn):
+        w, add = c["worker"], app.store.append_transcript
+        old = {**{k: v for k, v in TOOK_OVER.items() if k != "from"}, "from_": TOOK_OVER["from"]}
+        thought = {"type": "redacted_thinking", "data": "of the first model"}
+        add(w, "user", [{"type": "text", "text": "hi"}])
+        add(w, "assistant", [thought, {"type": "text", "text": "I will"}, tool(900), old, tool(901)])
+        add(w, "user", [result(900), result(901), {"type": "text", "text": "a message"}])
+        add(w, "assistant", [thought, tool(902), old, {"type": "text", "text": "Never mind."}])
+        add(w, "user", [result(902)])                                  # nothing is left of this one
+        stored = [r["content"] for r in rows(app, w, "assistant")]
+        await turn(w)
+        sent = api.seen[-1]["messages"]
+        made = [b["id"] for m in sent if m["role"] == "assistant" for b in m["content"] if b["type"] == "tool_use"]
+        got = [b["tool_use_id"] for m in sent if m["role"] == "user" and isinstance(m["content"], list) for b in m["content"] if b["type"] == "tool_result"]
+        assert app.store.agent_row(w)["error"] is None and made == got == ["toolu_901"] and "of the first model" not in str(sent)
+        assert "I will" in str(sent) and "a message" in str(sent) and "are left out" in str(sent) and "Go on." in str(sent)
+        assert [m["role"] for m in sent if m["role"] != "system"][:5] == ["user", "assistant", "user", "assistant", "user"]
+        assert not knows or api.refused == []                          # not by way of an error, whose words may change
+        assert [r["content"] for r in rows(app, w, "assistant")][:2] == stored
+    play(tmp_path, monkeypatch, api, scenario)
+
+
+def test_what_was_turned_down_for_a_deleted_agent_is_forgotten(tmp_path, monkeypatch):
+    async def scenario(app, c, turn):
+        other, down = crew(app, title="Another"), app.provider._down
+        for a in (c["lead"], c["worker"], other["lead"]):
+            down.drop("ondemand", OPUS, a, False)
+        await app.delete_thread(c["tid"])
+        assert list(down.sessions) == [(other["lead"], OPUS)]
+    play(tmp_path, monkeypatch, StrictAPI(lambda n, body: "Yes."), scenario)
+
+
 @pytest.mark.parametrize("says,code", [("messages: the `compaction` block must come first", "compaction_block_misplaced"),
                                        ("messages.3.content.1: `fallback` blocks are not supported here", None),
                                        ("something about compact context", None), ("messages.2: role 'system' is not allowed at this position", None),
@@ -783,6 +824,104 @@ def test_a_message_comes_before_a_summary_at_rest(tmp_path, monkeypatch):
                 break
         assert api.turns == 1 and api.summaries == 0 and "Are you there?" in str(api.seen[0]["messages"][-1])
         assert app.store.agent_row(lead)["status"] == "idle" and rows(app, lead, "compaction") == [] and not app.runtime.at_rest
+    play(tmp_path, monkeypatch, api, scenario, compact_at_tokens=900_000)
+
+
+@pytest.mark.parametrize("kind", ["a turn", "a summary at rest"])
+def test_what_is_called_off_before_its_first_step_leaves_nothing_behind(tmp_path, monkeypatch, kind):
+    api = StrictAPI(lambda n, body: "Yes.")
+
+    async def scenario(app, c, turn):
+        rt, lead = app.runtime, c["lead"]
+        if kind == "a turn":
+            app.store.push(lead, "user_message", "Are you there?", sender="user")
+            rt.step()
+        else:
+            grown(app, lead, 52)
+            rt._summarise_at_rest()
+            assert rt.at_rest == {lead}
+            app.store.push(lead, "user_message", "Are you there?", sender="user")
+        first = rt.turns[lead]
+        first.cancel()                                                 # nothing was awaited since it was made
+        await asyncio.gather(first, return_exceptions=True)
+        assert first.cancelled() and not rt.turns and not rt.turn_seats and not rt.at_rest and not api.seen
+        rt.step()
+        await asyncio.gather(*rt.turns.values())
+        assert api.turns == 1 and "Are you there?" in str(api.seen[0]["messages"][-1]) and app.store.agent_row(lead)["status"] == "idle"
+    play(tmp_path, monkeypatch, api, scenario, compact_at_tokens=900_000)
+
+
+def test_no_summary_at_rest_begins_while_work_waits(tmp_path, monkeypatch):
+    async def scenario(app, c, turn):
+        lead, rt = c["lead"], app.runtime
+        grown(app, lead, 52)
+        app.store.push(lead, "user_message", "Are you there?", sender="user")
+        app.store.set_agent(lead, status="waiting")                    # as one that waits for a spending limit
+        assert [a["id"] for a in app.compaction.due()] == [lead]
+        rt._summarise_at_rest()
+        assert not rt.turns and not rt.at_rest
+        app.db.run("UPDATE inbox SET delivered_at=? WHERE agent_id=?", now(), lead)
+        rt._summarise_at_rest()                                        # and it was not crossed off
+        assert rt.at_rest == {lead}
+        await asyncio.gather(*rt.turns.values())
+    play(tmp_path, monkeypatch, StrictAPI(lambda n, body: "Yes."), scenario, compact_at_tokens=900_000)
+
+
+def ends_as_it_is_called_off(app, monkeypatch, agent_id: str) -> None:
+    """The turn of this agent is cancelled just as the API has answered its first call."""
+    complete, done = app.provider.complete, []
+
+    async def wrapped(req, on_delta):
+        res = await complete(req, on_delta)
+        if not done:
+            done.append(app.runtime.turns[agent_id].cancel())
+        return res
+    monkeypatch.setattr(app.provider, "complete", wrapped)
+
+
+def spent(app, agent_id: str) -> tuple[int, float]:
+    return app.db.val("SELECT COUNT(*) FROM usage_log WHERE agent_id=?", agent_id), app.store.agent_obj(agent_id)["usage"]["cost_usd"]
+
+
+def test_a_summary_that_is_called_off_as_it_ends_is_kept_and_counted(tmp_path, monkeypatch):
+    api = StrictAPI(lambda n, body: "Yes.")
+
+    async def scenario(app, c, turn):
+        lead = c["lead"]
+        grown(app, lead, 52)
+        before = spent(app, lead)
+        ends_as_it_is_called_off(app, monkeypatch, lead)
+        app.runtime._summarise_at_rest()
+        task = app.runtime.turns[lead]
+        await asyncio.gather(task, return_exceptions=True)
+        after = spent(app, lead)
+        assert api.summaries == 1 and len(rows(app, lead, "compaction")) == 1 and after[0] == before[0] + 1 and after[1] > before[1]
+        assert task.cancelled() and not app.runtime.turns and not app.runtime.at_rest and app.store.agent_row(lead)["status"] == "idle"
+        await turn(lead)
+        assert api.refused == [] and api.turns == 1
+    play(tmp_path, monkeypatch, api, scenario, compact_at_tokens=900_000)
+
+
+def test_an_answer_that_is_called_off_as_it_ends_is_kept_and_its_tools_are_not_run(tmp_path, monkeypatch):
+    api, ran = StrictAPI(busy(1)), []
+
+    async def scenario(app, c, turn):
+        async def execute(*args):
+            ran.append(args)
+            return "done", False
+        monkeypatch.setattr("wardroom.tools.execute", execute)
+        w = c["worker"]
+        before = spent(app, w)
+        ends_as_it_is_called_off(app, monkeypatch, w)
+        app.store.push(w, "message", "Go on.", sender="lead")
+        app.runtime.step()
+        task = app.runtime.turns[w]
+        await asyncio.gather(task, return_exceptions=True)
+        after = spent(app, w)
+        assert task.cancelled() and not ran and api.turns == 1 and after[0] == before[0] + 1 and after[1] > before[1]
+        assert len(rows(app, w, "assistant")) == 1 and w not in app.runtime.turns and app.store.agent_row(w)["status"] == "idle"
+        await turn(w)                                                  # the call that was not carried out is closed, and it goes on
+        assert api.refused == [] and app.store.agent_row(w)["error"] is None and "tool_result" in str(api.seen[1]["messages"])
     play(tmp_path, monkeypatch, api, scenario, compact_at_tokens=900_000)
 
 
