@@ -45,6 +45,7 @@ _CLOUD = ("Wardroom talks to the Messages API through the Anthropic SDK and cann
 _PICK = ("Wardroom picks a model for each role in Settings (Models). To change the name a model is sent under, use "
          "Model names")
 UNSUPPORTED: dict[str, str] = {
+    "ANTHROPIC_LOG": "It would have conversations and account names written to the service's log",
     **{name: _CLOUD for name in (
         "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
         "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH", "ANTHROPIC_BEDROCK_BASE_URL",
@@ -243,6 +244,12 @@ def url_host(url: str) -> str | None:
     if not host:
         return None
     return f"{f'[{host}]' if ':' in host else host}{f':{port}' if port else ''}"
+
+
+def url_shown(url: str) -> str | None:
+    """The address for people to read: with its path, and without a user name, a password or a query."""
+    host = url_host(url)
+    return f"{urlsplit(url).scheme.lower()}://{host}{urlsplit(url).path.rstrip('/')}" if host else None
 
 
 def check_path(value: object) -> str:

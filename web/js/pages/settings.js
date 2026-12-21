@@ -7,6 +7,7 @@ import { actions, useStore } from '../store.js';
 import { links } from '../router.js';
 import { ErrorBox, Loading } from '../components/ui.js';
 import { ApiKeySection } from './settings/access.js';
+import { OwnKeySection } from './settings/own-key.js';
 import { EndpointSection } from './settings/endpoint.js';
 import { AppearanceSection, DefaultsSection, ProfileSection, SystemSection } from './settings/general.js';
 import { LimitsSection, LineageSection } from './settings/limits.js';
@@ -19,6 +20,7 @@ import { AccountSection, PeopleSection } from './settings/account.js';
 /** [section, label, what you would type to find it]. The element id of a section is `set-<section>`. */
 export const SETTINGS_SECTIONS = [
   ['account', 'Your account', 'sign out name email'],
+  ['own-key', 'Your API key', 'own personal api key credential anthropic'],
   ['people', 'People', 'users members administrator disable'],
   ['access', 'Model access', 'api key oauth token sign in credentials'],
   ['endpoint', 'Model endpoint and environment', 'base url gateway proxy custom model names environment variables env headers claude code'],
@@ -33,6 +35,16 @@ export const SETTINGS_SECTIONS = [
   ['appearance', 'Appearance', 'theme dark light'],
   ['system', 'System status', 'version health stoa live stream'],
 ];
+
+/** The sections there are for whoever is asking. */
+export function sectionsFor(settings) {
+  const signIn = !!(settings && settings.sign_in);
+  const admin = !settings || !settings.user || settings.user.role === 'admin';
+  return SETTINGS_SECTIONS.filter(([id]) => (settings || id === 'appearance')
+    && ((settings && settings.egress) || (id !== 'network' && id !== 'blocked')) && ((settings && settings.limits && 'lifespan_tokens' in settings.limits) || id !== 'lineage')
+    && ((settings && settings.endpoint) || id !== 'endpoint') && ((settings && settings.own_key) || id !== 'own-key')
+    && (signIn || (id !== 'account' && id !== 'people')) && (admin || !['people', 'access', 'network'].includes(id)));
+}
 
 function jump(section) {
   const el = document.getElementById(`set-${section}`);
@@ -49,13 +61,9 @@ export function SettingsPage({ section }) {
   const error = useStore((s) => s.settingsError);
   const conn = useStore((s) => s.conn);
   const hasEgress = !!(settings && settings.egress);
-  const hasLineage = !!(settings && settings.limits && 'lifespan_tokens' in settings.limits);
-  const hasEndpoint = !!(settings && settings.endpoint);
   const signIn = !!(settings && settings.sign_in);
   const admin = !settings || !settings.user || settings.user.role === 'admin';
-  const jumps = SETTINGS_SECTIONS.filter(([id]) => (settings || id === 'appearance')
-    && (hasEgress || (id !== 'network' && id !== 'blocked')) && (hasLineage || id !== 'lineage') && (hasEndpoint || id !== 'endpoint')
-    && (signIn || (id !== 'account' && id !== 'people')) && (admin || !['people', 'access', 'network'].includes(id)));
+  const jumps = sectionsFor(settings);
   const status = systemStatus(conn, settings, error);
   const mode = settings && settings.llm ? settings.llm.mode : null;
   // The state of the installation in one line: what a reader should know before changing anything below.
@@ -84,6 +92,7 @@ export function SettingsPage({ section }) {
         ${!settings && !error ? html`<${Loading} label="Loading settings…" />` : null}
         ${settings ? html`
           ${signIn ? html`<${AccountSection} settings=${settings} />` : null}
+          ${settings.own_key ? html`<${OwnKeySection} settings=${settings} />` : null}
           ${signIn && admin ? html`<${PeopleSection} me=${settings.user.id} />` : null}
           ${admin ? html`<${ApiKeySection} settings=${settings} /><${EndpointSection} settings=${settings} />` : null}
           <${ProfileSection} settings=${settings} />

@@ -120,11 +120,22 @@ class Compaction:
 
     def _can(self, agent: dict) -> bool:
         compacts = getattr(self.app.provider, "compacts", None)
-        return bool(compacts) and compacts(agent["model"], agent["id"])
+        return bool(compacts) and compacts(agent["model"], agent["id"], self._payer(agent))
+
+    def _payer(self, agent: dict) -> str:
+        return self.app.keys.whose(self.store.owner_of(agent["thread_id"]))
+
+    def cache_of(self, agent: dict, version: str | None = None) -> str:
+        """Which prompt cache the calls of this agent use: there is one for each model, effort and account. `version`: of the person's own
+        key that a call was made with, '' for the organization's credential; if not given, what the next call would use."""
+        if version is None:
+            version = self.app.keys.version(self.store.owner_of(agent["thread_id"]))
+        account = getattr(self.app.provider, "account", None)
+        return f"{agent['model']}/{agent['effort']}/{account(version) if account else version}"
 
     def _ttl(self, agent: dict) -> str:
         wanted, known = self.app.runtime.tail_ttl(agent["role"]), getattr(self.app.provider, "cache_ttl", None)
-        return known(agent["model"], wanted, agent["id"]) if known else wanted
+        return known(agent["model"], wanted, agent["id"], self._payer(agent)) if known else wanted
 
     # ================================================================== before a model call
     async def before_call(self, agent: dict, turn: int, overflow: bool = False) -> bool:
@@ -144,7 +155,7 @@ class Compaction:
 
     def _cuts(self, agent_id: str) -> list[dict]:
         """The answers a kept part may begin with, oldest first: {seq, tokens, read, by}: how large the session was before each, when
-        the entry of the prompt cache that ends there was last read for certain, and which model and effort it belongs to."""
+        the entry of the prompt cache that ends there was last read for certain, and which cache that is (`cache_of`)."""
         summary = self.store.last_summary(agent_id)
         rows = self.db.all("SELECT seq, role, content, meta, created_at FROM transcript WHERE agent_id=? AND seq > ? AND role != 'compaction' ORDER BY seq",
                            agent_id, summary["through"] if summary else 0)
@@ -186,8 +197,8 @@ class Compaction:
         if not cuts:
             return None
         n = next((i for i, c in enumerate(cuts) if kept(c) <= keep), len(cuts) - 1)
-        since, by = now(SPARE - LIVES[self._ttl(agent)]), f"{agent['model']}/{agent['effort']}"
-        alive = next((c for c in cuts[n:] if c["read"] > since and c["by"] in (None, by)), None)
+        since, cache = now(SPARE - LIVES[self._ttl(agent)]), self.cache_of(agent)
+        alive = next((c for c in cuts[n:] if c["read"] > since and c["by"] == cache), None)
         cut = cuts[n] if overflow or alive is None else alive
         return cut["seq"], kept(cut), alive is not None
 
@@ -209,7 +220,7 @@ class Compaction:
         block = None
         for req.max_tokens in (SUMMARY_TOKENS, SUMMARY_TOKENS_MORE):
             try:
-                res = await runtime._call_model(agent, req, turn)
+                res = await runtime.ask(agent, req, turn)
             except LLMError as e:
                 if at_rest or e.kind == "auth" or (e.retryable and insist):
                     raise                                # the turn is taken up again as after any other failed call
@@ -217,11 +228,9 @@ class Compaction:
                     return self._later(agent, e)
                 self.app.log.warning("no summary for %s: %s", aid, e)
                 break
-            self.store.add_usage(aid, models.billing_id(res.model, agent["model"]), res.usage)
-            self.app.orch.account(agent)
             block = next((b for b in res.content if is_summary(b) and b.get("content") and b.get("signature")), None)
             if block is None and res.content and res.stop_reason != "refusal":            # it answered instead, or in the older way
-                self.app.provider.cannot_compact(agent["model"], aid)
+                self.app.provider.cannot_compact(agent["model"], aid, self._payer(agent))
             if block or res.stop_reason != "max_tokens":
                 break
         if block is None:
@@ -300,6 +309,9 @@ class Compaction:
         if state.get("elder") or not self.app.lineage.has_future(agent) or self.app.orch.spending_hold(agent) \
                 or self.db.val("SELECT archived FROM threads WHERE id=?", agent["thread_id"]):
             return False
+        owner = self.store.owner_of(agent["thread_id"])        # a key that did not work is tried again by one agent, and with its work
+        if self.app.keys.due(owner) or self.app.keys.whose(owner) in self.app.runtime.outages:
+            return False
         cut = self._cut(agent, size, keep)
         if cut is None or rest_gain(agent["model"], size, int(state.get("birth_tokens") or 0) + USUAL_SUMMARY + cut[1], ttl, cached=cut[2]) <= 0:
             return False
@@ -311,6 +323,7 @@ class Compaction:
     async def at_rest(self, agent_id: str) -> None:
         """Runs in the place of a turn (runtime.py), so that none begins meanwhile; it is called off when the agent is woken.
         Whatever goes wrong, the agent is as it was."""
+        from .runtime import Held
         agent = self.store.agent_row(agent_id)
         self.app.runtime._repair(agent_id)
         if not self.pays(agent):
@@ -319,6 +332,8 @@ class Compaction:
             await self._summarise(agent, agent["turns"], self.size(agent_id), at_rest=True)
         except CryptoError:
             raise
+        except Held:                    # it is its owner's key, who has been told: no failure of the summary
+            pass
         except Exception as e:
             self._failed(agent, self.size(agent_id), self.limits(agent)[0], counts=False)
             self.app.log.warning("%s was not summarised at rest: %s", agent_id, e)

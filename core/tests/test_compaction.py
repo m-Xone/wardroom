@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wardroom import compaction, models, prompts  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.db import LOCAL, now  # noqa: E402
-from wardroom.llm import after_handover, history  # noqa: E402
+from wardroom.llm import TurnedDown, after_handover, history  # noqa: E402
 from wardroom.store import transcript_item  # noqa: E402
 
 from helpers_endpoint import clean, make_cfg  # noqa: E402
@@ -354,11 +354,11 @@ def test_a_session_moves_to_an_endpoint_without_it_and_back(tmp_path, monkeypatc
         w = c["worker"]
         await turn(w)
         assert api.summaries >= 1
-        api.knows, app.provider._dropped = (THRESHOLD,), {}
+        api.knows, app.provider._down = (THRESHOLD,), TurnedDown()
         await turn(w)
         sent = api.seen[-1]["messages"]
         assert sent[0]["role"] == "user" and "<summary_of_earlier_work>" in sent[0]["content"][0]["text"] and "Summary" in sent[0]["content"][0]["text"]
-        api.knows, app.provider._dropped = (ON_DEMAND, THRESHOLD), {}
+        api.knows, app.provider._down = (ON_DEMAND, THRESHOLD), TurnedDown()
         await turn(w)
         assert api.seen[-1]["messages"][0]["content"][0]["type"] == "compaction" and app.store.agent_row(w)["status"] != "error"
     play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
@@ -424,7 +424,7 @@ def test_a_session_in_which_another_model_took_over_is_summarised_and_costs_nobo
         assert api.refused == [] and api.dropped == [] and api.summaries >= 1 and app.store.agent_row(c["worker"])["error"] is None
         asked = next(b for b in api.seen if "compaction" in b)
         assert "fallbacks" not in asked and TOOK_OVER in asked["messages"][1]["content"] + asked["messages"][3]["content"]
-        assert app.provider._dropped == {} and app.provider._dropped_by == {}
+        assert app.provider._down.models == {} and app.provider._down.sessions == {}
         assert TOOK_OVER in [b for r in rows(app, c["worker"], "assistant") for b in json.loads(r["content"])]          # stored as it came
         # Haiku has no fallbacks, and is sent the block all the same after a change of model.
         app.store.set_agent(c["worker"], model=HAIKU)
@@ -487,9 +487,9 @@ def test_an_error_from_the_state_of_one_session_changes_nothing_for_the_others(t
     async def scenario(app, c, turn):
         await turn(c["worker"], "PECULIAR")
         assert refused and app.store.agent_row(c["worker"])["error"] is None
-        assert app.provider._dropped == {} and list(app.provider._dropped_by) == [(c["worker"], OPUS)]
+        assert app.provider._down.models == {} and list(app.provider._down.sessions) == [(c["worker"], OPUS)]
         await turn(c["lead"])
-        assert app.provider._features(OPUS, c["lead"]) == app.provider._features(OPUS) and api.seen[-1]["fallbacks"] == "default"
+        assert app.provider._features(OPUS, app.provider._down, c["lead"]) == app.provider._features(OPUS, TurnedDown()) and api.seen[-1]["fallbacks"] == "default"
     play(tmp_path, monkeypatch, api, scenario)
 
 
@@ -577,6 +577,7 @@ def test_from_what_size_a_summary_at_rest_pays():
 
 def grown(app, agent_id: str, minutes_ago: float, tokens: int = 400_000, **meta) -> None:
     """An agent whose latest call was that long ago, with that large a session."""
+    meta.setdefault("by", app.compaction.cache_of(app.store.agent_row(agent_id)))
     for n in range(4):
         app.store.append_transcript(agent_id, "user", [{"type": "text", "text": f"question {n}"}])
         app.store.append_transcript(agent_id, "assistant", [{"type": "text", "text": f"answer {n}"}], {"prompt": tokens * (n + 1) // 5, **meta})
@@ -725,9 +726,10 @@ def test_nothing_is_summarised_at_rest_that_would_have_to_be_written_to_the_cach
 
     async def scenario(app, c, turn):
         lead, director = c["lead"], c["director"]
-        grown(app, lead, 52)                                           # from before it was recorded who wrote an answer
-        grown(app, director, 52, by=f"{OPUS}/high")
         app.store.set_agent(director, effort="high")
+        grown(app, lead, 52)
+        grown(app, director, 52)
+        grown(app, c["worker"], 4, by=None)                            # from before it was recorded which cache an answer is in
         assert due(app) == {lead, director}
         app.store.set_agent(director, effort="low")                    # another effort, or model, has a cache of its own
         assert due(app) == {lead}
@@ -741,7 +743,7 @@ def test_an_answer_that_was_kept_through_a_summary_is_no_place_to_cut_for_the_ca
         app.store.append_transcript(w, "compaction", [{"type": "compaction", "content": "S", "signature": "s"}],
                                     {"through": 3, "kept": 5, "tokens": 400_000, "after": 90_000})
         app.store.append_transcript(w, "user", [{"type": "text", "text": "on"}])
-        app.store.append_transcript(w, "assistant", [{"type": "text", "text": "ok"}], {"prompt": 95_000})
+        app.store.append_transcript(w, "assistant", [{"type": "text", "text": "ok"}], {"prompt": 95_000, "by": app.compaction.cache_of(app.store.agent_row(w))})
         cuts = app.compaction._cuts(w)
         assert [bool(x["read"]) for x in cuts] == [False, False, True] and app.compaction._cut(app.store.agent_row(w), 96_000, 50_000) == (cuts[-1]["seq"], 1000, True)
     play(tmp_path, monkeypatch, StrictAPI(busy(1)), scenario)

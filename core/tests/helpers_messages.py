@@ -56,6 +56,11 @@ class StrictAPI:
         self.checked = 0                        # thinking blocks that did
         self.turns = self.summaries = 0
         self.clock = 0.0
+        self.account = ""                       # whose credential the request in hand came with: every key is an account of its own
+        self.accounts: list[str] = []           # ... and those of all that were answered
+        self.answers: dict[str, Callable[[dict], tuple[int, str] | None]] = {}       # account -> what goes wrong for it
+        self.foreign: list[str] = []            # thinking of another account, which is left out without an error
+        self.foreign_summary = Refused("the block's signature is not valid", "compaction_signature_invalid")         # or None: it is taken
         self.usages: list[dict] = []
         self.cache: dict[str, tuple[float, int]] = {}       # what an entry ends at -> (when it runs out, how long it lives)
         self._signed: dict[str, dict] = {}
@@ -137,6 +142,8 @@ class StrictAPI:
             made = self._signed.get(b["signature"])
             if made is None:
                 raise Refused("the block's signature is not valid", "compaction_signature_invalid")
+            if made.get("account", "") != self.account and self.foreign_summary:
+                raise self.foreign_summary
             extra = set(b) - {"type", "content", "signature", "cache_control"}
             if extra:
                 raise Refused(f"messages.0.content.0.compaction.{sorted(extra)[0]}: Extra inputs are not permitted")
@@ -188,7 +195,9 @@ class StrictAPI:
                     made = self._signed.get(b.get("signature"))
                     if made is None:
                         raise Refused(f"messages.{i}.content.{n}: Invalid `signature` in `thinking` block")
-                    if made["state"] != state or (last is not None and made["last"] != last):
+                    if made.get("account", "") != self.account:
+                        self.foreign.append(b["signature"])
+                    elif made["state"] != state or (last is not None and made["last"] != last):
                         broken.append(f"messages.{i}.content.{n}")
                     else:
                         last = b["signature"]
@@ -205,7 +214,7 @@ class StrictAPI:
 
     def _cached(self, body: dict, after: list[str], total: int) -> dict:
         """What of the input came from the cache, and what was written to it. One entry for each request, at its end."""
-        same = (body["model"], json.dumps(body.get("thinking"), sort_keys=True), json.dumps(body.get("output_config"), sort_keys=True))
+        same = (self.account, body["model"], json.dumps(body.get("thinking"), sort_keys=True), json.dumps(body.get("output_config"), sort_keys=True))
         lives = 3600 if (body.get("cache_control") or {}).get("ttl") == "1h" else 300
         steps = [digest(same, a) for a in after]
         hit = next((s for s in reversed(steps[-20:]) if s in self.cache and self.cache[s][0] > self.clock), None)
@@ -244,7 +253,7 @@ class StrictAPI:
             content = []
             if stop == "compaction":
                 signature = digest("summary", state, made, self.summaries)
-                self._signed[signature] = {"state": state, "content": made}
+                self._signed[signature] = {"state": state, "content": made, "account": self.account}
                 content = [{"type": "compaction", "content": made, "signature": signature}]
             nothing = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
             usage = {**nothing, "iterations": [{"type": "compaction", **used, "output_tokens": 500}]}
@@ -255,7 +264,7 @@ class StrictAPI:
             content = [{"type": "text", "text": made}] if isinstance(made, str) else list(made)
             stop = stop or ("tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn")
             signature = digest("thinking", state, last, self.turns)
-            self._signed[signature] = {"state": digest(state, "message", "assistant"), "last": last}        # the answer is a message of its own
+            self._signed[signature] = {"state": digest(state, "message", "assistant"), "last": last, "account": self.account}        # the answer is a message of its own
             thought = {"type": "thinking", "thinking": f"Thought {self.turns}.", "signature": signature}
             ahead = 1 + max((i for i, b in enumerate(content) if b["type"] == "fallback"), default=-1)
             if ahead:                     # the model that took over thinks after it, and is bound to what is sent back of what is before
@@ -265,6 +274,7 @@ class StrictAPI:
             content = [*content[:ahead], thought, *content[ahead:]]
             usage = {**used, "output_tokens": 100, "iterations": [{"type": "message", **used, "output_tokens": 100}]}
         self.seen.append(body)
+        self.accounts.append(self.account)
         self.usages.append(usage)
         return self._stream(body["model"], content, stop, usage)
 
@@ -290,6 +300,11 @@ class StrictAPI:
     async def _handle(self, request: web.Request) -> web.Response:
         body = await request.json()
         betas = [b.strip() for b in request.headers.get("anthropic-beta", "").split(",") if b.strip()]
+        self.account = request.headers.get("x-api-key") or request.headers.get("authorization", "").removeprefix("Bearer ")
+        wrong = self.answers.get(self.account, lambda body: None)(body)
+        if wrong:
+            self.refused.append(wrong[1])
+            return web.json_response({"type": "error", "error": {"type": "an_error", "message": wrong[1]}}, status=wrong[0], headers={"x-should-retry": "false"})
         try:
             return web.Response(body=self.answer(body, betas), content_type="text/event-stream")
         except Refused as e:

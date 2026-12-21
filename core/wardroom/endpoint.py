@@ -23,12 +23,16 @@ when it sees a new one.
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import json
 import logging
 import os
 import platform
+import secrets
 import sys
 from pathlib import Path
+from urllib.request import getproxies_environment
 
 from . import endpoint_rules as rules
 from . import models, procenv
@@ -37,6 +41,10 @@ from .db import DB, now
 from .secretfile import write_private
 
 log = logging.getLogger("wardroom.endpoint")
+
+# What else decides who can read along on the way to the model API, besides proxies: which certificates are trusted, and a file
+# that the keys of every connection are written to.
+CERTIFICATES, TLS_KEYS = ("SSL_CERT_FILE", "SSL_CERT_DIR"), "SSLKEYLOGFILE"
 
 
 def _in_wsl() -> bool:
@@ -207,6 +215,52 @@ class Endpoint:
         """The host the credential and every conversation go to, when that is not the SDK's default."""
         url, source = self.base_url()
         return None if source == "default" else (rules.url_host(url) or "the address in ANTHROPIC_BASE_URL")
+
+    # ------------------------------------------------------------------ where a person's own key may go (own_keys.py)
+    def _on_the_way(self) -> dict[str, str]:
+        """As the HTTP client finds it, from Settings and from what the service was started with alike, in either spelling."""
+        proxies, scheme = getproxies_environment(), self.base_url()[0].partition(":")[0].lower()
+        proxy = proxies.get(scheme) or proxies.get("all")
+        found = {"proxy": proxy, "past the proxy": proxies.get("no")} if proxy else {}
+        found |= {name: os.environ.get(name) for name in (*CERTIFICATES, TLS_KEYS)}
+        return {name: value for name, value in found.items() if value}
+
+    @property
+    def elsewhere(self) -> bool:
+        """The model API is not Anthropic's own address, whoever may be in between."""
+        return self.base_url()[0] != rules.DEFAULT_BASE_URL
+
+    def destination(self) -> str:
+        """Who gets to see what is sent, as something to compare and not to read; '' for Anthropic with nobody in between."""
+        way = self._on_the_way()
+        return hashlib.sha256(json.dumps([self.base_url()[0], sorted(way.items())]).encode()).hexdigest() if way or self.elsewhere else ""
+
+    def token(self) -> str:
+        """The same for a page to hand back. A proxy's address can have a password in it, so nobody is given what it could be guessed from."""
+        salt = self.db.get_setting("destination_salt")
+        if not salt:
+            salt = secrets.token_hex(16)
+            self.db.set_setting("destination_salt", salt)
+        return hmac.new(salt.encode(), self.destination().encode(), hashlib.sha256).hexdigest()
+
+    def shown_destination(self) -> str | None:
+        """The same for people to read, with what they need to see that it changed; None for Anthropic with nobody in between."""
+        way = self._on_the_way()
+        if not way and not self.elsewhere:
+            return None
+        said = [rules.url_shown(self.base_url()[0]) or "the address in ANTHROPIC_BASE_URL" if self.elsewhere else "Anthropic"]
+        if "proxy" in way:
+            url = way["proxy"]
+            said.append(f"through the proxy {rules.url_host(url if '://' in url else 'http://' + url) or 'that is set'}")
+        if any(name in way for name in CERTIFICATES):
+            said.append("trusting certificates that were set for this service")
+        if TLS_KEYS in way:
+            said.append("with the keys of the connection written to a file, so that it can be read")
+        return ", ".join(said)
+
+    def may_send(self, agreed: str) -> bool:
+        """Whether a key that was saved to go to `agreed` may go where model calls go now. Anthropic itself may always have it."""
+        return self.destination() in ("", agreed)
 
     def client_options(self) -> dict:
         """Constructor arguments for the SDK client: `base_url` and `default_headers`, when they are set here."""

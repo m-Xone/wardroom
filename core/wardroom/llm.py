@@ -18,11 +18,13 @@ MockProvider is a deterministic scripted stand-in used for tests and for exercis
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
 import secrets
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
@@ -32,6 +34,7 @@ from .config import Config
 
 if TYPE_CHECKING:
     from .endpoint import Endpoint
+    from .own_keys import Credential
 
 DeltaFn = Callable[[int, str, str, "str | None"], None]   # (block index, kind, text, tool name)
 
@@ -44,7 +47,7 @@ SIGN_IN_HINT = (f"To fix: run {LOGIN_COMMAND} to sign in with OAuth (no API key 
 class LLMError(Exception):
     def __init__(self, kind: str, message: str, retryable: bool = False, retry_after: float | None = None):
         super().__init__(message)
-        self.kind = kind            # auth | rate_limit | overloaded | connection | bad_request | other
+        self.kind = kind            # auth | rate_limit | overloaded | connection | bad_request | other; of a person's own key also used_up | forbidden | moved
         self.retryable = retryable
         self.retry_after = retry_after
 
@@ -61,6 +64,7 @@ class LLMRequest:
     compact: str = ""               # not a turn: ask for a summary of `messages`, following these instructions
     session: str = ""               # whose session it is; what only its own history cannot have is remembered for it alone
     kept: int = 0                   # how many messages after a leading summary are older than the summary itself
+    credential: "Credential | None" = field(default=None, repr=False)      # a person's own (own_keys.py); None: the organization's
     hints: dict = field(default_factory=dict)   # structured context for MockProvider; ignored by LiveProvider
 
 
@@ -78,6 +82,7 @@ class Provider(Protocol):
 
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult: ...
     def credentials(self) -> dict: ...
+    def forget(self, user_id: str) -> None: ...          # this person's own key has changed
 
 
 # ------------------------------------------------------------------------------------------------ live
@@ -103,9 +108,6 @@ CULPRITS = [(re.compile(pattern), feature) for pattern, feature in (
 OF_THE_ENDPOINT = re.compile(r"extra inputs are not permitted|unexpected value|not (?:a )?support|unsupported|does(?: not|n't) (?:support|know)|not available|unknown|unrecogni[sz]ed")
 OF_THE_SESSION = re.compile(r"\bmessages(?:\.\d|\[|:)|compaction_")
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
-
-# Said of a summary that this endpoint did not write, or that was changed on the way: it can still be sent as text.
-NOT_OURS = ("compaction_signature_invalid", "compaction_content_mismatch")
 
 
 def is_summary(block: object) -> bool:
@@ -179,6 +181,71 @@ def history(messages: list[dict], signed: bool, bound: bool = True, kept: int = 
     return [as_text(first[0]), *rest]
 
 
+MAX_OWN_CLIENTS = 32            # people whose client is kept; the longest unused one is let go
+# How the API's own messages begin when the account of a key cannot pay. Looked for nowhere else: an endpoint may repeat what it was sent.
+USED_UP = ("your credit balance is too low", "you have reached your specified api usage limit", "you have reached your specified workspace api usage limit")
+ERROR_TYPES = {"invalid_request_error", "authentication_error", "billing_error", "permission_error", "not_found_error", "request_too_large", "rate_limit_error",
+               "timeout_error", "api_error", "overloaded_error"}
+
+
+def quiet_libraries() -> None:
+    """On a shared install what they would log is somebody's: the SDK, asked to (ANTHROPIC_LOG), writes whole conversations and the
+    names of accounts. It looks at that once, when it is first imported, so that is now."""
+    import anthropic  # noqa: F401
+    for name in ("anthropic", "httpx", "httpx2", "httpcore", "httpcore2"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+class OwnClient:
+    """The connection that one person's key is used on."""
+
+    def __init__(self, marker: tuple, client):
+        self.marker, self.client = marker, client
+
+
+def _said(e: BaseException | None) -> tuple[int | None, str | None, str]:
+    """(status, type, message) of an error that the API answered with. The type only if it is one there is."""
+    body = getattr(e, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    error = error if isinstance(error, dict) else {}
+    kind = error.get("type")
+    return getattr(e, "status_code", None), kind if isinstance(kind, str) and kind in ERROR_TYPES else None, str(error.get("message") or "")
+
+
+def in_our_words(e: LLMError, model: str) -> str:
+    """What went wrong with a person's own key, for everybody in the thread and the log. Nothing of what the endpoint said is in it:
+    that may have the key in it, whole, in part or in another spelling, and the names of the account."""
+    status, kind, _ = _said(e.__cause__)
+    code = f" ({', '.join(str(x) for x in (status, kind) if x)})" if status or kind else ""
+    return {"auth": "The API refused this key", "used_up": "The account of this key cannot pay for more", "rate_limit": "The API limits how fast this key may be used",
+            "forbidden": f"The account of the API key that is used here may not do this, for example use the model {model}", "overloaded": "The model API has a problem",
+            "connection": "The model endpoint could not be reached", "moved": "This key may not be used any more, or not where model calls go now",
+            "bad_request": f"The API rejected the request for {model}", "too_long": f"The session no longer fits the model {model}",
+            "unsupported": "The model endpoint does not write summaries on request"}.get(e.kind, "The model call failed") + code
+
+
+def signed_by(messages: list[dict]) -> str | None:
+    """The signature of the summary that a session begins with, if it has one."""
+    first = messages[0]["content"] if messages else None
+    return first[0].get("signature") if isinstance(first, list) and first and is_summary(first[0]) else None
+
+
+class TurnedDown:
+    """What the API did not take with one credential. What one session's own history is the reason for says nothing about others, and
+    what one person's account may not have says nothing about other people's."""
+
+    def __init__(self) -> None:
+        self.models: dict[str, set[str]] = {}                      # model -> features
+        self.sessions: dict[tuple[str, str], set[str]] = {}        # the same for single sessions: (session, model) -> features
+        self.as_text: set[str] = set()                             # signatures of summaries that it does not take
+
+    def drop(self, feature: str, model_id: str, session: str, everybody: bool) -> None:
+        if everybody:
+            self.models.setdefault(model_id, set()).add(feature)
+        elif session:
+            self.sessions.setdefault((session, model_id), set()).add(feature)
+
+
 class LiveProvider:
     mode = "live"
 
@@ -188,8 +255,9 @@ class LiveProvider:
         self._client = None
         self._client_key: tuple | None = None
         self._dropped: dict[str, set[str]] = {}
-        self._dropped_by: dict[tuple[str, str], set[str]] = {}         # the same for single sessions: (session, model) -> features
-        self._as_text: set[str] = set()          # signatures of summaries this endpoint did not accept
+        self._down = TurnedDown()       # by the API, for the organization's credential
+        self._own: OrderedDict[str, OwnClient] = OrderedDict()        # user -> theirs
+        self._own_down: dict[str, tuple[tuple, TurnedDown]] = {}      # user -> the same for their key; kept when a client is let go
 
     # -- credentials -----------------------------------------------------------------------------
     # Resolution order (first match wins). Nothing here ever returns, logs or copies a secret.
@@ -275,8 +343,52 @@ class LiveProvider:
             self._client_key = marker
         return self._client
 
+    def _own_client(self, c: "Credential") -> OwnClient:
+        import anthropic
+
+        # Asked again for every request: between the start of a call and one more try its owner may have removed it, or an
+        # administrator changed where it would go.
+        marker = self._marker(c)
+        if not c.valid():
+            if c.id in self._own and self._own[c.id].marker[0] == c.version:
+                self.forget(c.id)
+            raise LLMError("moved", "This key was removed or replaced.")
+        if self.endpoint and not self.endpoint.may_send(c.goes_to):
+            raise LLMError("moved", "Where model calls go has changed since this key was saved.")
+        kept = self._own.pop(c.id, None)
+        if kept is None or kept.marker != marker:
+            try:
+                client = anthropic.AsyncAnthropic(api_key=c.secret, max_retries=4, **(self.endpoint.client_options() if self.endpoint else {}))
+                client._client.follow_redirects = False         # to wherever the endpoint says, which nobody agreed to
+
+                async def still_valid(_) -> None:               # the SDK tries again by itself, with waits in between
+                    if not c.valid():
+                        raise LLMError("moved", "This key was removed or replaced.")
+                hooks = client._client.event_hooks
+                client._client.event_hooks = {**hooks, "request": [*hooks["request"], still_valid]}
+            except Exception as e:                 # a proxy address that cannot be used, for one: not the key's fault
+                raise LLMError("connection", f"The model endpoint's settings cannot be used ({type(e).__name__})", retryable=True) from None
+            client.auth_token = None               # some versions of the SDK add the service's own from the environment
+            kept = OwnClient(marker, client)
+        self._own[c.id] = kept
+        while len(self._own) > MAX_OWN_CLIENTS:
+            self._own.popitem(last=False)          # not closed: a call may still be using it
+        return kept
+
+    def _marker(self, c: "Credential") -> tuple:
+        return c.version, self.endpoint.version if self.endpoint else 0
+
+    def _turned_down(self, c: "Credential") -> TurnedDown:
+        if self._own_down.get(c.id, ((), None))[0] != self._marker(c):
+            self._own_down[c.id] = (self._marker(c), TurnedDown())
+        return self._own_down[c.id][1]
+
+    def forget(self, user_id: str) -> None:
+        self._own.pop(user_id, None)
+        self._own_down.pop(user_id, None)
+
     # -- request shaping -------------------------------------------------------------------------
-    def _features(self, model_id: str, session: str = "") -> set[str]:
+    def _features(self, model_id: str, down: TurnedDown, session: str = "") -> set[str]:
         m = models.get(model_id)
         feats = set(ALL_FEATURES)
         if not m.fallbacks:
@@ -285,26 +397,38 @@ class LiveProvider:
             feats -= {"compaction", "ondemand"}
         if not m.mid_system:
             feats.discard("mid_system")
-        return feats - self._dropped.get(model_id, set()) - self._dropped_by.get((session, model_id), set())
+        return feats - down.models.get(model_id, set()) - down.sessions.get((session, model_id), set())
 
-    def _drop(self, feature: str, model_id: str, session: str, everybody: bool) -> None:
-        if everybody:
-            self._dropped.setdefault(model_id, set()).add(feature)
-        elif session:
-            self._dropped_by.setdefault((session, model_id), set()).add(feature)
+    def _down_for(self, payer: str) -> TurnedDown:
+        """`_turned_down` for whoever only knows whose credential it is (own_keys.whose), and not the key."""
+        kept = self._own_down.get(payer) if payer else None
+        return self._down if not payer else kept[1] if kept and kept[0][1] == (self.endpoint.version if self.endpoint else 0) else TurnedDown()
 
-    def compacts(self, model_id: str, session: str = "") -> bool:
+    def compacts(self, model_id: str, session: str = "", payer: str = "") -> bool:
         """Whether a summary can be asked for."""
-        return "ondemand" in self._features(model_id, session)
+        return "ondemand" in self._features(model_id, self._down_for(payer), session)
 
-    def cannot_compact(self, model_id: str, session: str) -> None:
+    def cannot_compact(self, model_id: str, session: str, payer: str = "") -> None:
         """It was asked for a summary and answered as if it had been a turn. One session may be a special case; two are not."""
-        self._drop("ondemand", model_id, session, False)
-        others = [s for (s, m), dropped in self._dropped_by.items() if m == model_id and s != session and "ondemand" in dropped]
-        self._drop("ondemand", model_id, session, bool(others))
+        down = self._down_for(payer)
+        others = [s for (s, m), dropped in down.sessions.items() if m == model_id and s != session and "ondemand" in dropped]
+        down.drop("ondemand", model_id, session, bool(others))
 
-    def cache_ttl(self, model_id: str, wanted: str, session: str = "") -> str:
-        return wanted if "ttl1h" in self._features(model_id, session) else "5m"
+    def cache_ttl(self, model_id: str, wanted: str, session: str = "", payer: str = "") -> str:
+        return wanted if "ttl1h" in self._features(model_id, self._down_for(payer), session) else "5m"
+
+    def account(self, version: str = "") -> str:
+        """Something that is another one whenever the prompt cache may be another: it belongs to the account of the credential, and to where
+        the calls go. `version`: of a person's own key; '' for the organization's credential, which is told by where it is and when that
+        was last written. No secret goes into it."""
+        def written(path: Path) -> str:
+            try:
+                return str(path.stat().st_mtime_ns)
+            except OSError:
+                return ""
+        cfg = self.cfg
+        whose = [version] if version else [self._credential()["source"], *(written(p) for p in (cfg.api_key_path, cfg.auth_token_path, cfg.env_path))]
+        return hashlib.sha256(json.dumps([self.endpoint.destination() if self.endpoint else "", *whose]).encode()).hexdigest()[:12]
 
     @staticmethod
     def _messages(messages: list[dict], mid_system: bool) -> list[dict]:
@@ -319,7 +443,7 @@ class LiveProvider:
                 out.append(m)
         return out
 
-    def _kwargs(self, req: LLMRequest, feats: set[str]) -> dict:
+    def _kwargs(self, req: LLMRequest, feats: set[str], as_text: bool = False) -> dict:
         long_ttl = {"type": "ephemeral", "ttl": "1h"} if "ttl1h" in feats else {"type": "ephemeral"}
         system = [{"type": "text", "text": text, "cache_control": long_ttl} for text in req.system if text]
         tools = []
@@ -336,10 +460,8 @@ class LiveProvider:
             # degrade (drop the unreadable block) instead of failing the agent.
             thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
             betas.append("thinking-binding-controls-2026-08-01")
-        first = req.messages[0]["content"] if req.messages else None
-        refused = isinstance(first, list) and bool(first) and is_summary(first[0]) and first[0].get("signature") in self._as_text
         sent = req.messages
-        if "ondemand" not in feats or refused:
+        if "ondemand" not in feats or as_text:
             sent = history(sent, False, "binding" in feats, req.kept)
         if "ondemand" in feats:
             sent = history(sent, True)
@@ -384,8 +506,7 @@ class LiveProvider:
             d["input"] = block.input if isinstance(block.input, dict) else {}
         return d
 
-    async def _stream(self, kw: dict, on_delta: DeltaFn) -> LLMResult:
-        client = self._get_client()
+    async def _stream(self, client, kw: dict, on_delta: DeltaFn) -> LLMResult:
         async with client.beta.messages.stream(**kw) as stream:
             async for event in stream:
                 if event.type == "content_block_start":
@@ -411,41 +532,62 @@ class LiveProvider:
         )
 
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
+        if req.credential is None:
+            return await self._complete(req, on_delta)
+        # What goes wrong with a person's key is shown to everybody in their threads and written to the log, so it is said in words
+        # of our own; and the original error, which is logged with whatever refers to it, is let go.
+        try:
+            return await self._complete(req, on_delta)
+        except LLMError as e:
+            failure = LLMError(e.kind, in_our_words(e, req.model), e.retryable, e.retry_after)
+        except Exception as e:
+            failure = LLMError("other", f"The model call failed ({type(e).__name__})")
+        raise failure
+
+    async def _complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
         import anthropic
 
+        own = req.credential
         # Error text ends up on the agent and in its thread, so it names the kind of credential and says that a
         # custom endpoint is in use, but not the address or anything else the user set for it (that is in Settings).
-        creds = self._credential()
+        creds = {"present": True, "detail": "a person's own API key"} if own else self._credential()
         if not creds["present"]:
             raise LLMError("auth", f"No usable Claude credentials. {creds['detail']}")
         custom = (". Model calls are going to a custom endpoint: check the base URL, model names and variables under "
                   "Settings, Model endpoint and environment.") if self.endpoint and self.endpoint.sent_to() else ""
-        feats = self._features(req.model, req.session)
+        down = self._turned_down(own) if own else self._down
+        feats = self._features(req.model, down, req.session)
         json_retries = 0
         while True:
             if req.compact and "ondemand" not in feats:
                 raise LLMError("unsupported", "This endpoint does not write summaries on request.")
             try:
-                return await self._stream(self._kwargs(req, feats), on_delta)
+                return await self._stream(self._own_client(own).client if own else self._get_client(), self._kwargs(req, feats, signed_by(req.messages) in down.as_text), on_delta)
             except anthropic.BadRequestError as e:
                 text = str(e).lower()
+                if own and (_said(e)[1] == "billing_error" or _said(e)[2].lower().startswith(USED_UP)):
+                    raise LLMError("used_up", str(e)) from e
                 if "prompt is too long" in text:
                     raise LLMError("too_long", f"The session no longer fits the model: {e}") from e
-                block = req.messages[0]["content"][0] if req.messages and isinstance(req.messages[0]["content"], list) and req.messages[0]["content"] else {}
-                if is_summary(block) and block.get("signature") not in self._as_text and any(code in text for code in NOT_OURS):
-                    self._as_text.add(block.get("signature"))
-                    logging.getLogger("wardroom.llm").warning("the API did not accept a summary written earlier; it is sent as text from now on: %s", str(e)[:300])
+                said = f"status {e.status_code}, with a person's own key" if own else str(e)[:300]
+                everybody = bool(OF_THE_ENDPOINT.search(text)) and not OF_THE_SESSION.search(text)
+                signature = signed_by(req.messages)
+                if signature and signature not in down.as_text and "compact" in text and not everybody:
+                    # It may have been written with another account, before the thread changed hands. What it says can be sent all the same.
+                    down.as_text.add(signature)
+                    logging.getLogger("wardroom.llm").warning("the API did not accept a summary written earlier; it is sent as text from now on: %s", said)
                     continue
                 culprit = next((f for pattern, f in CULPRITS if pattern.search(text) and f in feats), None)
                 if culprit is None:
                     raise LLMError("bad_request", f"The API rejected the request: {e}") from e
                 feats.discard(culprit)
-                everybody = bool(OF_THE_ENDPOINT.search(text)) and not OF_THE_SESSION.search(text)
-                self._drop(culprit, req.model, req.session, everybody)
+                down.drop(culprit, req.model, req.session, everybody)
                 # Worth knowing: going without `ttl1h` or `ondemand` changes cost and behaviour for every later call.
                 logging.getLogger("wardroom.llm").warning("API rejected optional feature %r for %s; continuing without it%s: %s",
-                                                        culprit, req.model, "" if everybody else " in this session", str(e)[:300])
+                                                        culprit, req.model, "" if everybody else " in this session", said)
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
+                if own and e.status_code == 403:         # about this request, which somebody else in the thread may have chosen the model of
+                    raise LLMError("forbidden", str(e), retryable=True) from e
                 raise LLMError("auth", f"The Claude API refused the credential in use ({creds['detail']}): {e}. "
                                        f"{SIGN_IN_HINT.rstrip('.') if custom else SIGN_IN_HINT}{custom}") from e
             except anthropic.NotFoundError as e:
@@ -460,8 +602,14 @@ class LiveProvider:
             except anthropic.APIStatusError as e:
                 if e.status_code >= 500:
                     raise LLMError("overloaded", f"Claude API error {e.status_code}: {e}", retryable=True) from e
+                if own and 300 <= e.status_code < 400:
+                    raise LLMError("connection", "The model endpoint wants to send the call elsewhere", retryable=True) from e
+                if own and e.status_code == 402:
+                    raise LLMError("used_up", str(e)) from e
                 raise LLMError("too_long" if e.status_code == 413 else "other", f"Claude API error {e.status_code}: {e}") from e
             except anthropic.APIConnectionError as e:
+                if isinstance(e.__cause__, LLMError):        # `still_valid`
+                    raise e.__cause__ from None
                 raise LLMError("connection", f"Could not reach the Claude API: {e}{custom}", retryable=True) from e
             except anthropic.AnthropicError as e:
                 # Includes the SDK's CredentialsError: an expired or revoked OAuth sign-in fails here, at refresh.
@@ -497,6 +645,9 @@ class MockProvider:
     def credentials(self) -> dict:
         return {"present": True, "source": "mock", "kind": "none", "detail": "Scripted offline model; no credentials are used"}
 
+    def forget(self, user_id: str) -> None:
+        pass
+
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
         if req.compact:
             return self._summary(req)
@@ -528,7 +679,7 @@ class MockProvider:
                  "cache_read_input_tokens": prompt_chars // 4, "cache_creation_input_tokens": 60}
         return LLMResult(content, "tool_use" if calls else "end_turn", usage, req.model)
 
-    def compacts(self, model_id: str, session: str = "") -> bool:
+    def compacts(self, model_id: str, session: str = "", payer: str = "") -> bool:
         return True
 
     @staticmethod

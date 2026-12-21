@@ -252,6 +252,11 @@ def test_on_an_encrypted_install_nothing_readable_reaches_the_disk_and_the_index
     assert w in app.history._open
     ring.evict(LOCAL)
     assert not app.history._open
+    # A new key for a thread, or for the namespace, says that somebody may have the old one: nothing opened with that is kept.
+    for replaced in (lambda: ring.rotate_thread_key(LOCAL, c["tid"]), lambda: ring.rotate_user_key(LOCAL)):
+        assert texts(call(app, w, "recall", query=word)[0]) and app.history._open
+        asyncio.run(replaced())
+        assert not app.history._open
     assert texts(call(app, w, "recall", query=word)[0]) == [f"The {word} sings."] and app.history._open     # and is made again
     ring._clock = lambda later=ring._clock: later() + 10 ** 6                                  # they ran out unused
     ring.sweep()
@@ -259,20 +264,32 @@ def test_on_an_encrypted_install_nothing_readable_reaches_the_disk_and_the_index
     ring.release()
 
 
-def test_a_database_with_summaries_is_not_opened_by_an_older_version(tmp_path, monkeypatch):
+@pytest.mark.parametrize("found", [8, 11])
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plain", "encrypted"])
+def test_a_database_with_summaries_is_not_opened_by_an_older_version(tmp_path, monkeypatch, found, encrypted):
     from wardroom import upgrade
     from wardroom.db import DB
-    app = make_app(tmp_path)
+    cfg = replace(config.load(), home=tmp_path / "home", llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off",
+                  encryption=sealing.Encryption("file") if encrypted else None)
+    app = App(cfg)
     w = crew(app)["worker"]
     fill(app, w, [said("kept")])
-    path = app.cfg.db_path
-    app.db.conn.execute("PRAGMA user_version=8")                                               # as it was before
-    app.db.conn.close()
+    path, conn = app.cfg.db_path, app.db.conn
+    if found == 8:                                                                             # as it was before unread marks, own keys and departures
+        for sql in ("ALTER TABLE threads ADD COLUMN unread INTEGER NOT NULL DEFAULT 0", "DROP TABLE main.thread_reads", "DROP TABLE main.own_keys",
+                    "DROP TABLE main.legal_holds", "DROP TABLE main.people_log"):
+            conn.execute(sql.replace("ALTER TABLE threads", "ALTER TABLE main.threads"))
+    conn.execute(f"PRAGMA user_version={found}")
+    conn.close()
+    if encrypted:
+        app.db.seal.ring.release()
     again = App(app.cfg)                                                                       # upgraded, with a copy from before
-    assert upgrade.version_of(again.db.conn) == upgrade.VERSION >= 9 and list((path.parent / "backups").glob("wardroom-v8-*.db"))
+    assert upgrade.version_of(again.db.conn) == upgrade.VERSION >= 12 and list((path.parent / "backups").glob(f"wardroom-v{found}-*.db"))
     assert again.store.transcript_messages(w) == [{"role": "assistant", "content": [{"type": "text", "text": "kept"}]}]
+    again.store.append_transcript(w, "compaction", [{"type": "compaction", "content": "S", "signature": "s"}], {"through": 1})
+    assert again.store.transcript_messages(w)[0]["content"][0]["content"] == "S"
     again.db.conn.close()
-    monkeypatch.setattr(upgrade, "VERSION", 8)
+    monkeypatch.setattr(upgrade, "VERSION", 11)
     with pytest.raises(upgrade.DatabaseError, match="newer Wardroom"):
         DB(path)
 

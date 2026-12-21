@@ -307,8 +307,9 @@ class ContainerBackend:
     async def stop(self, row: dict) -> None:
         await self.engine.run("stop", "-t", "3", row["container"], timeout=60)
 
-    async def remove(self, row: dict) -> None:
-        await self.engine.run("rm", "-f", row["container"], timeout=60)
+    async def remove(self, row: dict) -> bool:
+        rc, _, err = await self.engine.run("rm", "-f", row["container"], timeout=60)
+        return rc == 0 or "no such container" in err.lower()
 
 
 class ProcessBackend:

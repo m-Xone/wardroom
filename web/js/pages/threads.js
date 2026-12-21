@@ -4,6 +4,7 @@ import { Icon } from '../lib/icons.js';
 import { useMediaQuery, useStored } from '../lib/hooks.js';
 import { plural } from '../lib/format.js';
 import { attentionWords, threadAttention } from '../lib/attention.js';
+import { noCredential } from '../lib/status.js';
 import { api } from '../api.js';
 import { actions, useStore } from '../store.js';
 import { links, navigate } from '../router.js';
@@ -63,7 +64,8 @@ function NewThread({ onOpenList, narrow }) {
       setSending(false);
     }
   };
-  const noKey = settings && settings.llm && settings.llm.mode === 'live' && settings.llm.api_key && !settings.llm.api_key.present;
+  const noKey = noCredential(settings);
+  const ownKey = !!(settings && settings.own_key) && (settings.own_key.required || (settings.user && settings.user.role !== 'admin'));
   const mock = settings && settings.llm && settings.llm.mode === 'mock';
   const noCode = settings && settings.sandbox && (settings.sandbox.mode === 'off' || settings.sandbox.available === false);
   return html`<section class="conv-col">
@@ -77,7 +79,7 @@ function NewThread({ onOpenList, narrow }) {
         <p class="new-thread-sub">${firstRun ? html`Tell a <strong>lead</strong> agent what you need. It answers directly, or puts a specialist or a whole crew on it.`
           : `Ask a question or hand over a job, big or small.`}</p>
         ${noKey ? html`<div class="new-thread-warn"><${Icon} name="key" size=${14} /> Agents cannot run yet: Wardroom has no access to a model.
-          <a href=${links.settings('access')}>Sign in or add a key in Settings</a></div>` : null}
+          <a href=${links.settings(ownKey ? 'own-key' : 'access')}>${ownKey ? 'Save an API key of your own in Settings' : 'Sign in or add a key in Settings'}</a></div>` : null}
         <${Composer} draftKey="new" placeholder=${firstRun ? 'Describe what you need' : 'Describe what you need'}
           sending=${sending} onSend=${create} autoFocus seed=${seed} />
         ${shared.length ? html`<label class="ns-pick"><span>In</span>

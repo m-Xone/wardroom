@@ -16,10 +16,12 @@ from .endpoint import Endpoint
 from .events import Events
 from .decisions import Decisions
 from .jobs import Jobs
+from .key_care import Care
 from .lineage import Lineage
-from .llm import make_provider
+from .llm import make_provider, quiet_libraries
 from .orchestrator import Orchestrator
 from .namespaces import Namespaces
+from .own_keys import REQUIRED, OwnKeys
 from .recall import History
 from .runtime import Runtime
 from .sandbox import Sandboxes
@@ -52,12 +54,15 @@ class App:
         self.store = Store(self.db, self.events)
         self.store.shared = cfg.oidc is not None
         self._same_kind_of_install()
+        if self.store.shared:
+            quiet_libraries()
         # Nobody can sign in as the local user of an install that has become a shared one, so nothing runs for them either.
         self.db.run("UPDATE users SET status=? WHERE id=?", "disabled" if self.store.shared else "active", LOCAL)
         # The user's custom endpoint and environment variables, in force before the provider exists: its first
         # client must already see them.
         self.endpoint = Endpoint(cfg, self.db)
         self.provider = make_provider(cfg, self.endpoint)
+        self.keys = OwnKeys(self)
         self.stoa = Stoa(cfg)
         self.sandboxes = Sandboxes(self)
         self.orch = Orchestrator(self)
@@ -71,7 +76,9 @@ class App:
         if self.db.seal:                             # what it holds is as readable as what the keys open, so it goes when they do
             self.db.seal.ring.on_forget = self.history.forget_namespace
         self.runtime = Runtime(self)
+        self.care = Care(self)             # of the keys, and of the data of people who left
         self._runner: asyncio.Task | None = None
+        self._carer: asyncio.Task | None = None
 
     def _same_kind_of_install(self) -> None:
         """A setting that got lost must not quietly turn a shared install into a local one, where agents of everybody go
@@ -92,8 +99,13 @@ class App:
         self.endpoint.ensure()             # the user's variables are in the process before the first model call
         await self.sandboxes.start()       # know the sandbox tier before the first agent is told about it
         self._runner = asyncio.create_task(self.runtime.run())
+        if self.db.seal:
+            self._carer = asyncio.create_task(self.care.run())
 
     async def stop(self) -> None:
+        if self._carer:
+            self._carer.cancel()
+            await asyncio.gather(self._carer, return_exceptions=True)
         await self.runtime.shutdown()
         if self._runner:
             self._runner.cancel()
@@ -261,7 +273,7 @@ class App:
     def shared_part(patch: dict) -> list[str]:
         """What in a settings change is the install's rather than the user's own, and so for an administrator."""
         limits = patch.get("limits")
-        return [k for k in ("endpoint", "egress") if patch.get(k) is not None] + \
+        return [k for k in ("endpoint", "egress", "sandbox", REQUIRED) if patch.get(k) is not None] + \
             [k for k in SHARED_LIMITS if isinstance(limits, dict) and limits.get(k) is not None]
 
     def apply_global_settings(self, patch: dict, user_id: str = LOCAL) -> None:
@@ -271,8 +283,12 @@ class App:
         # The model endpoint and environment: checked in full before anything in this request is stored, and put in
         # force last, so that a request with an invalid part leaves it exactly as it was.
         endpoint = self.endpoint.check(patch["endpoint"]) if patch.get("endpoint") is not None else None
+        if patch.get(REQUIRED) is not None:
+            self.keys.check_required(patch[REQUIRED])
         if isinstance(patch.get("egress"), dict):       # the sandbox network policy; validated before anything is stored
             self.sandboxes.egress.apply(patch["egress"])
+        if isinstance(patch.get("sandbox"), dict) and "basic" in patch["sandbox"]:
+            self.sandboxes.turn_basic(patch["sandbox"]["basic"])
         if isinstance(patch.get("profile"), dict):
             profile = {**self.store.profile(user_id), **{k: v for k, v in patch["profile"].items() if k in ("verbosity", "tone", "instructions")}}
             if profile["verbosity"] not in VERBOSITY:
@@ -338,6 +354,8 @@ class App:
                 self.db.set_setting("limits", {k: limits[k] for k in SHARED_LIMITS})
         if endpoint is not None and self.endpoint.commit(endpoint):
             self.runtime.resume_errors()        # the next model call uses it; agents stopped on an error get another go
+        if patch.get(REQUIRED) is not None:     # last: a request that is refused must not have turned it on
+            self.keys.require(patch[REQUIRED])
         self.events.emit("settings.changed", {}, to=EVERYONE if self.shared_part(patch) else user_id)
         self.runtime.poke()
 
@@ -353,26 +371,34 @@ class App:
         """Everybody who has signed in, for administrators: who they are and what they use, never what they work on."""
         counts = {r["owner"]: r["n"] for r in self.db.all("SELECT t.owner_id AS owner, COUNT(*) AS n FROM agents a JOIN threads t ON t.id=a.thread_id "
                                                           "WHERE a.status='running' GROUP BY t.owner_id")}
-        return [{**u, "email_verified": bool(u["email_verified"]), "running_agents": counts.get(u["id"], 0), "spent_today_usd": self.store.spent_today(u["id"])}
-                for u in self.db.all("SELECT id, name, email, email_verified, role, status, created_at, last_seen_at FROM users WHERE id != ? OR status='active' "
-                                     "ORDER BY status, name COLLATE NOCASE", LOCAL)]
+        return [{**u, "email_verified": bool(u["email_verified"]), "running_agents": counts.get(u["id"], 0), "spent_today_usd": self.store.spent_today(u["id"]),
+                 **self.care.people.about(u["id"])}
+                for u in self.db.all("SELECT id, name, email, email_verified, role, status, created_at, last_seen_at FROM users WHERE (id != ? OR status='active') "
+                                     # an account that was let go of is only the name on what they did
+                                     "AND (data_destroyed_at IS NULL OR subject IS NOT NULL) ORDER BY status, name COLLATE NOCASE", LOCAL)]
 
-    def set_user_status(self, user_id: str, status: str) -> None:
-        """A disabled user is out at once: no session, no live page, and their agents stop at the next safe point."""
+    def set_user_status(self, user_id: str, status: str, by: str | None = None) -> bool:
+        """A disabled user is out at once: no session, no live page, and their agents stop at the next safe point. False if somebody
+        was to be enabled whose private data is destroyed already: they get a new account when they next sign in."""
         if status not in ("active", "disabled"):
             raise ValueError("status must be 'active' or 'disabled'")
         if not self.db.val("SELECT 1 FROM users WHERE id=? AND id != ?", user_id, LOCAL):
             raise NotFound(f"user {user_id} not found")
         with self.db.tx():
+            if status == "active" and not self.care.people.enabled(user_id, by):
+                return False
             self.db.update("users", user_id, status=status)
             if status == "disabled":
                 self.db.run("DELETE FROM sessions WHERE user_id=?", user_id)
+                self.care.people.disabled(user_id, by)
         if status == "disabled":
             self.namespaces.keep_managed(user_id)
             self.events.cut(user_id)
+            self.provider.forget(user_id)
             for a in self.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.owner_id=? AND a.status='running'", user_id):
                 self.runtime.interrupt(a["id"])
         self.runtime.poke()
+        return True
 
     async def stop_sandboxes_of(self, user_id: str) -> None:
         """What is running in them would go on, for hours if it is a background job. They start again when next used."""

@@ -133,6 +133,8 @@ export function UsagePage() {
             days=${data.by_day} value=${(d) => d.cached_pct} format=${(v) => `${v.toFixed(1)}%`} axis=${(v) => `${v}%`} tip=${(d) => (d.prompt_tokens ? [`${fmtTokens(d.cache_read_tokens)} of ${fmtTokens(d.prompt_tokens)}`] : [])} />
           <section><h2 class="use-title">By person</h2>
             <${Table} label="Usage by person" head="Person" rows=${data.people.map((p) => ({ ...p, key: p.id, name: p.name || p.email || 'Somebody who has left', sub: p.name && p.email }))} /></section>
+          ${data.by_credential ? html`<section><h2 class="use-title">By whose credential paid</h2>
+            <${Table} label="Usage by whose credential paid" head="Credential of" rows=${data.by_credential.map((c, i) => ({ ...c, key: i, name: c.name || 'Somebody who has left', sub: c.organization ? null : 'own API key' }))} /></section>` : null}
           <section><h2 class="use-title">By model</h2>
             <${Table} label="Usage by model" head="Model" rows=${data.by_model.map((m) => ({ ...m, key: m.model, name: m.label }))} /></section>
           <details class="use-days"><summary>By day</summary>

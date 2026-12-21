@@ -1,5 +1,5 @@
 #!/bin/sh
-# Wardroom launcher for macOS and Linux:  ./wardroom install | start | stop | restart | status | logs | open | doctor | login | auth
+# Wardroom launcher for macOS and Linux:  ./wardroom install [--for me|others] | start | stop | restart | status | logs | open | doctor | login | auth
 # Finds a Python 3.11 or newer and hands over to ops/wardroomctl.py, where everything is implemented.
 # (On Windows use .\wardroom.ps1 from PowerShell.)
 
