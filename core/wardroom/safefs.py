@@ -32,6 +32,19 @@ def _parts(rel: str) -> list[str]:
     return parts
 
 
+def _is_link(path: Path) -> bool:
+    """A link we must not follow. On Windows `is_symlink` is True only for symbolic links, so a junction (a directory
+    reparse point) would be followed out of the tree; treat every reparse point as a link there."""
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except (OSError, ValueError, AttributeError):
+            return False
+    return False
+
+
 class Tree:
     def __init__(self, root: Path):
         self.root = root
@@ -64,7 +77,7 @@ class Tree:
             path = path / p
             if create and not os.path.lexists(path):
                 path.mkdir(exist_ok=True)
-            if path.is_symlink() or not path.is_dir():
+            if _is_link(path) or not path.is_dir():
                 raise Unsafe(f"not a plain directory: {path}")
         return path
 
@@ -81,7 +94,7 @@ class Tree:
                 os.close(d)
         else:
             path = self._plain(parts[:-1], False) / parts[-1]
-            if path.is_symlink():
+            if _is_link(path):
                 raise Unsafe(f"a link: {rel}")
             fd = os.open(path, flags)
         f = os.fdopen(fd, "rb")
@@ -208,7 +221,11 @@ class Tree:
                 finally:
                     os.close(d)
             else:
-                shutil.rmtree(self._plain(parts[:-1], False) / parts[-1], ignore_errors=True)
+                target = self._plain(parts[:-1], False) / parts[-1]
+                if _is_link(target):                            # a link in its place is removed, never followed into
+                    (os.rmdir if target.is_dir() else os.unlink)(target)
+                else:
+                    shutil.rmtree(target, ignore_errors=True)
         except OSError:
             pass
 
@@ -253,5 +270,5 @@ class Tree:
             st = p.lstat()
             if stat.S_ISREG(st.st_mode):
                 yield prefix + p.name, st
-            elif stat.S_ISDIR(st.st_mode) and not p.is_symlink() and p.name not in skip:
+            elif stat.S_ISDIR(st.st_mode) and not _is_link(p) and p.name not in skip:
                 yield from self._files_plain(p, f"{prefix}{p.name}/", skip)
