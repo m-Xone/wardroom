@@ -104,12 +104,48 @@ async def test_what_an_account_may_not_do_does_not_condemn_its_key(here):
     here.fake.answers[KEYS["ann"]] = (403, "your account may not use this model")
     for n in range(MAX_RETRIES + 1):
         core.store.push(hers["worker"], "task_assignment", "go") if n == 0 else None
+        core.runtime.last_ok[ann] = time.time() + 1                             # her other agents get through
         await turn(core, hers["worker"])
         assert core.keys.trouble(ann) is None and not core.runtime.outages and core.orch.spending_hold(core.store.agent_row(other["lead"])) is None
         assert core.store.agent_row(hers["worker"])["status"] == ("waiting" if n < MAX_RETRIES else "error"), n
     error = core.store.agent_row(hers["worker"])["error"]
     assert "may not do this" in error and "your account" not in error
     assert core.db.val("SELECT status FROM tasks WHERE id=?", hers["task"]) == "failed"        # its director finds another way
+
+
+@quiet
+async def test_when_nothing_gets_through_with_a_key_the_work_is_not_given_up(here):
+    """Some gateways say 403 to a key that was withdrawn."""
+    await here.save("ann")
+    core = here.core
+    hers = crew_of(here, "ann")
+    here.fake.answers[KEYS["ann"]] = (403, "your account may not")
+    core.store.push(hers["worker"], "task_assignment", "go")
+    for _ in range(MAX_RETRIES + 4):
+        await turn(core, hers["worker"])
+    assert core.store.agent_row(hers["worker"])["status"] == "waiting" and core.db.val("SELECT status FROM tasks WHERE id=?", hers["task"]) == "running"
+    told = [r["content"] for r in core.db.all("SELECT content FROM messages WHERE thread_id=? AND role='notice'", hers["tid"])]
+    assert len(told) == 1 and "goes on trying" in told[0] and "your account" not in told[0]
+    here.fake.answers.clear()
+    await turn(core, hers["worker"])
+    assert not core.store.agent_state(hers["worker"]).get("retries")
+
+
+@of
+async def test_only_one_agent_is_woken_to_try_a_key_again(here, tmp_path, caplog):
+    await here.save("ann")
+    here.fake.answers[KEYS["ann"]] = (401, "no")
+    first = await here.ask("ann")
+    await here.waits(first)
+    for _ in range(3):
+        await here.ask("ann")
+    db = here.core.db
+    rows = lambda: db.val("SELECT COUNT(*) FROM transcript")                    # noqa: E731
+    before = rows()
+    for n in range(2, 5):
+        db.run("UPDATE own_keys SET problem_at=?", now(-4000))
+        await until_keys(here, n)
+    assert rows() - before <= 3, "agents that did not try were woken all the same"
 
 
 @of

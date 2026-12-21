@@ -408,7 +408,8 @@ that the organization's credential is used for nobody.
   belongs to the account, so a thread that changes hands builds a new one. `usage_daily.paid_by` keeps whose it was.
 * **A key that does not work holds the work**, like a spending limit (`spending_hold`), instead of failing it. Only a 401 says that
   of a key. It is tried again by one agent, after a minute at first and then each hour, as an endpoint may refuse everybody for a while; one that is used
-  up each hour. A 403 is about the request, whose model anybody in the thread may have chosen, so it is that agent's alone. No agent falls back to the organization's credential, which would be somebody else's money.
+  up each hour. A 403 is about the request, whose model anybody in the thread may have chosen, so it is that agent's alone. Its work is given up only if other
+  calls with the key get through meanwhile; otherwise it goes on trying, and the thread says so. No agent falls back to the organization's credential, which would be somebody else's money.
 * **Where it is.** Encrypted under its owner's private namespace in `own_keys`, of which `viewer.py` shows nobody anything, themselves included. It is
   decrypted for a call and handed on in `LLMRequest.credential`, which does not print it. It is never put into the environment. What an
   endpoint says about a failed call is not repeated, because everybody in the thread can read it: only its status and type are.
