@@ -186,6 +186,7 @@ def test_what_an_account_may_not_have_and_what_a_session_cannot_are_kept_apart(t
         api.answers.clear()
         await here.save("ann", "ann2")                                           # another key may be of another account
         assert can() == [True, True, True, True]
+        await turn(new("ann"))                                                   # it has been used
         core.provider.cannot_compact("claude-opus-5-5", hers, ann)
         core.provider.cannot_compact("claude-opus-5-5", his, here.ids["bob"])
         assert can() == [False, True, False, True]                               # two sessions, and of two accounts
