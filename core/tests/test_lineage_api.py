@@ -20,7 +20,7 @@ MEMORY_KEYS = {"namespace_id", "id", "kind", "scope", "thread_id", "title", "con
                "role", "mission_id", "author", "status", "retired_reason", "locked", "stats", "source_ref"}
 AGENT_KEYS = {"id", "thread_id", "mission_id", "task_id", "role", "name", "model", "effort", "status", "activity",
               "pending_inbox", "turns", "created_at", "last_active_at", "usage", "error",
-              "parent_id", "heir_id", "generation", "retired_at", "elder", "age"}
+              "parent_id", "heir_id", "generation", "retired_at", "elder", "age", "session"}
 FAMILY_AGENT_KEYS = {"id", "name", "thread_id", "thread_title", "parent_id", "heir_id", "generation", "status", "created_at",
                      "retired_at", "turns", "cost_usd", "has_testament", "bequest"}
 
@@ -94,9 +94,9 @@ def test_the_agent_object_and_the_retire_endpoint(tmp_path):
     status, agent = req(api, "GET", f"/api/agents/{old}")
     assert status == 200 and set(agent) == AGENT_KEYS
     assert (agent["parent_id"], agent["heir_id"], agent["generation"], agent["retired_at"], agent["elder"]) == (None, None, 1, None, False)
-    assert agent["age"] == {"tokens": 0, "lifespan": 120000, "pct": 0.0}
+    assert agent["age"] == {"tokens": 0, "lifespan": 0, "pct": 0.0}
     aged(app, old, 30000)
-    assert req(api, "GET", f"/api/agents/{old}")[1]["age"] == {"tokens": 30000, "lifespan": 120000, "pct": 25.0}
+    assert req(api, "GET", f"/api/agents/{old}")[1]["age"] == {"tokens": 30000, "lifespan": 0, "pct": 0.0}
 
     assert req(api, "POST", f"/api/agents/{old}/retire") == (200, {"ok": True})          # whatever its age
     assert req(api, "POST", f"/api/agents/{old}/retire") == (200, {"ok": True})
@@ -190,7 +190,7 @@ def test_settings_carry_the_lineage_limits(tmp_path):
     async def scenario():
         status, settings = await http(api, "GET", "/api/settings")
         limits = settings["limits"]
-        assert status == 200 and (limits["lifespan_tokens"], limits["estate_size"], limits["legacy_reflection"]) == (120000, 12, 1)
+        assert status == 200 and (limits["lifespan_tokens"], limits["estate_size"], limits["legacy_reflection"]) == (0, 12, 1)
         for patch, expected in (({"lifespan_tokens": 5_000_000, "estate_size": 1, "legacy_reflection": 7}, (2_000_000, 3, 1)),
                                 ({"lifespan_tokens": -5, "estate_size": 99, "legacy_reflection": 0}, (0, 40, 0)),
                                 ({"estate_size": 20}, (0, 20, 0))):

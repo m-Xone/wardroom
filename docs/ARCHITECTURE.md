@@ -238,7 +238,7 @@ list unrestricted.
 
 Limits (`Settings`): concurrent agents overall, agents per mission, concurrent missions, review rounds, whether
 missions are independently accepted, the default mission budget, the daily spending limit, the question reminder,
-and the three lineage limits of §4 (lifespan, estate size, legacy reflection).
+the limits of long sessions (§6), and the lineage limits of §4 (lifespan, estate size, legacy reflection).
 
 ### Goals: several crews at once
 
@@ -277,7 +277,7 @@ starts, and can call a goal off. A goal has at most 24 parts, and a thread doing
 
 **Decisions** (decisions.py) are a register of their own, per thread: choices, interfaces and constraints, in force
 across missions until superseded, shown to every new agent and announced to those at work. **Recall** (recall.py)
-searches memory by word stems, and transcripts including commands and their output.
+finds passages in transcripts, commands and their output included, and reads on from there (§6, Long sessions).
 
 Agents do not live forever, and most live briefly: a specialist exists for one task, or for a few on the same
 piece of work. What outlives them is what they choose to write down for whoever comes next. The design goal is
@@ -327,24 +327,25 @@ of its role that left a bequest (in the same thread if there is one), and its ge
   and you can restore them. The prompts teach what earns a place: something a capable successor would have got
   wrong without it, with the case that taught it; not good practice in general, not a summary of the work.
 * **Asking the ancestors.** `consult_ancestors` searches the transcripts of an agent's parent chain (up to eight
-  generations) for a phrase and returns the passages around each match, with each ancestor's testament. Results
-  are labelled as data from earlier agents.
+  generations) and returns the passages that fit a question best, with each ancestor's testament. Results
+  are labelled as data from earlier agents. It is the same search as `recall` (§6).
 
 ### Old age and succession
 
-Age is checked between the model calls of a turn as well as at its end, and an agent whose context was compacted counts
-as past its lifespan whatever its size. Judges are not succeeded; they are told to save their findings instead.
+A long session is summarised and goes on (§6). Each time some detail is lost, and a summary of summaries is worse than a
+handover the agent writes itself with a clear head. So succession comes after several summaries, not at a size.
 
-An agent's **age** is the prompt size of its latest model request. A long-lived agent (a lead above all) grows
-until every call re-reads a very large context, and server-side compaction, which stays on as a safety net, keeps
-it running by summarising mechanically. Succession is the primary long-horizon mechanism instead, because a
-handover written by the agent itself keeps what a mechanical summary loses.
-
-* At the end of a turn, an agent whose age has reached `lifespan_tokens` and that still has work ahead of it (a
-  lead; the director of a running mission; a specialist whose task is running or in review; never a review role or an inspector)
-  becomes an **elder** and is asked to hand over. You can ask any such agent to retire at once
-  (`POST /agents/{id}/retire`). An agent is not asked on account of age until its prompt has at least doubled since
-  its first request, so a lifespan set below a seat's starting size cannot cause a succession on every turn.
+* An agent whose session has been summarised `compactions_before_handover` times (default 3) and that still has work ahead of
+  it (a lead; the director of a running mission; a specialist whose task is running or in review; never a review role or an
+  inspector) becomes an **elder** and is asked to hand over. A summary written early, while the agent was at rest, counts for
+  the share of a full session it covered. This is checked between the model calls of a turn as well as at its end. You can ask any such
+  agent to retire at once (`POST /agents/{id}/retire`). If the API gives no summary three times in a row, the agent is asked too.
+* `lifespan_tokens` asks at a prompt size as well, for those who set it (0, the default, does not). It was 120,000 before
+  sessions were summarised at a size you choose; an install that had changed it keeps its value, and one that had set it to 0 is not handed over after summaries either. An agent is not asked on
+  account of size until its prompt has at least doubled since its first request, so a value below a seat's starting size cannot
+  cause a succession on every turn. An heir starts with no summaries, so the count cannot either.
+* Judges are not succeeded, because their verdict is their own. Their sessions are summarised like any other, and they are told
+  to save their findings shortly before.
 * The elder answers with `bequeath` plus a **testament** of at least 200 characters: what the seat is doing and
   for whom, what is decided, what is open, commitments made, traps, where things are.
 * The **succession** is one transaction. An heir is created in the same seat (thread, role, mission, task, model,
@@ -360,7 +361,7 @@ handover written by the agent itself keeps what a mechanical summary loses.
 * An elder that ends two further turns without handing over is succeeded by the system with no testament; the
   heir is told so and works from the rebuilt state. An elder whose work settles first simply leaves its legacy.
 
-Limits: `lifespan_tokens` (default 120,000; 0 = no retirement of old age), `estate_size` (default 12),
+Limits: `compactions_before_handover` (default 3; 0 = never), `lifespan_tokens` (default 0 = off), `estate_size` (default 12),
 `legacy_reflection` (1 = ask for legacies, 0 = never).
 
 ## 5. Interface 2: live activity
@@ -387,12 +388,71 @@ The system is built to spend tokens freely on reasoning and almost nothing on re
 * **Breakpoints.** Explicit 1-hour breakpoints on the system blocks (agents routinely sleep longer than five
   minutes), plus automatic caching on the conversation tail (1 hour for leads and directors, 5 minutes for
   specialists in tight tool loops).
-* **Long sessions.** An agent whose prompt passes its lifespan hands its seat to an heir that starts light (§4),
-  which also keeps the cost of each call bounded. Server-side compaction stays on underneath as a safety net: it
-  summarises old context when a transcript grows large, so no agent hits the context limit before it hands over.
+* **Long sessions** are summarised at a size you set, and searched afterwards: see below.
 * **Resilience.** Server-side refusal fallbacks are on by default; optional API features are negotiated per model
-  (a rejected feature is dropped and the request retried); transient errors are retried with backoff through the
+  (a rejected feature is dropped and the request retried; for everybody only if the endpoint says that it does not know it, otherwise for that one session); transient errors are retried with backoff through the
   agent's own queue.
+
+### Long sessions (`compaction.py`)
+
+When a session has grown to `compact_at_tokens` (default 900,000), Wardroom asks the API for a summary of all but the latest part, which
+is at most `keep_recent_tokens` (default 40,000), and less where that lets the summary be made from the prompt cache, with the on-demand compaction of the Messages API (beta `compact-2026-09-04`).
+
+* **What is stored.** The transcript stays append-only and complete. The summary is one more row, with the role `compaction`,
+  that says up to which row it reads. What the model is sent is derived from the rows: the latest summary, exactly as the API
+  signed it, then every row after what it covers. The same rows give the same messages on every call. The row is written in one
+  step once the summary is there, so a crash before that leaves the session as it was. An older Wardroom would send such a row
+  as it stands, so the database version was raised (9).
+* **Where the cut is.** The kept part begins with an answer of the model, so what is summarised is exactly what the request for
+  that answer held. That is one of the cuts for which the API accepts the thinking in the kept part as unchanged. It
+  never parts a tool call from its result, and the prompt cache has had an entry that ends there. An entry lives for an hour (five
+  minutes for specialists) from the start of the latest request that used it, and the documentation does not plainly say that
+  reading a longer entry renews the shorter ones in it. So it is assumed not to: where the cut that keeps the most would have to be written anew,
+  a later one is taken whose entry is still alive, and less stays word for word. For a lead that is spoken to every forty minutes
+  that is its last two answers.
+* **How large.** The limit is lowered where the model's window (`models.py`) would not have room for one more answer (64,000
+  tokens) and what its tool calls bring back (36,000). With a window of a million that is 900,000, the highest that can be set.
+  The size is what the API counted for the latest request, plus an estimate of what was added since. If the API says all the same
+  that a session does not fit, which a gateway to a smaller model may, it is summarised there and then.
+* **What it says.** Wardroom gives its own instructions: who the work is for, what is decided and why, what is open, promises,
+  traps, and where things are. What an agent read in a page, a file or the output of a command must not become an
+  instruction by being summarised, so the instructions say to keep it apart and marked, and the agent is told again after the summary.
+  After it, the agent is also given its session context anew (your preferences, the memory, decisions in force), as it is by then.
+* **What it costs.** It is a model call like any other: under the same spending limits, in the same accounts, and paid for even if no
+  summary comes of it. It is asked for again when the session has grown a little more, then twice as much more. If the API is
+  overloaded or limits the rate, the agent goes on working and asks again after five minutes, then ten, up to an hour; it only waits
+  for the summary when the session does not fit any more.
+* **At rest.** While a session is in the prompt cache, a step costs little however large it is: $0.18 to read 900,000 tokens
+  with Opus 5.5. Once the cache has run out, waking the agent writes all of it anew: $7.20. So an agent at rest with work
+  ahead is summarised 50 to 58 minutes after its last call (3 to 4.5 for specialists, whose cache lives for five minutes), if its session has at least `rest_compact_at_tokens` (default 400,000; 0 = never) and on average that is cheaper.
+  Reckoned with an even chance of being woken later, a summary of 8,000 tokens and 70,000 left afterwards (some 20,000 it starts
+  with, the summary, what is kept), that is so from about 116,000 tokens with Opus 5.5 and Sonnet 5.5, 113,000 with Fable 5.2 and
+  101,000 with Haiku 5.5. The default is far above that because a summary loses detail. It is not done for an agent
+  whose work is over, whose thread is archived, that is held by a spending limit, or that will be woken before the cache runs out anyway.
+  A session whose cut is no longer in the cache is left as it is, since writing it there first costs more than is saved. At most three run at a
+  time, in places that no agent needs, and one is called off when its agent is woken. What such a call has cost by then
+  is not known and not counted, as with any call that is interrupted; if the answer is there at that moment, it is counted and kept. Looking for candidates opens nothing that is encrypted, so it
+  keeps no keys in memory.
+* **Whose key.** On a shared install a summary is written with the credential of the thread's owner, as every call for the thread is,
+  and is recorded as paid by them. If their key is refused, used up, or may not go where calls go now, the work waits and they are told;
+  that is no failed summary. At rest nothing is summarised while their key waits to be tried again, or the API is down for it. What the API
+  turned down is remembered for each credential, and within that for each session. The prompt cache belongs to an account, so an answer is stored with
+  a mark of the cache it is in (model, effort, account, and where calls go; no secret), and one with another mark counts as not cached: after a
+  thread changed hands, or a key was saved, removed or replaced.
+* **Another account.** The documentation says that thinking which another account may not read is left out without an error. About
+  a signed summary of another account it says nothing. If the API does not take one, its text is sent instead, and the next summary is
+  signed for the account that has the thread now.
+* **Elsewhere.** An endpoint that rejects the beta or the parameter, or ignores it, is used the way it was before: the API summarises
+  by itself at its own threshold (`compact-2026-01-12`), and Wardroom counts that. A signed summary goes to such an endpoint as text.
+  It is said to be no message of the user's, and cannot end or imitate one. The thinking from before it no longer matches then; the API drops it, or Wardroom does where the API was not told to.
+
+**Finding things again.** `recall` (one's own history, or that of everyone on the mission) and `consult_ancestors` share one search
+(`recall.py`): ranked full-text search with stems, phrases in quotation marks, and filters by agent, kind (written, commands, output, received,
+summaries), time and file name. Passages of output are indexed with the command they came from. Each hit has its place in the
+transcript, and `read_from` reads on from there. The index is SQLite FTS5 in memory only, on every install, built when a history is
+first searched and bounded in size (48 million characters in all, the latest 24 million of one agent). It is dropped when the
+thread is deleted, when the keys of its namespace leave memory, are replaced or are destroyed, and when somebody's private data is cleared away, so nothing encrypted reaches the disk in clear text through
+it. A search looks for at most 24 words, and gives other work a turn every 20 milliseconds. Without FTS5 the same ranking is worked out in Python, more slowly.
 
 **Credentials** resolve in this order: an API key saved in Settings (a passthrough), an OAuth token saved in
 Settings, then whatever the SDK finds in the service's own environment, which normally means the OAuth sign-in
@@ -746,7 +806,9 @@ core/wardroom/          the control plane
   lineage_views.py      read-only family views for the API
   attention.py          where the user is needed, worked out on request (`GET /attention`)
   events.py             event log + SSE fan-out
-  llm.py, models.py     Claude provider (caching, compaction, fallbacks, negotiation); scripted mock provider
+  llm.py, models.py     Claude provider (caching, fallbacks, negotiation), prices and windows; scripted mock provider
+  compaction.py         summaries of long sessions: when, where to cut, at rest
+  recall.py             search over past transcripts
   endpoint.py           the user's custom model endpoint and environment: layers, storage, putting it in force
   endpoint_rules.py     its rules: base URL, model names, variable names and values, headers, Claude Code's file
   procenv.py            the one place that changes the process environment, and what child programs are given

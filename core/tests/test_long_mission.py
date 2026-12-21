@@ -436,6 +436,7 @@ def test_a_long_turn_is_asked_to_hand_over_before_it_outgrows_its_context(tmp_pa
     async def scenario():
         app = make_app(tmp_path)
         no_ceilings(app)
+        app.apply_global_settings({"limits": {"lifespan_tokens": 120_000}})
         c = crew(app)
         asked_at = []
 
@@ -462,7 +463,7 @@ def test_a_compacted_agent_is_asked_however_small_it_now_is_and_replaced_if_it_n
 
         def reply(n):
             out = uses(n, tokens=20_000)
-            if n == 5:
+            if n in (5, 6, 7):                 # as many times as the setting allows
                 out.content.insert(0, {"type": "compaction", "content": "summary"})
             return out
         app.provider = Provider(reply)

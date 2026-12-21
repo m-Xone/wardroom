@@ -8,6 +8,7 @@ import shutil
 import time
 
 from . import models
+from .compaction import Compaction
 from .config import Config
 from .crypto import CryptoError
 from .db import DB, EVERYONE, LOCAL, NotFound, SHARED_LIMITS, drop_thread, dumps, now
@@ -21,6 +22,7 @@ from .llm import make_provider, quiet_libraries
 from .orchestrator import Orchestrator
 from .namespaces import Namespaces
 from .own_keys import REQUIRED, OwnKeys
+from .recall import History
 from .runtime import Runtime
 from .sandbox import Sandboxes
 from .stoa_client import Stoa
@@ -69,6 +71,10 @@ class App:
         self.workspaces = Workspaces(self)
         self.decisions = Decisions(self)
         self.namespaces = Namespaces(self)
+        self.compaction = Compaction(self)
+        self.history = History(self.db)              # search over past transcripts (recall.py)
+        if self.db.seal:                             # what it holds is as readable as what the keys open, so it goes when they do
+            self.db.seal.ring.on_forget = self.history.forget_namespace
         self.runtime = Runtime(self)
         self.care = Care(self)             # of the keys, and of the data of people who left
         self._runner: asyncio.Task | None = None
@@ -330,6 +336,8 @@ class App:
             bounds = {"max_concurrent_agents": (1, 200), "max_agents_per_mission": (1, 200),
                       "max_concurrent_missions": (1, 50), "max_agents_per_user": (0, 200), "max_review_rounds": (1, 10),
                       "question_reminder_minutes": (0, 43_200),
+                      # long sessions (compaction.py): the top is what a window of a million has room for
+                      "compact_at_tokens": (100_000, 900_000), "keep_recent_tokens": (5_000, 200_000), "compactions_before_handover": (0, 50), "rest_compact_at_tokens": (0, 900_000),
                       # lineage: prompt size at which an agent hands over (0 = never of old age), lessons kept per
                       # bucket of the estate, and whether settled agents are asked for a legacy (0 | 1)
                       "lifespan_tokens": (0, 2_000_000), "estate_size": (3, 40), "legacy_reflection": (0, 1),
@@ -427,6 +435,8 @@ class App:
                 self.log.error("deleting %s, whoever waited for it could not be told: %s", thread_id, e)
         with self.db.tx():
             drop_thread(self.db.conn, thread_id)
+        self.history.forget(agent_ids)
+        self.provider.forget_sessions(agent_ids)
         if self.db.seal:                 # at once: whatever is still said about it belongs to nobody, and is under no key of its own
             self.db.seal.forget_thread(namespace, thread_id)
             self.db.run("DELETE FROM events WHERE thread_id=?", thread_id)

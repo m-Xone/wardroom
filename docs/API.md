@@ -80,8 +80,12 @@ exist. `403` means that only an administrator may do this: everything under `/ap
   "retired_at": null,
   "elder": false,             // true while it has been asked to hand its seat over and has not yet done so
   "age": { "tokens": 41200,   // prompt size of its latest model request (uncached input + cache read + cache write)
-           "lifespan": 120000,  // the `lifespan_tokens` limit; 0 when ageing is switched off
-           "pct": 34.3 } }    // 100 * tokens / lifespan, one decimal, NOT capped at 100; 0.0 when lifespan is 0
+           "lifespan": 0,     // the `lifespan_tokens` limit; 0 (the default) when size alone is no reason to hand over
+           "pct": 0.0 },      // 100 * tokens / lifespan, one decimal, NOT capped at 100; 0.0 when lifespan is 0
+  "session": { "tokens": 41200,         // as in `age`; right after a summary, an estimate until its next model request
+               "compact_at": 900000,    // the size at which the earlier part is summarised, for the model it runs on
+               "compactions": 0,        // how often that has happened
+               "handover_after": 3 } }  // the `compactions_before_handover` limit; 0 = never
 
 // Mission (a work order picked up from the work queue; run by a director agent, or by one specialist alone)
 { "id": "mi_…", "thread_id": "th_…", "title": "string", "brief": "markdown",
@@ -181,7 +185,7 @@ exist. `403` means that only an administrator may do this: everything under `/ap
   "every_seconds": null, "enabled": true }
 
 // TranscriptItem (one entry of an agent's private transcript, normalised for display)
-{ "seq": 41, "role": "assistant",   // user | assistant | system
+{ "seq": 41, "role": "assistant",   // user | assistant | system | compaction
   "created_at": "…",
   "blocks": [
     { "type": "text", "text": "…" },
@@ -197,7 +201,8 @@ exist. `403` means that only an administrator may do this: everything under `/ap
                                      // review_request (a reviewer is shown the revision of work it objected to),
                                      // acceptance_feedback (a director's report was sent back by the inspector, with the findings)
     { "type": "system", "text": "operator instruction injected mid-conversation" },
-    { "type": "compaction", "text": "context was compacted" } ] }
+    { "type": "compaction", "text": "Earlier work was summarised …",       // the item's role is then `compaction` too
+      "summary": "the summary that takes the place of what is above, or ''" } ] }
 ```
 
 ### 1.2 Threads & conversation (Interface 1)
@@ -419,7 +424,11 @@ hold a few more than `limit`.
                 "max_review_rounds": 3,
                 "mission_budget_usd": 250.0, "daily_budget_usd": 1000.0,        // spending ceilings at list prices; 0 = none
                 "question_reminder_minutes": 0,                               // remind the user once of an unanswered question; 0 = never
-                "lifespan_tokens": 120000,     // 0..2000000; prompt size at which an agent is asked to hand over; 0 = never of old age
+                "compact_at_tokens": 900000,   // 100000..900000; session size at which the earlier part is summarised (less where the model's window is smaller)
+                "rest_compact_at_tokens": 400000,   // 0..900000; the same for an agent at rest, before the prompt cache runs out; 0 = never
+                "keep_recent_tokens": 40000,   // 5000..200000; upper limit of how much of the latest part stays word for word: less where that lets the summary be made from the prompt cache, and never more than a quarter of compact_at_tokens; the latest answer always stays
+                "compactions_before_handover": 3,   // 0..50; summaries of a full session after which an agent hands its seat over; 0 = never
+                "lifespan_tokens": 0,          // 0..2000000; prompt size at which an agent is asked to hand over all the same; 0 = none
                 "estate_size": 12,             // 3..40; active lessons per bucket of the estate, and shown to a newborn per bucket
                 "legacy_reflection": 1,        // 0 | 1; 1 = an agent whose work has settled is asked what to pass on
                 "max_inspections": 2,          // 1..10; independent checks of one report (a long mission gets two more)
@@ -610,7 +619,7 @@ Agents of one role form a family across all threads. A newborn's parent is the m
 bequest (same thread preferred); it is shown the role's lessons in its first message, and when its work has settled it is
 asked for its own (the `bequeath` tool): once for each task it settles, and not while more work is already queued for it.
 A reviewer is asked once per task it reviewed, when that task is done or failed (not after each verdict); an inspector
-once, when its mission is delivered or fails. Each request allows an agent three additions to the estate. An agent past `limits.lifespan_tokens` that still has work ahead (a lead, the
+once, when its mission is delivered or fails. Each request allows an agent three additions to the estate. An agent whose session has been summarised `limits.compactions_before_handover` times, or is past `limits.lifespan_tokens` where that is set, and that still has work ahead (a lead, the
 director of a running mission, a specialist whose task is running or in review) becomes an **elder** and hands its seat
 to an **heir** with a testament; `POST /agents/{id}/retire` asks for the same at once. See ARCHITECTURE §4.
 
