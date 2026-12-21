@@ -556,6 +556,58 @@ def test_the_record_is_only_added_to(office):
             db.execute(statement)
 
 
+def test_no_entry_of_the_record_is_out_of_reach(office):
+    people = office.people
+    people.hold("ann", "bob", "first")
+    for _ in range(4):
+        people.hold("bob", "ann", "x")
+        people.release("bob", "ann")
+    seen, before = [], None
+    while page := people.record(3, before):
+        seen, before = seen + page, page[-1]["id"]
+    assert len(seen) == 9 and seen[-1]["reason"] == "first" and [r["id"] for r in seen] == sorted((r["id"] for r in seen), reverse=True)
+    assert [r["what"] for r in people.record(about="ann")] == ["held"]
+
+
+def test_reasons_whose_key_is_lost_are_let_go_of_and_the_entries_stay(office, caplog):
+    office.people.hold("ann", "bob", "zebrafinch v. heron")
+    text = office.app.db.conn.execute("SELECT reason FROM main.people_log").fetchone()[0]
+    head = sealing.values.ENC_1
+    office.app.db.conn.execute("UPDATE main.people_log SET reason=?", (f"{head}k_gone:{text.split(':')[-1]}",))
+    close(office.app)
+    app = office.open()
+    assert [(r["what"], r["reason"]) for r in app.care.people.record()] == [("held", None)] and "The entries are kept" in caplog.text
+    assert app.db.conn.execute("SELECT reason FROM main.people_log").fetchone()[0] is None       # or practising with the recovery kit stops at it
+    assert office.people.about("ann")["hold"]["reason"] == "zebrafinch v. heron"
+
+
+def test_after_a_look_was_missed_the_twelve_hours_begin_again(office, hourly):
+    """A virtual machine that is put back to an earlier moment has not been started, as far as this process can tell."""
+    people = office.people
+    people.uptime = lambda: office.time
+    people.began = office.time - 30 * DAY
+    office.time += 3000
+    office.look()
+    assert people.began < office.time - DAY
+    office.time += 2 * 3600
+    office.look()
+    assert people.began == office.time
+
+
+def test_after_a_backup_administrators_are_told_although_nobody_is_near_their_date(office):
+    told = lambda: [r for r in office.app.care.reminders("bob") if r.get("key") == "away"]           # noqa: E731
+    office.app.set_user_status("ann", "disabled", "bob")
+    office.look()
+    copies = copy(office)
+    office.days(3)
+    assert not told()
+    put_back(office, copies)
+    office.look()
+    assert len(told()) == 1 and not office.people.soon()
+    office.people.hold("ann", "bob", "kept")
+    assert not told()
+
+
 def test_the_record_can_be_encrypted_and_decrypted(tmp_path, monkeypatch):
     app = App(cfg_at(tmp_path, None))
     app.store.add_user("ann", "Ann")

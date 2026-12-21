@@ -48,6 +48,7 @@ NOTICE_SECONDS = 7 * DAY        # after a hold was released, or time was lost, a
 AGAIN_SECONDS = 30 * DAY        # between two times that a mere start puts somebody off
 GAP_SECONDS = 3 * 3600          # between two looks, of which there is one an hour: longer, and the time in between does not count
 SKEW_SECONDS = 3600
+MISSED_SECONDS = 5400           # so long after the last look, one was missed: this process slept, or its machine was put back to an earlier moment
 SETTLE_SECONDS = 12 * 3600      # after a start nothing is destroyed: whoever put a backup back has time to look
 NOTE = "last-look"              # the file, in the data directory
 AWAY = "people-away"            # a setting: from when to when it cannot be sure of
@@ -133,13 +134,14 @@ class Departures:
             self.db.insert("people_log", {**row, "reason": None})
         log.info("%s: %s, by %s", user_id, what, by or "the service")
 
-    def record(self, limit: int = 200) -> list[dict]:
-        """Newest first: `[{id, at, by, what, about, reason}]`."""
+    def record(self, limit: int = 200, before: int | None = None, about: str | None = None) -> list[dict]:
+        """Newest first: `[{id, at, by, what, about, reason}]`. `before`: only what is older than the row with this id."""
         def who(user_id: str) -> dict:
             p = self._person(user_id) or {}
             return {"id": user_id, "name": p.get("name"), "email": p.get("email")}
         out = []
-        for r in self.db.all("SELECT id, at, by_id, what, about_id FROM main.people_log ORDER BY id DESC LIMIT ?", max(1, min(limit, 1000))):
+        for r in self.db.all("SELECT id, at, by_id, what, about_id FROM main.people_log WHERE (?1 IS NULL OR id < ?1) AND (?2 IS NULL OR about_id=?2) ORDER BY id DESC LIMIT ?3",
+                             before, about, max(1, min(limit, 1000))):
             try:
                 reason = self.db.val("SELECT reason FROM people_log WHERE id=?", r["id"])
             except CryptoError:
@@ -270,6 +272,11 @@ class Departures:
                            "ORDER BY data_until", stamp(self.clock() + NOTICE_SECONDS), LOCAL)
         return [{"id": r["id"], "name": r["name"] or r["email"] or r["id"], "data_until": r["data_until"]} for r in rows if not self.held(r["id"])]
 
+    def anybody_left(self) -> bool:
+        """Whether there is private data of somebody disabled that will be destroyed one day."""
+        rows = self.db.all("SELECT id FROM main.users WHERE status='disabled' AND data_destroyed_at IS NULL AND id != ?", LOCAL)
+        return self.store is not None and self.app.store.shared and any(not self.held(r["id"]) for r in rows)
+
     # ------------------------------------------------------------------ what the service does, once an hour
     async def look(self) -> None:
         if self.store is None or not self.app.store.shared:
@@ -293,6 +300,8 @@ class Departures:
         """See that every date is one that can be relied on, and note that the service was here to count. Returns the note."""
         here, last, count, together = self._last()
         gap = now - here if here is not None else 0.0
+        if gap > MISSED_SECONDS:
+            self.began = self.uptime()                   # as after a start
         lost_time = not together or gap > GAP_SECONDS or now < (last or 0.0) - SKEW_SECONDS
         if here is not None and lost_time:
             log.warning("the service was away, its clock was changed, or a backup was put back: it last looked at %s, and now it is %s. Private data is kept for another week at least",

@@ -125,7 +125,7 @@ def recover(store: KeyStore, private: bytes, kms, without: int = 0) -> int:
             return ring.wait_for(both())
         new = [(row["user_id"], row["key_id"], row["wrapped"], wrap(inner, f"user:{row['user_id']}")) for row, inner in found]
         made, forget = None, [who for who, _ in lost]
-        if not any(row["user_id"] == INSTALL for row, _ in found):       # nothing starts without it, and all it has are events for everybody
+        if not any(row["user_id"] == INSTALL for row, _ in found):       # nothing starts without it; it has events for everybody, and the reasons in the record about people
             forget.append(INSTALL)
             made = _new_install_key(private, wrap)
         store.replace_wrapping(new, wrap(os.urandom(32), CHECK), forget, made)

@@ -84,9 +84,9 @@ class Care:
             names = ", ".join(p["name"] for p in soon[:3]) + (f" and {len(soon) - 3} more" if len(soon) > 3 else "")
             out.append({"kind": "leaving", "title": "Private data is about to be destroyed", "since": None,
                         "detail": f"Of {names}, who left: from {soon[0]['data_until'][:10]} on. To keep it, put a hold on it under People."})
-            if away:
-                out.append({"kind": "leaving", "key": "away", "title": "See who was enabled again or held", "since": away["to"],
-                            "detail": f"The service was away or a backup was put back. What was done since {away['from'][:16].replace('T', ' ')} UTC may be undone, and private data is about to be destroyed."})
+        if away and self.people.anybody_left():
+            out.append({"kind": "leaving", "key": "away", "title": "See who was enabled again or held", "since": away["to"],
+                        "detail": f"The service was away or a backup was put back. What was done since {away['from'][:16].replace('T', ' ')} UTC may be undone, and private data of people who left is destroyed when its date comes."})
         out += [{"kind": "hold_released", "key": r["user_id"], "title": f"The hold on {r['name']} was released", "since": r["at"],
                  "detail": f"{r['by']} released it. The private data of {r['name']} can be destroyed again. If that is not right, put a hold on it under People."} for r in released]
         return out

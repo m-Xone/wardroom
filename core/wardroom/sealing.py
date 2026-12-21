@@ -527,6 +527,12 @@ def _clear_events(conn: sqlite3.Connection, seal: Seal) -> None:
     gone = [(i,) for i, data in rows if isinstance(data, str) and data.startswith(values.ENC_1) and seal.ring.store.data_key(data[len(values.ENC_1):].split(":")[0]) is None]
     if gone:
         conn.executemany("DELETE FROM main.events WHERE rowid=?", gone)
+    # What was done about people stays on record; only the reasons were under that key.
+    rows = conn.execute("SELECT rowid, reason FROM main.people_log WHERE reason IS NOT NULL").fetchall()
+    gone = [(i,) for i, text in rows if isinstance(text, str) and text.startswith(values.ENC_1) and seal.ring.store.data_key(text[len(values.ENC_1):].split(":")[0]) is None]
+    if gone:
+        conn.executemany("UPDATE main.people_log SET reason=NULL WHERE rowid=?", gone)
+        log.warning("the reasons of %d entries in the record about people cannot be read any more, because the install's own key was lost. The entries are kept", len(gone))
 
 
 def _rows(conn: sqlite3.Connection, table: str, after: int):

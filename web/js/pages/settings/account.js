@@ -39,15 +39,26 @@ const DONE = {
 const called = (p) => p.name || p.email || p.id;
 
 function PeopleRecord({ record }) {
+  const [older, setOlder] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [end, setEnd] = useState(false);
   if (record.error) return html`<${ErrorBox} error=${record.error} onRetry=${record.reload} compact />`;
-  const rows = record.data || [];
-  if (!rows.length) return null;
+  const latest = record.data || [];
+  if (!latest.length) return null;
+  const rows = [...latest, ...older.filter((r) => r.id < latest[latest.length - 1].id)];
+  const more = async () => {
+    setBusy(true);
+    const found = await attempt(() => api.peopleRecord(rows[rows.length - 1].id));
+    if (found) { setOlder([...older, ...found]); setEnd(!found.length); }
+    setBusy(false);
+  };
   return html`<details class="wk-more">
     <summary>What was done about people</summary>
     <ul class="net-rows" aria-label="What was done about people">
       ${rows.map((r) => html`<li key=${r.id} class="net-row people-row"><span class="ns-person">${r.by ? called(r.by) : 'Wardroom'} ${DONE[r.what] || r.what} <strong>${called(r.about)}</strong>
         <br /><span class="net-row-note">${fullTime(r.at)}${r.reason ? ` · ${r.reason}` : ''}</span></span></li>`)}
     </ul>
+    ${latest.length < 200 || end ? null : html`<${Button} size="sm" variant="ghost" busy=${busy} onClick=${more}>Show earlier<//>`}
   </details>`;
 }
 

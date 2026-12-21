@@ -668,9 +668,10 @@ def create_app(cfg: Config) -> FastAPI:
         return core.people()
 
     @routes.get("/people/record", ADMIN)
-    async def people_record(limit: int = 200):
-        """What was done about people, newest first: `[{id, at, by, what, about, reason}]`. No route changes it."""
-        return core.care.people.record(limit)
+    async def people_record(limit: int = 200, before: int | None = None, about: str | None = None):
+        """What was done about people, newest first: `[{id, at, by, what, about, reason}]`; `before` an id for what is older, `about` a
+        user. No route changes it."""
+        return core.care.people.record(limit, before, about)
 
     @routes.patch("/people/{user_id}", ADMIN)
     async def set_person(user_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):

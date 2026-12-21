@@ -151,8 +151,9 @@ five shares on paper, of which any three together make it. All commands are run 
     moves on, and at least a week is left. If anything is unclear, nothing is destroyed, and the log says why. So an install that is switched
     off every night never gets there. Nor does one that is restarted more often than every 12 hours.
   * **After you put back a backup, look at People.** Whoever was enabled again or held since it was made is not any more. You have a week, and administrators are
-    reminded of it. The exception is a backup of the whole data directory that is less than three hours old: that looks like an ordinary restart, and those give
-    a person another week only once in 30 days. Then there may be no more than 12 hours.
+    reminded of it. The exception is a backup that is less than three hours old, of the whole data directory, or of the database and key store if it is less than an
+    hour old: that looks like an ordinary restart, and those give a person another week only once in 30 days. Then there may be no more than 12 hours. The same
+    goes for a virtual machine that is put back to an earlier moment while it runs.
   * **It is final once your backups of the key store from before are deleted,** so keep those for 30 days. Until then the data can be saved from a backup of the
     database, the key store and the data directory, all from the same time. Put it back in a separate place, not over the install: it would undo
     everything that everybody has done since. Start Wardroom there with its own `WARDROOM_HOME` and address, enable the person, and have them
