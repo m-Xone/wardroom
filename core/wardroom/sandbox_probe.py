@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import config
+from . import basic, config
 from .egress import Egress
 from .sandbox_detect import detect, no_sandbox, report
 
@@ -40,8 +40,9 @@ class _SavedSettings:
 
 
 async def probe(cfg: config.Config) -> dict:
-    d = await detect(cfg)
-    egress = Egress(SimpleNamespace(cfg=cfg, db=_SavedSettings(cfg.db_path)), SimpleNamespace(cached=lambda: d))
+    saved = _SavedSettings(cfg.db_path)
+    d = await detect(cfg, basic_on=cfg.oidc is None and saved.get_setting(basic.SETTING, False) is True)
+    egress = Egress(SimpleNamespace(cfg=cfg, db=saved), SimpleNamespace(cached=lambda: d))
     return report(d, cfg.sandbox_image, egress.facts(d))
 
 

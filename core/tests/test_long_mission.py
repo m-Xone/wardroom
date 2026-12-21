@@ -281,6 +281,23 @@ def test_a_long_job_keeps_its_sandbox_and_wakes_its_owner(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("mode, how", [("container", "`kill 7`"), ("basic", "`sandbox_destroy`")])
+def test_an_overdue_job_is_ended_in_a_way_that_works_there(tmp_path, mode, how):
+    app = make_app(tmp_path)
+    c = crew(app)
+    sb = sandbox_row(app, c["tid"])
+    app.db.update("sandboxes", sb["id"], mode=mode)
+
+    async def job_state(row, job):
+        return "running", None, ""
+    app.sandboxes.job_state = job_state
+    app.jobs.add(agent(app, c["worker"]), sb, "train", {"job": "j1", "pid": "7", "log_path": "l"}, 60, None)
+    app.db.run("UPDATE jobs SET expect_until=?", LONG_AGO)
+    asyncio.run(app.jobs.poll())
+    told = app.db.all("SELECT body FROM inbox WHERE agent_id=? AND body LIKE '%still running past%'", c["worker"])
+    assert len(told) == 1 and how in told[0]["body"]
+
+
 def test_a_job_lost_with_its_sandbox_is_reported_to_whoever_holds_the_seat_now(tmp_path):
     app = make_app(tmp_path)
     c = crew(app)

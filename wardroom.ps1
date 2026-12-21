@@ -23,8 +23,10 @@
   .\wardroom.ps1 autostart   # start Wardroom automatically when you sign in to Windows (unautostart removes it)
 #>
 param(
-  [Parameter(Position = 0)][ValidateSet('install', 'start', 'stop', 'restart', 'status', 'logs', 'open', 'login', 'auth', 'doctor', 'autostart', 'unautostart')]
+  [Parameter(Position = 0)][ValidateSet('install', 'start', 'stop', 'restart', 'status', 'logs', 'open', 'login', 'auth', 'doctor', 'recovery', 'autostart', 'unautostart')]
   [string]$Command = 'status',
+  [Parameter(Position = 1)][ValidateSet('create', 'practise', 'restore')][string]$Action,   # with recovery
+  [ValidateSet('me', 'others')][string]$For,                                                # with install
   [string]$Distro = 'Ubuntu-24.04',
   [ValidateSet('auto', 'wsl', 'native')][string]$Mode = 'auto',
   [switch]$Mock,
@@ -152,6 +154,8 @@ if ($Resolved -eq 'native') {
     if ($NoBrowser -or $Command -eq 'restart') { $ctlArgs += '--no-browser' }
   }
   if ($Command -eq 'logs') { $ctlArgs += '60' }
+  if ($Command -eq 'install' -and $For) { $ctlArgs += @('--for', $For) }
+  if ($Command -eq 'recovery') { $ctlArgs += $(if ($Action) { $Action } else { 'create' }) }
   $python = @(Find-Python)
   if ($python.Count -eq 0) {
     Write-Host 'Wardroom needs Python 3.11 or newer on Windows, and none was found (looked on PATH, through'
@@ -170,6 +174,8 @@ if ($Resolved -eq 'native') {
 }
 
 # ---- wsl mode ----------------------------------------------------------------------------------------------------
+if ($Command -eq 'install' -and $For -eq 'others') { throw "Run this inside $($Distro): ./wardroom install --for others" }
+if ($Command -eq 'recovery') { throw "Run this inside $($Distro): ./wardroom recovery $Action" }
 switch ($Command) {
   'install' {
     $repo = Get-RepoPath; $user = Get-LinuxUser

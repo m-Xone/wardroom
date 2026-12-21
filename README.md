@@ -17,6 +17,9 @@ Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Service cont
 
 ## Quick start
 
+`install` asks two things at most: whether Wardroom is just for you or for others too, and, if this computer has no container
+program, whether agents may run code in the operating system's own sandbox. Pressing Enter gives you the usual answer each time.
+
 Wardroom is two Python services (the core on port 7700, Stoa on 7800) and a web app; the only hard requirement is
 **Python 3.11 or newer**. One launcher does everything on every OS: `.\wardroom.ps1` in PowerShell on Windows,
 `./wardroom` on macOS and Linux. Both take the same commands.
@@ -56,7 +59,14 @@ to use this one.
 
 Needs Python 3.11+. The installer searches PATH first, then Homebrew, MacPorts, python.org, pyenv, asdf, mise, conda,
 Nix and uv. To choose a specific Python, put it first on PATH: `PATH="/path/to/python/bin:$PATH" ./wardroom install`.
-Docker Desktop, OrbStack, Colima and Podman all give the `container` tier; without one of them, there is no sandbox.
+Docker Desktop, OrbStack, Colima and Podman all give the `container` tier. Without one of them there is no sandbox until
+you turn on **basic protection** in **Settings → Sandbox**: agents then run code inside the sandbox built into macOS, with
+the Python, Node, Git and compiler you have installed. The code can change only its thread's workspace, and cannot read
+your other files or use the network. It is weaker than a container: a flaw in macOS could let code out, there is no limit
+on processor time or disk space, the one on memory can be got around, and Apple does not support the tool it uses
+(`sandbox-exec`), so an update of macOS may end it. Wardroom tries to get out of it before relying on it, and runs
+nothing if that works
+([details](docs/ARCHITECTURE.md#71-isolation-tiers)).
 `./wardroom doctor` reports what it found.
 
 ### Debian and Ubuntu
@@ -119,6 +129,7 @@ it:
 | `gvisor` | A container under gVisor: a user-space kernel answers the code's system calls instead of the host kernel | Linux with Docker Engine and gVisor: `ops/provision.sh` on Debian/Ubuntu, including inside WSL2 |
 | `container` | An ordinary container | Docker Engine or Desktop, OrbStack, Colima or Podman, on any OS |
 | `process` | A bubblewrap process sandbox | Linux with bubblewrap and no container engine |
+| `basic` | The sandbox built into macOS, with no network and only the workspace writable. Weaker than a container | macOS without a container engine, after you turn it on in Settings |
 | `off` | Nothing: no sandbox is available | anywhere, when none of the above is installed or allowed |
 
 No configuration is needed: Wardroom still runs, at a lower tier, on a machine without containers or VMs.
@@ -174,7 +185,8 @@ folder under the system temp directory, on port 7711.
 
 ## Sharing one install
 
-An organization can run one Wardroom for everybody, with its own sign-in: [docs/SHARED.md](docs/SHARED.md). It is not ready
+An organization can run one Wardroom for everybody, with its own sign-in: `./wardroom install --for others` asks for what it needs and
+tries each part, and [docs/SHARED.md](docs/SHARED.md) explains it. It is not ready
 for real use yet; that page says what is missing.
 
 ## Configuration

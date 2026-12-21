@@ -110,6 +110,7 @@ class Runtime:
         self.turn_seats: dict[str, tuple[str, str | None]] = {}          # role and user of each agent in `turns`
         # Of each credential (own_keys.py: a user's id, or ORGANIZATION), so that what is wrong with one stops nobody who uses another.
         self.outages: dict[str, dict] = {}      # {kind, detail, since, probes, next_probe} while the model API is down for it
+        self.key_tries: dict[str | None, str] = {}               # user -> the agent that tries their key again
         self.last_ok: dict[str, float] = {}     # when a model call last succeeded with it (time.time())
         self._tool_lists = {kind: tools.tool_list(kind) for kind in ("lead", "crew")}
 
@@ -276,6 +277,10 @@ class Runtime:
                     "crew": busy["crew"] + busy["director"] < limit}[pool]
             if not room:
                 continue       # stays 'queued' in its own work queue until a slot frees up
+            if self.app.keys.due(owner):
+                if self.key_tries.get(owner) in self.turns:
+                    continue       # one agent finds out whether their key works again; the others are not woken for nothing
+                self.key_tries[owner] = agent_id
             busy[pool] += 1
             running[owner] += 1
             leads[owner] += pool == "lead"
@@ -782,10 +787,10 @@ class Runtime:
         # succeed; then the trouble is in its own request, and waiting will not cure it. (A rate limit always lifts.)
         # Others are those with the same credential: with another, a success says nothing about this one.
         alone = e.kind != "rate_limit" and self.last_ok.get(payer, 0.0) > since
-        # What an account may not do is about this request. It is tried a few times, since an endpoint may say so by mistake for a
-        # while, and is never a reason for the others to wait.
+        # What an account may not do is about this request, and never a reason for the others to wait. But if nothing else gets
+        # through with this key either, it may be the key: then the work is not given up, and its owner is told.
         forbidden = e.kind == "forbidden"
-        if e.retryable and not ((alone or forbidden) and retries > MAX_RETRIES):
+        if e.retryable and not (alone and retries > MAX_RETRIES):
             delay = e.retry_after or min(15 * 2 ** min(retries - 1, 6), 600)
             self.store.patch_agent_state(agent["id"], retries=retries, retry_since=since)
             if e.kind != "rate_limit" and not forbidden and retries >= OUTAGE_AFTER and not alone:
@@ -793,6 +798,8 @@ class Runtime:
             self.store.push(agent["id"], "notice", "A transient model API error interrupted your last turn. Continue where you left off.",
                             delay=delay, data={"retry": True})
             self.store.set_agent(agent["id"], status="waiting", activity=f"retrying in {int(delay)}s after an API error", error=str(e))
+            if forbidden and retries == MAX_RETRIES + 1:
+                self._notice(agent, f"{agent['name']} is waiting, and goes on trying. {e}. If the model is right, look at the key in the Claude Console or with whoever runs the model endpoint.", str(e))
             return
         self.store.patch_agent_state(agent["id"], retries=0, error_kind=e.kind)
         self.store.set_agent(agent["id"], status="error", activity="", error=str(e))

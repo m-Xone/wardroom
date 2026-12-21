@@ -6,6 +6,7 @@ Wardroom runs agent code at the strongest isolation tier the machine has, and sa
              WARDROOM_SANDBOX_RUNTIME names (a microVM runtime such as kata-fc counts here)
   container  an ordinary container under the engine's default runtime, with the same hardening flags
   process    one bubblewrap namespace sandbox per command: Linux only, no network, the host's own toolchain
+  basic      the operating system's own sandbox on Windows and macOS (basic.py): only if the user has turned it on
   off        no code execution at all
 
 `detect()` picks the tier. WARDROOM_SANDBOX_MODE=auto takes the strongest that works; any other value forces that
@@ -21,13 +22,14 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
+from . import basic
 from .sandbox_backends import BWRAP_ENV, CONTAINER_MODES, Engine, bwrap_args, kill as _kill, last_line as _last, \
     parse_json as _json
 
 if TYPE_CHECKING:
     from .config import Config
 
-MODES = ("auto", "gvisor", "container", "process", "off")
+MODES = ("auto", "gvisor", "container", "process", "basic", "off")
 
 # ====================================================================== detection
 
@@ -46,7 +48,7 @@ class EngineFacts:
 @dataclass
 class Detection:
     requested: str                    # WARDROOM_SANDBOX_MODE as configured
-    mode: str                         # the tier in force: gvisor | container | process | off
+    mode: str                         # the tier in force: gvisor | container | process | basic | off
     detail: str
     isolation: str
     improve: str = ""
@@ -57,6 +59,8 @@ class Detection:
     direct_available: bool = False
     bwrap: str | None = None
     notes: dict = field(default_factory=dict)       # tier -> why it was not used
+    basic: basic.Ready | None = None
+    basic_on: bool = False            # the user has turned it on, whether or not it is what is used
 
     @property
     def available(self) -> bool:
@@ -68,7 +72,7 @@ class Detection:
 
     @property
     def network_modes(self) -> list[str]:
-        return {"gvisor": ["egress", "none"], "container": ["egress", "none"], "process": ["none"]}.get(self.mode, [])
+        return {"gvisor": ["egress", "none"], "container": ["egress", "none"], "process": ["none"], "basic": ["none"]}.get(self.mode, [])
 
 
 def report(d: Detection, image: str, egress: dict) -> dict:
@@ -76,7 +80,8 @@ def report(d: Detection, image: str, egress: dict) -> dict:
     return {"available": d.available, "runtime": d.runtime, "image": image, "detail": d.detail,
             "mode": d.mode, "configured": d.requested, "engine": d.engine.kind if d.engine else None,
             "isolation": d.isolation, "reduced": d.reduced, "improve": d.improve,
-            "network_modes": d.network_modes, "egress": egress}
+            "network_modes": d.network_modes, "egress": egress,
+            "basic": {"possible": d.host in basic.SYSTEMS and d.mode in ("basic", "off"), "on": d.basic_on, "problem": d.notes.get("basic", "") if d.basic_on else ""}}
 
 
 def _host(platform: str) -> str:
@@ -180,7 +185,13 @@ def no_sandbox(requested: str, host: str, detail: str, improve: str, notes: dict
                                "web tools and everything else still work.")
 
 
-async def detect(cfg: "Config", *, host: str | None = None, which: Callable = shutil.which) -> Detection:
+async def detect(cfg: "Config", *, host: str | None = None, which: Callable = shutil.which, basic_on: bool = False) -> Detection:
+    d = await _detect(cfg, host, which, basic_on)
+    d.basic_on = basic_on
+    return d
+
+
+async def _detect(cfg: "Config", host: str | None, which: Callable, basic_on: bool) -> Detection:
     """Work out which tier is in force. `host` and `which` are parameters so tests can stand in for another OS."""
     host = _host(host or sys.platform)
     requested = cfg.sandbox_mode
@@ -193,9 +204,16 @@ async def detect(cfg: "Config", *, host: str | None = None, which: Callable = sh
                     "Set WARDROOM_SANDBOX_MODE=auto to use the strongest sandbox this machine has.")
     facts = await _engine_facts(cfg, host, which) if requested in ("auto", "gvisor", "container") else EngineFacts()
     notes: dict[str, str] = {}
-    for tier in (("gvisor", "container", "process") if requested == "auto" else (requested,)):
+    for tier in (("gvisor", "container", "process", "basic") if requested == "auto" else (requested,)):
         bwrap = None
-        if tier == "process":
+        if tier == "basic":
+            if not basic_on:                    # forced or not: turning it on is the user's own decision
+                notes[tier] = "basic protection has not been turned on in Settings" if host in basic.SYSTEMS else "basic protection does not exist for this system"
+                continue
+            ready, problem = await basic.check(cfg, host)
+            if ready:
+                return _basic(requested, host, ready, notes)
+        elif tier == "process":
             bwrap, problem = await _probe_bwrap(host, which)
         else:
             problem = _container_problem(tier, cfg, facts)
@@ -211,9 +229,19 @@ async def detect(cfg: "Config", *, host: str | None = None, which: Callable = sh
                    "Install Docker Engine or Podman and build the sandbox image (ops/provision.sh sets up Docker with "
                    "gVisor)" if host == "linux" else
                    "Install and start Docker Desktop, OrbStack, Colima or Podman, then build the sandbox image")
-    improve = engine_hint + (", or install bubblewrap for a basic process sandbox." if host == "linux" else ".")
+    improve = engine_hint + (", or install bubblewrap for a basic process sandbox." if host == "linux" else
+                             ". Without one, you can turn on basic protection below." if host in basic.SYSTEMS and not basic_on else ".")
     return no_sandbox(requested, host, f"No sandbox can run here. Containers: {notes['container']}. "
-                f"Process sandbox: {notes['process']}.", improve, notes)
+                f"Process sandbox: {notes['process']}." + (f" Basic protection: {notes['basic']}." if host in basic.SYSTEMS else ""), improve, notes)
+
+
+def _basic(requested: str, host: str, ready: basic.Ready, notes: dict) -> Detection:
+    return Detection(requested=requested, mode="basic", host=host, basic=ready, runtime=ready.runtime, notes=notes,
+                     isolation=f"Basic protection: each command runs in the sandbox built into {OS_NAME[host]}. It can write only the thread's workspace, and cannot read your "
+                               "other files or use the network. It shares this computer's system, so it is weaker than a container.",
+                     detail=f"{ready.runtime}, checked just now by trying to get out of it. Programs found inside: "
+                            + (", ".join(f"{n} {v}".strip() for n, v in ready.tools.items()) or "none") + ".",
+                     improve="Install and start Docker Desktop, OrbStack, Colima or Podman, then build the sandbox image, for containers and network access.")
 
 
 def _describe(tier: str, requested: str, host: str, cfg: "Config", facts: EngineFacts, bwrap: str | None,

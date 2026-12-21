@@ -10,6 +10,7 @@ import time
 from typing import TYPE_CHECKING
 
 from .db import now, parse_ts
+from .sandbox_backends import CONTAINER_MODES
 
 if TYPE_CHECKING:
     from .app import App
@@ -93,6 +94,7 @@ class Jobs:
             self._finish(j, state, code, tail)
         elif j["expect_until"] and j["expect_until"] <= now() and not j["overdue_told"]:
             self.db.update("jobs", j["id"], overdue_told=1)
+            how = f"`kill {j['pid']}`" if self.app.sandboxes.row_mode(row) in CONTAINER_MODES else "`sandbox_destroy`, which ends all that runs in that sandbox"
             self._tell(j, f"Your background job {j['id']} is still running past the time you expected it to take. Look at its log "
-                          f"({j['log_path']}) and decide whether to keep waiting, with `schedule_wakeup`, or to stop it (`kill {j['pid']}`).\n\n"
+                          f"({j['log_path']}) and decide whether to keep waiting, with `schedule_wakeup`, or to stop it ({how}).\n\n"
                           f"The end of its log:\n{tail or '(nothing yet)'}")

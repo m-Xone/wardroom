@@ -13,6 +13,11 @@ and is not changed by it.
 
 ## Set it up
 
+`./wardroom install --for others` (`.\wardroom.ps1 install -For others` on Windows) asks for the settings below, tries each part before going on, and
+keeps them in `shared.json` in Wardroom's data folder, readable by you alone. Secrets are never typed: you name the files that hold them. It can be
+stopped and run again. `./wardroom recovery create`, `practise` and `restore` then run the [recovery kit](#the-recovery-kit) with these settings.
+Variables set in the environment come before that file, so you can do without it. What each part is:
+
 1. Put a proxy with TLS in front of Wardroom, which listens on `127.0.0.1:7700`. It has to pass the `Host` header on unchanged and must
    not buffer `/api/events`.
 2. Register Wardroom with your OpenID Connect provider as a web application that uses the authorization code flow. The redirect

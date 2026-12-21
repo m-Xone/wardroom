@@ -27,6 +27,11 @@ if command -v docker >/dev/null && ! docker info >/dev/null 2>&1 \
   exec sg docker -c "bash '$0' $*"
 fi
 
+if [ -e "$WARDROOM_HOME/shared.json" ]; then       # only the launcher reads it, and without it this would be a local install
+  echo "This install is set up for several people. Start it with:  ./wardroom start" >&2
+  exit 1
+fi
+
 mkdir -p "$LOG"
 exec 9>"$WARDROOM_HOME/run.lock"
 flock -n 9 || { echo "Wardroom is already running (see $WARDROOM_HOME/run.pid)." >&2; exit 0; }

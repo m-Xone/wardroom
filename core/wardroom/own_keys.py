@@ -92,6 +92,11 @@ class OwnKeys:
             return "unreadable"    # damaged, and set aside by `sealing repair`
         return None if self.app.endpoint.may_send(found["goes_to"].partition(" ")[0]) else "moved"
 
+    def due(self, user_id: str | None) -> bool:
+        """Whether this person's key did not work and is about to be tried again (`trouble` has nothing to say)."""
+        row = self._row(user_id)
+        return bool(row and row["problem"])
+
     def _opened(self, user_id: str | None) -> dict:
         try:
             return self.db.one("SELECT secret, goes_to FROM own_keys WHERE user_id=?", user_id) or {}

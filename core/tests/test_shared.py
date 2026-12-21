@@ -442,7 +442,7 @@ async def test_code_runs_in_containers_of_an_allowed_image(tmp_path):
     async with install(tmp_path) as it:
         try:
             for mode, available in (("process", False), ("container", True)):
-                async def detect(_, mode=mode):
+                async def detect(_, mode=mode, **more):
                     return replace(d, mode=mode)
                 sandbox.detect = detect
                 assert (await it.core.sandboxes.detection(force=True)).available is available
