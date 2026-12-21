@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -88,6 +88,7 @@ class Context:
     port: int
     stoa_port: int
     cli: str                    # how the user runs this launcher, for messages
+    outside: Mapping[str, str] = field(default_factory=dict)       # what the environment itself sets; it comes before what is saved
 
     @property
     def windows(self) -> bool:
@@ -142,6 +143,10 @@ class Context:
         return f"http://127.0.0.1:{self.port}"
 
 
+class DamagedSettings(LauncherError):
+    pass
+
+
 def read_settings(path: Path) -> dict[str, str]:
     """The variables of a shared install. A file that is there and cannot be read must not turn it into a local one."""
     try:
@@ -149,14 +154,15 @@ def read_settings(path: Path) -> dict[str, str]:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        raise LauncherError(f"{path} cannot be read ({exc}). It has the settings of this shared install. Put it right, or run install again.") from exc
+        raise DamagedSettings(f"{path} cannot be read ({exc}). It has the settings of this shared install. Put it right, or run install again.") from exc
     if not isinstance(found, dict) or not all(isinstance(v, str) and k.startswith("WARDROOM_") for k, v in found.items()):
-        raise LauncherError(f"{path} is not what 'install --for others' writes. Put it right, or run install again.")
+        raise DamagedSettings(f"{path} is not what 'install --for others' writes. Put it right, or run install again.")
     return found
 
 
 def make_context(env: Mapping[str, str] | None = None, platform: str | None = None,
-                 user_home: Path | None = None) -> Context:
+                 user_home: Path | None = None, fresh: bool = False) -> Context:
+    """`fresh`: without the settings of a shared install, whose file is damaged and about to be written again."""
     env = dict(os.environ if env is None else env)
     platform = sys.platform if platform is None else platform
 
@@ -171,11 +177,13 @@ def make_context(env: Mapping[str, str] | None = None, platform: str | None = No
         return int(raw)
 
     home = directory("WARDROOM_HOME", "wardroom")
-    env = {**read_settings(home / "shared.json"), **env}
+    outside = {k: v for k, v in env.items() if v}      # set to nothing counts as not set: it must not undo a shared install
+    saved = {} if fresh else read_settings(home / "shared.json")
+    env = {**env, **saved, **outside}
     cli = env.get("WARDROOM_CLI") or ("python ops\\wardroomctl.py" if platform == "win32" else "python3 ops/wardroomctl.py")
     return Context(platform=platform, env=env, home=home,
                    stoa_home=directory("STOA_HOME", "stoa"), port=port("WARDROOM_PORT", 7700),
-                   stoa_port=port("STOA_PORT", 7800), cli=cli)
+                   stoa_port=port("STOA_PORT", 7800), cli=cli, outside=outside)
 
 
 def service_env(ctx: Context, mock: bool = False) -> dict[str, str]:
@@ -989,7 +997,8 @@ def where_code_runs(ctx: Context, engine: "Engine", sandbox: dict | None) -> Non
 
 
 def check_setup(ctx: Context, values: dict[str, str], what: str, run: Callable[..., Any] = subprocess.run) -> tuple[bool, str]:
-    done = run([str(ctx.python), "-m", "wardroom.setup_check", what], cwd=REPO / "core", env={**service_env(ctx), **values},
+    # As the service will see them: what is set in the environment comes before what is saved.
+    done = run([str(ctx.python), "-m", "wardroom.setup_check", what], cwd=REPO / "core", env={**service_env(ctx), **values, **ctx.outside},
                capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     return done.returncode == 0, (done.stdout or done.stderr or "no answer").strip().splitlines()[-1]
 
@@ -1016,12 +1025,21 @@ def set_up_shared(ctx: Context) -> None:
     say("\nSetting up Wardroom for others. docs/SHARED.md explains each step, and what is not ready yet: read that part before\n"
         "people rely on it. You need a web address with TLS, an OpenID Connect provider and HashiCorp Vault.\n"
         "Secrets are not typed here: you name the file that holds them.")
-    values = read_settings(ctx.shared_path)
+    try:
+        values = read_settings(ctx.shared_path)
+    except DamagedSettings as damaged:      # it stays where it is until the first answer replaces it: without the file this would be a local install
+        values, aside = {}, ctx.shared_path.with_name(f"shared.json.damaged-{secrets.token_hex(3)}")
+        write_private(aside, ctx.shared_path.read_text(encoding="utf-8", errors="replace"))
+        say(f"\n{damaged}\nA copy is kept as {aside.name}, and the questions start from the beginning.")
     values["WARDROOM_ENCRYPTION"] = "vault"
     for title, check, questions in SHARED_STEPS:
         while True:
             say(f"\n{title}")
             for name, question, needed in questions:
+                if ctx.outside.get(name):
+                    say(f"  {name} is set in this environment, and that is what counts: {ctx.outside[name]}")
+                    values[name] = ctx.outside[name]
+                    continue
                 answer = ask(f"  {question}", values.get(name, ""))
                 while needed and not answer:
                     answer = ask(f"  This is needed. {question}")
@@ -1450,8 +1468,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     args = build_parser().parse_args(argv)
     try:
-        ctx = make_context()
         command = args.command or "status"
+        try:
+            ctx = make_context()
+        except DamagedSettings:
+            if command != "install":        # which sees from the file that this is a shared install, whatever is in it
+                raise
+            ctx = make_context(fresh=True)
         if command == "install":
             return cmd_install(ctx, args.whom)
         if command == "recovery":

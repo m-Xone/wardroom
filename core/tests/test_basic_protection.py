@@ -126,6 +126,27 @@ def test_from_the_settings_page_to_a_command_and_back(tmp_path, monkeypatch, win
     asyncio.run(go())
 
 
+def test_turning_it_off_during_a_check_counts(tmp_path, monkeypatch, windows):
+    app = make_app(tmp_path, monkeypatch, host="win32")
+    entered, go_on = asyncio.Event(), asyncio.Event()
+    quick = windows.check
+
+    async def slow(cfg):
+        entered.set()
+        await go_on.wait()
+        return await quick(cfg)
+
+    async def go():
+        app.sandboxes.turn_basic(True)
+        looking = asyncio.create_task(app.sandboxes.detection())
+        await entered.wait()
+        app.sandboxes.turn_basic(False)
+        go_on.set()
+        assert (await looking).mode == "off" and app.sandboxes.cached().mode == "off"
+    monkeypatch.setitem(basic.SYSTEMS, "win32", basic.System(slow, windows.backend))
+    asyncio.run(go())
+
+
 def test_it_stops_being_used_when_it_no_longer_holds(tmp_path, monkeypatch, windows):
     app = make_app(tmp_path, monkeypatch, host="win32")
     thread = app.store.create_thread("t")["id"]

@@ -174,6 +174,7 @@ if ($Resolved -eq 'native') {
 }
 
 # ---- wsl mode ----------------------------------------------------------------------------------------------------
+if ($Command -eq 'install' -and $For -eq 'others') { throw "Run this inside $($Distro): ./wardroom install --for others" }
 if ($Command -eq 'recovery') { throw "Run this inside $($Distro): ./wardroom recovery $Action" }
 switch ($Command) {
   'install' {

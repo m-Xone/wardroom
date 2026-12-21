@@ -164,6 +164,55 @@ def test_settings_that_cannot_be_read_do_not_make_it_a_local_install(tmp_path, t
         context(tmp_path)
 
 
+def test_damaged_settings_can_be_entered_again(tmp_path, talk, machine, monkeypatch):
+    ctx = context(tmp_path)
+    ctx.home.mkdir(parents=True)
+    ctx.shared_path.write_text("{ damaged")
+    for name, value in (("WARDROOM_HOME", ctx.home), ("STOA_HOME", ctx.stoa_home)):
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setattr(ctl, "check_setup", lambda *a: (True, "works"))
+    assert ctl.main(["install", "--for", "me"]) == 1 and ctl.main(["start"]) == 1 and ctx.shared_path.read_text() == "{ damaged"
+    assert ctl.main(["install", "--for", "others"]) == 1               # stopped at the first question: it is still no local install
+    assert ctx.shared_path.read_text() == "{ damaged"
+    talk.answers = answers("")
+    assert ctl.main(["install", "--for", "others"]) == 0 and "start from the beginning" in talk.text
+    assert json.loads(ctx.shared_path.read_text())["WARDROOM_VAULT_KEY"] == "wardroom"
+    kept = list(ctx.home.glob("shared.json.damaged-*"))
+    assert kept and all(p.read_text() == "{ damaged" and (os.name == "nt" or p.stat().st_mode & 0o077 == 0) for p in kept)
+
+
+def test_the_environment_and_the_file(tmp_path, talk, machine, monkeypatch):
+    """Set to nothing is not set; what is set comes first, is said, and is what gets tried."""
+    ctl.write_private(context(tmp_path).shared_path, json.dumps({"WARDROOM_ENCRYPTION": "vault", "WARDROOM_OIDC_ISSUER": "https://saved.example"}))
+    empty = context(tmp_path, WARDROOM_ENCRYPTION="", WARDROOM_OIDC_ISSUER="")
+    assert ctl.service_env(empty)["WARDROOM_ENCRYPTION"] == "vault" and empty.env["WARDROOM_OIDC_ISSUER"] == "https://saved.example"
+    ctx, seen = context(tmp_path, WARDROOM_OIDC_ISSUER="https://set.example"), []
+
+    def run(command, **k):
+        seen.append(k["env"]["WARDROOM_OIDC_ISSUER"])
+        return done(stdout="works")
+    real = ctl.check_setup
+    monkeypatch.setattr(ctl, "check_setup", lambda c, values, what: real(c, values, what, run))
+    given = answers("")
+    talk.answers = [given[0], *given[2:]]                              # the issuer is not asked for
+    ctl.set_up_shared(ctx)
+    assert set(seen) == {"https://set.example"} and "WARDROOM_OIDC_ISSUER is set in this environment" in talk.text
+    ctl.check_setup(ctx, {"WARDROOM_OIDC_ISSUER": "https://other.example"}, "sign-in")
+    assert seen[-1] == "https://set.example"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a script for Linux")
+def test_the_linux_script_does_not_start_a_shared_install_as_a_local_one(tmp_path):
+    import subprocess
+    home = tmp_path / "w"
+    (home / "venv" / "bin").mkdir(parents=True)
+    (home / "venv" / "bin" / "python").symlink_to(sys.executable)
+    (home / "shared.json").write_text("{}")
+    r = subprocess.run(["bash", str(ctl.REPO / "ops" / "run.sh")], env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "WARDROOM_HOME": str(home), "WARDROOM_SG": "1"},
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 1 and "./wardroom start" in r.stderr and not (home / "run.pid").exists()
+
+
 def test_the_kit_puts_its_setting_in_place(tmp_path, talk, monkeypatch):
     ctx = context(tmp_path)
     ctl.write_private(ctx.shared_path, json.dumps({"WARDROOM_ENCRYPTION": "vault"}))

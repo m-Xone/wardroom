@@ -68,11 +68,15 @@ class Sandboxes:
             if self._probe and not force:
                 if time.monotonic() - self._probe[0] < (60 if self._probe[1].available else 10):
                     return self._probe[1]
-            try:
-                d = await detect(self.cfg, basic_on=self.basic_on())
-            except Exception as e:
-                self.app.log.exception("sandbox probe failed")
-                d = no_sandbox(self.cfg.sandbox_mode, "linux", f"The sandbox probe failed ({e.__class__.__name__}: {e}).", "")
+            while True:
+                wanted = self.basic_on()
+                try:
+                    d = await detect(self.cfg, basic_on=wanted)
+                except Exception as e:
+                    self.app.log.exception("sandbox probe failed")
+                    d = no_sandbox(self.cfg.sandbox_mode, "linux", f"The sandbox probe failed ({e.__class__.__name__}: {e}).", "")
+                if wanted == self.basic_on():
+                    break                    # else it was turned on or off meanwhile, and what was found is about before
             if self.app.store.shared and d.mode in ("process", "basic"):       # there, commands can read what the service can under /etc
                 d = no_sandbox(self.cfg.sandbox_mode, "linux", "A shared install runs code in containers only, and there is no container engine here.",
                                "Install Docker or Podman.")

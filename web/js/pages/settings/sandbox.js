@@ -33,7 +33,8 @@ function BasicProtection({ basic }) {
     <p class="sbx-lead"><strong>${basic.on ? 'Basic protection is on.' : 'Basic protection'}</strong></p>
     ${basic.problem ? html`<p class="sbx-line">It is not used, because it did not pass its check: ${basic.problem}.</p>` : null}
     ${basic.on ? null : html`<p class="sbx-line">Lets agents run code on this computer without Docker, inside the operating system’s own sandbox. The code can change only its thread’s workspace, and cannot read your other files or use the network.</p>
-      <p class="sbx-line">It is weaker than a container: a flaw in the operating system could let code out. Wardroom checks that it holds each time before relying on it.</p>`}
+      <p class="sbx-line">It is weaker than a container: a flaw in the operating system could let code out. Wardroom checks that it holds each time before relying on it.</p>
+      <p class="sbx-line">While it is on, it is also what agents use whenever Docker is installed but not running.</p>`}
     <p><${Button} busy=${busy} onClick=${() => set(!basic.on)}>${basic.on ? 'Turn off' : 'Turn on basic protection'}<//></p>
   </div>`;
 }
