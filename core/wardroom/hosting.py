@@ -264,8 +264,8 @@ class Hosting:
         self._changed(namespace, app_id, [found[0]["id"]])
 
     def let_out(self, app_id: str, user_id: str) -> None:
-        self.db.run("DELETE FROM app_people WHERE app_id=? AND user_id=?", app_id, user_id)
-        self._changed(self._namespace(app_id), app_id, [user_id])
+        if self.db.run("DELETE FROM app_people WHERE app_id=? AND user_id=?", app_id, user_id).rowcount:
+            self._changed(self._namespace(app_id), app_id, [user_id])
 
     def may_open(self, user_id: str, label: str) -> dict | None:
         """{'tell'}: whether the app is told who is there. None if there is no such app, or they may not open it."""
@@ -344,7 +344,10 @@ class Hosting:
 
     def _changed(self, namespace_id: str, app_id: str, others: list[str] | tuple = ()) -> None:
         for audience in (namespace_id, *others):
-            self.app.events.emit("app.changed", {"id": app_id}, to=audience)
+            try:
+                self.app.events.emit("app.changed", {"id": app_id}, to=audience)
+            except CryptoError as e:          # under the key of whoever it is for. What was changed holds all the same: this only tells pages to look again
+                log.warning("%s was not told that app %s changed: %s", audience, app_id, e)
 
     def _adopt(self, apps: list[dict]) -> None:
         """Rows for the apps of a local install, which Stoa may have had for longer than there have been any."""

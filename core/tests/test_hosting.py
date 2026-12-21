@@ -190,6 +190,23 @@ async def test_whoever_cannot_be_added_is_refused_in_the_same_words(tmp_path):
         assert (await bob.open(label))[0] == 200 and (await new.open(label))[0] == 404 and (await root.open(label))[0] == 200
 
 
+@sync
+async def test_somebody_whose_key_is_gone_does_not_stand_in_the_way_of_the_others(tmp_path, monkeypatch):
+    monkeypatch.setenv("WARDROOM_ENCRYPTION", "file")
+    async with place(tmp_path) as it:
+        ann, bob, cy = await it.come(ANN), await it.come(BOB), await it.come(CY)
+        label = await it.app(ann)
+        at = f"/api/apps/{label}"
+        for who in ("Bob", "Cy"):
+            await ann.wardroom.change("POST", f"{at}/people", {"who": who})
+        assert (await ann.wardroom.change("DELETE", f"{at}/people/usr_nobody"))[0] == 200            # nobody there, and nothing to do
+        it.core.db.seal.ring.destroy_user(bob.id)
+        for method, path, body in (("PATCH", "", {"everyone": True}), ("PATCH", "", {"everyone": False}), ("DELETE", f"/people/{bob.id}", None), ("DELETE", "", None)):
+            status, said = await ann.wardroom.change(method, at + path, body)
+            assert status == 200, (method, path, said)
+        await gone(it, cy, label)
+
+
 # ------------------------------------------------------------------ the hand-over
 @sync
 async def test_what_an_app_is_told_and_what_never_reaches_it(tmp_path):
