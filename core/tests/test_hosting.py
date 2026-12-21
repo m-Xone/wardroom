@@ -84,6 +84,7 @@ async def agree(visitor, label) -> str:
     status, head, text = await visitor.open(label)
     assert status == 200 and "is told who visits it" in text and "script" not in text, text
     assert "form-action 'self' https://enter.apps.example.net/;" in head["content-security-policy"] and "frame-ancestors 'none'" in head["content-security-policy"]
+    assert head["referrer-policy"] == "same-origin"                # with `no-referrer` a browser sends `Origin: null`, which is refused
     fields = dict(re.findall(r'name="(\w+)" value="([^"]*)"', text))
     status, head, _ = await visitor.wardroom.ask("POST", "/auth/app", raw=urlencode(fields))
     assert status == 303 and head["location"].startswith("/auth/app?")

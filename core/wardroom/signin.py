@@ -247,7 +247,7 @@ def read_cookies(headers: list[str]) -> dict[str, str]:
         if equals:
             if name in found:
                 twice.add(name)
-            found[name] = value
+            found[name] = value[1:-1] if len(value) > 1 and value[0] == value[-1] == '"' else value          # set so because of the = in it
     return {k: v for k, v in found.items() if not (k in twice and k.startswith("__Host-"))}
 
 

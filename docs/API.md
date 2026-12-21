@@ -349,13 +349,13 @@ address; the name is then only its namespace's, and two of them can use the same
 
 | Method & path | Who | Returns |
 |---|---|---|
-| `GET /apps` | anyone signed in | `{available, reason, base_url, apps: App[], open_to_you: [...]}`. `available: false` when nothing can be hosted; `reason` says why on a shared install |
+| `GET /apps` | anyone signed in | `{available, reason, services, base_url, apps: App[], open_to_you: [...]}`. `available: false` when nothing can be hosted; `reason` says why on a shared install, and `services` why only static apps can run, or is `""` |
 | `GET /apps/{id}` | members of its namespace | `App` |
 | `POST /apps/{id}/start` `…/stop` `…/restart` | members | `App` |
 | `POST /apps/{id}/rollback` `{release?}` | members | `App` (defaults to the previous release) |
 | `GET /apps/{id}/logs?tail=200` | members | `{text}` |
 | `PATCH /apps/{id}` `{everyone?, tell_visitor?}` | the owner of its thread, managers of its namespace | `App` |
-| `POST /apps/{id}/people` `{who}` | the same | `App`. `who` is an email address, a name or a user id. `400` in the same words for whoever cannot be added |
+| `POST /apps/{id}/people` `{who}` | the same | `App`. `who` is an email address, a name or a user id. `400` in the same words for whoever cannot be added. `409 {error, found: {id, name, email, email_verified}}` and nothing done if `who` is a name or an address that the provider has not confirmed: ask, and send `found.id` |
 | `DELETE /apps/{id}/people/{user_id}` | the same | `App` |
 | `DELETE /apps/{id}` | the same | `{ok:true}`. Closed at once; removed with its data as soon as Stoa answers |
 
@@ -365,7 +365,7 @@ address; the name is then only its namespace's, and two of them can use the same
 { "namespace_id": "ns_…", "by": { "id": "usr_…", "name": "Ann" }, "steward": true,        // whether you may share and delete it
   "access": { "everyone": false, "tell_visitor": false, "people": [ { "id": "usr_…", "name": "Bob", "email": "…", "email_verified": true } ] },
   "usage": { "memory_bytes": 0, "cpu_percent": 0.0, "disk_bytes": 0, "measured_at": "…" },             // null until it was looked at
-  "limits": { "memory_mb": 512, "disk_mb": 2048, "idle_minutes": 240 } }
+  "limits": { "memory_mb": 512, "disk_mb": 2048, "idle_minutes": 240, "max_running": 40 } }
 ```
 
 `manifest.env` is always empty there: values in it may be secrets. `open_to_you` has the apps of other namespaces that you can open:
@@ -375,9 +375,12 @@ address; the name is then only its namespace's, and two of them can use the same
 
 | | |
 |---|---|
-| `GET /auth/app?app=&state=&to=` | Where Stoa sends a browser that has no visit. Leads to signing in if need be, then back to the app's host with a code. `404` in the same words for an app that does not exist and one that is not for this person |
-| `POST /api/gate/redeem` `{app, code, state}` | Stoa only, with its own token: `{visit, to}`, or `403`. A code works once, within 30 seconds, for this app and state |
-| `POST /api/gate/check` `{app, visit}` | Stoa only: `{ok, visitor?: {name, email, email_verified}}`. `visitor` is there if the app is to be told |
+| `GET /auth/app?app=&state=&to=` | Where Stoa sends a browser that has no visit. Leads to signing in if need be, then to `enter.<apps>` with a code, where Stoa's page posts it to `/.wardroom/enter` on the app's host. If the app is told who visits and this person has not been told that, a page that says so comes first, and `POST /auth/app` goes on. `404` in the same words for an app that does not exist and one that is not for this person |
+| `POST /api/gate/redeem` `{app, code, state}` | Stoa only: `{visit, to}`, or `403`. A code works once, within 10 seconds, for this app and state |
+| `POST /api/gate/check` `{app, visit}` | Stoa only, `visit` being the hash of what the browser has: `{ok, visitor?: {name, email, email_verified}}`. `visitor` is there if the app is to be told |
+
+The two sign what they say with `$STOA_HOME/gate-key`, which is never sent: `X-Gate-Nonce` and `X-Gate-Sign`, an HMAC-SHA256 over the direction, the nonce, the path
+(with the status, in answers) and the body.
 
 ### 1.6 Settings & system
 
@@ -435,7 +438,7 @@ address; the name is then only its namespace's, and two of them can use the same
                 // only once the install has more than one user, and shared by all of them; 0 = none:
                 "max_agents_per_user": 0, "daily_budget_per_user_usd": 0,
                 // with hosted apps on a shared install:
-                "max_apps_per_namespace": 20, "max_apps_per_user": 10, "app_memory_mb": 512, "app_disk_mb": 2048, "app_idle_minutes": 240,
+                "max_apps_per_namespace": 20, "max_apps_per_user": 10, "max_apps": 200, "max_apps_running": 40, "app_memory_mb": 512, "app_disk_mb": 2048, "app_idle_minutes": 240,
                 "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
                                                //   before it is delivered (`Mission.acceptance`); read when the report is handed in
   "sandbox":  { "available": true,              // false = no code can be run on this machine (mode "off")
@@ -864,7 +867,7 @@ Stoa routes by `Host` header:
 * `p-<id>.localhost` → a *preview*: reverse proxy to a port inside a running agent sandbox.
 
 On a shared install (`WARDROOM_OIDC_ISSUER` is set) apps and previews are at `<name>.<host of WARDROOM_APPS_URL>` instead and nowhere else, every
-request to one needs a visit (§1.5), `/.wardroom/` on their hosts is Stoa's own, and there is no index. An app deployed in one of the two ways is not
+request to one needs a visit (§1.5), requests with the headers of a proxy do not reach the API, `GET /api/health` also has `apps_url` and `services`, `/.wardroom/` on their hosts is Stoa's own, and there is no index. An app deployed in one of the two ways is not
 served in the other. Core says which it expects with `X-Stoa-Guarded: 1`; if that is not how Stoa runs, it answers `503`.
 
 Every `/api/*` call except `GET /api/health` requires `Authorization: Bearer <token>`; the token is the contents of
@@ -892,7 +895,7 @@ on macOS and `%LOCALAPPDATA%\Stoa` on Windows), shared with wardroom-core.
 | `PUT /api/apps/{name}/releases` | body = gzip tarball of the app directory; header `X-Stoa-Manifest: <base64url(JSON manifest)>` | `App` — creates the app if needed, makes this the live release, (re)starts it |
 | `POST /api/apps/{name}/start` `…/stop` `…/restart` | | `App` |
 | `POST /api/apps/{name}/sleep` | | `App`. Stopped until the next visit |
-| `PUT /api/limits` | `{memory_mb, disk_mb, idle_minutes}` | the same. What each app of a shared install may use |
+| `PUT /api/limits` | `{memory_mb, disk_mb, idle_minutes, max_running}` | the same. What each app of a shared install may use |
 | `POST /api/apps/{name}/rollback` | `{release?}` | `App` |
 | `DELETE /api/apps/{name}` | | `{ok:true}` (removes container, releases, data volume) |
 | `GET /api/apps/{name}/logs?tail=200` | | `{text}` |

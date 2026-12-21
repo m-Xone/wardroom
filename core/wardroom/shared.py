@@ -180,7 +180,9 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
                     f"{user.email or 'which is not known'}. You are asked this once for each app.")
             told = HTMLResponse(ASK.format(title="This app is told who you are", text=html.escape(text), fields=fields))
             told.headers["Content-Security-Policy"] = f"default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {core.hosting.url('enter')}; frame-ancestors 'none'; base-uri 'none'"
-            return answer(told, ())
+            answer(told, ())
+            told.headers["Referrer-Policy"] = "same-origin"           # with none at all a browser does not say either where its form comes from
+            return told
         location = core.hosting.begin(cookies_of(request).get(SESSION_COOKIE, ""), app, state, to)
         if not location:
             return answer(page("You cannot open this app", "There is no app at this address, or it is not shared with you. Whoever gave you the address can share it "

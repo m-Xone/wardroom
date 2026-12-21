@@ -33,7 +33,7 @@ _LOG_CHARS = 1_000_000  # a line can be as long as an app likes
 #: Service apps on a shared install, where the app's address must be the only way to it.
 NEEDS_LINUX = (
     "Service apps on a shared Wardroom need a Linux host with Docker: here an app's port would be open to everything on this machine, "
-    "past the check of who may open it. Static apps work."
+    "past the check of who may open it."
 )
 FULL = "As many service apps as this Wardroom may have at a time are running, and somebody is using each. Try again later, or ask an administrator to raise the limit."
 TOO_BIG = "The app has used far more disk than it may, so it is not started. Delete it, or ask an administrator for a higher limit."

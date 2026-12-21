@@ -68,7 +68,7 @@ class Browser:
                     if c["max-age"] == "0":
                         self.cookies.pop(c.key, None)
                     else:
-                        self.cookies[c.key] = c.value
+                        self.cookies[c.key] = c.coded_value            # quotes included, as browsers keep them
         return head["status"], {k.decode(): v.decode() for k, v in head["headers"]}, b"".join(m.get("body", b"") for m in sent).decode()
 
     async def get(self, path, **headers):

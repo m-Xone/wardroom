@@ -7,11 +7,11 @@ and is not changed by it.
 ## Not ready for real use yet
 
 * **Everybody's agents use one model credential**, the one an administrator saves in Settings.
-* **Hosted apps are new.** The way into one was tried by hand in Chrome on one machine, with static apps and without TLS, and in automatic tests with
-  stand-ins for containers. No service app has run on a shared install with Docker yet.
+* **Hosted apps are new.** The way into one was tried by hand in Chrome on one machine, with static apps, with and without TLS, and in automatic tests with
+  stand-ins for containers. No service app has run on a shared install with Docker yet, nor has the trial that comes before one starts.
 * **Little tried.** Signing in was tried by hand with Keycloak 26.8 and encryption with Vault 2.2, each on one machine; no other provider, and no
   organization's own setup.
-* Sign-in and encryption have been reviewed by other AI agents, hosted apps by nobody but the one that wrote them, and none of it by a person. What they found is fixed, or listed here as a step or a limit.
+* Sign-in, encryption and hosted apps have been reviewed by other AI agents, and none of it by a person. What they found is fixed, or listed here as a step or a limit.
 
 ## Set it up
 
@@ -38,7 +38,7 @@ their sign-in says what the provider sent about groups.
 
 5. Choose where the organization key is, as described under [Encryption](#encryption). Wardroom does not start without.
 6. Make a [recovery kit](#the-recovery-kit) with five people, and practise with three of them. Nobody can sign in before that.
-7. Give it Docker or Podman, and run `ops/firewall.sh` on the host: without that, the sandboxes of different people can reach each other.
+7. Give it Docker or Podman, and run `ops/firewall.sh` on the host, which makes the networks if there are none and the rules for them: without that, the sandboxes of different people can reach each other.
    On a shared install code runs in containers only.
 
 8. If agents are to host apps, set up an address for them, as described under [Hosted apps](#hosted-apps). Without it there are none.
@@ -111,18 +111,24 @@ five shares on paper, of which any three together make it. All commands are run 
 
 An app belongs to the namespace of the thread that deployed it, and its members can open it. On the **Apps** page, the owner of that thread
 or a manager of the namespace can also let in people by their email address or name, or everybody who can sign in to Wardroom.
-**An app cannot be opened to the internet**, to people without an account here, or to other programs.
+**There is no setting that opens an app to the internet**, to people without an account here, or to other programs. That is about who gets in,
+and not about what gets out: an app can send what it has anywhere, and so can whoever has it open.
 
 What to set up:
 
 1. **A domain of its own for apps**, registered separately from Wardroom's: `apps.example.net` for `wardroom.example.org`, and not
    `apps.example.org`. Apps run code that agents wrote. On a common domain a browser would send Wardroom's cookies along with what an app's page asks for.
 2. **A wildcard name and certificate**: `*.apps.example.net` leads to a proxy with TLS, which passes it on to Stoa at `127.0.0.1:7800`. The proxy has to
-   leave the `Host` header as it is, pass WebSockets on, and keep no copies of answers.
+   leave the `Host` header as it is, pass WebSockets on, and keep no copies of answers. **Pass on `*.apps.example.net` and no other name.** Stoa's own API
+   answers to `localhost`. It asks for a token, and refuses what carries the headers that proxies add, but not every proxy adds them.
 3. `WARDROOM_APPS_URL=https://apps.example.net`, and the other `WARDROOM_` variables, for **both** services. The launcher does that; where they
    are started separately, see to it.
-4. **A Linux host with Docker** for apps with a server of their own. Elsewhere only static ones work, and previews do not. Run `ops/firewall.sh`
-   there, or sandboxes may be able to reach apps past the check of who may open them.
+4. **A Linux host with Docker, and `ops/firewall.sh`** (as root, and again after every start of the machine; `ops/provision.sh` sees to both) for apps with a
+   server of their own. Elsewhere only static ones work, and previews do not. The script makes the network for apps and the rules that keep them away from the host,
+   the private networks and the address where clouds keep a machine's credentials. **Without these rules an app could reach all of that,** and code
+   in a sandbox could reach apps past the check of who may open them. So before a service app starts, and every ten minutes, a container on that network tries. If it gets an
+   answer from any of them, or the rules are not there, no service app starts, those that run are stopped, and the Apps page says why. The trial does not know the
+   machines of your network: it goes by the rules being in force, and by the host itself and some addresses not answering.
 
 If the address is missing, the app host is away or was started with other settings, or the network lets apps reach each other, nothing is
 hosted, and the Apps page and agents say why. If `WARDROOM_APPS_URL` is wrong, Wardroom does not start and says so.
@@ -130,7 +136,8 @@ To see that the proxy works, open `https://anything.apps.example.net`: “Nothin
 
 | Setting (Settings → Limits) | Default | |
 |---|---|---|
-| Apps per namespace, and per person | 20, 10 | A person's count is of what their threads deployed, in all namespaces. |
+| Apps per namespace, per person, and altogether | 20, 10, 200 | A person's count is of what their threads deployed, in all namespaces. |
+| Apps running at a time | 40 | Those with a server of their own. If there is no place, the one that was unused for longest makes way, if that is more than five minutes. |
 | Memory per app | 512 MB | And one processor. A change counts from the app's next start. |
 | Disk per app | 2048 MB | Three releases, `/data`, and what it writes elsewhere. It is looked at about every half minute, so an app can go over it for a moment; then it is stopped. |
 | Unused apps stop after | 240 minutes | The next visit starts them again, which takes some seconds. What an app does by itself in between, such as a daily job, does not happen. |
@@ -139,7 +146,8 @@ To see that the proxy works, open `https://anything.apps.example.net`: “Nothin
 * **Access ends within about five seconds** when somebody signs out, is disabled, leaves the namespace or is taken off the list, also
   for what is open at the time. It ends with the Wardroom session, too: whoever only uses an app is sent to sign in again after 8 hours, which most
   providers do without asking.
-* **An app learns who its visitors are only if that is turned on for it.** It then gets `X-Wardroom-Name` and `X-Wardroom-Email`, both
+* **An app learns who its visitors are only if that is turned on for it.** Everybody is told so by Wardroom before they open it for the first time, also if they
+  come by a link, and can turn back. The app then gets `X-Wardroom-Name` and `X-Wardroom-Email`, both
   percent-encoded, and `X-Wardroom-Email-Verified` (`yes` or `no`) with every request.
 * **When a thread is deleted**, its apps stay with the namespace, where a manager can delete them. **When somebody leaves**, so do theirs. **When somebody is
   disabled**, the apps in their private namespace stop and are closed to everybody, and come back with them. When a namespace's key is destroyed, its
@@ -148,8 +156,27 @@ To see that the proxy works, open `https://anything.apps.example.net`: “Nothin
   The folder is in no backup of Wardroom's.
 * **An app can reach the internet.** The policy for sandboxes does not hold for apps, so an agent that may deploy can send data out that way.
   Where that is not acceptable, leave `WARDROOM_APPS_URL` unset.
-* **Apps are one site to a browser.** Stoa refuses what one asks of another. An app can still set cookies for all of them, which others may trip over: one
-  that keeps a login of its own should give that cookie a name beginning with `__Host-`. Apps have no service workers here.
+* **Apps are one site to a browser.** Stoa refuses what a page of one app asks of another, with one exception: a link, which any page can also follow by
+  itself. **So an app must not change anything when it is merely opened at some address** (a plain GET). An app can also set cookies for all of them. It
+  cannot get in anywhere with that or read another's, but others may trip over them: they can take the place of an app's own cookie of the same name, unless that begins with
+  `__Host-`, and very many or large ones make requests fail until the browser's cookies for the apps' domain are cleared. Apps have no service workers here.
+* **WebSockets** carry messages of up to 1 MB, without compression, and 12 can be open for each visitor of an app.
+* **If the app host has apps that the database does not know,** as after an older copy of the database was put back, they are stopped, administrators are told, and they
+  are deleted with their data after 30 days in which that stayed so.
+
+### Trying a service app and a preview for the first time
+
+On a Linux host with Docker, behind your proxy, with everything above set up:
+
+1. Run `sudo ops/provision.sh <user>`, or `sudo ops/firewall.sh` if Docker and the image are there. It has to name `stoa-apps` as covered.
+2. Have the proxy send `https://<your address>` to `127.0.0.1:7700` and `https://*.apps.example.net` to `127.0.0.1:7800`, and start Wardroom. Open
+   `https://anything.apps.example.net`: Stoa says “Nothing is hosted here”.
+3. Ask a lead: “deploy a small Node server that says hello and echoes a WebSocket, as an app called hello”. It opens from the Apps page, in half a minute that
+   shows memory and disk, and a second person sees “You cannot open this app” at its address until you share it with them.
+4. Take the second person off again while they have it open: within five seconds nothing of it answers them.
+5. Ask the lead for a preview of a server in its sandbox. You can open it, and the second person cannot.
+6. Run `sudo iptables -D DOCKER-USER -s 10.87.16.0/20 -j WARDROOM-EGRESS`. Within ten minutes the app stops and the Apps page says why. Run `ops/firewall.sh` again, and
+   open the app: it starts.
 
 ## What to expect
 

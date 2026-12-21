@@ -39,11 +39,13 @@ depends on the machine, and `GET /api/health` reports it (`docker`, `runtime`, a
 On an install that people sign in to, Stoa takes these from Wardroom's settings ([docs/SHARED.md](../docs/SHARED.md)): `WARDROOM_OIDC_ISSUER` (which one it
 is), `WARDROOM_APPS_URL`, `WARDROOM_PUBLIC_URL`, `WARDROOM_PORT`; and `STOA_CORE_URL` if Wardroom is not on this machine's loopback.
 
+Its service apps start only on Linux, and only once `ops/firewall.sh` is seen to be in force (`walls.py`).
+
 The admin token is the contents of `$STOA_HOME/token`, created on first start (mode 0600 where the OS has file modes).
 
 ```
 $STOA_HOME/
-  token  state.json  tmp/
+  token  gate-key  state.json  tmp/
   apps/<name>/releases/<n>/     extracted release (mounted at /app for services)
   apps/<name>/data/             persists across releases (mounted at /data)
 ```
