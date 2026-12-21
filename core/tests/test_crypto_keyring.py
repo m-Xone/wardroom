@@ -751,9 +751,9 @@ def test_a_kms_that_is_away_is_not_asked_by_every_caller(rig, monkeypatch):
 
 def test_a_kms_that_does_not_answer_holds_nobody_up_for_long(rig, monkeypatch):
     from wardroom.crypto import keyring
-    monkeypatch.setattr(keyring, "NOW_SECONDS", 0.2)
     ring = rig.ring()
     ring.open_now("u1", "thread", "a", create=True)
+    monkeypatch.setattr(keyring, "NOW_SECONDS", 0.2)           # not before: a slow machine takes longer to make a key
     rig.clock.now += 3600
     unwrap = rig.kms.unwrap
 
@@ -794,9 +794,9 @@ def test_used_from_many_threads_at_once(rig):
 def test_a_name_that_takes_forever_to_look_up_holds_nobody_up(rig, monkeypatch):
     """Which cannot be cancelled: it goes on in a thread of its own."""
     from wardroom.crypto import keyring
-    monkeypatch.setattr(keyring, "NOW_SECONDS", 0.2)
     ring = rig.ring()
     ring.open_now("u1", "thread", "a", create=True)
+    monkeypatch.setattr(keyring, "NOW_SECONDS", 0.2)
     rig.clock.now += 3600
 
     async def looking_up(wrapped, context):
