@@ -16,7 +16,7 @@ jobs:
   tests:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}${{ matrix.encryption && ', encrypted' || '' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 50          # Windows needs about 30
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +38,7 @@ jobs:
           cache: pip
           cache-dependency-path: ops/requirements.txt
       - run: python -m pip install -r ops/requirements.txt pytest
-      - run: python -m pytest core/tests stoa -q -o faulthandler_timeout=240
+      - run: python -m pytest core/tests stoa -q -o faulthandler_timeout=240 --durations=25
         env:
           WARDROOM_ENCRYPTION: ${{ matrix.encryption || 'off' }}
 
