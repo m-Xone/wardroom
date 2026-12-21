@@ -257,7 +257,7 @@ starts, and can call a goal off. A goal has at most 24 parts, and a thread doing
 ### Work that takes days
 
 * **Outages** (runtime.py). Failing to reach the model never fails a task. After a few failures with no success
-  anywhere, all agents pause and one of them probes until the API is back; then everyone resumes. Only an agent that
+  by anybody with the same credential, all agents that use it pause and one of them probes until the API is back; then they resume. Only an agent that
   keeps failing while others succeed gives up its task.
 * **A plan that can be repaired.** `replaces` puts a new task in the place of a failed one; `update_task` changes
   dependencies before work starts. A change to a running task's instructions reaches its assignee, who has to confirm
@@ -400,6 +400,25 @@ made with the launcher's `login` command (`ant auth login`, run where the servic
 mode). That last one is the intended way to run: the SDK renews it by itself, and no key is created or stored. Wardroom reports which source is in use but never reads,
 copies or logs a token.
 
+**A person's own API key** (`own_keys.py`; shared installs only) is used instead for the threads they own. An administrator can rule
+that the organization's credential is used for nobody.
+
+* **Whose it is** is asked for each call, and everything that can go wrong is kept apart by it: outages and what counts as others succeeding
+  (`Runtime.outages`, `last_ok`), clients and the features that were turned down (`LiveProvider._own`, at most 32 people at a time). The prompt cache
+  belongs to the account, so a thread that changes hands builds a new one. `usage_daily.paid_by` keeps whose it was.
+* **A key that does not work holds the work**, like a spending limit (`spending_hold`), instead of failing it. Only a 401 says that
+  of a key. It is tried again by one agent, after a minute at first and then each hour, as an endpoint may refuse everybody for a while; one that is used
+  up each hour. A 403 is about the request, whose model anybody in the thread may have chosen, so it is that agent's alone. Its work is given up only if other
+  calls with the key get through meanwhile; otherwise it goes on trying, and the thread says so. No agent falls back to the organization's credential, which would be somebody else's money.
+* **Where it is.** Encrypted under its owner's private namespace in `own_keys`, of which `viewer.py` shows nobody anything, themselves included. It is
+  decrypted for a call and handed on in `LLMRequest.credential`, which does not print it. It is never put into the environment. What an
+  endpoint says about a failed call is not repeated, because everybody in the thread can read it: only its status and type are.
+* **Where it goes.** An administrator chooses the endpoint, and could otherwise collect everybody's keys with an address of their own. So a key is kept
+  with where it was to go (`Endpoint.destination`: the base URL, and proxies and certificates from Settings or the service's own environment), the provider compares that before
+  every request, and its owner has to agree to a change. Redirects are not followed. Proxies that only the operating system knows of are not seen.
+* **When it is gone.** What is deleted is written over in the database, and its log is cleared, at the latest once nobody is reading (`OwnKeys.tidy`).
+  A call that is under way makes no further request with it. Decrypting the database removes all of them.
+
 **A custom endpoint and environment** can be set in Settings, with no restart (`endpoint.py`; API §1.6): a base URL
 for the model API (a gateway, another deployment), the name each catalogue model is sent under, and named
 environment variables for the wardroom-core process (a credential variable, a proxy, a CA bundle, extra request
@@ -443,12 +462,13 @@ Not every machine can run gVisor, or containers at all. Wardroom uses the strong
 | `gvisor` | A long-lived container from the `wardroom-sandbox` image (Ubuntu 24.04, Python 3.12 with uv, Node 24 with pnpm, git, build tools) whose system calls are served by gVisor's user-space kernel (`--runtime=runsc`). A different runtime named in `WARDROOM_SANDBOX_RUNTIME` (a microVM runtime such as `kata-fc`) also counts as this tier and is reported by name | Docker or Podman with that runtime registered |
 | `container` | The same container under the engine's default runtime | Docker Engine, Docker Desktop, OrbStack, Colima or Podman |
 | `process` | No container. Each command runs in its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox: all namespaces unshared, **no network**, a read-only view of the system directories, an empty `/home` and `/tmp`, and the workspace as the only writable path. Commands use whatever programs the machine itself has | Linux with a working `bwrap` |
+| `basic` | Basic protection. No container. Each command runs in the sandbox built into the operating system: **no network**, only the system, the installed programming tools and the workspace can be read, and only the workspace and a folder of the sandbox's own can be written | macOS, turned on by you in Settings. Never chosen by itself, and never on a shared install |
 | `off` | Nothing runs. Every sandbox tool returns an error that says so and why; file tools, web tools and everything else still work | nothing |
 
 `WARDROOM_SANDBOX_MODE` is `auto` by default. Setting it to a tier forces that tier, and a forced tier that is not
 available means `off` with the reason, never a different tier chosen quietly. **There is no mode that runs agent
-code directly on the host**, and no setting that creates one: the three backends in `sandbox_backends.py`
-(container, process, null) are the only ways a command is ever started.
+code directly on the host**, and no setting that creates one: the backends in `sandbox_backends.py` (container,
+process, null) and the one of basic protection (`basic_mac.py`) are the only ways a command is ever started.
 
 `python -m wardroom.sandbox_probe` (from `core/`) prints the tier in force as JSON without starting anything:
 which tier, why a stronger one is not in use, and what to install to get it.
@@ -469,6 +489,8 @@ What each tier does and does not protect against:
   `/usr` and `/etc`, and has no memory or CPU limit beyond the per-command timeout. There is no image, so tools
   that are not installed on the machine are not there, and installs from the network are impossible. Background
   jobs are killed when their sandbox is stopped or destroyed, and when the core exits.
+* **`basic`**. The rules of the operating system's own sandbox, checked before they are relied on. Weaker than a
+  container; what it does not protect against is listed below.
 * **`off`**. Nothing to protect, because nothing runs. Agents are told to say that code could not be run rather
   than guess at what it would have done.
 
@@ -480,6 +502,51 @@ The read-only sandbox exists in every tier that can run code. In the container t
 of the container's own filesystem stays writable, as in any container, and goes with it. In the `process` tier the
 workspace is bound with `--ro-bind`, and `/scratch` is a directory of the sandbox's own beside the workspace (never
 inside it), removed when the sandbox is destroyed. Background jobs started there log to `/scratch`.
+
+**Basic protection on a Mac** (`basic_mac.py`). Each command runs under `sandbox-exec`, with rules that forbid
+everything and then allow the least that ordinary tools need. **Apple does not support this tool.** It is marked as
+deprecated, the language of its rules is not documented, and an update of macOS can change what they mean. It is used
+all the same because parts of macOS and many programs rest on the same mechanism, and because it is never trusted blindly:
+
+* *The check.* Each time the tier is looked at (at most once a minute while it is in use, never from a stored result) a
+  program tries to get out. It runs in a thread made for this beside the real ones, with a workspace, a link and rules made the
+  same way. It reads, writes and lists outside the workspace, reads a settings file beside a program, connects to this
+  computer, reads the environment of another program and signals it, asks for a system service, opens and makes shared
+  memory, changes the link, and moves the workspace away to put a link in its place. A read-only sandbox tries to change the
+  workspace, and a program tries to stay behind. All targets are dummies the check makes and removes. The attempts of the
+  first program are also made without the sandbox, where they have to succeed. If one succeeds inside, or cannot be made, nothing runs
+  and Settings says which one it was. It takes about 0.2 seconds.
+* *What can be read.* The system's own programs and libraries, the names at the top of the disk, and the folders of the
+  Python that Wardroom runs with, Node, Homebrew's packages, and Apple's command line tools or Xcode. In those folders
+  settings files that can hold a password (`pip.conf`, `npmrc`, `.netrc`, `.pypirc` and a few more) are left out; a password
+  in a file with another name would be readable. Anything else looks as if it did not exist. Facts about the machine (its
+  model, its name, the macOS version) can be read too.
+* *Limits*, kept by a guard outside the sandbox (`basic_mac_guard.py`): the time, 256 processes, and 8 GB of memory or
+  half of what the Mac has, for all processes of a command together. The guard looks ten times a second, so a command can be
+  over a limit for a moment. Two kinds of memory are not counted: files that a program maps, and memory that several
+  processes share once the one that filled it has ended. When a command ends, everything it started is ended with it, also
+  what tried to get away; a Mac has no container that could be closed, so the processes are found by a mark in their rules
+  that they cannot take off. The guard ends the command too if Wardroom is gone, and what a crash of the guard itself leaves
+  is ended at the next start.
+* *Shared memory.* Memory that programs share by name (`multiprocessing.shared_memory` in Python, and the older System V
+  kind with its queues and semaphores) is refused: other programs of yours could be reached through it, and it would stay after
+  the command. `Pool`, `Queue`, `Lock` and `Manager` work. They need named semaphores; the guard removes those of a program
+  that was cut off, but code that sets out to leave some behind can, up to the 10,000 that macOS has for all programs, until the
+  Mac is restarted.
+* *Names of folders.* A Mac has no `/workspace`, and none can be made. In commands and working directories `/workspace`,
+  `/scratch` and `/tmp` are replaced by the real folders, and in the output the real ones by these names. In files
+  nothing is replaced: agents are told so, and use relative paths or `$WORKSPACE`. What a here-document writes into a
+  file is left alone too. A word in a command that merely looks like such a path is replaced as well.
+* *What does not work.* Any connection, also to `localhost`; `ps`, `open`, `osascript`, terminals (`pty`), signalling a
+  background job from another command.
+
+What it does not protect against: a flaw in the macOS kernel or in its sandbox, which gives code everything your account
+can reach; code that uses the processor or fills the disk (there is no limit on either, only a lower priority); and what
+happens to files afterwards. Programs an agent leaves in the workspace are ordinary files without a warning mark, and if
+you run one yourself it runs without any sandbox. In the read-only sandbox one kind of file can still come and go in the
+workspace: macOS's `bash` keeps here-documents in files called `sh-thd-` and ten digits, so files with exactly that kind of
+name can be made and deleted there. One that is there already cannot be written, but it could be deleted and made again. No
+file with another name can be changed, deleted or renamed.
 
 Engine details. Docker is used when present, otherwise Podman (`WARDROOM_DOCKER` names a specific binary). On
 Linux the container runs as the uid that owns the workspace (`WARDROOM_SANDBOX_UID`); on macOS and Windows as the
@@ -560,11 +627,11 @@ on `wardroom-int` cannot talk to each other, only to the proxy, and cannot open 
   internet except through the proxy.
 * `sandbox_expose` previews of a proxied sandbox work only where the host can route to container addresses,
   which in practice means Linux.
-* The `process` tier has no network at all, so the policy has nothing to apply to there.
+* The `process` and `basic` tiers have no network at all, so the policy has nothing to apply to there.
 * It governs agent sandboxes. Apps deployed to Stoa (§8) run on Stoa's own network.
 
 Configuration (environment of the core): `WARDROOM_SANDBOX_MODE` (`auto` | `gvisor` | `container` | `process` |
-`off`), `WARDROOM_SANDBOX_RUNTIME` (`runsc`), `WARDROOM_DOCKER` (`docker`; Podman is tried when that is missing),
+`basic` | `off`), `WARDROOM_SANDBOX_RUNTIME` (`runsc`), `WARDROOM_DOCKER` (`docker`; Podman is tried when that is missing),
 `WARDROOM_SANDBOX_IMAGE`, `WARDROOM_SANDBOX_UID`, `WARDROOM_SANDBOX_DNS` (resolvers for sandboxes on the direct
 bridge, and for the proxy when set), `WARDROOM_EGRESS_DIRECT` (`1` / `0`: say whether the firewalled bridge
 exists instead of letting core look for the `wardroom-sbx` network on Linux).
@@ -680,7 +747,7 @@ missions, threads, and restarts of the core.
   part of a model error says that a custom endpoint is in use, not which). They stop at the wardroom-core process.
   Every program core starts (the container engine's command line, and through it sandboxes, the egress proxy and
   previews) is given the environment the service was started with, so a credential or a proxy set in Settings
-  cannot reach a container; the process tier's environment is a fixed four variables as before. Reserved names
+  cannot reach a container; the process and basic tiers' environment is a fixed set of variables. Reserved names
   (`PATH`, the loader and interpreter variables, `HOME`, the service's own `WARDROOM_*` and `STOA_*`) cannot be set
   from Settings, from Claude Code's file, or by editing the stored file by hand: what is stored is checked again
   when it is loaded. Claude Code's settings file is read for its `env` and nothing else; nothing in it is run.
@@ -709,6 +776,7 @@ core/wardroom/          the control plane
   endpoint.py           the user's custom model endpoint and environment: layers, storage, putting it in force
   endpoint_rules.py     its rules: base URL, model names, variable names and values, headers, Claude Code's file
   procenv.py            the one place that changes the process environment, and what child programs are given
+  own_keys.py           people's own API keys on a shared install: which credential a thread's agents use, and what holds them if it fails
   secretfile.py         writing a 0600 file in one step (saved credentials, the stored variables)
   prompts.py            lead prompt, shared crew prompt, role prompts and the roster
   tools.py              every tool agents can call, and the table of which role may use which
@@ -720,8 +788,11 @@ core/wardroom/          the control plane
   orch_common.py        what those five share (they are mixins of one Orchestrator class)
   runtime.py            supervisor loop and agent turns
   sandbox.py            sandbox records and lifecycle
-  sandbox_detect.py     which isolation tier this machine gets (gvisor | container | process | off)
+  sandbox_detect.py     which isolation tier this machine gets (gvisor | container | process | basic | off)
   sandbox_backends.py   the mechanics of each tier: docker/podman, bubblewrap, none
+  basic.py              basic protection: when the operating system's own sandbox may be used
+  basic_mac.py          ... on a Mac: the rules, the check, finding the programs, running commands
+  basic_mac_guard.py    ... the process beside each command that keeps its limits and ends what it started
   state_columns.py      engine state copied out of JSON columns into ordinary ones, where the JSON is written
   upgrade.py            the database version: refuse newer, copy then upgrade older
   sandbox_probe.py      `python -m wardroom.sandbox_probe`: the tier in force, as JSON
@@ -738,6 +809,9 @@ core/wardroom/          the control plane
   sealing.py            which columns are encrypted and under whose key; turning it on and off
   recovery_kit.py       five shares on paper that bring everything back if the organization key is lost
   history.py            the files of workspace versions, readable or encrypted
+  key_care.py           looks after the keys once an hour, and the commands that rotate and replace them
+  rekey.py              another key for a thread, and everything in it encrypted again
+  departures.py         people who left: until when their private data is kept, holds, and destroying it, hosted apps included
   usage.py              what the whole install uses, for administrators: tokens, cache and cost, never content
   search.py             `fs_search`, in a process of its own that can be ended
   namespaces.py         who works together: members, managers, taking over a thread whose owner has left
@@ -792,6 +866,21 @@ Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shar
 * **Converting** (`_convert`) runs before anything else has the database, in batches that can be cut off at any point. No reader ever has to
   guess which form a value is in.
 * The history of a workspace (`history.py`) is encrypted as well, under names that do not give away which files are in it.
+* **Rotating the organization key** (`Keyring.wrap_again`). Once an hour the service has something wrapped and compares its version with those of
+  the namespace keys. Wardroom's token may not ask Vault about the key itself. Each key is moved in a transaction of its own, and read back first.
+* **Whatever moves or replaces keys** holds `KeyStore.moving_keys`, a lock of the operating system. That keeps commands and the service from getting in each other's way.
+  What keeps keys safe is that every write asks, inside its transaction, whether the row and the organization key are still what they were (`Keyring._still`).
+* **Another key for a thread** (`rekey.py`). Its id is noted in the database before it is made, so that a start can tell what was begun. Rows and files say which key
+  they are under, and both are in the key store, so all of it can be read at any point. The earlier key stays, for older copies of the database. So does
+  the note: an older key store has *a* key for the thread, and without the note what is under the newer one would look damaged.
+* **People who left** (`departures.py`). The date and the hold are in the database and in the key store, because either file may be an older copy. If the
+  dates differ, the days are counted anew; a hold in either one holds. Both may come from the same backup, so each hourly look is noted in the database and in the file
+  `last-look`: notes that do not go together, or a gap of three hours, leave everybody another week. `people_log` records each step, and triggers keep it from being
+  changed. All conditions are asked again inside the transaction in which the key is destroyed. The
+  key goes first, then the rows, in one go; folders and sandboxes are noted and cleared after that, until they are gone. A key that is recorded
+  as destroyed is never missing: what an older database still has under it is deleted at the start.
+* **What is committed while the key store or files change along with it** goes inside `sealing.on_disk`. Otherwise the database may lose its last moments when the
+  power goes, and the others not.
 
 ### Namespaces and owners
 
@@ -807,6 +896,9 @@ without a namespace is seen by nobody.
   route that names a record, the record is looked up in the caller's view before anything else happens. Somebody else's
   is answered exactly like one that does not exist.
 * **Events.** An event of a thread goes to everybody in its namespace. Any other has to say who it is for, or `emit` raises.
+* **What is unread is each person's own.** `thread_reads` keeps how far each of them has read, and `Store.reader` is whose count a thread is
+  shown with. The engine reads for nobody, so its events carry none, and the stream adds each reader's as it sends them. Who joins a
+  namespace starts with everything read; who leaves takes the record with them.
 * **The engine** sees everything, since it runs everybody's agents. Limits and default models are the owner's
   (`Store.owner_of`); memory, lessons and descent are the namespace's (`Store.namespace_of`). Both are always asked for by
   id, with no default. An agent that names anything outside its namespace gets the answer for an id that does not exist.
@@ -847,8 +939,9 @@ platform-specific is around them, and each piece degrades instead of refusing:
 * **Debian and Ubuntu.** `ops/provision.sh` (Debian 12+, Ubuntu 22.04+; bare metal, VM or WSL) installs the
   strongest tier and stops early, changing nothing, on any other distribution. Without systemd it still installs
   and starts everything and lists what will not survive a restart.
-* **macOS.** No provisioning: `./wardroom install` needs only Python and reports what the machine offers.
-* **Isolation.** The sandbox driver picks the strongest tier available (`gvisor`, `container`, `process`, `off`)
+* **macOS.** No provisioning: `./wardroom install` needs only Python and reports what the machine offers. Without a
+  container engine, basic protection can be turned on in Settings (§7.1).
+* **Isolation.** The sandbox driver picks the strongest tier available (`gvisor`, `container`, `process`, `basic`, `off`)
   and the launcher reports it, with what would improve it, from `python -m wardroom.sandbox_probe` or the running
   core's `GET /api/settings`. If neither can say, the launcher says the tier could not be determined and carries on.
   Stoa makes the matching choice for app containers (§8).

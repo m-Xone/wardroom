@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
+from ..secretfile import only_one
 from .errors import KeyStoreError
 
 VERSION = 1
@@ -117,27 +118,38 @@ class KeyStore:
         limit = float("inf") if wrapped_before is None else wrapped_before
         return [r["user_id"] for r in self._rows("SELECT user_id FROM users WHERE state='active' AND wrapped_at < ? ORDER BY user_id", limit)]
 
-    def add_user(self, user_id: str, key_id: str, wrapped: str, recovery: str | None) -> bool:
-        """False when somebody else was first; theirs stands."""
+    def add_user(self, user_id: str, key_id: str, wrapped: str, recovery: str | None, still: Callable[[str], bool] = lambda _: True) -> bool:
+        """False when somebody else was first; theirs stands. `still` as in `rewrap_user`."""
         now = time.time()
         with self._change():
-            return self._conn.execute(
+            return still(wrapped) and self._conn.execute(
                 "INSERT INTO users (user_id, state, key_id, wrapped, recovery, wrapped_at, created_at) VALUES (?, 'active', ?, ?, ?, ?, ?) "
                 "ON CONFLICT (user_id) DO NOTHING", (user_id, key_id, wrapped, recovery, now, now)).rowcount == 1
 
-    def rewrap_user(self, user_id: str, key_id: str, old: str, wrapped: str, recovery: str | None) -> bool:
-        """The same user key, wrapped anew. False when the row is no longer as it was read."""
+    def moving_keys(self):
+        """A context for whatever wraps or replaces keys that are there: whether nobody else is doing so just now."""
+        return only_one(self.path.with_name(f".{self.path.name}.lock"))
+
+    def unchanging(self):
+        """A context in which nobody else can write to the key store."""
+        return self._change()
+
+    def rewrap_user(self, user_id: str, key_id: str, old: str, wrapped: str, recovery: str | None, still: Callable[[str], bool] = lambda _: True) -> bool:
+        """The same user key, wrapped anew. False when the row is no longer as it was read, or `still` says that the organization key
+        is no longer the one that `wrapped` was made with. It is asked in here, because that key can be replaced as well."""
         with self._change():
-            return self._conn.execute(
+            return still(wrapped) and self._conn.execute(
                 "UPDATE users SET wrapped=?, recovery=coalesce(?, recovery), wrapped_at=? WHERE user_id=? AND key_id=? AND wrapped=?",
                 (wrapped, recovery, time.time(), user_id, key_id, old)).rowcount == 1
 
     def all_data_keys(self, user_id: str) -> list[sqlite3.Row]:
         return self._rows("SELECT * FROM data_keys WHERE user_id=? ORDER BY seq", user_id)
 
-    def set_recovery(self, user_id: str, key_id: str, kept: str | None) -> None:
+    def set_recovery(self, user_id: str, key_id: str, kept: str | None, *, instead_of: tuple[str | None] | None = None) -> bool:
+        """With `instead_of`, only if what is there still is that: another process may just have added a form for its own kit."""
         with self._change():
-            self._conn.execute("UPDATE users SET recovery=? WHERE user_id=? AND key_id=?", (kept, user_id, key_id))
+            unless, was = ("", ()) if instead_of is None else (" AND recovery IS ?", instead_of)
+            return self._conn.execute(f"UPDATE users SET recovery=? WHERE user_id=? AND key_id=?{unless}", (kept, user_id, key_id, *was)).rowcount == 1
 
     def forget_users(self, user_ids: list[str]) -> None:
         """Their keys are lost, and they are to get new ones. Not `destroy_user`, after which they never would."""
@@ -166,13 +178,15 @@ class KeyStore:
             for table, row in zip(("users", "data_keys"), made or ()):
                 self._conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
 
-    def replace_user_key(self, user_id: str, old_id: str, new_id: str, wrapped: str, recovery: str | None,
-                         rewrap: Callable[[sqlite3.Row], str]) -> bool:
-        """A new user key, and each of the user's data keys passed through `rewrap`, all or nothing. False when the user
-        key is no longer the one it was to replace."""
+    def replace_user_key(self, old: sqlite3.Row, new_id: str, wrapped: str, recovery: str | None, rewrap: Callable[[sqlite3.Row], str],
+                         still: Callable[[str], bool] = lambda _: True) -> bool:
+        """A new user key, and each of the user's data keys passed through `rewrap`, all or nothing. False when the user's row,
+        how it is wrapped and what the kits have of it included, is no longer `old`, or as in `rewrap_user`."""
+        user_id = old["user_id"]
         with self._change():
-            if self._conn.execute("UPDATE users SET key_id=?, wrapped=?, recovery=?, wrapped_at=? WHERE user_id=? AND key_id=?",
-                                  (new_id, wrapped, recovery, time.time(), user_id, old_id)).rowcount != 1:
+            if not still(wrapped) or self._conn.execute(
+                    "UPDATE users SET key_id=?, wrapped=?, recovery=?, wrapped_at=? WHERE user_id=? AND key_id=? AND wrapped=? AND recovery IS ?",
+                    (new_id, wrapped, recovery, time.time(), user_id, old["key_id"], old["wrapped"], old["recovery"])).rowcount != 1:
                 return False
             for row in self._conn.execute("SELECT * FROM data_keys WHERE user_id=?", (user_id,)).fetchall():
                 self._conn.execute("UPDATE data_keys SET user_key_id=?, wrapped=? WHERE seq=?", (new_id, rewrap(row), row["seq"]))
@@ -187,6 +201,9 @@ class KeyStore:
                 "INSERT INTO users (user_id, state, created_at, destroyed_at) VALUES (?, 'destroyed', ?, ?) ON CONFLICT (user_id) DO UPDATE "
                 "SET state='destroyed', key_id=NULL, wrapped=NULL, recovery=NULL, wrapped_at=NULL, "
                 "destroyed_at=coalesce(destroyed_at, excluded.destroyed_at)", (user_id, now, now))
+
+    def destroyed_users(self) -> list[str]:
+        return [r["user_id"] for r in self._rows("SELECT user_id FROM users WHERE state='destroyed' ORDER BY user_id")]
 
     # -- thread and personal keys ------------------------------------------------------------------------------------
     def data_keys(self, user_id: str, kind: str, scope_id: str) -> list[sqlite3.Row]:

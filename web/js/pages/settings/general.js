@@ -86,7 +86,7 @@ function Row({ label, tone, value, detail }) {
   </li>`;
 }
 
-const TIER_WORD = { gvisor: 'gVisor', container: 'container', process: 'process', off: 'unavailable' };
+const TIER_WORD = { gvisor: 'gVisor', container: 'container', process: 'process', basic: 'basic protection', off: 'unavailable' };
 
 export function SystemSection({ settings, conn }) {
   const { data: health } = useAsync(() => api.health(), [conn]);

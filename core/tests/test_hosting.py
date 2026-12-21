@@ -875,6 +875,62 @@ async def test_apps_go_with_their_namespace_and_its_key(tmp_path, monkeypatch):
         assert not (tmp_path / "stoa" / "apps" / his).exists()
 
 
+@sync
+async def test_the_private_apps_of_somebody_who_left_go_with_their_private_data(tmp_path, monkeypatch):
+    """departures.py and hosting.py together, down to the folders of the app host."""
+    from wardroom import departures
+    monkeypatch.setenv("WARDROOM_ENCRYPTION", "file")
+    monkeypatch.setattr(departures, "GAP_SECONDS", 1.6 * departures.DAY)
+    async with place(tmp_path) as it:
+        ann, bob, root = await it.come(ANN), await it.come(BOB), await it.come(ROOT)
+        ns = await it.team(bob, ann)
+        hers, running, ours, his = await it.app(ann, "hers", kind="static"), await it.app(ann, "server"), await it.app(ann, "ours", namespace=ns), await it.app(bob, "his")
+        await it.let_in(ann, hers, "Bob")
+        await it.let_in(bob, his, "Ann")
+        assert (await bob.open(hers))[0] == 200 and (await ann.open(his))[0] == 200
+        folders, people, db = tmp_path / "stoa" / "apps", it.core.care.people, it.core.db
+        (folders / running / "data" / "kept").write_text("zebrafinch")
+        clock = [time.time()]
+        people.clock, people.uptime = lambda: clock[0], lambda: people.began + 1e6
+        await people.look()
+
+        async def days(count):
+            for _ in range(count):
+                clock[0] += departures.DAY
+                await people.look()
+                await it.core.hosting.sweep()
+        assert (await root.wardroom.change("PATCH", f"/api/people/{ann.id}", {"status": "disabled"}))[0] == 200
+        await days(89)
+        assert {p.name for p in folders.iterdir()} == {hers, running, ours, his}                        # closed, and all there still
+        people.hold(ann.id, root.id, "a case")
+        await days(10)
+        assert (folders / running / "data" / "kept").exists() and db.val("SELECT COUNT(*) FROM main.apps") == 4
+        people.release(ann.id, root.id)
+        await days(6)
+        remove, tried = it.core.stoa.delete, []
+
+        async def away(label):
+            tried.append(label)
+            raise hosting_module.StoaError("away", 503)
+        it.core.stoa.delete = away
+        await days(4)
+        assert it.core.db.seal.ring.store.user(ann.id)["state"] == "destroyed" and set(tried) == {hers, running}
+        assert [r["gone_at"] is not None for r in db.conn.execute("SELECT gone_at FROM main.apps WHERE id IN (?, ?)", (hers, running))] == [True, True]
+        assert not db.val("SELECT COUNT(*) FROM main.app_people WHERE user_id=?1 UNION ALL SELECT COUNT(*) FROM main.visits WHERE user_id=?1", ann.id)
+        assert (await bob.open(hers))[0] == 404
+        it.core.stoa.delete = remove                                                                # it is back, and nothing was forgotten
+        await it.core.hosting.sweep()
+        assert {p.name for p in folders.iterdir()} == {ours, his} and not list((tmp_path / "stoa" / "tmp").iterdir())
+        assert {r["id"] for r in db.conn.execute("SELECT id FROM main.apps").fetchall()} == {ours, his} and f"stoa-app-{running}" not in it.host.docker.containers
+        assert not [p for p in (tmp_path / "stoa").rglob("*") if p.is_file() and hers in p.read_text(errors="replace")]
+        assert (await bob.open(ours))[0] == 200 and (await bob.wardroom.get(f"/api/apps/{ours}"))[1]["by"]["name"] == "Ann"
+        # An older copy of the database brings the row back. It goes again, and the app host is asked once more.
+        db.conn.execute("INSERT INTO main.apps (id, namespace_id, name, created_at) VALUES ('app-aaaaaaaaaa', ?, '', 'x')", (ann.id,))
+        await people.look()
+        await it.core.hosting.sweep()
+        assert not db.val("SELECT 1 FROM main.apps WHERE namespace_id=?", ann.id)
+
+
 # ------------------------------------------------------------------ the settings, and an install that changes its kind
 def test_the_address_for_apps():
     def of(apps, public=PUBLIC):

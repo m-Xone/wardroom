@@ -54,6 +54,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         self.db = app.db
         self.store = app.store
         self._daily_announced: set[tuple] = set()
+        self._keys_announced: set[tuple] = set()
 
     # ================================================================== missions
     def submit(self, thread_id: str, title: str, brief: str, created_by: str, mode: str = "crew",

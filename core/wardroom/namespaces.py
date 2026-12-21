@@ -69,8 +69,11 @@ class Namespaces:
             raise ValueError(f"unknown user '{user_id}'")
         if self._role(namespace_id, user_id) == "manager" and role != "manager" and self._managers(namespace_id) == 1:
             raise ValueError("a namespace keeps at least one manager: make somebody else one first")
-        self.db.run("INSERT INTO members (namespace_id, user_id, role, added_at) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(namespace_id, user_id) DO UPDATE SET role=excluded.role", namespace_id, user_id, role, now())
+        with self.db.tx():
+            if not self._role(namespace_id, user_id):          # what was said before they came is not news to them
+                self.db.run("INSERT OR REPLACE INTO thread_reads (user_id, thread_id, seq) SELECT ?, id, msg_seq FROM main.threads WHERE namespace_id=?", user_id, namespace_id)
+            self.db.run("INSERT INTO members (namespace_id, user_id, role, added_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(namespace_id, user_id) DO UPDATE SET role=excluded.role", namespace_id, user_id, role, now())
         self._changed(namespace_id)
         return describe(self.db, row)
 
@@ -82,9 +85,13 @@ class Namespaces:
             raise NotFound(f"user {user_id} not found")
         if role == "manager" and self._managers(namespace_id) == 1:
             raise ValueError("a namespace keeps at least one manager: make somebody else one first")
-        self.db.run("DELETE FROM members WHERE namespace_id=? AND user_id=?", namespace_id, user_id)
-        # They may have been let in to an app before they joined. Leaving ends that, too; it can be given again.
-        self.db.run("DELETE FROM app_people WHERE user_id=? AND app_id IN (SELECT id FROM main.apps WHERE namespace_id=?)", user_id, namespace_id)
+        theirs = "user_id=? AND thread_id IN (SELECT id FROM main.threads WHERE namespace_id=?)"
+        with self.db.tx():
+            self.db.run("DELETE FROM members WHERE namespace_id=? AND user_id=?", namespace_id, user_id)
+            self.db.run(f"DELETE FROM thread_reads WHERE {theirs}", user_id, namespace_id)
+            self.db.run(f"DELETE FROM events WHERE type='thread.read' AND {theirs.replace('user_id', 'owner_id')}", user_id, namespace_id)
+            # They may have been let in to an app before they joined. Leaving ends that, too; it can be given again.
+            self.db.run("DELETE FROM app_people WHERE user_id=? AND app_id IN (SELECT id FROM main.apps WHERE namespace_id=?)", user_id, namespace_id)
         for a in self.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.namespace_id=? AND t.owner_id=? "
                              "AND a.status='running'", namespace_id, user_id):
             self.app.runtime.interrupt(a["id"])
@@ -99,7 +106,7 @@ class Namespaces:
             if there and not any(m["role"] == "manager" for m in there):
                 self.set_member(r["id"], there[0]["id"], "manager")
 
-    def take_over(self, thread_id: str, user_id: str) -> dict:
+    def take_over(self, thread_id: str, user_id: str) -> None:
         """A thread whose owner has left gets a new one, whose limits it counts against from now on."""
         store = self.app.store
         if not store.ownerless(thread_id):
@@ -107,7 +114,6 @@ class Namespaces:
         store.set_owner(thread_id, user_id)
         store.add_message(thread_id, "notice", f"{store.user_name(user_id)} has taken this thread over.", meta={"kind": "taken_over"})
         self.app.runtime.poke()
-        return store.thread_obj(thread_id)
 
     def _changed(self, namespace_id: str, gone: str | None = None) -> None:
         self.app.events.forget_members(namespace_id)

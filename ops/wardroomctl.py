@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Wardroom launcher: one implementation for Windows, macOS and Linux. Standard library only, Python 3.11+.
 
-    python ops/wardroomctl.py install
+    python ops/wardroomctl.py install [--for me|others]
     python ops/wardroomctl.py start [--mock] [--foreground] [--no-browser]
     python ops/wardroomctl.py stop | restart | status | logs [n] | open | doctor | login | auth
+    python ops/wardroomctl.py recovery create | practise | restore         (an install that others use)
 
 Normally reached through the wrappers in the repository root: ./wardroom (macOS, Linux) and .\\wardroom.ps1
 (Windows). `start` launches a supervisor (the `supervise` subcommand of this file) detached from the terminal;
@@ -32,7 +33,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -87,6 +88,7 @@ class Context:
     port: int
     stoa_port: int
     cli: str                    # how the user runs this launcher, for messages
+    outside: Mapping[str, str] = field(default_factory=dict)       # what the environment itself sets; it comes before what is saved
 
     @property
     def windows(self) -> bool:
@@ -117,6 +119,14 @@ class Context:
         return self.home / "run.lock"       # the same file ops/run.sh locks, so the two never run together
 
     @property
+    def shared_path(self) -> Path:          # what `install --for others` was told; the environment comes before it
+        return self.home / "shared.json"
+
+    @property
+    def wishes_path(self) -> Path:          # what was chosen while installing and only a running Wardroom can do
+        return self.home / "first-start.json"
+
+    @property
     def stop_path(self) -> Path:
         return self.home / "run.stop"
 
@@ -133,8 +143,26 @@ class Context:
         return f"http://127.0.0.1:{self.port}"
 
 
+class DamagedSettings(LauncherError):
+    pass
+
+
+def read_settings(path: Path) -> dict[str, str]:
+    """The variables of a shared install. A file that is there and cannot be read must not turn it into a local one."""
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise DamagedSettings(f"{path} cannot be read ({exc}). It has the settings of this shared install. Put it right, or run install again.") from exc
+    if not isinstance(found, dict) or not all(isinstance(v, str) and k.startswith("WARDROOM_") for k, v in found.items()):
+        raise DamagedSettings(f"{path} is not what 'install --for others' writes. Put it right, or run install again.")
+    return found
+
+
 def make_context(env: Mapping[str, str] | None = None, platform: str | None = None,
-                 user_home: Path | None = None) -> Context:
+                 user_home: Path | None = None, fresh: bool = False) -> Context:
+    """`fresh`: without the settings of a shared install, whose file is damaged and about to be written again."""
     env = dict(os.environ if env is None else env)
     platform = sys.platform if platform is None else platform
 
@@ -148,10 +176,14 @@ def make_context(env: Mapping[str, str] | None = None, platform: str | None = No
             raise LauncherError(f"{variable} must be a port number between 1 and 65535, got {raw!r}")
         return int(raw)
 
+    home = directory("WARDROOM_HOME", "wardroom")
+    outside = {k: v for k, v in env.items() if v}      # set to nothing counts as not set: it must not undo a shared install
+    saved = {} if fresh else read_settings(home / "shared.json")
+    env = {**env, **saved, **outside}
     cli = env.get("WARDROOM_CLI") or ("python ops\\wardroomctl.py" if platform == "win32" else "python3 ops/wardroomctl.py")
-    return Context(platform=platform, env=env, home=directory("WARDROOM_HOME", "wardroom"),
+    return Context(platform=platform, env=env, home=home,
                    stoa_home=directory("STOA_HOME", "stoa"), port=port("WARDROOM_PORT", 7700),
-                   stoa_port=port("STOA_PORT", 7800), cli=cli)
+                   stoa_port=port("STOA_PORT", 7800), cli=cli, outside=outside)
 
 
 def service_env(ctx: Context, mock: bool = False) -> dict[str, str]:
@@ -170,19 +202,21 @@ def service_env(ctx: Context, mock: bool = False) -> dict[str, str]:
 
 # ---------------------------------------------------------------- talking to what is running
 
-def core_json(ctx: Context, path: str, *, method: str = "GET", timeout: float = 3.0) -> Any:
+def core_json(ctx: Context, path: str, *, method: str = "GET", timeout: float = 3.0, body: Any = None) -> Any:
     """`http_json` to the core's API, with this install's token (core/wardroom/access.py)."""
     try:
         token = (ctx.home / "secrets" / "api_token").read_text(encoding="utf-8").strip()
     except OSError:
         token = ""
-    return http_json(f"{ctx.probe_url}{path}", method=method, timeout=timeout, token=token)
+    return http_json(f"{ctx.probe_url}{path}", method=method, timeout=timeout, token=token, body=body)
 
 
-def http_json(url: str, *, method: str = "GET", timeout: float = 3.0, token: str = "") -> Any:
+def http_json(url: str, *, method: str = "GET", timeout: float = 3.0, token: str = "", body: Any = None) -> Any:
     """The JSON body of a 2xx answer from a local service, or None for anything else. Never through a proxy."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    request = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None)
+    request = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else b"" if method == "POST" else None)
+    if body is not None:
+        request.add_header("Content-Type", "application/json")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     try:
@@ -554,6 +588,7 @@ def cmd_start(ctx: Context, mock: bool = False, foreground: bool = False, browse
             raise LauncherError(f"Wardroom has not answered on port {ctx.port} after {START_TIMEOUT:g} seconds; its supervisor "
                                 f"is still trying. See why with:  {ctx.cli} logs   (and stop it with:  {ctx.cli} stop)")
         raise LauncherError(f"Wardroom's supervisor stopped before the web app came up. See why with:  {ctx.cli} logs")
+    fulfil_wishes(ctx)
     say(f"Wardroom is up: {ctx.url}{'   (scripted model: nothing is sent to the API)' if mock else ''}")
     if browser:
         open_browser(ctx)
@@ -896,10 +931,175 @@ def build_environment(ctx: Context, run: Callable[..., Any] = subprocess.run) ->
         say(f"WARNING: this did not succeed (no network?):  {show(command)}")
 
 
-def cmd_install(ctx: Context) -> int:
+def interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def ask(question: str, default: str = "") -> str:
+    try:
+        return input(f"{question}{f' [{default}]' if default else ''}: ").strip() or default
+    except EOFError:
+        raise LauncherError("stopped: there is nobody to answer") from None
+
+
+def choose(question: str, options: list[tuple[str, str]]) -> int:
+    """The number of the option picked, from 0. The first is what Enter means."""
+    say(f"\n{question}")
+    for i, (name, text) in enumerate(options, 1):
+        say(f"  {i}. {name}{'  (recommended)' if i == 1 else ''}")
+        if text:
+            say(f"     {text}")
+    while True:
+        answer = ask("Your choice", "1")
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            return int(answer) - 1
+        say(f"  Please type a number from 1 to {len(options)}.")
+
+
+def fulfil_wishes(ctx: Context) -> None:
+    """Do what was chosen while installing. If it does not work out, it is said, and can be done in Settings."""
+    try:
+        wishes = json.loads(ctx.wishes_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    ctx.wishes_path.unlink(missing_ok=True)
+    if isinstance(wishes, dict) and wishes.get("basic") is True:
+        settings = core_json(ctx, "/api/settings", method="PATCH", timeout=90, body={"sandbox": {"basic": True}})
+        if dig(settings, "sandbox", "mode") == "basic":
+            say("Basic protection is on: agents can run code on this computer.")
+        else:
+            why = as_text(dig(settings, "sandbox", "basic", "problem")) or "see Settings > Sandbox"
+            say(f"Basic protection could not be turned on ({why}). Everything else works.")
+
+
+def where_code_runs(ctx: Context, engine: "Engine", sandbox: dict | None) -> None:
+    """Nothing here can run agents' code yet. Say what that means, and offer what this machine can do about it."""
+    if not isinstance(sandbox, dict) or sandbox.get("available", True):
+        return
+    say("\nAgents cannot run code on this computer yet. They can still research, plan, write and review.")
+    possible = bool(dig(sandbox, "basic", "possible"))
+    if not interactive():
+        say(f"To change that, {'start ' + engine.name if engine.name else 'install a container program'}" + (", or turn on basic protection in Settings > Sandbox." if possible else "."))
+        return
+    if engine.name and not engine.reachable:
+        say(f"{engine.name} is installed but not running. Start it and run '{ctx.cli} install' again for the safer way.")
+    if not possible:
+        if not engine.name:
+            say(f"To change that, install a container program such as Docker Desktop, and run '{ctx.cli} install' again.")
+        return
+    warning = as_text(dig(sandbox, "basic", "warning"))
+    options = [("Use basic protection", "Code runs in the operating system's own sandbox: it can change only its project's files, and cannot read your other files. "
+                                        f"Weaker than a container.{' ' + warning if warning else ''}"),
+               ("Not now", "You can turn it on later in Settings > Sandbox, or install Docker, which is safer.")]
+    if choose("Let agents run code?", options) == 0:
+        write_atomic(ctx.wishes_path, json.dumps({"basic": True}))
+        say("It is checked and turned on when Wardroom starts.")
+
+
+def check_setup(ctx: Context, values: dict[str, str], what: str, run: Callable[..., Any] = subprocess.run) -> tuple[bool, str]:
+    # As the service will see them: what is set in the environment comes before what is saved.
+    done = run([str(ctx.python), "-m", "wardroom.setup_check", what], cwd=REPO / "core", env={**service_env(ctx), **values, **ctx.outside},
+               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    return done.returncode == 0, (done.stdout or done.stderr or "no answer").strip().splitlines()[-1]
+
+
+# Each step of setting up an install for others: what is asked, and what is tried before going on.
+SHARED_STEPS: list[tuple[str, str, list[tuple[str, str, bool]]]] = [
+    ("The address people will use", "", [
+        ("WARDROOM_PUBLIC_URL", "Address, such as https://wardroom.example.org", True)]),
+    ("Signing in", "sign-in", [
+        ("WARDROOM_OIDC_ISSUER", "Your identity provider's issuer address (OpenID Connect)", True),
+        ("WARDROOM_OIDC_CLIENT_ID", "Client ID it gave Wardroom", True),
+        ("WARDROOM_OIDC_CLIENT_SECRET_FILE", "File with the client secret (leave empty if there is none)", False),
+        ("WARDROOM_OIDC_ADMIN_GROUP", "Group whose members administer Wardroom", True)]),
+    ("Encryption", "keys", [
+        ("WARDROOM_VAULT_URL", "Address of HashiCorp Vault", True),
+        ("WARDROOM_VAULT_KEY", "Name of the key in its transit engine", True),
+        ("WARDROOM_VAULT_TOKEN_FILE", "File with Wardroom's Vault token", True)]),
+]
+
+
+def set_up_shared(ctx: Context) -> None:
+    """Ask for what a shared install needs, one step at a time, trying each before the next. Can be stopped and run again:
+    what was entered is kept, and offered as the answer."""
+    say("\nSetting up Wardroom for others. docs/SHARED.md explains each step, and what is not ready yet: read that part before\n"
+        "people rely on it. You need a web address with TLS, an OpenID Connect provider and HashiCorp Vault.\n"
+        "Secrets are not typed here: you name the file that holds them.")
+    try:
+        values = read_settings(ctx.shared_path)
+    except DamagedSettings as damaged:      # it stays where it is until the first answer replaces it: without the file this would be a local install
+        values, aside = {}, ctx.shared_path.with_name(f"shared.json.damaged-{secrets.token_hex(3)}")
+        write_private(aside, ctx.shared_path.read_text(encoding="utf-8", errors="replace"))
+        say(f"\n{damaged}\nA copy is kept as {aside.name}, and the questions start from the beginning.")
+    values["WARDROOM_ENCRYPTION"] = "vault"
+    for title, check, questions in SHARED_STEPS:
+        while True:
+            say(f"\n{title}")
+            for name, question, needed in questions:
+                if ctx.outside.get(name):
+                    say(f"  {name} is set in this environment, and that is what counts: {ctx.outside[name]}")
+                    values[name] = ctx.outside[name]
+                    continue
+                answer = ask(f"  {question}", values.get(name, ""))
+                while needed and not answer:
+                    answer = ask(f"  This is needed. {question}")
+                if answer:
+                    values[name] = os.path.abspath(os.path.expanduser(answer)) if name.endswith("_FILE") else answer
+                else:
+                    values.pop(name, None)
+            if title == "The address people will use":
+                say(f"  Register this as the redirect address with your identity provider:\n    {values['WARDROOM_PUBLIC_URL'].rstrip('/')}/auth/callback")
+            write_private(ctx.shared_path, json.dumps(values, indent=2))
+            if not check:
+                break
+            works, text = check_setup(ctx, values, check)
+            say(f"  {'ok' if works else 'NOT WORKING'}: {text}")
+            if works or choose("What now?", [("Change the answers", ""), ("Go on, and put it right later", "Wardroom will not start until it works.")]) == 1:
+                break
+    say(f"\nSaved in {ctx.shared_path}. Three things are left:\n"
+        f"  1. With five people you trust present, make the recovery kit:   {ctx.cli} recovery create\n"
+        f"  2. Start Wardroom, then try the kit with three of them:         {ctx.cli} recovery practise\n"
+        "  3. Point your TLS proxy at Wardroom, as docs/SHARED.md describes. Nobody can sign in before step 2.")
+
+
+def write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fresh = path.with_name(f"{path.name}.{secrets.token_hex(4)}")
+    with os.fdopen(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(fresh, path)
+
+
+def cmd_recovery(ctx: Context, action: str) -> int:
+    """The recovery kit, with this install's settings (core/wardroom/recovery_kit.py)."""
+    if not_installed(ctx):
+        raise LauncherError(not_installed(ctx) or "")
+    made = ctx.home / f"recovery-key.{secrets.token_hex(4)}"
+    env = {**service_env(ctx), **({"WARDROOM_RECOVERY_KEY_OUT": str(made)} if action == "create" else {})}
+    code = subprocess.run([str(ctx.python), "-m", "wardroom.recovery_kit", action], cwd=REPO / "core", env=env).returncode
+    if made.is_file():
+        public = made.read_text(encoding="utf-8").strip()
+        made.unlink()
+        if ctx.shared_path.is_file():
+            write_private(ctx.shared_path, json.dumps({**read_settings(ctx.shared_path), "WARDROOM_RECOVERY_KEY": public}, indent=2))
+            say(f"The setting is saved in {ctx.shared_path}. Start Wardroom, then:  {ctx.cli} recovery practise")
+    return code
+
+
+def cmd_install(ctx: Context, whom: str | None = None) -> int:
     problem = python_problem()
     if problem:
         raise LauncherError(problem)
+    if whom is None:                        # asked once: an install that is there already knows what it is
+        whom = "others" if ctx.shared_path.is_file() else "me"
+        if whom == "me" and interactive() and not (ctx.home / "wardroom.db").exists() and choose("Who is this for?", [
+                ("Just me", "Wardroom runs on this computer, and only you use it."),
+                ("Other people too", "One Wardroom for an organization, with its own sign-in. A preview: not ready for real use yet.")]) == 1:
+            whom = "others"
+    if whom == "others" and not interactive():
+        raise LauncherError("setting up an install for others asks questions, so run it in a terminal. docs/SHARED.md has the settings if you would rather set them yourself")
+    if whom == "me" and ctx.shared_path.is_file():
+        raise LauncherError(f"this install is set up for others ({ctx.shared_path}). docs/SHARED.md says how to make it a local one again")
     make_directories(ctx)
     say(f"Data: {ctx.home}\nApps: {ctx.stoa_home}")
     if ctx.env.get("WARDROOM_PYTHON"):
@@ -915,16 +1115,23 @@ def cmd_install(ctx: Context) -> int:
     if ensure_token(ctx.token_path):
         say(f"Created the token wardroom-core and Stoa share: {ctx.token_path}")
     engine = find_engine(ctx.env)
-    say(f"Container engine: {engine.describe()}")
+    if engine.name:
+        say(f"Container engine: {engine.describe()}")
     ensure_image(ctx, engine)
     sandbox, why_not = run_probe(ctx)
-    say("Isolation:")
-    for line in isolation_lines(sandbox, why_not):
-        say(f"  {line}")
+    if not isinstance(sandbox, dict) or sandbox.get("available", True):          # (if there is none, where_code_runs says so in plain words)
+        say(f"Where agents' code runs: {isolation_lines(sandbox, why_not)[0]}")
     hint = provision_hint(ctx, sandbox)
     if hint:
         say(f"  {hint}")
-    say(f"\nDone. Start it with:  {ctx.cli} start")
+    if whom == "others":
+        set_up_shared(ctx)
+        return 0
+    where_code_runs(ctx, engine, sandbox)
+    say(f"\nDone. '{ctx.cli} doctor' has the details of what was found.")
+    if interactive() and ask("Start Wardroom now? (y/n)", "y").lower().startswith("y"):
+        return cmd_start(ctx)
+    say(f"Start it with:  {ctx.cli} start")
     return 0
 
 
@@ -1225,7 +1432,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog=os.environ.get("WARDROOM_CLI") or "wardroomctl.py",
         description="Install, run and check Wardroom on this computer.")
     commands = parser.add_subparsers(dest="command", metavar="command")
-    commands.add_parser("install", help="create the data directories and the Python environment; report the isolation tier")
+    install = commands.add_parser("install", help="set Wardroom up on this computer, for yourself or for others")
+    install.add_argument("--for", dest="whom", choices=("me", "others"), help="just for you (what Enter means), or an install that other people sign in to")
+    recovery = commands.add_parser("recovery", help="an install for others: make, practise or use the recovery kit")
+    recovery.add_argument("action", choices=("create", "practise", "restore"))
     for name, text in (("start", "start Wardroom in the background and open the web app"),
                        ("restart", "stop, then start")):
         start = commands.add_parser(name, help=text)
@@ -1258,10 +1468,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     args = build_parser().parse_args(argv)
     try:
-        ctx = make_context()
         command = args.command or "status"
+        try:
+            ctx = make_context()
+        except DamagedSettings:
+            if command != "install":        # which sees from the file that this is a shared install, whatever is in it
+                raise
+            ctx = make_context(fresh=True)
         if command == "install":
-            return cmd_install(ctx)
+            return cmd_install(ctx, args.whom)
+        if command == "recovery":
+            return cmd_recovery(ctx, args.action)
         if command in ("start", "restart"):
             if command == "restart":
                 cmd_stop(ctx)

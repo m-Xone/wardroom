@@ -177,7 +177,10 @@ export const api = {
   users: () => get('/users'),
   people: () => get('/people'),
   fleetUsage: (days) => get('/usage/fleet', { days }),
+  peopleRecord: (before) => get(`/people/record${before ? `?before=${before}` : ''}`),
   setPerson: (id, status) => patch(`/people/${enc(id)}`, { status }),
+  holdPerson: (id, reason) => put(`/people/${enc(id)}/hold`, { reason }),
+  releasePerson: (id) => del(`/people/${enc(id)}/hold`),
   goals: () => get('/goals'),
   goal: (id) => get(`/goals/${enc(id)}`),
   createGoal: (body) => post('/goals', body),
@@ -226,6 +229,10 @@ export const api = {
   deleteApiKey: () => del('/settings/api-key'),
   putAuthToken: (token) => put('/settings/auth-token', { token }),
   deleteAuthToken: () => del('/settings/auth-token'),
+  // your own API key; `destination` stands for where the page said it goes (settings.own_key.destination)
+  putOwnKey: (key, destination) => put('/settings/own-key', { key, destination }),
+  deleteOwnKey: () => del('/settings/own-key'),
+  tryOwnKey: (destination) => post('/settings/own-key/again', { destination }),
   recheckCredentials: () => post('/settings/credentials/recheck'),
   // the model endpoint and environment are part of settings: patchSettings({endpoint: …}); this re-reads Claude Code's file
   reloadEndpoint: () => post('/settings/endpoint/reload'),

@@ -126,12 +126,16 @@ function Usage({ ctx }) {
   const { agent, threadId } = ctx;
   const epoch = useStore((s) => s.epoch);
   const [calls, setCalls] = useState(null);
+  const [payers, setPayers] = useState('');          // whose credential paid, by name; only said where people sign in
   const running = agent.status === 'running';
   useEffect(() => {
     if (!threadId) return undefined;
     let dead = false;
     const load = () => api.usageRequests(threadId, 5000).then((rows) => {
-      if (!dead) setCalls((rows || []).filter((r) => r.agent_id === agent.id).length);
+      if (dead) return;
+      const mine = (rows || []).filter((r) => r.agent_id === agent.id);
+      setCalls(mine.length);
+      setPayers([...new Set(mine.filter((r) => 'paid_by' in r).map((r) => (r.paid_by ? `${r.paid_by}’s API key` : 'the organization’s credential')))].join(' and '));
     }, () => {});
     const first = setTimeout(load, 400);
     const timer = running ? setInterval(load, 12000) : null;
@@ -146,7 +150,8 @@ function Usage({ ctx }) {
     ${prompt || u.output_tokens ? html`<p class="us-line">
       ${calls ? html`<strong>${plural(calls, 'model call')}</strong> over ${plural(agent.turns || 0, 'turn')}, costing <strong>${fmtCost(u.cost_usd)}</strong>.`
         : html`<strong>${fmtCost(u.cost_usd)}</strong> spent over ${plural(agent.turns || 0, 'turn')}.`}
-      ${' '}It has read ${fmtTokens(prompt)} tokens, ${cached}% of them from cache, and written ${fmtTokens(u.output_tokens)}.</p>`
+      ${' '}It has read ${fmtTokens(prompt)} tokens, ${cached}% of them from cache, and written ${fmtTokens(u.output_tokens)}.
+      ${payers ? ` Paid for with ${payers}.` : ''}</p>`
       : html`<p class="side-empty">No model calls yet.</p>`}
   </section>`;
 }

@@ -72,7 +72,10 @@ def records(app, user: str) -> dict:
     db.insert("app_told", {"app_id": f"app-{user}", "user_id": user, "told_at": now()})
     db.insert("visits", {"id_hash": f"{word}visit", "session_hash": f"{word}hash", "user_id": user, "app_id": f"app-{user}", "created_at": now()})
     ids.update(app_id=f"app-{user}", verb="stop")
+    db.insert("own_keys", {"user_id": user, "version": f"v_{user}", "secret": f"{word} key", "goes_to": word, "saved_at": now()})
     db.insert("sessions", {"id_hash": f"{word}hash", "user_id": user, "created_at": 1.0, "last_used_at": 1.0})
+    store.mark_read(tid, user)
+    db.insert("legal_holds", {"user_id": user, "set_by": user, "set_at": now(), "reason": word})
     db.set_user_setting(user, "profile", {"instructions": word})
     db.add_usage(user, "m", {"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
     for scope, kind in (("global", "memory"), ("family", "lesson"), ("thread", "lesson"), ("mission", "memory")):
@@ -158,7 +161,7 @@ def test_the_test_has_something_of_everything(world):
     """A table that is empty here would make the tests below say nothing about it."""
     for user in MARK:
         rows = world.rows(user)
-        assert set(rows) == set(viewer.RULES) - {"settings"}
+        assert set(rows) == set(viewer.RULES) - {"settings", "people_log"}         # the record is about people, and nobody's
         assert not [t for t, r in rows.items() if not r]
 
 
@@ -370,7 +373,8 @@ def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
     for user in (ANN, BOB):
         db, rows = viewer.ReadDB(world.app.cfg.db_path, user, world.app.db.seal), world.rows(user["id"])
         for table in rows:
-            assert sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, rows[table])), table
+            hidden = table in ("own_keys", "legal_holds")              # which not even the one they are about sees this way
+            assert rows[table] and sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, [] if hidden else rows[table])), table
 
 
 def test_a_row_without_an_owner_is_nobodys(world):
@@ -403,7 +407,7 @@ def test_a_route_that_does_not_say_who_may_call_it_stops_the_service(world):
 
 def test_the_api_reads_through_the_caller_alone():
     """`core.db` and `core.store` see everybody. The API may write with them; the settings are the install's."""
-    writes = re.compile(r"core\.db\.(update|run)\(|core\.store\.(create_\w+|touch_thread|set_task|memory_create|memory_update|memory_delete)\(")
+    writes = re.compile(r"core\.db\.(update|run)\(|core\.store\.(create_\w+|mark_read|touch_thread|set_task|memory_create|memory_update|memory_delete)\(")
     for n, line in enumerate((CORE / "api.py").read_text(encoding="utf-8").splitlines(), 1):
         for use in re.finditer(r"core\.(db|store|lineage|feed)\.\w+\(", line):
             assert writes.match(use[0]) or use[0] in ("core.store.profile(", "core.store.defaults(", "core.store.limits(", "core.store.several_users(", "core.store.directory(", "core.store.identity(", "core.lineage.retire_by_user("), \

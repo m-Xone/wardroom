@@ -82,6 +82,7 @@ class Store(MemoryMixin):
         self._owners: dict[str, str] = {}          # thread -> owner
         self._namespaces: dict[str, str] = {}
         self.shared = False                        # an install with sign-in (shared.py)
+        self.reader: str | None = None             # whose `unread` a thread is shown with; the engine reads for nobody in particular
 
     # ------------------------------------------------------------------ settings, which are each user's own
     def owner_of(self, thread_id: str) -> str | None:
@@ -195,8 +196,8 @@ class Store(MemoryMixin):
         except KMSUnavailable:
             raise
         except CryptoError:
-            row = self.db.one("SELECT id, namespace_id, owner_id, created_at, updated_at, archived, lead_agent_id, unread FROM threads WHERE id=?", thread_id) or {}
-            return {**row, "owner": {"id": row["owner_id"], "name": self.user_name(row["owner_id"]), "left": self.ownerless(thread_id)}, "archived": bool(row["archived"]),
+            row = self.db.one("SELECT id, namespace_id, owner_id, created_at, updated_at, archived, lead_agent_id FROM threads WHERE id=?", thread_id) or {}
+            return {**row, **self._unread(thread_id), "owner": {"id": row["owner_id"], "name": self.user_name(row["owner_id"]), "left": self.ownerless(thread_id)}, "archived": bool(row["archived"]),
                     "title": "This thread cannot be read", "unreadable": True, "settings": {}, "state": "idle", "open_missions": 0, "active_agents": 0, "open_questions": 0,
                     "last_message": None}
 
@@ -215,11 +216,26 @@ class Store(MemoryMixin):
             "archived": bool(row["archived"]), "lead_agent_id": row["lead_agent_id"],
             "settings": json.loads(row["settings"]),
             "state": "working" if active else ("waiting" if open_missions else "idle"),
-            "unread": row["unread"], "open_missions": open_missions, "active_agents": active,
+            **self._unread(tid), "open_missions": open_missions, "active_agents": active,
             "open_questions": len(self.open_questions(tid)),      # questions from the lead that the user has not answered
             "last_message": {"role": last["role"], "preview": " ".join(last["content"].split())[:160],
                              "created_at": last["created_at"]} if last else None,
         }
+
+    def _unread(self, thread_id: str) -> dict:
+        return {"unread": self.unread_of(self.reader, thread_id)} if self.reader else {}
+
+    def unread_of(self, user_id: str, thread_id: str) -> int:
+        """How many of the lead's messages came since this person last had the thread open."""
+        return self.db.val("SELECT COUNT(*) FROM messages WHERE thread_id=?1 AND role='agent' AND seq > "
+                           "COALESCE((SELECT seq FROM thread_reads WHERE user_id=?2 AND thread_id=?1), 0)", thread_id, user_id)
+
+    def mark_read(self, thread_id: str, user_id: str) -> None:
+        """This person has seen what is there now. Only their own pages are told: whether somebody has read a thread is their own business."""
+        if self.unread_of(user_id, thread_id):
+            self.db.run("INSERT INTO thread_reads (user_id, thread_id, seq) SELECT ?, id, msg_seq FROM main.threads WHERE id=? "
+                        "ON CONFLICT(user_id, thread_id) DO UPDATE SET seq=excluded.seq", user_id, thread_id)
+            self.events.emit("thread.read", {"thread_id": thread_id}, thread_id, to=user_id)
 
     def touch_thread(self, thread_id: str, emit: bool = True, **fields: Any) -> None:
         self.db.update("threads", thread_id, **fields)
@@ -252,8 +268,7 @@ class Store(MemoryMixin):
     def add_message(self, thread_id: str, role: str, content: str, agent_id: str | None = None,
                     meta: dict | None = None) -> dict:
         with self.db.tx():
-            seq = self.db.val("UPDATE threads SET msg_seq = msg_seq + 1, updated_at=?, unread = unread + ? "
-                              "WHERE id=? RETURNING msg_seq", now(), 1 if role == "agent" else 0, thread_id)
+            seq = self.db.val("UPDATE threads SET msg_seq = msg_seq + 1, updated_at=? WHERE id=? RETURNING msg_seq", now(), thread_id)
             if seq is None:
                 raise NotFound(f"thread {thread_id} not found")
             row = {"id": new_id("msg"), "thread_id": thread_id, "seq": seq, "role": role, "agent_id": agent_id,
@@ -605,7 +620,7 @@ class Store(MemoryMixin):
     # Memory and notes (the four-level hierarchy, lessons and their track records) live in memory.py.
 
     # ------------------------------------------------------------------ usage
-    def add_usage(self, agent_id: str, model: str, usage: dict) -> None:
+    def add_usage(self, agent_id: str, model: str, usage: dict, paid_by: str = "") -> None:
         agent = self.agent_row(agent_id)
         cost = models.cost_usd(model, usage)
         delta = {"input_tokens": usage.get("input_tokens") or 0, "output_tokens": usage.get("output_tokens") or 0,
@@ -617,13 +632,13 @@ class Store(MemoryMixin):
         self.db.update("agents", agent_id, usage=dumps(total))
         owner = self.owner_of(agent["thread_id"])
         if owner:
-            self.db.add_usage(owner, model, delta)
+            self.db.add_usage(owner, model, delta, paid_by)
         if agent["mission_id"]:            # kept on the goal, so that neither a retry nor a deleted thread gives any of it back
             self.db.run("UPDATE goals SET spent_usd = spent_usd + ? WHERE id=(SELECT goal_id FROM missions WHERE id=?)", cost, agent["mission_id"])
         self.db.insert("usage_log", {"ts": now(), "thread_id": agent["thread_id"], "agent_id": agent_id, "model": model,
                                      "input_tokens": delta["input_tokens"], "output_tokens": delta["output_tokens"],
                                      "cache_read_tokens": delta["cache_read_tokens"],
-                                     "cache_write_tokens": delta["cache_write_tokens"], "cost_usd": cost})
+                                     "cache_write_tokens": delta["cache_write_tokens"], "cost_usd": cost, "paid_by": paid_by})
 
     def usage_sum(self, thread_id: str | None = None, since: str | None = None) -> dict:
         sql = ("SELECT COALESCE(SUM(input_tokens),0) AS input_tokens, COALESCE(SUM(output_tokens),0) AS output_tokens, "

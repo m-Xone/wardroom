@@ -36,6 +36,7 @@ from test_shared import PUBLIC, Browser, Install  # noqa: E402
 PEOPLE = max(6, int(os.environ.get("WARDROOM_TEST_PEOPLE", "12")))
 TEAMS = {"Payments": 0.34, "Research": 0.34, "Website": 0.34, "Everybody": 1.0}         # and the share of people in each
 MARK = re.compile(r"zq[0-9a-f]{10}")
+KEY = re.compile(r"yk[0-9a-f]{16}")                    # in the API key that some people have of their own; nobody is ever to see one
 IDS = {"thread_id": "threads", "agent_id": "agents", "mission_id": "missions", "task_id": "tasks", "memory_id": "memory", "goal_id": "goals", "request_id": "requests",
        "namespace_id": "namespaces", "message_id": "messages", "app_id": "apps"}
 
@@ -53,6 +54,7 @@ class Organization:
         self.word: dict[str, str] = {}                # namespace id -> its word
         self.team: dict[str, str] = {}                # name of a shared namespace -> its id
         self.let_in: dict[str, set[str]] = {}         # name -> addresses of apps they were added to
+        self.keys: dict[str, str] = {}                # name -> their own API key
         self.settings = replace(FILE, recovery_key=self.public)
 
     @asynccontextmanager
@@ -67,10 +69,12 @@ class Organization:
             it, self.core = Install(api, fake), api.state.core
             self.host, host.api = host, api
             self.core.provider.delay = 0.0005
-            ask_model, self.sent = self.core.runtime._call_model, []
+            ask_model, self.sent, self.paid = self.core.runtime._call_model, [], []
 
             async def noting(agent, req, *args):                       # everything a model is sent, and for whom
                 self.sent.append((self.core.store.namespace_of(agent["thread_id"]), set(MARK.findall(json.dumps([req.system, req.tools, req.messages], default=str)))))
+                assert not KEY.search(repr(req))
+                self.paid.append((self.core.store.owner_of(agent["thread_id"]), req.credential.id if req.credential else None, req.credential.secret if req.credential else None))
                 return await ask_model(agent, req, *args)
             self.core.runtime._call_model = noting
             self.core.db.run("UPDATE users SET issuer=? WHERE issuer LIKE ?", fake.issuer, fake_issuer + "%")
@@ -113,6 +117,16 @@ class Organization:
             await self.do(chosen[0], "PATCH", f"/api/namespaces/{space}", {"name": f"{team} {self.word[space]}"})
             for m, other in enumerate(chosen[1:]):
                 await self.do(chosen[0], "PUT", f"/api/namespaces/{space}/members/{self.ids[other]}", {"role": "manager" if m == 0 else "member"})
+
+    async def some_bring_their_own_key(self) -> None:
+        for name in self.names[1::3]:
+            shown = (await self.browsers[name].get("/api/settings"))[1]["own_key"]["destination"]
+            self.keys[name] = f"sk-ant-api03-yk{secrets.token_hex(8)}"
+            await self.do(name, "PUT", "/api/settings/own-key", {"key": self.keys[name], "destination": shown})
+
+    def every_call_was_made_with_the_right_key(self) -> None:
+        theirs = {self.ids[name]: key for name, key in self.keys.items()}
+        assert {(owner, who, secret) for owner, who, secret in self.paid} == {(o, o if o in theirs else None, theirs.get(o)) for o in self.ids.values()}
 
     async def work(self) -> None:
         """Everybody at once, on their own things and on those of their teams."""
@@ -233,6 +247,7 @@ class Organization:
             for one in sorted(seen[names[0]]) if names else [""]:
                 status, _, text = await browser.ask("GET", path.replace("{%s}" % names[0], one) if names else path)
                 assert status in (200, 403) and (status == 200 or not names), (name, path, status, text[:200])
+                assert not KEY.search(text), (name, path)
                 words |= set(MARK.findall(text))
                 count += 1
         return words, count
@@ -278,6 +293,23 @@ class Organization:
                 assert wrong and set(MARK.findall(text)) <= {word}, (name, args, text[:300])
             assert rows == {t: db.val(f"SELECT COUNT(*) FROM {t}") for t in rows}
 
+    async def unread(self, name: str) -> dict[str, int]:
+        return {t["id"]: t["unread"] for t in (await self.browsers[name].get("/api/threads"))[1]}
+
+    async def reading_is_ones_own(self) -> None:
+        """One member of a team opens a thread. It is read for them, on the pages they have open, and for nobody else."""
+        space = self.team["Everybody"]
+        reader, *others = sorted(self.members[space])
+        tid = max((await self.unread(reader)).items(), key=lambda t: (self.core.store.namespace_of(t[0]) == space, t[1]))[0]
+        before = {name: await self.unread(name) for name in (reader, *others)}
+        assert self.core.store.namespace_of(tid) == space and all(b[tid] > 0 for b in before.values())
+        async with self.browsers[reader].stream() as (mine, _), self.browsers[others[0]].stream() as (theirs, _):
+            await self.do(reader, "POST", f"/api/threads/{tid}/read")
+            await until(lambda: "thread.read" in "".join(mine), what="the reader's other page to hear of it")
+            assert "thread.read" not in "".join(theirs)
+        assert await self.unread(reader) == {**before[reader], tid: 0}
+        assert {name: await self.unread(name) for name in others} == {name: before[name] for name in others}
+
     def every_value_is_under_its_own_key(self) -> int:
         db, ring, count = self.core.db, self.core.db.seal.ring, 0
         for table, (columns, _, _) in sealing.COLUMNS.items():
@@ -321,12 +353,14 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
     async def first_day():
         async with org.open():
             await org.found()
+            await org.some_bring_their_own_key()
             watching = [org.names[0], *org.names[-3:]]                 # an administrator, and three others, with the app open all day
             async with AsyncExitStack() as open_pages:
                 pages = {name: (await open_pages.enter_async_context(org.browsers[name].stream()))[0] for name in watching}
                 await org.work()
                 for name, said in pages.items():
                     words = set(MARK.findall("".join(said)))
+                    assert not KEY.search("".join(said)), name
                     assert len(said) > 50 and org.word[org.ids[name]] in words and words <= org.of(name), name
             goal = await org.goal_of_several_people()
             await org.host_apps()
@@ -342,6 +376,7 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             # Nothing is in the wrong place, and everybody sees all of theirs and nothing else.
             assert org.every_row_is_where_it_belongs() > 1000 and org.every_value_is_under_its_own_key() > 5000
             assert len(org.sent) > 200 and all(words <= {org.word[space]} for space, words in org.sent)       # no model is told of another namespace
+            org.every_call_was_made_with_the_right_key()
             for name in org.names:
                 words, _ = await org.look(name)
                 assert words == org.of(name), name
@@ -363,9 +398,12 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             await org.do(boss, "DELETE", f"/api/apps/{label}/people/{org.ids[guest]}")
             org.let_in = {}
             assert await org.nobody_else_gets_into_an_app() == right
+            await org.reading_is_ones_own()
             total = (await org.browsers[org.names[0]].get("/api/usage/fleet"))[1]
             assert len(total["people"]) == PEOPLE and sum(p["cost_usd"] for p in total["people"]) == pytest.approx(total["total"]["cost_usd"], abs=0.01)
-            assert not MARK.search(json.dumps(total))
+            assert not MARK.search(json.dumps(total)) and not KEY.search(json.dumps(total))
+            assert {c["name"] for c in total["by_credential"]} == {"The organization", *org.keys}
+            assert sum(c["cost_usd"] for c in total["by_credential"]) == pytest.approx(total["total"]["cost_usd"], abs=0.01)
             # Somebody leaves a team, and it is gone for them.
             space = org.team["Payments"]
             boss = next(n for n in org.names if (db.val("SELECT role FROM members WHERE namespace_id=? AND user_id=?", space, org.ids[n]) == "manager"))
@@ -374,6 +412,12 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             org.members[space].discard(leaver)
             assert (await org.look(leaver))[0] == org.of(leaver) and org.word[space] not in org.of(leaver)
             assert await org.nobody_else_gets_into_an_app() == right - 2                  # the team's app, and its preview
+            # Somebody else joins. What was said there before is not news to them.
+            joiner = next(n for n in org.names if n not in org.members[space] and n != leaver)
+            await org.do(boss, "PUT", f"/api/namespaces/{space}/members/{org.ids[joiner]}")
+            org.members[space].add(joiner)
+            counts = await org.unread(joiner)
+            assert [counts[r["id"]] for r in db.all("SELECT id FROM threads WHERE namespace_id=?", space)] == [0] * count(f"threads WHERE namespace_id='{space}'")
             size["leaver"] = leaver
             return told(org.core)
     before = asyncio.run(first_day())
@@ -381,6 +425,8 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
     for word in org.word.values():                                     # and on disk there is nothing of it, nor in the log
         assert [f for f in holds(org.tmp, word) if not re.fullmatch(r"stoa/apps/app-\w{10}/releases/1/index\.html", Path(f).as_posix())] == []      # an app's own files are in its container's reach
         assert word not in caplog.text
+    for key in org.keys.values():
+        assert holds(org.tmp, KEY.search(key)[0]) == [] and not KEY.search(caplog.text)
 
     # The organization key is lost. Three people bring everything back.
     (org.tmp / "home" / "keys" / "organization.json").unlink()
@@ -394,6 +440,8 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
                 if table != "events":
                     key = lambda r: json.dumps(r, sort_keys=True)  # noqa: E731
                     assert sorted(map(key, before[table])) == sorted(map(key, after[table])), table
+            for name, key in org.keys.items():
+                assert org.core.keys.credential(org.ids[name]).secret == key and org.core.keys.trouble(org.ids[name]) is None
             for name in org.names[:4] + [size["leaver"]]:
                 assert (await org.look(name))[0] == org.of(name), name
             # A value in one team is damaged. That team rests, and everybody else's work goes on.

@@ -31,6 +31,16 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL DEFAULT 'member', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, last_seen_at TEXT,
   UNIQUE (issuer, subject));
 
+-- Whose private data is kept although they left (departures.py)
+CREATE TABLE IF NOT EXISTS legal_holds (user_id TEXT PRIMARY KEY, set_by TEXT, set_at TEXT NOT NULL, reason TEXT NOT NULL);
+-- What was done about people, and by whom (NULL: the service). Rows are only ever added. `reason` and `uid` can be written again,
+-- because encryption is turned on and off
+CREATE TABLE IF NOT EXISTS people_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, by_id TEXT, what TEXT NOT NULL, about_id TEXT NOT NULL, reason TEXT, uid TEXT);
+CREATE TRIGGER IF NOT EXISTS people_log_stays BEFORE DELETE ON people_log BEGIN SELECT RAISE(ABORT, 'the record of what was done about people is only added to'); END;
+CREATE TRIGGER IF NOT EXISTS people_log_is_not_changed BEFORE UPDATE OF id, at, by_id, what, about_id ON people_log
+  BEGIN SELECT RAISE(ABORT, 'the record of what was done about people is only added to'); END;
+
 -- Of a shared install (sessions.py). The hash of the id in the browser's cookie, never the id.
 CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
@@ -38,6 +48,10 @@ CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
 CREATE TABLE IF NOT EXISTS namespaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, created_by TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS members (
   user_id TEXT NOT NULL, namespace_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', added_at TEXT NOT NULL, PRIMARY KEY (user_id, namespace_id));
+
+-- How far each person has read a thread: the `seq` of its messages. No row is somebody who has never opened it.
+CREATE TABLE IF NOT EXISTS thread_reads (user_id TEXT NOT NULL, thread_id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (user_id, thread_id));
+CREATE INDEX IF NOT EXISTS thread_reads_thread ON thread_reads (thread_id);
 
 -- Work one thread asks of another (crews.py). status: open | accepted | declined | withdrawn, then done | failed | cancelled
 CREATE TABLE IF NOT EXISTS requests (
@@ -75,17 +89,22 @@ CREATE INDEX IF NOT EXISTS visits_session ON visits (session_hash, app_id);
 
 CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, key));
 
+-- A person's own API key (own_keys.py). `problem`: why it is not used at the moment. No view of viewer.py shows any of it.
+CREATE TABLE IF NOT EXISTS own_keys (
+  user_id TEXT PRIMARY KEY, version TEXT NOT NULL, secret TEXT, goes_to TEXT, saved_at TEXT NOT NULL, problem TEXT, problem_at TEXT);
+
 -- What each user's agents have used on each (local) day. Kept apart from usage_log, whose rows go with their thread:
 -- deleting a thread must not give back what it spent. Numbers only, nothing about what the work was.
 CREATE TABLE IF NOT EXISTS usage_daily (
   user_id TEXT NOT NULL, day TEXT NOT NULL, model TEXT NOT NULL, requests INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
   output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL,
-  PRIMARY KEY (user_id, day, model));
+  paid_by TEXT NOT NULL DEFAULT '',             -- the user whose own API key paid; '' for the organization's credential
+  PRIMARY KEY (user_id, day, model, paid_by));
 
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   archived INTEGER NOT NULL DEFAULT 0, lead_agent_id TEXT, settings TEXT NOT NULL DEFAULT '{}',
-  unread INTEGER NOT NULL DEFAULT 0, msg_seq INTEGER NOT NULL DEFAULT 0, task_seq INTEGER NOT NULL DEFAULT 0,
+  msg_seq INTEGER NOT NULL DEFAULT 0, task_seq INTEGER NOT NULL DEFAULT 0,
   agent_seq TEXT NOT NULL DEFAULT '{}');
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -238,7 +257,7 @@ SHARED_LIMITS = ("max_concurrent_agents", "max_concurrent_missions", "max_agents
 def drop_thread(conn: sqlite3.Connection, thread_id: str) -> None:
     """Every row of a thread, inside the caller's transaction. Lessons and memory of its namespace stay: they are not the thread's."""
     conn.execute("DELETE FROM main.transcript WHERE agent_id IN (SELECT id FROM main.agents WHERE thread_id=?)", (thread_id,))
-    for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "decisions", "workspace_versions", "usage_log", "events"):
+    for table in ("inbox", "agents", "messages", "missions", "tasks", "bus", "sandboxes", "schedules", "jobs", "decisions", "workspace_versions", "usage_log", "events", "thread_reads"):
         conn.execute(f"DELETE FROM main.{table} WHERE thread_id=?", (thread_id,))
     doomed = "scope IN ('thread','mission') AND thread_id=?"
     conn.execute(f"DELETE FROM main.memory_events WHERE memory_id IN (SELECT id FROM main.memory WHERE {doomed})", (thread_id,))
@@ -313,6 +332,12 @@ class DB:
             self._give_everyone_a_namespace()
         if found == 5:
             self._add_up_goals()
+        if found < 9:
+            self._make_unread_personal()
+        if found < 10:
+            self._say_who_paid()
+        if found < upgrade.DEPARTURES:         # nobody was told of a date until now, so the days begin today
+            self.conn.execute("UPDATE users SET disabled_at=?, data_until=? WHERE status='disabled' AND id != ?", (now(), now(90 * 86_400), LOCAL))
 
     def _fill_state_columns(self) -> None:
         """State that so far was only in the JSON of rows already there (state_columns.py)."""
@@ -344,6 +369,26 @@ class DB:
         for g in self.all("SELECT id FROM goals"):
             rows = self.all("SELECT a.usage FROM agents a JOIN missions m ON m.id=a.mission_id WHERE m.goal_id=?", g["id"])
             self.update("goals", g["id"], spent_usd=round(sum(json.loads(r["usage"] or "{}").get("cost_usd", 0) for r in rows), 6))
+
+    def _make_unread_personal(self) -> None:
+        """How much of a thread is unread was the thread's. Everybody in its namespace starts with what that was."""
+        if "unread" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(threads)").fetchall()}:
+            return
+        for t in self.all("SELECT id, namespace_id, unread FROM threads"):
+            read_to = self.val("SELECT seq FROM messages WHERE thread_id=? AND role='agent' ORDER BY seq DESC LIMIT 1 OFFSET ?", t["id"], t["unread"])
+            if read_to:
+                self.run("INSERT INTO thread_reads (user_id, thread_id, seq) SELECT user_id, ?, ? FROM members WHERE namespace_id=?", t["id"], read_to, t["namespace_id"])
+        self.run("ALTER TABLE threads DROP COLUMN unread")
+
+    def _say_who_paid(self) -> None:
+        """Until now it was always the organization's credential. A primary key is changed by making the table again."""
+        if "paid_by" in {r["name"] for r in self.conn.execute("PRAGMA table_info(usage_daily)").fetchall()}:
+            return
+        self.run("ALTER TABLE usage_daily RENAME TO usage_daily_before")
+        self.run(re.search(r"CREATE TABLE IF NOT EXISTS usage_daily .*?\)\);", SCHEMA, re.DOTALL)[0])
+        columns = "user_id, day, model, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd"
+        self.run(f"INSERT INTO usage_daily ({columns}) SELECT {columns} FROM usage_daily_before")
+        self.run("DROP TABLE usage_daily_before")
 
     def private_namespace(self, user_id: str) -> None:
         if not self.val("SELECT 1 FROM namespaces WHERE id=?", user_id):
@@ -395,6 +440,9 @@ class DB:
         for table in ("memory", "memory_log"):          # version 2 and 3 called it by the user
             if "owner_id" in columns(table):
                 self.conn.execute(f"ALTER TABLE {table} RENAME COLUMN owner_id TO namespace_id")
+        # Since when somebody is disabled, until when their private data is kept, and when it was destroyed (departures.py)
+        added["users"] = [("disabled_at", "TEXT"), ("data_until", "TEXT"), ("data_destroyed_at", "TEXT"),
+                          ("data_due_at", "TEXT"), ("data_moved_at", "TEXT")]          # when the date was first seen to be past, and when it was last put off
         for table, names in OWNED.items():
             added[table] = added.get(table, []) + [(name, "TEXT") for name in names]
         added["missions"] = added.get("missions", []) + [("goal_id", "TEXT")]       # the goal it is a part of (goals.py), workstreams included
@@ -402,6 +450,7 @@ class DB:
             added[table] = added.get(table, []) + [("uid", "TEXT")]
         added["goals"] = [("budget_usd", "REAL NOT NULL DEFAULT 0"), ("spent_usd", "REAL NOT NULL DEFAULT 0"),
                           ("paused", "INTEGER NOT NULL DEFAULT 0"), ("warned", "INTEGER NOT NULL DEFAULT 0")]
+        added["usage_log"] = [("paid_by", "TEXT NOT NULL DEFAULT ''")]          # as in usage_daily
         added["requests"] = [("part_id", "TEXT")]           # the part of a goal it is for
         added["bus"] = added.get("bus", []) + [("other_thread_id", "TEXT")]        # a message to an agent of another thread
         for table, cols in state_columns.DECLARED.items():
@@ -523,9 +572,9 @@ class DB:
         self.run("INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?) ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value",
                  user_id, key, row["value"])
 
-    def add_usage(self, user_id: str, model: str, used: dict) -> None:
-        """One model request, added to the user's day."""
+    def add_usage(self, user_id: str, model: str, used: dict, paid_by: str = "") -> None:
+        """One model request, added to the user's day. `paid_by`: whose own API key it was made with, if any."""
         columns = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd")
-        self.run(f"INSERT INTO usage_daily (user_id, day, model, requests, {', '.join(columns)}) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?) "
-                 "ON CONFLICT(user_id, day, model) DO UPDATE SET requests = requests + 1, "
-                 + ", ".join(f"{c} = {c} + excluded.{c}" for c in columns), user_id, today(), model, *(used[c] for c in columns))
+        self.run(f"INSERT INTO usage_daily (user_id, day, model, paid_by, requests, {', '.join(columns)}) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?) "
+                 "ON CONFLICT(user_id, day, model, paid_by) DO UPDATE SET requests = requests + 1, "
+                 + ", ".join(f"{c} = {c} + excluded.{c}" for c in columns), user_id, today(), model, paid_by, *(used[c] for c in columns))

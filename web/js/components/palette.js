@@ -9,7 +9,7 @@ import { useTheme } from '../lib/theme.js';
 import { api } from '../api.js';
 import { useStore } from '../store.js';
 import { links, navigate, parseHash } from '../router.js';
-import { SETTINGS_SECTIONS } from '../pages/settings.js';
+import { sectionsFor } from '../pages/settings.js';
 import { cx } from './ui.js';
 
 const PAGES = [
@@ -72,6 +72,7 @@ function useItems(route, onHelp) {
   const storeAgents = useStore((s) => s.agents);
   const attention = useStore((s) => s.attention);
   const admin = useStore((s) => !!(s.settings && s.settings.user && s.settings.user.role === 'admin'));
+  const settings = useStore((s) => s.settings);
   const roles = useStore((s) => (s.settings && s.settings.roles) || NONE);
   const theme = useTheme();
   const index = useAgentIndex();
@@ -124,11 +125,11 @@ function useItems(route, onHelp) {
       out.push({ id: `family:${r.id}`, kind: 'family', label: `${r.label || roleLabel(r.id)} family`, role: r.id, href: links.lineage(r.id),
         hint: 'Its agents, generations and lessons', keywords: `lineage ${r.id} lessons` });
     }
-    for (const [id, label, keywords] of SETTINGS_SECTIONS) {
+    for (const [id, label, keywords] of sectionsFor(settings)) {
       out.push({ id: `set:${id}`, kind: 'setting', label: `Settings: ${label}`, icon: 'settings', href: links.settings(id), keywords });
     }
     return out;
-  }, [threads, storeAgents, attention, roles, index, theme.resolved, route.threadId, route.page]);
+  }, [threads, storeAgents, attention, settings, roles, index, theme.resolved, route.threadId, route.page]);
 }
 
 /** What to show for the typed text: ranked matches, or the opening view when nothing is typed. */

@@ -208,8 +208,8 @@ class Egress:
         mode = s["mode"] or default_mode
         if d is None or d.mode == "off":
             enforced, detail = "none", "No sandbox can run on this machine, so there is no sandbox network for this policy to govern."
-        elif d.mode == "process":
-            enforced, detail = "none", "The process sandbox on this machine has no network at all, whatever this policy says."
+        elif d.mode in ("process", "basic"):
+            enforced, detail = "none", f"The {'process sandbox' if d.mode == 'process' else 'basic protection'} on this machine has no network at all, whatever this policy says."
         elif mode == "public" and direct:
             enforced, detail = "firewall", ("Sandboxes reach the internet directly over the firewalled bridge "
                                             "(ops/firewall.sh), which drops traffic to this machine and to private networks.")

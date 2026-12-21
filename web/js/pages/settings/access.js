@@ -1,14 +1,15 @@
-// Settings: model access (OAuth sign-in, a pasted OAuth token, or an API key).
+// Settings: model access (OAuth sign-in, a pasted OAuth token, or an API key). On a shared install it is the organization's, and
+// an administrator also says here who may use it.
 import { html, useState } from '../../lib/preact.js';
 import { Icon } from '../../lib/icons.js';
 import { api } from '../../api.js';
 import { actions } from '../../store.js';
 import { Badge, Button, Field } from '../../components/ui.js';
 import { attempt, confirmDialog } from '../../components/overlays.js';
-import { Section } from './common.js';
+import { Section, Switch } from './common.js';
 
-/** One "paste a secret" form; used for the OAuth token and for the API key. The value is never shown again. */
-function SecretForm({ label, placeholder, hint, stored, saveLabel, removeLabel, onSave, onRemove }) {
+/** One "paste a secret" form; used for the OAuth token, for the API key and for a person's own. The value is never shown again. */
+export function SecretForm({ label, placeholder, hint, stored, saveLabel, removeLabel, onSave, onRemove }) {
   const [value, setValue] = useState('');
   const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -45,6 +46,15 @@ export function ApiKeySection({ settings }) {
   const info = llm.api_key || { present: false, source: 'none' };
   const stored = llm.stored || {};
   const [checking, setChecking] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const own = settings.own_key;
+  const setRequired = async (on) => {
+    if (on && !(await confirmDialog({ title: 'Have everybody use their own key?', confirmLabel: 'Turn on',
+      body: html`<p>Agents of people who have not saved one wait from now on, and those people are told what to do. Nothing is cancelled. This holds for you as well.</p>` }))) return;
+    setSwitching(true);
+    apply(await attempt(() => api.patchSettings({ own_key_required: on }), on ? 'Everybody brings their own key' : 'The organization’s credential can be used'));
+    setSwitching(false);
+  };
   const apply = (s) => { if (s && s.llm) { actions.setSettings(s); return true; } return false; };
   const recheck = async () => {
     setChecking(true);
@@ -66,6 +76,8 @@ export function ApiKeySection({ settings }) {
       <${Button} variant="ghost" busy=${checking} onClick=${recheck}>Re-check<//>
     </div>
     ${info.detail ? html`<p class="muted set-keystate">${info.detail}</p>` : null}
+    ${own ? html`<${Switch} checked=${own.required} busy=${switching} onChange=${setRequired} label="Everybody uses an API key of their own"
+      hint="Off: this credential is used for whoever has not saved a key of their own. On: it is used for nobody, and people without a key are asked for one." />` : null}
 
     <div class="set-keyform">
       <h3 class="set-title">Sign in with OAuth</h3>

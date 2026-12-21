@@ -86,8 +86,8 @@ def make_app(tmp: Path, monkeypatch, engine: FakeEngine | None = None, host: str
     """An App whose sandbox probe sees `engine`, believes it runs on `host`, and finds programs through `which`."""
     real = sandbox_detect.detect
 
-    async def detect_here(cfg):
-        return await real(cfg, host=host, which=which or (lambda name: None))
+    async def detect_here(cfg, **more):
+        return await real(cfg, host=host, which=which or (lambda name: None), **more)
 
     monkeypatch.setattr(sandbox_module, "detect", detect_here)
     monkeypatch.delenv("WARDROOM_SANDBOX_DNS", raising=False)
@@ -230,13 +230,13 @@ def test_probe_reports_every_documented_key_and_never_raises(tmp_path, monkeypat
     app = make_app(tmp_path, monkeypatch, FakeEngine(tmp_path, runtimes=["runc", "runsc"], networks=SBX))
     info = asyncio.run(app.sandboxes.probe())
     assert set(info) == {"available", "runtime", "image", "detail", "mode", "configured", "engine", "isolation",
-                         "reduced", "improve", "network_modes", "egress"}
+                         "reduced", "improve", "network_modes", "egress", "basic"}
     assert (info["available"], info["mode"], info["configured"], info["engine"], info["image"]) == \
         (True, "gvisor", "auto", "docker", IMAGE)
     assert info["egress"] == {"mode": "public", "configured_mode": None, "default_mode": "public",
                               "direct_available": True, "enforced_by": "firewall", "detail": info["egress"]["detail"]}
 
-    async def broken(cfg):
+    async def broken(cfg, **more):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(sandbox_module, "detect", broken)

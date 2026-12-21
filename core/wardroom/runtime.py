@@ -17,13 +17,14 @@ import re
 import time
 from datetime import datetime
 from collections import Counter, deque
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from . import models, prompts, tools
 from .crypto import CryptoError
 from .db import now
 from .llm import SILENT, LLMError, LLMRequest, LLMResult
 from .orch_common import finish_tool
+from .own_keys import ORGANIZATION
 from .sandbox import REVIEW_SANDBOX
 from .store import DEFAULT_PROFILE
 
@@ -59,6 +60,8 @@ class Held(Exception):
 
 HELD_NOTE = ("Your last turn was paused before it finished because a spending limit set by the user was reached. The "
              "limit has since been lifted. Continue where you left off.")
+KEY_NOTE = ("Your last turn was paused before it finished, because the model could not be called with the API key that is used for this thread. "
+            "That has been put right. Continue where you left off.")
 
 
 def shown(text: str, limit: int = 1500) -> str:
@@ -105,8 +108,10 @@ class Runtime:
         self.locked: str | None = None          # why nothing can be decrypted at the moment
         self.claimed: dict[str, list[int]] = {}         # what an agent took from its queue and has not written down yet
         self.turn_seats: dict[str, tuple[str, str | None]] = {}          # role and user of each agent in `turns`
-        self.outage: dict | None = None         # {kind, detail, since, probes, next_probe} while the model API is down
-        self.last_ok = 0.0                      # when a model call last succeeded (time.time())
+        # Of each credential (own_keys.py: a user's id, or ORGANIZATION), so that what is wrong with one stops nobody who uses another.
+        self.outages: dict[str, dict] = {}      # {kind, detail, since, probes, next_probe} while the model API is down for it
+        self.key_tries: dict[str | None, str] = {}               # user -> the agent that tries their key again
+        self.last_ok: dict[str, float] = {}     # when a model call last succeeded with it (time.time())
         self._tool_lists = {kind: tools.tool_list(kind) for kind in ("lead", "crew")}
 
     # ================================================================== supervisor
@@ -153,13 +158,19 @@ class Runtime:
             self._wake.clear()
 
     # ------------------------------------------------------------------ when content cannot be decrypted (sealing.py)
+    def leave_out(self, e: Exception) -> bool:
+        """One namespace cannot be read: the others go on without it. False if the error is not about one, or it is left out already."""
+        if not self.app.db.seal.set_aside(e):
+            return False
+        self.app.db.shadow()
+        for agent_id, task in list(self.turns.items()):
+            if task is not asyncio.current_task() and self._resting(agent_id):
+                task.cancel()                # to it, its own thread would seem to be gone
+        self.poke()
+        return True
+
     def _cannot_read(self, e: Exception) -> None:
-        if self.app.db.seal.set_aside(e):       # one namespace: the others go on without it
-            self.app.db.shadow()
-            for agent_id, task in list(self.turns.items()):
-                if task is not asyncio.current_task() and self._resting(agent_id):
-                    task.cancel()                # to it, its own thread would seem to be gone
-            self.poke()
+        if self.leave_out(e):
             return
         self.look_at = time.monotonic() + LOCKED_SECONDS
         if not self.locked:
@@ -233,9 +244,7 @@ class Runtime:
             busy[self._pool(role)] += 1
             running[owner] += 1
             leads[owner] += role == "lead"
-        probing = self._outage_step()
-        if probing is False:
-            return self._periodic()
+        probing = {payer: self._outage_step(payer) for payer in list(self.outages)}
         waiting: dict[str | None, deque] = {}            # user -> their agents with something to do, longest waiting first
         for agent_id in self.store.wakeable_agents():
             agent = self.app.db.one("SELECT id, thread_id, mission_id, role FROM agents WHERE id=?", agent_id) if agent_id not in self.turns else None
@@ -243,6 +252,10 @@ class Runtime:
                 waiting.setdefault(self.store.owner_of(agent["thread_id"]), deque()).append(agent)
         while waiting:
             owner = min(waiting, key=lambda o: running[o])        # a free place goes to whoever has the fewest agents running
+            payer = self.app.keys.whose(owner) if probing else ORGANIZATION
+            if probing.get(payer) is False:        # the API is down for the credential they use
+                del waiting[owner]
+                continue
             agent = waiting[owner].popleft()
             if not waiting[owner]:
                 del waiting[owner]
@@ -252,6 +265,8 @@ class Runtime:
             if held:
                 if held == "daily":
                     self.app.orch.announce_daily_hold(agent["thread_id"])
+                elif held == "own_key":
+                    self.app.orch.announce_own_key(agent["thread_id"])
                 continue
             pool = self._pool(agent["role"])
             if each and running[owner] >= each and not (pool == "lead" and not leads[owner]):
@@ -262,13 +277,17 @@ class Runtime:
                     "crew": busy["crew"] + busy["director"] < limit}[pool]
             if not room:
                 continue       # stays 'queued' in its own work queue until a slot frees up
+            if self.app.keys.due(owner):
+                if self.key_tries.get(owner) in self.turns:
+                    continue       # one agent finds out whether their key works again; the others are not woken for nothing
+                self.key_tries[owner] = agent_id
             busy[pool] += 1
             running[owner] += 1
             leads[owner] += pool == "lead"
             self.turn_seats[agent_id] = (agent["role"], owner)
             self.turns[agent_id] = asyncio.create_task(self._guarded_turn(agent_id))
-            if probing:
-                break          # one agent finds out whether the API is back; the others wait for its answer
+            if probing.get(payer):
+                probing[payer] = False          # one agent finds out whether the API is back; the others wait for its answer
         self._periodic()
 
     @staticmethod
@@ -280,6 +299,7 @@ class Runtime:
             asyncio.create_task(self.app.jobs.poll())
         if time.monotonic() - self._last_watchdog > WATCHDOG_SECONDS:
             self._last_watchdog = time.monotonic()
+            self.app.keys.tidy()
             self.app.orch.watchdog()
             asyncio.create_task(self._reap())
 
@@ -319,18 +339,26 @@ class Runtime:
             if row and row["status"] in ("idle", "waiting"):
                 self.app.db.update("agents", a["agent_id"], status="queued")
 
-    def resume_errors(self) -> None:
-        """Give agents that stopped on a configuration error (e.g. no API key) another go."""
-        for a in self.app.db.all("SELECT id FROM agents WHERE status='error'"):
-            self.store.push(a["id"], "notice", "The problem that stopped your last turn has been addressed. Continue where you left off.")
+    def resume_errors(self, theirs: Callable[[str | None], bool] = lambda owner: True) -> None:
+        """Give agents that stopped on a configuration error (e.g. no API key) another go: those of the owners that `theirs` picks."""
+        for a in self.app.db.all("SELECT a.id, t.owner_id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE a.status='error'"):
+            if theirs(a["owner_id"]):
+                self.store.push(a["id"], "notice", "The problem that stopped your last turn has been addressed. Continue where you left off.")
         self.poke()
+
+    def credential_changed(self, user_id: str) -> None:
+        """This person saved, removed or vouched for a key: what went wrong before says nothing about what their agents use now."""
+        self.outages.pop(user_id, None)
+        self.last_ok.pop(user_id, None)
+        self._retry_now(lambda owner: owner == user_id)
+        self.resume_errors(lambda owner: owner == user_id)
 
     # ================================================================== a turn
     async def _guarded_turn(self, agent_id: str) -> None:
         try:
             if self.app.db.seal:
                 thread = self.app.db.val("SELECT thread_id FROM agents WHERE id=?", agent_id)
-                await self.app.db.seal.warm([self.store.namespace_of(thread)] if thread else [])
+                await self.app.db.seal.warm([self.store.namespace_of(thread), *filter(None, [self.app.keys.whose(self.store.owner_of(thread))])] if thread else [])
             await self._turn(agent_id)
         except asyncio.CancelledError:
             if self._resting(agent_id):
@@ -474,6 +502,7 @@ class Runtime:
             tools=self._tool_lists["lead" if agent["role"] == "lead" else "crew"],
             messages=self.store.transcript_messages(agent["id"]),
             tail_ttl="1h" if agent["role"] in ("lead", "director") else "5m",
+            credential=self.app.keys.credential(self.store.owner_of(agent["thread_id"])),
             hints=hints)
 
     async def _call_model(self, agent: dict, req: LLMRequest, turn: int) -> LLMResult:
@@ -538,6 +567,8 @@ class Runtime:
         # become a second task), and what is left of a turn after the agent has handed its seat to an heir.
         legacy_only = all(it["kind"] == "legacy" for it in items)
         made = made_retired = 0
+        payer = ORGANIZATION
+        why = ""
         try:
             for _ in range(MAX_MODEL_CALLS_PER_TURN):
                 if agent_id in self.interrupts:
@@ -555,14 +586,26 @@ class Runtime:
                 if held:
                     raise Held(held)
                 store.set_agent(agent_id, activity="thinking", last_active_at=now())
-                res = await self._call_model(agent, self._request(agent, inbox_hint, result_hint), turn)
+                req = self._request(agent, inbox_hint, result_hint)
+                payer = req.credential.id if req.credential else ORGANIZATION
+                try:
+                    res = await self._call_model(agent, req, turn)
+                except LLMError as e:
+                    if req.credential and e.kind in ("auth", "used_up", "moved"):
+                        # Its owner has to do something about it. The work waits for that, as it does at a spending limit.
+                        if e.kind != "moved":
+                            self.app.keys.failed(req.credential, "refused" if e.kind == "auth" else "used_up")
+                        raise Held("own_key") from None
+                    raise
+                if req.credential:
+                    self.app.keys.worked(req.credential)
                 made += 1
-                store.add_usage(agent_id, models.billing_id(res.model, agent["model"]), res.usage)
+                store.add_usage(agent_id, models.billing_id(res.model, agent["model"]), res.usage, payer)
                 self.app.lineage.note_birth(agent_id)
                 self.app.orch.account(agent)
                 if agent_state_retries(store.agent_state(agent_id)):
                     store.patch_agent_state(agent_id, retries=0, retry_since=None)
-                self._api_ok()
+                self._api_ok(payer)
                 inbox_hint, result_hint = [], []
                 if res.stop_reason == "refusal":
                     stop = "refusal"
@@ -625,17 +668,17 @@ class Runtime:
             stop = "interrupted"
         except Held as h:
             # Everything so far is in the transcript; queue the resumption so it runs as soon as the ceiling lifts.
-            stop = "held"
+            stop, why = "held", h.reason
             if store.agent_row(agent_id)["status"] != "retired":       # a retired agent has nothing left to resume
-                store.push(agent_id, "notice", HELD_NOTE, sender="mission control")
+                store.push(agent_id, "notice", KEY_NOTE if why == "own_key" else HELD_NOTE, sender="mission control")
             if h.reason == "daily":
                 self.app.orch.announce_daily_hold(agent["thread_id"])
         except LLMError as e:
-            self._model_failed(agent, e)
+            self._model_failed(agent, e, payer)
             self.app.events.emit("agent.turn_finished", {"agent_id": agent_id, "turn": turn, "stop": "error"}, agent["thread_id"], agent_id)
             return
 
-        self._finish(agent_id, final, stop, used)
+        self._finish(agent_id, final, stop, used, why)
         self.app.events.emit("agent.turn_finished", {"agent_id": agent_id, "turn": turn,
                                                      "stop": "end_turn" if stop in ("capped", "long") else stop},
                              agent["thread_id"], agent_id)
@@ -666,7 +709,7 @@ class Runtime:
         status = self.app.db.val("SELECT status FROM tasks WHERE id=?", agent["task_id"]) if agent["task_id"] else None
         return "waiting" if status in ("running", "review") else "idle"
 
-    def _finish(self, agent_id: str, final: LLMResult | None, stop: str, used: set[str]) -> None:
+    def _finish(self, agent_id: str, final: LLMResult | None, stop: str, used: set[str], why: str = "") -> None:
         store = self.store
         agent = store.agent_row(agent_id)
         # An agent that handed its seat to an heir during this turn stays retired whatever the turn's outcome: it
@@ -701,7 +744,7 @@ class Runtime:
         pending = self.app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1 AND available_at <= ?",
                                   agent_id, now())
         if stop == "held":
-            store.set_agent(agent_id, status="waiting", activity="paused at a spending limit", last_active_at=now())
+            store.set_agent(agent_id, status="waiting", activity="waiting for an API key" if why == "own_key" else "paused at a spending limit", last_active_at=now())
         else:
             store.set_agent(agent_id, status="queued" if pending else self._rest_status(agent), activity="", last_active_at=now())
         store.events.emit("thread.updated", {"thread": store.thread_obj(agent["thread_id"])}, agent["thread_id"])
@@ -730,7 +773,7 @@ class Runtime:
     def _retired(self, agent_id: str) -> bool:
         return self.app.db.val("SELECT status FROM agents WHERE id=?", agent_id) == "retired"
 
-    def _model_failed(self, agent: dict, e: LLMError) -> None:
+    def _model_failed(self, agent: dict, e: LLMError, payer: str = ORGANIZATION) -> None:
         if self._retired(agent["id"]):
             # Only the closing words of a turn in which it handed over were lost. There is nothing to retry, and a
             # retry notice would land on the heir.
@@ -742,15 +785,21 @@ class Runtime:
         # Being unable to reach the model is nobody's failure, so it never fails a task by itself: the agent keeps
         # trying, however long it takes. The one exception is an agent that goes on failing while calls by others
         # succeed; then the trouble is in its own request, and waiting will not cure it. (A rate limit always lifts.)
-        alone = e.kind != "rate_limit" and self.last_ok > since
+        # Others are those with the same credential: with another, a success says nothing about this one.
+        alone = e.kind != "rate_limit" and self.last_ok.get(payer, 0.0) > since
+        # What an account may not do is about this request, and never a reason for the others to wait. But if nothing else gets
+        # through with this key either, it may be the key: then the work is not given up, and its owner is told.
+        forbidden = e.kind == "forbidden"
         if e.retryable and not (alone and retries > MAX_RETRIES):
             delay = e.retry_after or min(15 * 2 ** min(retries - 1, 6), 600)
             self.store.patch_agent_state(agent["id"], retries=retries, retry_since=since)
-            if e.kind != "rate_limit" and retries >= OUTAGE_AFTER and not alone:
-                self._api_down(agent, e)
+            if e.kind != "rate_limit" and not forbidden and retries >= OUTAGE_AFTER and not alone:
+                self._api_down(agent, e, payer)
             self.store.push(agent["id"], "notice", "A transient model API error interrupted your last turn. Continue where you left off.",
                             delay=delay, data={"retry": True})
             self.store.set_agent(agent["id"], status="waiting", activity=f"retrying in {int(delay)}s after an API error", error=str(e))
+            if forbidden and retries == MAX_RETRIES + 1:
+                self._notice(agent, f"{agent['name']} is waiting, and goes on trying. {e}. If the model is right, look at the key in the Claude Console or with whoever runs the model endpoint.", str(e))
             return
         self.store.patch_agent_state(agent["id"], retries=0, error_kind=e.kind)
         self.store.set_agent(agent["id"], status="error", activity="", error=str(e))
@@ -761,39 +810,52 @@ class Runtime:
             self._give_up_task(agent["id"], f"the model API would not run this agent: {e}")
 
     # ================================================================== the model API being down
-    def _api_down(self, agent: dict, e: LLMError) -> None:
-        if self.outage:
+    def _api_down(self, agent: dict, e: LLMError, payer: str = ORGANIZATION) -> None:
+        """For whoever uses this credential. When it is down for everybody, every credential finds that out for itself."""
+        if payer in self.outages:
             return
-        self.outage = {"kind": e.kind, "detail": str(e), "since": now(), "probes": 0,
-                       "next_probe": time.monotonic() + PROBE_SECONDS[0]}
-        self.app.log.warning("the model API is down, pausing all agents: %s", e)
-        self._notice(agent, "The model API cannot be reached, so all agents are paused. Nothing has failed or been "
+        self.outages[payer] = {"kind": e.kind, "detail": str(e), "since": now(), "probes": 0,
+                               "next_probe": time.monotonic() + PROBE_SECONDS[0]}
+        self.app.log.warning("the model API is down, pausing %s: %s", f"agents that use the key of user {payer}" if payer else "all agents that use the organization's credential"
+                             if self.store.shared else "all agents", e)
+        whose = f"the API key of {self.store.user_name(payer)}" if payer else "the organization's credential"
+        self._notice(agent, "The model API cannot be reached" + (f" with {whose}, so agents that use it" if self.store.shared else ", so all agents") + " are paused. Nothing has failed or been "
                             f"cancelled; work resumes by itself when the API is back. ({e})", str(e))
 
-    def _outage_step(self) -> bool | None:
+    def _outage_step(self, payer: str = ORGANIZATION) -> bool | None:
         """None: the API is up. False: it is down and it is not time to try it. True: let one agent try it now."""
-        if not self.outage:
+        outage, whose = self.outages.get(payer), self.app.keys.whose
+        if not outage:
             return None
-        if self.turns or time.monotonic() < self.outage["next_probe"]:
+        if any(whose(self.turn_seats.get(aid, ("", None))[1]) == payer for aid in self.turns) or time.monotonic() < outage["next_probe"]:
             return False
-        n = self.outage["probes"]
-        self.outage.update(probes=n + 1, next_probe=time.monotonic() + PROBE_SECONDS[min(n, len(PROBE_SECONDS) - 1)])
-        if not self.store.wakeable_agents():        # everyone is waiting out a retry delay: bring one forward
-            self.app.db.run("UPDATE inbox SET available_at=? WHERE id=(SELECT MIN(i.id) FROM inbox i JOIN agents a ON "
-                            "a.id=i.agent_id WHERE i.delivered_at IS NULL AND i.is_retry=1 AND "
-                            "a.status != 'retired')", now())
+        n = outage["probes"]
+        outage.update(probes=n + 1, next_probe=time.monotonic() + PROBE_SECONDS[min(n, len(PROBE_SECONDS) - 1)])
+        ready = {self.store.owner_of(self.store.agent_row(aid)["thread_id"]) for aid in self.store.wakeable_agents()}
+        if not any(whose(o) == payer for o in ready):        # everyone is waiting out a retry delay: bring one forward
+            first = next((r["id"] for r in self._retries() if whose(r["owner_id"]) == payer), None)
+            if first is not None:
+                self.app.db.run("UPDATE inbox SET available_at=? WHERE id=?", now(), first)
         return True
 
-    def _api_ok(self) -> None:
-        self.last_ok = time.time()
-        if not self.outage:
+    def _retries(self) -> list[dict]:
+        return self.app.db.all("SELECT i.id, i.available_at, t.owner_id FROM inbox i JOIN agents a ON a.id=i.agent_id JOIN threads t ON t.id=a.thread_id "
+                               "WHERE i.delivered_at IS NULL AND i.is_retry=1 AND a.status != 'retired' ORDER BY i.id")
+
+    def _api_ok(self, payer: str = ORGANIZATION) -> None:
+        self.last_ok[payer] = time.time()
+        outage = self.outages.pop(payer, None)
+        if not outage:
             return
-        self.app.log.info("the model API is back (down since %s)", self.outage["since"])
-        self.outage = None
-        ts = now()
-        self.app.db.run("UPDATE inbox SET available_at=? WHERE delivered_at IS NULL AND available_at > ? AND "
-                        "is_retry=1", ts, ts)
+        self.app.log.info("the model API is back (down since %s)", outage["since"])
+        self._retry_now(lambda owner: self.app.keys.whose(owner) == payer)
         self.poke()
+
+    def _retry_now(self, theirs: Callable[[str | None], bool]) -> None:
+        ts = now()
+        for r in self._retries():
+            if r["available_at"] > ts and theirs(r["owner_id"]):
+                self.app.db.run("UPDATE inbox SET available_at=? WHERE id=?", ts, r["id"])
 
     def _give_up_task(self, agent_id: str, why: str) -> None:
         """A specialist that cannot continue returns its task to the director as failed, so it can be re-planned."""
