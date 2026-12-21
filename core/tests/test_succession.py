@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from wardroom.store import DEFAULT_LIMITS  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.db import LOCAL, Conflict, now  # noqa: E402
 from wardroom.llm import LLMError  # noqa: E402
@@ -189,7 +190,7 @@ def test_a_lead_and_a_director_hand_over_what_they_hold(tmp_path):
     body = items(app, director["id"], "inheritance")[0]["body"]
     assert "# Work order: Crew mission" in body and "## Roles you can staff" in body
     assert "## The task board now\n- w0 (engineer) Work 0: running, with Engineer 1" in body
-    assert "## Budget\n$0.00 spent of a $20.00 budget." in body
+    assert f"## Budget\n$0.00 spent of a ${DEFAULT_LIMITS['mission_budget_usd']:.2f} budget." in body
     # What is addressed to the seat now reaches whoever holds it.
     assert app.orch.send(app.store.agent_row(c["worker"]), "director", "Done soon.")["delivered_to"] == ["Director II"]
     assert app.orch.send(app.store.agent_row(c["worker"]), "lead", "A question.")["delivered_to"] == ["Lead II"]

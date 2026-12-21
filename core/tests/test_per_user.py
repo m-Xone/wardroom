@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from wardroom.store import DEFAULT_LIMITS  # noqa: E402
 from wardroom import tools, upgrade  # noqa: E402
 from wardroom.db import DB, LOCAL, now  # noqa: E402
 
@@ -172,7 +173,7 @@ def test_each_user_has_settings_and_only_administrators_change_what_is_shared(wo
     status, out = patch(ANN, {"profile": {"tone": "warm"}, "defaults": {"crew_effort": "low"}, "limits": {"daily_budget_usd": 7, "estate_size": 5}})
     assert status == 200 and out["profile"]["tone"] == "warm" and out["limits"]["daily_budget_usd"] == 7 and out["user"] == ANN
     bob = json.loads(world.ask(BOB, "GET", "/api/settings")[1])
-    assert (bob["profile"]["tone"], bob["defaults"]["crew_effort"], bob["limits"]["daily_budget_usd"], bob["limits"]["estate_size"]) == ("", "high", 100, 12)
+    assert (bob["profile"]["tone"], bob["defaults"]["crew_effort"], bob["limits"]["daily_budget_usd"], bob["limits"]["estate_size"]) == ("", "high", DEFAULT_LIMITS["daily_budget_usd"], 12)
     assert world.app.store.create_agent(world.ids["ann"]["thread_id"], "engineer")["effort"] == "low"
     for shared in ({"limits": {"max_concurrent_agents": 1}}, {"limits": {"daily_budget_per_user_usd": 1}}, {"egress": {"mode": "public"}},
                    {"endpoint": {"base_url": "https://elsewhere.example"}}, {"profile": {"tone": "cold"}, "limits": {"max_agents_per_user": 3}}):

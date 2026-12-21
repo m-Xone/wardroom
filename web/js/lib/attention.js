@@ -50,6 +50,9 @@ export function attentionWords(item) {
     case 'daily_limit':
       return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };
+    case 'daily_soon':
+      return { label: 'close to the daily limit', text: `You are close to today’s spending limit (${item.detail}). Raise it now if the work should not pause.`,
+        href: links.settings('limits') };
     default:
       return { label: String(item.kind || 'needs you').replace(/[_-]+/g, ' '), text: item.detail || item.title || 'Something needs you.',
         href: item.thread_id ? links.thread(item.thread_id) : links.activity() };

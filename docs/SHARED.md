@@ -113,7 +113,7 @@ five shares on paper, of which any three together make it. All commands are run 
   their sandboxes stop. A namespace they alone managed gets its longest-standing member as manager. Also remove them at
   the provider; that alone lets a session they already have go on for up to a day.
 * **Agents of somebody away for 30 days** pause, and go on when that person signs in.
-* **Each person** can have 6 agents at work and spend $100 a day, unless an administrator changes that in **Settings → Limits**.
+* **Each person** can have 6 agents at work and spend $500 a day, unless an administrator changes that in **Settings → Limits**.
 * **Whose credential pays** follows the owner of a thread. An administrator saves the organization's in **Settings → Model access**. Anybody can save an
   Anthropic API key of their own in **Settings → Your API key**, which is then used for the threads they own. An administrator can also have
   everybody bring their own; agents of people without one wait, and those people are told what to do. Limits hold whoever pays.

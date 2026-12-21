@@ -186,6 +186,7 @@ def spend(app: App, agent_id: str, usd: float) -> None:
 
 def test_mission_budget_warns_then_pauses_then_resumes(tmp_path):
     app = make_app(tmp_path)
+    app.apply_global_settings({"limits": {"mission_budget_usd": 20}})
     m = quiet_mission(app)
     assert app.store.mission_obj(m["id"])["budget_usd"] == 20.0
     worker = app.store.agent_row(m["workers"][0])
