@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -96,11 +97,40 @@ def find(marker: str) -> set[int]:
     return Watch(marker).look()
 
 
+class _File(ctypes.Structure):
+    _fields_ = [("number", ctypes.c_int32), ("kind", ctypes.c_uint32)]
+
+
+def semaphores(pids: set[int]) -> set[bytes]:
+    """The names of the semaphores these processes have open, as Python's multiprocessing makes them. One that is ended before
+    it could remove its own would leave them until the Mac is restarted, and there is room for 10,000 on all of it."""
+    names, files, told = set(), (_File * 1024)(), ctypes.create_string_buffer(2048)
+    for pid in pids:
+        size = _system().proc_pidinfo(pid, 1, ctypes.c_uint64(0), files, ctypes.sizeof(files))
+        for f in files[:max(0, size) // ctypes.sizeof(_File)]:
+            if f.kind == 4 and (size := _system().proc_pidfdinfo(pid, f.number, 4, told, len(told))) > 0:
+                names.update(re.findall(rb"/mp-[a-z0-9_]{8}(?=\0)", told.raw[:size]))
+    return names
+
+
+def forget(names: set[bytes]) -> None:
+    for name in names:
+        _system().sem_unlink(name)
+
+
 def _signal(pid: int, number: int) -> None:
     try:
         os.kill(pid, number)
     except OSError:
         pass
+
+
+def tell(marker: str, pids: set[int], number: int) -> None:
+    """A signal to those of these processes that are still ours: since they were looked up, one can have ended and its number
+    have gone to another program."""
+    for pid in pids:
+        if belongs(pid, marker):
+            _signal(pid, number)
 
 
 def end(marker: str, limit: float = 10) -> set[int]:
@@ -124,12 +154,12 @@ def end(marker: str, limit: float = 10) -> set[int]:
                     watch.leave_out(pid)
             if new and time.monotonic() - begun > PATIENCE:
                 fillers += _fill(64)
-        for pid in watch.look():
-            _signal(pid, signal.SIGKILL)
+        names = semaphores(stopped)
+        tell(marker, watch.look(), signal.SIGKILL)
         while (left := find(marker)) and time.monotonic() < until:
-            for pid in left:
-                _signal(pid, signal.SIGKILL)
+            tell(marker, left, signal.SIGKILL)
             time.sleep(0.02)
+        forget(names)
         return left
     finally:
         for p in fillers:
@@ -226,7 +256,7 @@ def run(spec: dict, above: list[int]) -> int:
     os.close(sink)
     pump = threading.Thread(target=_pump, args=(source, Names(spec["names"])), daemon=True)
     pump.start()
-    watch, code, why, told = Watch(marker, child.pid), None, "", 0.0
+    watch, code, why, told, names = Watch(marker, child.pid), None, "", 0.0, set()
     try:
         queue.control([select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
     except OSError:
@@ -237,6 +267,7 @@ def run(spec: dict, above: list[int]) -> int:
                 if event.ident in above:
                     return 1
             pids = watch.look()
+            names |= semaphores(pids)
             if why := _over(spec, pids):
                 code = OVER_LIMIT
                 break
@@ -244,8 +275,7 @@ def run(spec: dict, above: list[int]) -> int:
                 code = TIMED_OUT
                 if not told:
                     told = time.monotonic()
-                    for pid in pids:
-                        _signal(pid, signal.SIGTERM)
+                    tell(marker, pids, signal.SIGTERM)
                 elif time.monotonic() - told > GRACE:
                     break
     finally:
@@ -254,6 +284,7 @@ def run(spec: dict, above: list[int]) -> int:
         left = end(marker)
         child.kill()
         child.wait()
+        forget(names)                              # of a program that crashed, which no process has open any more
     if gone():
         return 1
     pump.join(30)
