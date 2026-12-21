@@ -15,6 +15,7 @@ from .endpoint import Endpoint
 from .events import Events
 from .decisions import Decisions
 from .jobs import Jobs
+from .key_care import Care
 from .lineage import Lineage
 from .llm import make_provider, quiet_libraries
 from .orchestrator import Orchestrator
@@ -69,7 +70,9 @@ class App:
         self.decisions = Decisions(self)
         self.namespaces = Namespaces(self)
         self.runtime = Runtime(self)
+        self.care = Care(self)             # of the keys, and of the data of people who left
         self._runner: asyncio.Task | None = None
+        self._carer: asyncio.Task | None = None
 
     def _same_kind_of_install(self) -> None:
         """A setting that got lost must not quietly turn a shared install into a local one, where agents of everybody go
@@ -90,8 +93,13 @@ class App:
         self.endpoint.ensure()             # the user's variables are in the process before the first model call
         await self.sandboxes.start()       # know the sandbox tier before the first agent is told about it
         self._runner = asyncio.create_task(self.runtime.run())
+        if self.db.seal:
+            self._carer = asyncio.create_task(self.care.run())
 
     async def stop(self) -> None:
+        if self._carer:
+            self._carer.cancel()
+            await asyncio.gather(self._carer, return_exceptions=True)
         await self.runtime.shutdown()
         if self._runner:
             self._runner.cancel()
@@ -355,20 +363,26 @@ class App:
         """Everybody who has signed in, for administrators: who they are and what they use, never what they work on."""
         counts = {r["owner"]: r["n"] for r in self.db.all("SELECT t.owner_id AS owner, COUNT(*) AS n FROM agents a JOIN threads t ON t.id=a.thread_id "
                                                           "WHERE a.status='running' GROUP BY t.owner_id")}
-        return [{**u, "email_verified": bool(u["email_verified"]), "running_agents": counts.get(u["id"], 0), "spent_today_usd": self.store.spent_today(u["id"])}
-                for u in self.db.all("SELECT id, name, email, email_verified, role, status, created_at, last_seen_at FROM users WHERE id != ? OR status='active' "
-                                     "ORDER BY status, name COLLATE NOCASE", LOCAL)]
+        return [{**u, "email_verified": bool(u["email_verified"]), "running_agents": counts.get(u["id"], 0), "spent_today_usd": self.store.spent_today(u["id"]),
+                 **self.care.people.about(u["id"])}
+                for u in self.db.all("SELECT id, name, email, email_verified, role, status, created_at, last_seen_at FROM users WHERE (id != ? OR status='active') "
+                                     # an account that was let go of is only the name on what they did
+                                     "AND (data_destroyed_at IS NULL OR subject IS NOT NULL) ORDER BY status, name COLLATE NOCASE", LOCAL)]
 
-    def set_user_status(self, user_id: str, status: str) -> None:
-        """A disabled user is out at once: no session, no live page, and their agents stop at the next safe point."""
+    def set_user_status(self, user_id: str, status: str, by: str | None = None) -> bool:
+        """A disabled user is out at once: no session, no live page, and their agents stop at the next safe point. False if somebody
+        was to be enabled whose private data is destroyed already: they get a new account when they next sign in."""
         if status not in ("active", "disabled"):
             raise ValueError("status must be 'active' or 'disabled'")
         if not self.db.val("SELECT 1 FROM users WHERE id=? AND id != ?", user_id, LOCAL):
             raise NotFound(f"user {user_id} not found")
         with self.db.tx():
+            if status == "active" and not self.care.people.enabled(user_id, by):
+                return False
             self.db.update("users", user_id, status=status)
             if status == "disabled":
                 self.db.run("DELETE FROM sessions WHERE user_id=?", user_id)
+                self.care.people.disabled(user_id, by)
         if status == "disabled":
             self.namespaces.keep_managed(user_id)
             self.events.cut(user_id)
@@ -376,6 +390,7 @@ class App:
             for a in self.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.owner_id=? AND a.status='running'", user_id):
                 self.runtime.interrupt(a["id"])
         self.runtime.poke()
+        return True
 
     async def stop_sandboxes_of(self, user_id: str) -> None:
         """What is running in them would go on, for hours if it is a background job. They start again when next used."""

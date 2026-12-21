@@ -55,6 +55,11 @@ def for_kit(kept: str | None, public: bytes) -> str | None:
     return next((f for f in forms(kept) if f.startswith(f"{MARK}{fingerprint(public)}:")), None)
 
 
+def other_kits(kept: str | None, public: bytes | None) -> bool:
+    """Whether there is a form for a kit that is not this one (or for any, with none given)."""
+    return any(public is None or not f.startswith(f"{MARK}{fingerprint(public)}:") for f in forms(kept))
+
+
 def intact(kept: str | None, user_key: bytes) -> bool:
     return bool(kept) and hmac.compare_digest((kept or "").split(" ")[-1], _code(user_key, forms(kept)))
 
