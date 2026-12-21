@@ -367,9 +367,9 @@ hold a few more than `limit`.
 | `DELETE /settings/api-key` | | `Settings` |
 | `PUT /settings/auth-token` | `{token}` | `Settings` (saves an OAuth bearer token; used when no API key is saved) |
 | `DELETE /settings/auth-token` | | `Settings` |
-| `PUT /settings/own-key` | `{key, sent_to}` | `Settings`. The caller's own API key, for agents in the threads they own; `404` on a local install, as the next two. `sent_to` has to repeat `own_key.sent_to`, so that nobody enters a key without having been told where it goes: `400` if it does not, and for a sign-in token or anything else that is not an API key |
+| `PUT /settings/own-key` | `{key, destination}` | `Settings`. The caller's own API key, for agents in the threads they own; `404` on a local install, as the next two. If `own_key.sent_to` is not null, `destination` has to repeat `own_key.destination`, so that nobody enters a key without having been told where it goes: `400` if it does not, and for a sign-in token or anything else that is not an API key |
 | `DELETE /settings/own-key` | | `Settings` |
-| `POST /settings/own-key/again` | `{sent_to}` | `Settings`. Use the saved key again after it was refused or used up, or agree to where it would go now |
+| `POST /settings/own-key/again` | `{destination}` | `Settings`. Use the saved key again after it was refused or used up, or agree to where it would go now |
 | `POST /settings/credentials/recheck` | | `Settings` (call after signing in outside Wardroom with `ant auth login`; wakes agents that stopped for lack of credentials) |
 | `POST /settings/endpoint/reload` | | `Settings` (reads Claude Code's settings file again; see "Model endpoint and environment" below) |
 | `GET /usage/fleet?days=30` | | administrators only: what everybody's agents used in the last `days` days, today included. `{days, from, to, total, before, by_day: [{day, …}], by_model: [{model, label, …}], people: [{id, name, email, …}], by_credential?: [{name, organization, …}], now: {running_agents, queued_agents, running_missions, queued_missions}}`, where `total`, `before` (as many days before) and each `…` are `{requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, prompt_tokens, cached_pct, cost_usd, uncached_cost_usd}`. `cached_pct` is null when nothing was read; `uncached_cost_usd` is the same tokens at full price. `by_credential`, on a shared install, is whose credential paid, by name; `organization` is true for the organization's |
@@ -396,7 +396,9 @@ hold a few more than `limit`.
   "own_key": { "saved": true, "saved_at": "…", "required": false,       // required: the organization's credential is used for nobody
                "uses": "own",                  // own | organization | null (there is none that they may use)
                "problem": null, "detail": null,        // missing | refused | used_up | moved | unreadable, and what to do about it
-               "sent_to": null },              // where a key goes if that is not Anthropic directly, in words
+               "sent_to": null,                // where a key goes if that is not Anthropic directly, in words: address, proxy, certificates
+               "destination": "…",             // stands for exactly that; changes with anything about it
+               "agreed_to": null },            // with `moved`: where it was to go when it was saved
   "endpoint": { "…": "where model calls go and the service's variables: see Model endpoint and environment, below" },
   "models": [ { "id": "claude-opus-5-5", "label": "Claude Opus 5.5", "input_per_mtok": 4.0, "output_per_mtok": 20.0 } ],
   "efforts": ["low","medium","high","xhigh","max"],

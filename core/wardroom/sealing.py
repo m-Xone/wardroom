@@ -270,20 +270,26 @@ class Seal:
         return ", ".join(["rowid AS rowid", *(f"CASE WHEN {rule} THEN wr_open('{table}', '{c}', {c}, {', '.join(bound)}) END AS {c}" if c in sealed else c for c in have)])
 
     # ------------------------------------------------------------------ what the engine cannot read
+    def concerns(self, e: Exception) -> str | None:
+        """The namespace an error while reading is about; None if it is about more than one, or may pass by itself."""
+        table, bound = getattr(e, "place", ("", ()))
+        if not isinstance(e, CryptoError) or isinstance(e, KMSUnavailable) or table not in COLUMNS or None in bound:
+            return None
+        where = " AND ".join(f"{c}=?" for c in COLUMNS[table][1])
+        found = self.conn.execute(f"SELECT * FROM main.{table} WHERE {where}", bound).fetchone()
+        which = self.scope_of(table, dict(found))[0] if found else INSTALL
+        return None if which == INSTALL else which
+
     def set_aside(self, e: Exception) -> bool:
         """After an error while the engine was reading: leave out what cannot be read, so that the rest goes on. False if
         the error is not about one namespace; then trying again later is all there is."""
         table, bound = getattr(e, "place", ("", ()))
-        if not isinstance(e, CryptoError) or isinstance(e, KMSUnavailable) or table not in COLUMNS or None in bound:
+        kind, which = "namespace", self.concerns(e)
+        if which is None:
             return False
-        where = " AND ".join(f"{c}=?" for c in COLUMNS[table][1])
-        found = self.conn.execute(f"SELECT * FROM main.{table} WHERE {where}", bound).fetchone()
-        if not found:
-            return False
-        kind, which = "namespace", self.scope_of(table, dict(found))[0]
         if table in ONE_ROW and not isinstance(e, (KMSRefused, KeysDestroyed)):
             kind, which = table, str(bound[0])
-        if which in self.broken.get(kind, ()) or which == INSTALL:
+        if which in self.broken.get(kind, ()):
             return False
         self.broken.setdefault(kind, set()).add(which)
         self.broken_changed, self._looked = True, time.monotonic()

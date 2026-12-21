@@ -157,13 +157,19 @@ class Runtime:
             self._wake.clear()
 
     # ------------------------------------------------------------------ when content cannot be decrypted (sealing.py)
+    def leave_out(self, e: Exception) -> bool:
+        """One namespace cannot be read: the others go on without it. False if the error is not about one, or it is left out already."""
+        if not self.app.db.seal.set_aside(e):
+            return False
+        self.app.db.shadow()
+        for agent_id, task in list(self.turns.items()):
+            if task is not asyncio.current_task() and self._resting(agent_id):
+                task.cancel()                # to it, its own thread would seem to be gone
+        self.poke()
+        return True
+
     def _cannot_read(self, e: Exception) -> None:
-        if self.app.db.seal.set_aside(e):       # one namespace: the others go on without it
-            self.app.db.shadow()
-            for agent_id, task in list(self.turns.items()):
-                if task is not asyncio.current_task() and self._resting(agent_id):
-                    task.cancel()                # to it, its own thread would seem to be gone
-            self.poke()
+        if self.leave_out(e):
             return
         self.look_at = time.monotonic() + LOCKED_SECONDS
         if not self.locked:
@@ -288,6 +294,7 @@ class Runtime:
             asyncio.create_task(self.app.jobs.poll())
         if time.monotonic() - self._last_watchdog > WATCHDOG_SECONDS:
             self._last_watchdog = time.monotonic()
+            self.app.keys.tidy()
             self.app.orch.watchdog()
             asyncio.create_task(self._reap())
 
@@ -775,10 +782,13 @@ class Runtime:
         # succeed; then the trouble is in its own request, and waiting will not cure it. (A rate limit always lifts.)
         # Others are those with the same credential: with another, a success says nothing about this one.
         alone = e.kind != "rate_limit" and self.last_ok.get(payer, 0.0) > since
-        if e.retryable and not (alone and retries > MAX_RETRIES):
+        # What an account may not do is about this request. It is tried a few times, since an endpoint may say so by mistake for a
+        # while, and is never a reason for the others to wait.
+        forbidden = e.kind == "forbidden"
+        if e.retryable and not ((alone or forbidden) and retries > MAX_RETRIES):
             delay = e.retry_after or min(15 * 2 ** min(retries - 1, 6), 600)
             self.store.patch_agent_state(agent["id"], retries=retries, retry_since=since)
-            if e.kind != "rate_limit" and retries >= OUTAGE_AFTER and not alone:
+            if e.kind != "rate_limit" and not forbidden and retries >= OUTAGE_AFTER and not alone:
                 self._api_down(agent, e, payer)
             self.store.push(agent["id"], "notice", "A transient model API error interrupted your last turn. Continue where you left off.",
                             delay=delay, data={"retry": True})

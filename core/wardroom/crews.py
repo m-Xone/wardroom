@@ -246,7 +246,7 @@ class CrewsMixin:
     def _unanswered_requests(self) -> None:
         """A request that its lead has read and passed over: remind them once. If a day goes by without an answer, a lead who asked is
         told, once; a mission that asked is no longer held back by it (`awaits_request`) and its director is prompted like any other."""
-        for r in self.db.all("SELECT * FROM requests WHERE status='open' AND from_thread_id != to_thread_id AND created_at < ?", now(-STALL_SECONDS)):
+        def look(r: dict) -> None:
             there = self.store.thread_row(r["to_thread_id"])
             lead = self.store.agent_row(there["lead_agent_id"])
             if self._idle(lead) and not there["archived"] and not self.store.open_questions(there["id"]) and not self._told(lead, "request_reminder", r):
@@ -257,6 +257,7 @@ class CrewsMixin:
             if r["created_at"] < now(-UNANSWERED) and asker["role"] == "lead" and self._idle(asker) and not self._told(asker, "request_unanswered", r):
                 self.store.push(asker["id"], "request_unanswered", f"Nobody has answered your work request {r['id']} \"{r['title']}\" to \"{there['title']}\" for a day. "
                                 "Do not count on it: do it here, ask another thread, or tell the user what is missing.", sender="mission control", data={"request_id": r["id"]})
+        self._each(self.db.all("SELECT * FROM requests WHERE status='open' AND from_thread_id != to_thread_id AND created_at < ?", now(-STALL_SECONDS)), look)
 
     def _idle(self, agent: dict) -> bool:
         return agent["status"] not in ("running", "queued", "error", "retired") and not self._waiting_on_something(agent["id"]) \

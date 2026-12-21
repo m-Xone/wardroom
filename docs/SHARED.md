@@ -121,7 +121,7 @@ five shares on paper, of which any three together make it. All commands are run 
   changes that, or puts a proxy in between, it is not used until its owner agrees. Whoever runs the machine could still get at it, as at everything
   else in the memory of the service, so give it a spending limit in the Claude Console. When a key is removed here,
   copies of the database from before still have it, encrypted: to be sure, delete it in the Console as well.
-* **A key that is refused or used up** stops its owner's agents and nobody else's. They do not go over to the organization's credential by themselves.
+* **A key that is refused or used up** stops its owner's agents and nobody else's, and is tried again now and then. They do not go over to the organization's credential by themselves.
 * **What is unread** is each person's own. Nobody is told who has read what, and somebody new in a namespace starts with nothing unread.
 * **Threads from before**, when the install was a local one, are set aside: nobody can open them, and they come back if you make it a
   local one again.

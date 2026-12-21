@@ -842,9 +842,9 @@ def create_app(cfg: Config) -> FastAPI:
 
     @routes.put("/settings/own-key", USER)
     async def put_own_key(body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
-        """`{key, sent_to}`: the caller's own API key, for agents in the threads they own. `sent_to` repeats `own_key.sent_to`,
-        which the page has to have shown."""
-        core.keys.save(v.id, str(need(body, "key")), body.get("sent_to"))
+        """`{key, destination}`: the caller's own API key, for agents in the threads they own. `destination` repeats
+        `own_key.destination`, which stands for the `own_key.sent_to` that the page has to have shown."""
+        core.keys.save(v.id, str(need(body, "key")), body.get("destination"))
         return await settings_obj(v.user)
 
     @routes.delete("/settings/own-key", USER)
@@ -854,8 +854,8 @@ def create_app(cfg: Config) -> FastAPI:
 
     @routes.post("/settings/own-key/again", USER)
     async def try_own_key_again(body: dict = Body(default={}), v: Viewer = Depends(routes.viewer)):
-        """The account was topped up, or the key may go where model calls go now (`{sent_to}`, as above)."""
-        core.keys.again(v.id, body.get("sent_to"))
+        """The account was topped up, or the key may go where model calls go now (`{destination}`, as above)."""
+        core.keys.again(v.id, body.get("destination"))
         return await settings_obj(v.user)
 
     @routes.post("/settings/credentials/recheck", ADMIN)

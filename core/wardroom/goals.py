@@ -390,17 +390,18 @@ class GoalsMixin:
     def _quiet_goals(self) -> None:
         """A goal on which nothing is happening, with a lead that is not doing anything about it: prompt the lead, MAX_NUDGES times at most.
         After that it is on the list of what needs the user (attention.py)."""
-        for g in self.db.all("SELECT * FROM goals WHERE status='active' OR (status='planning' AND show_plan=0)"):
+        def look(g: dict) -> None:
             if g["nudges"] >= MAX_NUDGES or self.daily_hold(g["thread_id"]) or self.model_away(g["thread_id"]) or self.store.ownerless(g["thread_id"]) or not stuck(self.db, g):
-                continue
+                return
             lead = self.store.agent_row(self.store.thread_row(g["thread_id"])["lead_agent_id"])
             if lead["status"] in ("running", "queued", "error") or self._waiting_on_something(lead["id"]) or self.store.open_questions(g["thread_id"]) \
                     or time.time() - parse_ts(lead["last_active_at"]).timestamp() < STALL_SECONDS:
-                continue
+                return
             self.db.update("goals", g["id"], nudges=g["nudges"] + 1)
             self.store.push(lead["id"], "nudge", f"Nothing is happening on the goal this thread coordinates.\n\n{self.goal_board(g['thread_id'])}\n\n"
                             "Decide the next step: plan parts with `goal_plan`, give a blocked one another try or drop it with `goal_update`, or finish with "
                             "`goal_finish`. If only the user can decide, ask them with `ask_user`.", sender="mission control", data={"goal_id": g["id"]})
+        self._each(self.db.all("SELECT * FROM goals WHERE status='active' OR (status='planning' AND show_plan=0)"), look)
 
     def _goal_changed(self, goal_id: str) -> None:
         g = self._goal(goal_id)

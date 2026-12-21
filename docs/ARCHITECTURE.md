@@ -406,15 +406,17 @@ that the organization's credential is used for nobody.
 * **Whose it is** is asked for each call, and everything that can go wrong is kept apart by it: outages and what counts as others succeeding
   (`Runtime.outages`, `last_ok`), clients and the features that were turned down (`LiveProvider._own`, at most 32 people at a time). The prompt cache
   belongs to the account, so a thread that changes hands builds a new one. `usage_daily.paid_by` keeps whose it was.
-* **A key that does not work holds the work**, like a spending limit (`spending_hold`), instead of failing it. A refused one waits for its owner. One
-  that is used up is tried by one agent each hour. No agent falls back to the organization's credential, which would be somebody else's money.
+* **A key that does not work holds the work**, like a spending limit (`spending_hold`), instead of failing it. Only a 401 says that
+  of a key. It is tried again by one agent, after a minute at first and then each hour, as an endpoint may refuse everybody for a while; one that is used
+  up each hour. A 403 is about the request, whose model anybody in the thread may have chosen, so it is that agent's alone. No agent falls back to the organization's credential, which would be somebody else's money.
 * **Where it is.** Encrypted under its owner's private namespace in `own_keys`, of which `viewer.py` shows nobody anything, themselves included. It is
   decrypted for a call and handed on in `LLMRequest.credential`, which does not print it. It is never put into the environment. What an
-  endpoint says about a failed call is stripped of the key and of account ids first, because everybody in the thread can read it.
+  endpoint says about a failed call is not repeated, because everybody in the thread can read it: only its status and type are.
 * **Where it goes.** An administrator chooses the endpoint, and could otherwise collect everybody's keys with an address of their own. So a key is kept
-  with where it was to go (`Endpoint.destination`: the base URL, and proxies and certificates set in Settings), the provider compares that before
-  every request, and its owner has to agree to a change.
-* **When it is gone.** What is deleted is written over in the database and its log. Decrypting the database removes all of them.
+  with where it was to go (`Endpoint.destination`: the base URL, and proxies and certificates from Settings or the service's own environment), the provider compares that before
+  every request, and its owner has to agree to a change. Redirects are not followed. Proxies that only the operating system knows of are not seen.
+* **When it is gone.** What is deleted is written over in the database, and its log is cleared, at the latest once nobody is reading (`OwnKeys.tidy`).
+  A call that is under way makes no further request with it. Decrypting the database removes all of them.
 
 **A custom endpoint and environment** can be set in Settings, with no restart (`endpoint.py`; API §1.6): a base URL
 for the model API (a gateway, another deployment), the name each catalogue model is sent under, and named

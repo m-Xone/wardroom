@@ -16,8 +16,8 @@ from __future__ import annotations
 import re
 import secrets
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Callable, Iterator
 
 from .crypto import CryptoError, DecryptError
 from .db import NotFound, now
@@ -27,7 +27,10 @@ if TYPE_CHECKING:
 
 ORGANIZATION = ""              # whose credential it is, when it is not one person's
 REQUIRED = "own_key_required"  # the install's setting: nobody without a key of their own uses the organization's
-AGAIN_SECONDS = 3600           # before a key that was used up is tried again: credit is added, and limits end with the month
+# How long before one agent tries a key again that did not work, after the first time, the second and so on. An endpoint may refuse
+# everybody for a moment, and nobody should have to come and click for that. Credit is added, and limits end with the month.
+AGAIN_SECONDS = {"refused": (60, 300, 900, 3600), "used_up": (3600,)}
+BUSY_MS = 50                   # how long to wait for readers, on the loop that everything runs on, before clearing the log is put off
 WHERE = "Settings, Your API key"
 
 
@@ -37,6 +40,7 @@ class Credential:
     version: str               # another one for each key saved
     secret: str
     goes_to: str               # where it may be sent (`Endpoint.destination`)
+    valid: Callable[[], bool] = field(default=lambda: True, compare=False)         # whether it is still the one its owner has
 
     def __repr__(self) -> str:
         return f"<the API key of {self.id}>"
@@ -58,7 +62,8 @@ def check(key: str, elsewhere: bool) -> str:
 class OwnKeys:
     def __init__(self, app: "App"):
         self.app, self.db = app, app.db
-        self._trying: set[str] = set()          # versions of keys that were used up, and that one agent is trying again
+        self._tries: dict[str, int] = {}        # version of a key that did not work -> how often one agent has tried it again
+        self._unclear = True                    # the database's log may still have what was let go of; so it may after a crash
 
     # ------------------------------------------------------------------ whose credential
     def required(self) -> bool:
@@ -75,15 +80,17 @@ class OwnKeys:
         row = self._row(user_id)
         if row is None:
             return "missing" if self.required() else None
-        if row["problem"] == "refused" or (row["problem"] == "used_up" and row["problem_at"] > now(-AGAIN_SECONDS)):
-            return row["problem"]
+        if row["problem"]:
+            waits = AGAIN_SECONDS[row["problem"]]
+            if row["problem_at"] > now(-waits[min(self._tries.get(row["version"], 0), len(waits) - 1)]):
+                return row["problem"]
         try:                       # anything but damage to this one row is about the whole namespace, and not decided here (sealing.py)
             found = self._opened(user_id)
         except DecryptError:
             return "unreadable"
         if None in found.values():
             return "unreadable"    # damaged, and set aside by `sealing repair`
-        return None if self.app.endpoint.may_send(found["goes_to"]) else "moved"
+        return None if self.app.endpoint.may_send(found["goes_to"].partition(" ")[0]) else "moved"
 
     def _opened(self, user_id: str | None) -> dict:
         try:
@@ -97,10 +104,14 @@ class OwnKeys:
         row = self._row(user_id)
         if row is None:
             return None
-        if row["problem"]:         # an hour has passed: this one call finds out, and the others go on waiting
-            self._trying.add(row["version"])
+        if row["problem"]:         # time to try it again: this one call finds out, and the others go on waiting
+            self._tries[row["version"]] = self._tries.get(row["version"], 0) + 1
             self._note("problem_at=?", row["user_id"], row["version"], now())
-        return Credential(row["user_id"], row["version"], **self._opened(user_id))
+        found, version = self._opened(user_id), row["version"]
+        return Credential(row["user_id"], version, found["secret"], found["goes_to"].partition(" ")[0], lambda: self._current(row["user_id"], version))
+
+    def _current(self, user_id: str, version: str) -> bool:
+        return bool(self.db.val("SELECT 1 FROM own_keys k JOIN users u ON u.id=k.user_id AND u.status='active' WHERE k.user_id=? AND k.version=?", user_id, version))
 
     # ------------------------------------------------------------------ changing it
     @contextmanager
@@ -113,26 +124,43 @@ class OwnKeys:
             yield
         finally:
             self.db.conn.execute(f"PRAGMA secure_delete={before}").fetchall()
-            self.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            self._unclear = True
+            self.tidy()
 
-    def _agreed(self, sent_to: object) -> None:
-        """Whoever enters a key has been told where it goes, and that is still so."""
-        if (sent_to or None) != self.app.endpoint.shown_destination():
+    def tidy(self) -> None:
+        """Clear the log beside the database, if there may be something in it that was let go of. While somebody reads that is not
+        possible; it is tried again with every round of the watchdog."""
+        if not self._unclear or not self.app.store.shared:
+            return
+        before = self.db.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.db.conn.execute(f"PRAGMA busy_timeout={BUSY_MS}").fetchall()
+        try:
+            self._unclear = bool(self.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0])
+        finally:
+            self.db.conn.execute(f"PRAGMA busy_timeout={before}").fetchall()
+
+    def _agreed(self, destination: object) -> None:
+        """Whoever enters a key has been told where it goes, and all of that is still so."""
+        if self.app.endpoint.shown_destination() is not None and destination != self.app.endpoint.token():
             raise ValueError("Where model calls are sent has changed since this page was loaded. Look at where your key would go, then try again.")
 
     def _here(self) -> None:
         if not self.app.store.shared:
             raise NotFound("this install has one credential, for its one user")
 
-    def save(self, user_id: str, key: str, sent_to: object = None) -> None:
+    def _goes_to(self) -> str:
+        """Where model calls go now, to be kept with a key: to compare, and in words."""
+        return f"{self.app.endpoint.destination()} {self.app.endpoint.shown_destination() or 'Anthropic'}"
+
+    def save(self, user_id: str, key: str, destination: object = None) -> None:
         self._here()
-        key = check(key, self.app.endpoint.shown_destination() is not None)
-        self._agreed(sent_to)
+        key = check(key, self.app.endpoint.elsewhere)
+        self._agreed(destination)
         if self.db.seal is None:
             raise ValueError("Keys are only stored encrypted, and encryption is off here.")
         with self._erasing(), self.db.tx():
             self.db.run("DELETE FROM own_keys WHERE user_id=?", user_id)
-            self.db.insert("own_keys", {"user_id": user_id, "version": secrets.token_hex(8), "secret": key, "goes_to": self.app.endpoint.destination(), "saved_at": now()})
+            self.db.insert("own_keys", {"user_id": user_id, "version": secrets.token_hex(8), "secret": key, "goes_to": self._goes_to(), "saved_at": now()})
         self._changed(user_id)
 
     def remove(self, user_id: str) -> None:
@@ -141,14 +169,15 @@ class OwnKeys:
             self.db.run("DELETE FROM own_keys WHERE user_id=?", user_id)
         self._changed(user_id)
 
-    def again(self, user_id: str, sent_to: object = None) -> None:
+    def again(self, user_id: str, destination: object = None) -> None:
         """Its owner says that the saved key is good, and may go where model calls go now."""
         self._here()
         row = self._row(user_id)
         if row is None or self.trouble(user_id) == "unreadable":
             raise ValueError("There is no key to try again. Save one first.")
-        self._agreed(sent_to)
-        goes_to = self.db.seal.close("own_keys", {"user_id": user_id}, {"goes_to": self.app.endpoint.destination()})["goes_to"]
+        self._agreed(destination)
+        goes_to = self.db.seal.close("own_keys", {"user_id": user_id}, {"goes_to": self._goes_to()})["goes_to"]
+        self._tries.pop(row["version"], None)
         self._note("problem=NULL, problem_at=NULL, goes_to=?", user_id, row["version"], goes_to)
         self._changed(user_id)
 
@@ -165,8 +194,7 @@ class OwnKeys:
             self.app.events.emit("settings.changed", {}, to=used.id)
 
     def worked(self, used: Credential) -> None:
-        if used.version in self._trying:
-            self._trying.discard(used.version)
+        if self._tries.pop(used.version, None):
             self._note("problem=NULL, problem_at=NULL", used.id, used.version)
             self.app.events.emit("settings.changed", {}, to=used.id)
             self.app.runtime.poke()
@@ -176,29 +204,37 @@ class OwnKeys:
         self.app.runtime.credential_changed(user_id)
         self.app.events.emit("settings.changed", {}, to=user_id)
 
-    def require(self, on: object) -> None:
+    def check_required(self, on: object) -> None:
         self._here()
         if not isinstance(on, bool):
             raise ValueError(f"{REQUIRED}: this must be true or false")
+
+    def require(self, on: object) -> None:
+        self.check_required(on)
         self.db.set_setting(REQUIRED, on)
 
     # ------------------------------------------------------------------ in words
+    def _agreed_to(self, user_id: str) -> str | None:
+        return self._opened(user_id)["goes_to"].partition(" ")[2] if self.trouble(user_id) == "moved" else None
+
     def words(self, user_id: str) -> str | None:
         """What its owner has to know and do."""
         problem = self.trouble(user_id)
         otherwise = "" if self.required() else " Or remove it there, and the organization's credential is used instead."
-        whose = "The model endpoint" if self.app.endpoint.shown_destination() else "Anthropic"
+        whose = "The model endpoint" if self.app.endpoint.elsewhere else "Anthropic"
         return {
             "missing": f"Everybody here uses an Anthropic API key of their own, and you have not saved one. Your agents wait until you do, in {WHERE}.",
-            "refused": f"{whose} refused your API key. Your agents wait until you save one that works, in {WHERE}.{otherwise}",
+            "refused": f"{whose} refused your API key. It is tried again now and then, in case that was a mistake. If it is not good any more, save one that works in {WHERE}.{otherwise}",
             "used_up": f"The account of your API key has no credit left, or has reached its limit. Your agents wait. Add credit in the Claude Console, then choose Try again in {WHERE}; "
                        f"it is also tried again every hour.{otherwise}",
-            "moved": f"An administrator changed where model calls go. Your API key would now be sent to {self.app.endpoint.shown_destination()}, so your agents wait until you agree to that in {WHERE}.{otherwise}",
+            "moved": f"Where model calls go has changed. Your API key was saved to go to {self._agreed_to(user_id)}, and would now go to {self.app.endpoint.shown_destination()}. "
+                     f"Your agents wait until you agree to that in {WHERE}.{otherwise}",
             "unreadable": f"Your saved API key cannot be read any more. Your agents wait until you save it again, in {WHERE}.{otherwise}"}.get(problem or "")
 
     def status(self, user_id: str) -> dict:
         """`Settings.own_key`, for its owner. The key itself is never in it, nor any part of it."""
         row = self._row(user_id)
         return {"saved": row is not None, "saved_at": row["saved_at"] if row else None, "problem": self.trouble(user_id), "detail": self.words(user_id),
-                "required": self.required(), "uses": "own" if row else None if self.required() else "organization", "sent_to": self.app.endpoint.shown_destination()}
+                "required": self.required(), "uses": "own" if row else None if self.required() else "organization", "sent_to": self.app.endpoint.shown_destination(),
+                "destination": self.app.endpoint.token(), "agreed_to": self._agreed_to(user_id)}
 

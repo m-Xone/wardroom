@@ -117,9 +117,9 @@ class Organization:
 
     async def some_bring_their_own_key(self) -> None:
         for name in self.names[1::3]:
-            shown = (await self.browsers[name].get("/api/settings"))[1]["own_key"]["sent_to"]
+            shown = (await self.browsers[name].get("/api/settings"))[1]["own_key"]["destination"]
             self.keys[name] = f"sk-ant-api03-yk{secrets.token_hex(8)}"
-            await self.do(name, "PUT", "/api/settings/own-key", {"key": self.keys[name], "sent_to": shown})
+            await self.do(name, "PUT", "/api/settings/own-key", {"key": self.keys[name], "destination": shown})
 
     def every_call_was_made_with_the_right_key(self) -> None:
         theirs = {self.ids[name]: key for name, key in self.keys.items()}

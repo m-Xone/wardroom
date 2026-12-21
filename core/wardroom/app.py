@@ -16,7 +16,7 @@ from .events import Events
 from .decisions import Decisions
 from .jobs import Jobs
 from .lineage import Lineage
-from .llm import make_provider
+from .llm import make_provider, quiet_libraries
 from .orchestrator import Orchestrator
 from .namespaces import Namespaces
 from .own_keys import REQUIRED, OwnKeys
@@ -51,6 +51,8 @@ class App:
         self.store = Store(self.db, self.events)
         self.store.shared = cfg.oidc is not None
         self._same_kind_of_install()
+        if self.store.shared:
+            quiet_libraries()
         # Nobody can sign in as the local user of an install that has become a shared one, so nothing runs for them either.
         self.db.run("UPDATE users SET status=? WHERE id=?", "disabled" if self.store.shared else "active", LOCAL)
         # The user's custom endpoint and environment variables, in force before the provider exists: its first
@@ -268,7 +270,7 @@ class App:
         # force last, so that a request with an invalid part leaves it exactly as it was.
         endpoint = self.endpoint.check(patch["endpoint"]) if patch.get("endpoint") is not None else None
         if patch.get(REQUIRED) is not None:
-            self.keys.require(patch[REQUIRED])
+            self.keys.check_required(patch[REQUIRED])
         if isinstance(patch.get("egress"), dict):       # the sandbox network policy; validated before anything is stored
             self.sandboxes.egress.apply(patch["egress"])
         if isinstance(patch.get("profile"), dict):
@@ -334,6 +336,8 @@ class App:
                 self.db.set_setting("limits", {k: limits[k] for k in SHARED_LIMITS})
         if endpoint is not None and self.endpoint.commit(endpoint):
             self.runtime.resume_errors()        # the next model call uses it; agents stopped on an error get another go
+        if patch.get(REQUIRED) is not None:     # last: a request that is refused must not have turned it on
+            self.keys.require(patch[REQUIRED])
         self.events.emit("settings.changed", {}, to=EVERYONE if self.shared_part(patch) else user_id)
         self.runtime.poke()
 

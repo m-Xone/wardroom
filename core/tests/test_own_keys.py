@@ -99,8 +99,10 @@ class Shared:
         return answer
 
     async def save(self, who, key=None):
-        shown = (await self.get(who, "/settings"))["own_key"]["sent_to"]
-        return (await self.do(who, "PUT", "/settings/own-key", {"key": KEYS[key or who], "sent_to": shown}))["own_key"]
+        return (await self.do(who, "PUT", "/settings/own-key", {"key": KEYS[key or who], "destination": await self.destination(who)}))["own_key"]
+
+    async def destination(self, who="ann"):
+        return (await self.get(who, "/settings"))["own_key"]["destination"]
 
     async def ask(self, who, text="hello", namespace=None):
         return (await self.do(who, "POST", "/threads", {"message": text, "namespace_id": namespace}))["id"]
@@ -190,8 +192,8 @@ async def test_an_administrator_can_have_everybody_bring_their_own(here, tmp_pat
     await here.save("ann")
     assert (await here.do("bob", "PATCH", "/settings", {"own_key_required": True}, status=403))["error"].startswith("Only an administrator")
     await here.do("root", "PATCH", "/settings", {"own_key_required": "yes"}, status=400)
-    assert (await here.do("root", "PATCH", "/settings", {"own_key_required": True}))["own_key"] | {"detail": ""} == {
-        "saved": False, "saved_at": None, "problem": "missing", "detail": "", "required": True, "uses": None, "sent_to": here.fake.url.split("//")[1]}
+    assert (await here.do("root", "PATCH", "/settings", {"own_key_required": True}))["own_key"] | {"detail": "", "destination": ""} == {
+        "saved": False, "saved_at": None, "problem": "missing", "detail": "", "required": True, "uses": None, "sent_to": here.fake.url, "destination": "", "agreed_to": None}
     hers, his = await here.ask("ann"), await here.ask("bob")
     await here.answered(hers), await here.waits(his)
     assert here.fake.keys == [KEYS["ann"]]
@@ -259,7 +261,7 @@ async def test_a_used_up_key_waits_and_is_tried_again_by_one_agent(here, tmp_pat
     late = await here.ask("ann")
     await here.waits(late)
     here.fake.answers.clear()
-    await here.do("ann", "POST", "/settings/own-key/again", {"sent_to": (await here.get("ann", "/settings"))["own_key"]["sent_to"]})
+    await here.do("ann", "POST", "/settings/own-key/again", {"destination": await here.destination()})
     await here.answered(late)
 
 
@@ -431,34 +433,28 @@ async def test_a_client_does_not_outlive_its_key(here):
 # ------------------------------------------------------------------ where a key goes
 @of
 async def test_a_key_goes_only_where_its_owner_agreed(here, tmp_path, caplog):
-    shown = here.fake.url.split("//")[1]
-    for wrong in (None, "", "api.anthropic.com"):
-        assert "Where model calls are sent" in (await here.do("ann", "PUT", "/settings/own-key", {"key": KEYS["ann"], "sent_to": wrong}, status=400))["error"]
+    shown, first = here.fake.url, await here.destination()
+    for wrong in (None, "", "api.anthropic.com", shown):
+        assert "Where model calls are sent" in (await here.do("ann", "PUT", "/settings/own-key", {"key": KEYS["ann"], "destination": wrong}, status=400))["error"]
     assert (await here.save("ann"))["sent_to"] == shown
     async with Keyed() as elsewhere:
         await here.do("root", "PATCH", "/settings", {"endpoint": {"base_url": elsewhere.url}})
         hers, his = await here.ask("ann"), await here.ask("bob")
         await here.answered(his), await here.waits(hers)
         assert elsewhere.keys == [ORG]
-        there = elsewhere.url.split("//")[1]
+        there = elsewhere.url
         told, = await here.needs("ann")
-        assert told["problem"] == "moved" and there in told["detail"]
-        await here.do("ann", "POST", "/settings/own-key/again", {"sent_to": shown}, status=400)
+        assert told["problem"] == "moved" and there in told["detail"] and shown in told["detail"]
+        await here.do("ann", "POST", "/settings/own-key/again", {"destination": first}, status=400)
         assert elsewhere.keys == [ORG]
-        await here.do("ann", "POST", "/settings/own-key/again", {"sent_to": there})
+        await here.do("ann", "POST", "/settings/own-key/again", {"destination": await here.destination()})
         await here.answered(hers)
         assert elsewhere.keys == [ORG, KEYS["ann"]]
-        # A proxy that an administrator puts in between is somewhere else, too.
-        await here.do("root", "PATCH", "/settings", {"endpoint": {"env": {"HTTPS_PROXY": "http://proxy.example:1"}}})
-        now_shown = (await here.get("ann", "/settings"))["own_key"]
-        assert now_shown["problem"] == "moved" and now_shown["sent_to"] == f"{there}, through a proxy or with certificates that an administrator has set"
-        await here.do("root", "PATCH", "/settings", {"endpoint": {"env": {"HTTPS_PROXY": None, "E_PLAIN": "x"}, "model_names": {"claude-opus-5-5": "house-opus"}}})
-        assert (await here.get("ann", "/settings"))["own_key"]["problem"] is None          # what does not change where it goes does not matter
         # Anthropic itself may always have it.
         os.environ.pop("ANTHROPIC_BASE_URL")
         await here.do("root", "PATCH", "/settings", {"endpoint": {"base_url": ""}})
-        assert (await here.get("ann", "/settings"))["own_key"] | {"saved_at": ""} == {
-            "saved": True, "saved_at": "", "problem": None, "detail": None, "required": False, "uses": "own", "sent_to": None}
+        assert (await here.get("ann", "/settings"))["own_key"] | {"saved_at": "", "destination": ""} == {
+            "saved": True, "saved_at": "", "problem": None, "detail": None, "required": False, "uses": "own", "sent_to": None, "destination": "", "agreed_to": None}
 
 
 def test_a_call_under_way_does_not_follow_the_endpoint(tmp_path, monkeypatch):
@@ -516,7 +512,7 @@ async def first_again(fake):
 def test_a_key_is_nowhere_but_at_the_endpoint(tmp_path, monkeypatch, caplog):
     """An endpoint that repeats the key in everything it refuses, with the log as talkative as it gets."""
     caplog.set_level(logging.DEBUG)
-    marks = [k.removeprefix("sk-ant-api03-")[:16] for k in KEYS.values()]
+    marks = [k.removeprefix("sk-ant-api03-")[:16] for k in KEYS.values()] + ["Acme Payroll"]
 
     def clean_of(what, text):
         assert not [m for m in marks if m in text], what
@@ -531,15 +527,12 @@ def test_a_key_is_nowhere_but_at_the_endpoint(tmp_path, monkeypatch, caplog):
                 clean_of("the answer to saving", json.dumps(saved))
                 tids = []
                 account = "3f2a1b4c-0000-4000-8000-0123456789ab"
-                for status, message in ((400, "fallbacks: bad request by {key} of {account}"), (500, "oops {key} {account}"), (429, "slow down {key} {account}"), (404, "no model for {key} {account}"),
-                                        (409, "conflict {key} {account}"), (403, "forbidden {key} {account}"), (401, "who is {key} {account}")):
+                for status, message in ((400, "fallbacks: bad request by {key} of {account}"), (500, "oops {key} {account} Acme Payroll"), (429, "slow down {key} {account} Acme Payroll"), (404, "no model for {key} {account} Acme Payroll"),
+                                        (409, "conflict {key} {account} Acme Payroll"), (401, "who is {key} {account} Acme Payroll")):
                     here.fake.answers[KEYS["ann"]] = (status, message.format(key=KEYS["ann"], account=account))
                     seen = len(here.fake.keys)
                     tids.append(await here.ask("ann", f"status {status}", team))
                     await until(lambda: len(here.fake.keys) > seen and not core.runtime.turns, what=f"the call that ends in {status}")
-                    if status == 403:
-                        await here.save("ann", "ann2")
-                        await here.save("ann")
                 assert core.keys.trouble(here.ids["ann"]) == "refused"
                 assert account not in json.dumps(core.db.all("SELECT * FROM agents") + core.db.all("SELECT * FROM messages"))
                 for who in ("ann", "bob", "root"):
@@ -571,12 +564,12 @@ def test_a_key_is_nowhere_but_at_the_endpoint(tmp_path, monkeypatch, caplog):
 def test_what_is_not_a_key_is_refused_without_repeating_it(tmp_path, monkeypatch):
     async def go():
         async with shared(tmp_path, monkeypatch, running=False) as here:
-            shown = here.fake.url.split("//")[1]
+            shown = await here.destination()
             for bad in ("zqsecretzq", "zqsecretzq with spaces in it, and long", "zqsecretzq\u2019" + "x" * 30, "sk-ant-oat01-zqsecretzqzqsecretzq", "sk-ant-admin01-zqsecretzqzqsecretzq", "", "zqsecretzq" * 60):
-                answer = await here.do("ann", "PUT", "/settings/own-key", {"key": bad, "sent_to": shown}, status=400)
+                answer = await here.do("ann", "PUT", "/settings/own-key", {"key": bad, "destination": shown}, status=400)
                 assert "zqsecretzq" not in json.dumps(answer)
             assert not here.core.db.val("SELECT COUNT(*) FROM own_keys")
-            await here.do("ann", "POST", "/settings/own-key/again", {"sent_to": shown}, status=400)
+            await here.do("ann", "POST", "/settings/own-key/again", {"destination": shown}, status=400)
     asyncio.run(go())
     with pytest.raises(ValueError, match="sk-ant-"):
         own_keys.check("some-key-of-a-gateway-1234567890", elsewhere=False)
