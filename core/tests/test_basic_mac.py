@@ -626,6 +626,8 @@ def test_the_room_for_new_processes_is_used_up_when_they_keep_coming(monkeypatch
     monkeypatch.setattr(guard, "belongs", lambda pid, marker: True)
     monkeypatch.setattr(guard, "_signal", lambda pid, number: sent.append((pid, number)))
     monkeypatch.setattr(guard, "find", lambda marker: set())
+    monkeypatch.setattr(guard, "semaphores", lambda pids: set())
+    monkeypatch.setattr(guard, "_system", None)                     # nothing of macOS is needed for this
     if os.name == "nt":
         monkeypatch.setattr(guard, "signal", SimpleNamespace(SIGSTOP=17, SIGKILL=9, SIGCONT=19))
     assert guard.end("wardroom.x", limit=5) == set()
