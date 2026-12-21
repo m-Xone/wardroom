@@ -425,6 +425,7 @@ def test_a_session_in_which_another_model_took_over_is_summarised_and_costs_nobo
         asked = next(b for b in api.seen if "compaction" in b)
         assert "fallbacks" not in asked and TOOK_OVER in asked["messages"][1]["content"] + asked["messages"][3]["content"]
         assert app.provider._dropped == {} and app.provider._dropped_by == {}
+        assert TOOK_OVER in [b for r in rows(app, c["worker"], "assistant") for b in json.loads(r["content"])]          # stored as it came
         # Haiku has no fallbacks, and is sent the block all the same after a change of model.
         app.store.set_agent(c["worker"], model=HAIKU)
         app.store.append_transcript(c["lead"], "user", [{"type": "text", "text": "hi"}])

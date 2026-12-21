@@ -290,7 +290,7 @@ def test_two_searches_at_once_read_the_transcript_once(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("fts", [True, False], ids=["fts5", "without fts5"])
-def test_no_question_and_no_text_holds_up_everything_else(tmp_path, fts):
+def test_no_question_and_no_text_holds_up_everything_else(tmp_path, monkeypatch, fts):
     """Long questions, and texts without spaces, which used to take time in the square of their length."""
     app = make_app(tmp_path)
     app.history.fts = fts and app.history.fts
@@ -316,6 +316,10 @@ def test_no_question_and_no_text_holds_up_everything_else(tmp_path, fts):
         await side
         return longest, time.monotonic() - began
     longest, whole = asyncio.run(main())
+    looked, having = [], recall._Index._having
+    monkeypatch.setattr(recall._Index, "_having", lambda self, word: looked.append(word) or having(self, word))
+    asyncio.run(app.history.search([w], many, 8))
+    assert len(looked) == recall.MAX_WORDS
     # About 0.05 s and 1 s where this was written, and 10 s in all without FTS5.
     assert longest < 0.6 and whole < 90
 
@@ -343,3 +347,12 @@ def test_no_more_is_held_during_a_search_over_a_whole_mission(tmp_path, monkeypa
         return await asyncio.gather(*(app.history.search(c["workers"], "walnut", 30) for _ in range(2)))
     found, _ = asyncio.run(both())
     assert len(held) == 16 and max(held) <= 9000 + 4100 and len(found) == 1          # all say the same
+
+
+def test_a_large_row_is_taken_in_piece_by_piece():
+    index = recall._Index(None, recall.fts5())
+    row = {"seq": 7, "role": "user", "created_at": now(), "content": dumps([{"type": "text", "text": "0123456789" * 100_000}])}
+    steps = iter(index.add(row))
+    next(steps)
+    assert index.chars <= 2 * recall.PASSAGE and index.seq == 0          # not marked as read before all of it is
+    assert sum(1 for _ in steps) > 900 and (index.chars, index.seq) == (1_000_000, 7)
