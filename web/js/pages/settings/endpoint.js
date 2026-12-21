@@ -13,7 +13,7 @@ import { checkBaseUrl, checkModelName, destination, hostOf, patchEndpoint, reaso
 
 const WHERE_FROM = { claude: 'Claude Code settings', environment: 'ANTHROPIC_BASE_URL in the environment the service was started with' };
 
-function BaseUrl({ ep }) {
+function BaseUrl({ ep, shared }) {
   const [text, setText] = useState(ep.base_url || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -72,6 +72,7 @@ function BaseUrl({ ep }) {
       ${ep.base_url ? html`<${Button} variant="ghost" disabled=${busy} onClick=${clear}>Use the default<//>` : null}
     </form>
     ${error ? html`<p class="net-error" role="alert">${error}</p>` : null}
+    ${shared ? html`<p class="field-hint">Everybody on this install can see this address, path included, so that they know where their own API keys go. Do not put a secret in it.</p>` : null}
     ${custom ? html`<p class="ep-warn"><span class="status-dot tone-warn" aria-hidden="true"></span><span>The credential in use and every
       conversation are sent to <strong>${host || ep.effective_base_url}</strong>${ep.base_url_source === 'settings' ? '.'
         : html`. That address comes from ${WHERE_FROM[ep.base_url_source]}; an address saved here overrides it.`}</span></p>`
@@ -158,7 +159,7 @@ export function EndpointSection({ settings }) {
     </div>
     <div class="net-lists">
       <${ClaudeSettings} ep=${ep} />
-      <${BaseUrl} ep=${ep} />
+      <${BaseUrl} ep=${ep} shared=${!!settings.own_key} />
       <${ModelNames} ep=${ep} models=${models} />
       <${EnvVariables} ep=${ep} />
     </div>
