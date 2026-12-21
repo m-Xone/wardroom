@@ -11,6 +11,20 @@ import secrets
 from pathlib import Path
 
 
+def settle(folder: Path) -> None:
+    """Have the names in a folder on the disk too, and not only what is in its files: something that depends on them is next."""
+    if os.name != "posix":           # Windows has no such call, and writes them itself
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:                  # some network file systems refuse it
+        pass
+
+
 def write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
@@ -21,6 +35,7 @@ def write_private(path: Path, text: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        settle(path.parent)
     except BaseException:
         try:
             os.unlink(tmp)

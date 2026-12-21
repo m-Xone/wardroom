@@ -295,7 +295,8 @@ class Keyring:
         """Whenever a user key is opened: see that the kit has it, unharmed. Needs only the key itself, not the KMS."""
         if self._recovery is None or (recovery.for_kit(row["recovery"], self._recovery) and recovery.intact(row["recovery"], raw)):
             return
-        self._store.set_recovery(row["user_id"], row["key_id"], recovery.cover(row["recovery"], self._recovery, row["key_id"].encode() + raw, raw, f"user:{row['user_id']}"))
+        self._store.set_recovery(row["user_id"], row["key_id"], recovery.cover(row["recovery"], self._recovery, row["key_id"].encode() + raw, raw, f"user:{row['user_id']}"),
+                                 instead_of=(row["recovery"],))           # else somebody else was at it, and the next time will do
 
     def drop_older_kits(self) -> bool:
         """The one that is configured has been practised with: what was made for others is not needed any more. False if some of
@@ -308,7 +309,7 @@ class Keyring:
             except KMSRefused:
                 whole = False
                 continue
-            self._store.set_recovery(user_id, row["key_id"], recovery.only(row["recovery"], self._recovery, raw))
+            whole &= self._store.set_recovery(user_id, row["key_id"], recovery.only(row["recovery"], self._recovery, raw), instead_of=(row["recovery"],))
         return whole
 
     def refuses(self, user_id: str) -> bool:
@@ -648,8 +649,8 @@ class Keyring:
             raise DecryptError(f"key {row['key_id']} of {row['kind']} {row['scope_id']} does not unwrap: the key store was changed")
         return raw
 
-    def _add_data_key(self, loaded: _Loaded, kind: str, scope_id: str, *, replacing: bool) -> str | None:
-        key_id = secrets.token_hex(8)
+    def _add_data_key(self, loaded: _Loaded, kind: str, scope_id: str, *, replacing: bool, key_id: str = "") -> str | None:
+        key_id = key_id or secrets.token_hex(8)
         row = {"key_id": key_id, "user_id": loaded.user_id, "kind": kind, "scope_id": scope_id}
         wrapped = values.seal(loaded.aead, os.urandom(32), data_key_aad(row, loaded.key_id))
         added = self._store.add_data_key(loaded.user_id, kind, scope_id, loaded.key_id, key_id, wrapped, replacing=replacing)
@@ -663,6 +664,17 @@ class Keyring:
     async def rotate_thread_key(self, user_id: str, thread_id: str) -> str:
         """New writes use a new key; what is there stays readable under the old one until `Scope.convert` has been over it."""
         return await self._rotate_data_key(user_id, THREAD, thread_id)
+
+    def replace_thread_key_now(self, user_id: str, thread_id: str, key_id: str) -> None:
+        """`rotate_thread_key` for tools that have no loop, with an id that the caller has written down before."""
+        self._needs_store()
+        for _ in range(ATTEMPTS):
+            scope = self.open_now(user_id, THREAD, thread_id)
+            if scope._loaded is None:
+                raise NoKeys(f"thread {thread_id} has no key to replace")
+            if self._add_data_key(scope._loaded, THREAD, thread_id, replacing=True, key_id=key_id):
+                return
+        raise self._unsettled(user_id)
 
     async def rotate_personal_key(self, user_id: str) -> str:
         return await self._rotate_data_key(user_id, PERSONAL, user_id)
@@ -683,20 +695,31 @@ class Keyring:
 
     async def rotate_user_key(self, user_id: str) -> str:
         """A new user key, and every key under it wrapped again, in one transaction: a crash leaves the old state or the
-        new. The thread keys are the same as before; if they may be known to somebody, they have to be replaced as well."""
+        new. The thread keys are the same as before; if they may be known to somebody, they have to be replaced as well.
+        Refused while an earlier recovery kit still opens this one: the new key cannot be wrapped for a kit whose public half
+        is not at hand, so the only kit that is known to work would be of no more use for it."""
         self._needs_store()
         await self._check_kms()
         for _ in range(ATTEMPTS):
             row = self._user_row(user_id)
             if row is None:
                 raise NoKeys(f"user {user_id} has no key to replace")
-            old, raw, key_id = AESGCM(await self._unwrap_user_key(row)), os.urandom(32), secrets.token_hex(8)
+            before = await self._unwrap_user_key(row)
+            self._keep_covered(row, before)          # also drops forms that are not known to be good
+            was, row = row["key_id"], self._user_row(user_id)
+            if row is None or row["key_id"] != was:
+                continue                             # somebody else has just replaced it
+            if recovery.other_kits(row["recovery"], self._recovery):
+                raise KeyStoreError("The recovery kit in WARDROOM_RECOVERY_KEY has not been practised with since it replaced another, whose shares would not open the new key. "
+                                    "Run `python -m wardroom.recovery_kit practise` first. Nothing was changed." if self._recovery else
+                                    "There is a recovery kit for these keys, and WARDROOM_RECOVERY_KEY is not set. Set it as it is for Wardroom. Nothing was changed.")
+            old, raw, key_id = AESGCM(before), os.urandom(32), secrets.token_hex(8)
             new = AESGCM(raw)
             wrapped, recoverable = await self._wrap_user_key(user_id, key_id, raw)
 
             def again(r: sqlite3.Row) -> str:
                 return values.seal(new, self._open_data_key(old, r), data_key_aad(r, key_id))
-            if self._store.replace_user_key(user_id, row["key_id"], key_id, wrapped, recoverable, again):
+            if self._store.replace_user_key(row, key_id, wrapped, recoverable, again):
                 for loaded in self._users.get(user_id, ()):      # their thread keys are still right, so scopes stay open
                     if not loaded.dead and loaded.key_id == row["key_id"]:
                         loaded.key_id, loaded.aead = key_id, new
@@ -717,6 +740,52 @@ class Keyring:
                 return
         raise self._unsettled(user_id)
 
+    async def _under_older(self) -> tuple[list[str], bool]:
+        """Users whose key is under an earlier version of the organization key, and whether the store's own test value is. Which
+        version is the newest is learned by having something wrapped: Wardroom may not ask Vault about the key itself."""
+        newest, older = await self._kms.wrap(os.urandom(32), CHECK), getattr(self._kms, "older", lambda *_: False)
+
+        def behind(wrapped: str | None) -> bool:
+            return wrapped is not None and (not self._kms.recognizes(wrapped) or older(wrapped, newest))
+        rows = [r for r in map(self._store.user, self._store.users()) if r is not None]
+        return [r["user_id"] for r in rows if behind(r["wrapped"])], behind(self._store.fact("check"))
+
+    async def wrap_again(self, pause: float = 0.0) -> tuple[int, dict[str, str]]:
+        """After the organization key was rotated: move what is under an earlier version of it to the newest. Each key is moved
+        on its own, so this can be cut off at any point and goes on where it was. Returns how many were moved, and which are
+        refused, and why; for those the earlier version is still needed. Raises when the KMS is away."""
+        self._needs_store()
+        todo, check = await self._under_older()
+        if not todo and not check:
+            return 0, {}
+        log.info("the organization key was rotated: wrapping the keys of %d namespaces again", len(todo))
+        done, refused = 0, {}
+        for user_id in todo:
+            try:
+                await self.rewrap_user(user_id)
+                done += 1
+            except KMSRefused as e:
+                await self._refused_altogether(e)            # an expired token says nothing about this key
+                refused[user_id] = str(e)
+            except (KeysDestroyed, NoKeys):
+                pass                         # destroyed since the list was made
+            if pause:
+                await asyncio.sleep(pause)
+        if check:
+            try:
+                await self._rewrap_check()
+            except KMSRefused as e:
+                refused["the store's own test value"] = str(e)
+        return done, refused
+
+    async def all_newest(self) -> bool:
+        return await self._under_older() == ([], False)
+
+    async def _rewrap_check(self) -> None:
+        kept = self._store.fact("check")
+        if kept is not None:
+            self._store.set_fact("check", await self._kms.wrap(await self._unwrap(kept, CHECK), CHECK), instead_of=kept)
+
     async def rewrap_all(self, before: float | None = None) -> dict[str, str]:
         """After the organization key was rotated, or moved to another KMS: every user key under the newest one. Give the
         time of the rotation as `before` (seconds since 1970), and a run that was cut off continues where it stopped.
@@ -733,9 +802,7 @@ class Keyring:
                 refused[user_id] = str(e)
             except (KeysDestroyed, NoKeys):
                 pass                         # destroyed since the list was made
-        kept = self._store.fact("check")
-        if kept is not None:
-            self._store.set_fact("check", await self._kms.wrap(await self._unwrap(kept, CHECK), CHECK), instead_of=kept)
+        await self._rewrap_check()
         return refused
 
     def destroy_user(self, user_id: str) -> None:
