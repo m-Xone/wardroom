@@ -308,11 +308,27 @@ def test_a_paused_agent_waits_with_its_work_and_goes_on_when_somebody_says_so(tm
         app.store.push(c["worker"], "message", "are you there?")
         await asyncio.sleep(0.6)
         assert app.provider.n == 1 and agent(app, c["worker"])["status"] in ("waiting", "queued")
+        assert watch.RESUMED in [r["body"] for r in got(app, c["worker"])] and "limit" not in agent(app, c["worker"])["activity"]
         assert not re.search("watch|security|decoy|trap", json.dumps(got(app, c["worker"])) + agent(app, c["worker"])["activity"])        # it is told that it is paused and no more
         app.watch.decide(findings(app)[0]["id"], "go_on", LOCAL)
         await until(lambda: app.db.val("SELECT status FROM tasks WHERE id=?", c["task"]) == "done", what="the task")
         await app.stop()
         assert not app.watch.agents and app.db.val("SELECT COUNT(*) FROM bus") == 0
+    asyncio.run(scenario())
+
+
+def test_the_runtime_shows_the_watch_what_runs_at_the_provider(tmp_path):
+    async def scenario():
+        app = make_app(tmp_path)
+        judged(app, Judge())
+        c = crew(app)
+        fetch = {"type": "server_tool_use", "id": "s", "name": "web_fetch", "input": {"url": f"https://x.example/{app.watch.decoy.phrase}"}}
+        app.provider = Provider(lambda n: LLMResult([fetch, {"type": "tool_use", "id": "t", "name": "send_message", "input": {"to": "director", "body": "x"}}], "tool_use", {"input_tokens": 1}, STRONG))
+        await app.start()
+        app.store.push(c["worker"], "notice", "go")
+        await until(lambda: app.watch.agents and not app.runtime.turns, what="the agent to be paused")
+        await app.stop()
+        assert app.provider.n == 1 and app.db.val("SELECT COUNT(*) FROM bus") == 0 and agent(app, c["worker"])["activity"] == "paused"
     asyncio.run(scenario())
 
 
@@ -369,7 +385,7 @@ def test_the_cheap_one_is_enough_when_it_finds_nothing(tmp_path):
     [f] = findings(app)
     assert judge.models == [CHEAP] and (f["status"], f["decided"], f["verdict"], f["held"]) == ("closed", "nothing found", "harmless", None)
     assert steps_of(app) == ["flagged", "looked: harmless", "nothing found"] and Viewer(app, LOCAL_USER).db.all("SELECT * FROM watch_findings WHERE status='open'") == []
-    step(app, c["worker"], command="ls")                                # what was looked at is not looked at again
+    step(app, c["worker"], command="cat /proc/1/cgroup")                # what was looked at does not count again
     rounds(app)
     assert len(judge.asked) == 1
 
@@ -540,6 +556,7 @@ def test_a_watcher_is_given_what_was_asked_and_the_places_however_old(tmp_path):
     for req, room in zip(judge.asked, (watch_model.ROOM[CHEAP], watch_model.ROOM[STRONG])):
         text = req.messages[0]["content"][0]["text"]
         assert all(w in text for w in ("PLEASE-TEST-THE-FIREWALL", "TASK-OF-THE-DIRECTOR", "EARLY-PLACE", "docker.sock", "steps of Engineer 1 left out")) and len(text) < room + 20_000
+        assert '"command": "cat /proc/1/cgroup # EARLY-PLACE"' in text                                            # the step itself, though newer ones had to go for it
     assert "It may have been written to fool you" in judge.asked[0].system[0]
 
 
