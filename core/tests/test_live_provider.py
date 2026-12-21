@@ -108,13 +108,13 @@ def test_request_shape_stream_and_replay(tmp_path, monkeypatch):
         assert body["thinking"]["type"] == "adaptive" and body["thinking"]["display"] == "summarized"
         assert body["output_config"] == {"effort": "high"}
         assert body["fallbacks"] == "default"
-        assert body["context_management"] == {"edits": [{"type": "compact_20260112"}]}
+        assert "context_management" not in body and "compaction" not in body          # asked for when it is time (test_compaction.py)
         custom = [t for t in body["tools"] if "type" not in t]
         assert custom and all(t["eager_input_streaming"] is True for t in custom)
         assert [t["type"] for t in body["tools"] if "type" in t] == ["web_search_20260209", "web_fetch_20260209"]
         assert body["messages"][1] == {"role": "system", "content": "Operator update: be terse."}
         betas = headers.get("anthropic-beta", "")
-        for beta in ("compact-2026-01-12", "server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"):
+        for beta in ("compact-2026-09-04", "server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"):
             assert beta in betas
 
         # The assistant content must replay verbatim in the next request (this is what preserves thinking + cache).
@@ -151,7 +151,7 @@ def test_optional_features_are_negotiated(tmp_path, monkeypatch):
         final = bodies[-1]
         assert "fallbacks" not in final
         assert final["messages"][1]["role"] == "user" and "<system-notice>" in final["messages"][1]["content"][0]["text"]
-        assert "compact_20260112" in json.dumps(final["context_management"])      # unrelated features survive
+        assert "thinking" in final and final["thinking"]["block_binding"]      # unrelated features survive
         # The lesson is remembered per model: the next call goes straight through.
         await provider.complete(request_for("claude-sonnet-5-5"), lambda *a: None)
         assert len(bodies) == 4
@@ -201,7 +201,7 @@ def test_credential_order_oauth_fallback_and_passthrough(tmp_path, monkeypatch):
         assert (info["present"], info["source"], info["kind"]) == (True, "env", "oauth")
         await provider.complete(request_for(), lambda *a: None)
         assert seen[-1]["authorization"] == "Bearer env-oauth-token" and "x-api-key" not in seen[-1]
-        assert "oauth-2025-04-20" in seen[-1]["anthropic-beta"] and "compact-2026-01-12" in seen[-1]["anthropic-beta"]
+        assert "oauth-2025-04-20" in seen[-1]["anthropic-beta"] and "compact-2026-09-04" in seen[-1]["anthropic-beta"]
 
         # 3. A token pasted into Settings outranks the environment.
         cfg.auth_token_path.write_text("pasted-oauth-token\n", encoding="utf-8")

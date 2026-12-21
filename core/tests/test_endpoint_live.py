@@ -98,7 +98,7 @@ def test_the_wire_model_is_the_override_and_the_fallback_variable_comes_second(t
             # server-side fallbacks, Opus does, whatever they are called at the endpoint.
             assert await wire(HAIKU) == "my-haiku" and "fallbacks" not in fake.seen[-1][0]
             assert await wire(OPUS) == "my-opus" and fake.seen[-1][0]["fallbacks"] == "default"
-            assert "context_management" in fake.seen[-1][0] and fake.seen[-1][0]["output_config"] == {"effort": "high"}
+            assert "compact-2026-09-04" in fake.seen[-1][1]["anthropic-beta"] and fake.seen[-1][0]["output_config"] == {"effort": "high"}
 
             app.apply_global_settings({"endpoint": {"model_names": {SONNET: ""}}})
             assert await wire(SONNET) == "sonnet-of-a-variable"                  # field cleared: the variable again
@@ -120,7 +120,7 @@ def test_custom_headers_and_named_variables_reach_the_api(tmp_path, monkeypatch)
             headers = fake.seen[-1][1]
             assert headers["authorization"] == f"Bearer {FAKE_TOKEN}" and "oauth-2025-04-20" in headers["anthropic-beta"]
             assert headers["x-team"] == "blue" and headers["x-gateway-key"] == FAKE_HEADER
-            assert "compact-2026-01-12" in headers["anthropic-beta"] and headers["anthropic-version"]     # the SDK's own are intact
+            assert "compact-2026-09-04" in headers["anthropic-beta"] and headers["anthropic-version"]     # the SDK's own are intact
             # Replaced: the old header is gone, the new one arrives.
             app.apply_global_settings({"endpoint": {"env": {"ANTHROPIC_CUSTOM_HEADERS": "X-Team: green"}}})
             await app.provider.complete(request_for(), quiet)

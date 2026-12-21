@@ -195,6 +195,7 @@ class Keyring:
             raise ValueError("keys cannot stay longer unused than at all")
         self.mode, self._store, self._kms, self._previous, self._recovery = mode, store, kms, tuple(previous), recovery_key
         self._idle, self._max_age, self._clock = idle_seconds, max_age_seconds, clock
+        self.on_forget: Callable[[str], None] | None = None      # told whose keys are gone, to drop what was opened with them
         # Newest last. There are two while an older one, still held by open scopes, runs out.
         self._users: dict[str, list[_Loaded]] = {}
         self._loading: dict[str, asyncio.Task] = {}
@@ -524,6 +525,8 @@ class Keyring:
             self._loading.pop(user_id, None)
             for loaded in self._users.pop(user_id, ()):
                 loaded.forget()
+        if self.on_forget:
+            self.on_forget(user_id)
 
     def close(self) -> None:
         for user_id in {*self._users, *self._loading}:
@@ -551,13 +554,17 @@ class Keyring:
     def sweep(self) -> None:
         """Forget what has run out. Runs by itself while anything is loaded; without it an unused key would only be
         noticed to be too old when somebody next asks for it."""
+        gone = []
         with self.lock:
             for user_id, entries in list(self._users.items()):
                 entries[:] = [e for e in entries if self._alive(e)]
                 if not entries:
                     del self._users[user_id]
+                    gone.append(user_id)
             for key_id in [k for k, (loaded, _) in self._found.items() if loaded.dead]:
                 del self._found[key_id]
+        for user_id in gone if self.on_forget else ():
+            self.on_forget(user_id)
 
     def _plan_sweep(self) -> None:
         try:

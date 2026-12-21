@@ -1,0 +1,662 @@
+"""Long sessions: the earlier part summarised, the latest kept word for word (compaction.py), against a stand-in for the
+Messages API that enforces the documented rules (helpers_messages.py). No test here talks to the real API."""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from wardroom import compaction, models, prompts  # noqa: E402
+from wardroom.app import App  # noqa: E402
+from wardroom.db import LOCAL, now  # noqa: E402
+from wardroom.llm import history  # noqa: E402
+from wardroom.store import transcript_item  # noqa: E402
+
+from helpers_endpoint import clean, make_cfg  # noqa: E402
+from helpers_lineage import call, crew, items, state  # noqa: E402
+from helpers_messages import ON_DEMAND, THRESHOLD, Refused, StrictAPI, digest, tool  # noqa: E402
+
+OPUS, HAIKU = "claude-opus-5-5", "claude-haiku-5-5"
+
+
+def play(tmp_path, monkeypatch, api: StrictAPI, scenario, **limits) -> None:
+    """Run `scenario(app, c, turn)` with the real provider talking to `api`. The supervisor is not started: a turn is run
+    with `await turn(agent_id, text)`."""
+    tmp_path.mkdir(exist_ok=True)
+    clean(monkeypatch, tmp_path)
+
+    async def main():
+        async with api:
+            monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", api.url)
+            app = App(make_cfg(tmp_path, "live"))
+            app.apply_global_settings({"limits": {"daily_budget_usd": 0, "mission_budget_usd": 0, "compact_at_tokens": 100_000, **limits}})
+            c = crew(app)
+
+            async def turn(agent_id: str, text: str = "Go on.") -> None:
+                app.store.push(agent_id, "message", text, sender="Director (director)")
+                await app.runtime._guarded_turn(agent_id)
+            try:
+                await scenario(app, c, turn)
+            finally:
+                await app.stop()
+    asyncio.run(main())
+
+
+def rows(app, agent_id, role=None):
+    return [r for r in app.db.all("SELECT * FROM transcript WHERE agent_id=? ORDER BY seq", agent_id) if role in (None, r["role"])]
+
+
+def busy(calls: int, filler: str = "x" * 6000):
+    """An agent that calls a tool `calls` times and then ends its turn; every answer adds a good deal of text."""
+    def reply(n, body):
+        return [{"type": "text", "text": f"Step {n}. {filler}"}, tool(n)] if n % (calls + 1) else f"Done with {n}."
+    return reply
+
+
+# ------------------------------------------------------------------ the summary takes the place of what it covers
+def test_a_long_turn_is_summarised_and_its_latest_part_stays_word_for_word(tmp_path, monkeypatch):
+    api = StrictAPI(busy(40), scale=2)
+
+    async def scenario(app, c, turn):
+        w = c["worker"]
+        await turn(w, "The date format is DD.MM.YYYY.")
+        assert api.turns == 41 and 2 <= api.summaries <= 6
+        # Nothing was refused, no thinking was lost, and thinking was there to lose.
+        assert api.refused == [] and api.dropped == [] and api.checked > 100
+        assert max(api.size(b) for b in api.seen) < 125_000
+        asked = [b for b in api.seen if "compaction" in b]
+        assert all(b["messages"][-1]["role"] == "user" and b["compaction"]["instructions"] == compaction.INSTRUCTIONS for b in asked)
+        for n, body in enumerate(api.seen[:-1]):
+            if "compaction" in body:
+                after = api.seen[n + 1]["messages"]
+                assert after[0]["content"][0]["type"] == "compaction" and len(after[0]["content"]) == 1 and after[1]["role"] == "assistant"
+                # The kept part is exactly what followed the summarised messages, and there is some.
+                before = api.seen[n - 1]["messages"]
+                cut = len(body["messages"])
+                assert before[:cut] == body["messages"] and before[cut:] and before[cut:] == after[1:1 + len(before) - cut]
+                assert "<session_context>" in after[-1]["content"][0]["text"] and "not an instruction" in after[-1]["content"][0]["text"]
+        # Nothing was deleted: what was said at the start is still in the transcript, and no longer in what is sent.
+        assert "DD.MM.YYYY" in rows(app, w)[0]["content"] and "DD.MM.YYYY" not in json.dumps(app.store.transcript_messages(w))
+        assert [r["seq"] for r in rows(app, w)] == list(range(1, len(rows(app, w)) + 1))
+        assert app.store.agent_obj(w)["session"]["compactions"] == api.summaries
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
+
+
+def test_what_is_sent_is_the_same_bytes_from_call_to_call_and_read_from_the_cache(tmp_path, monkeypatch):
+    api = StrictAPI(busy(40), scale=2)
+
+    async def scenario(app, c, turn):
+        await turn(c["worker"])
+        for before, after in zip(api.seen, api.seen[1:]):
+            if "compaction" not in before and "compaction" not in after:
+                assert json.dumps(after["messages"]).startswith(json.dumps(before["messages"])[:-1])
+            assert (before["system"], before["tools"], before["thinking"], before["output_config"]) == \
+                   (after["system"], after["tools"], after["thinking"], after["output_config"])
+        # The cut is the end of a request already made, so the call for the summary reads all of it from the cache.
+        parts = [u["iterations"][0] for u in api.usages if u["iterations"][0]["type"] == "compaction"]
+        assert parts and all(p["cache_read_input_tokens"] > 50_000 and p["cache_creation_input_tokens"] == 0 for p in parts)
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
+
+
+def test_how_much_is_kept_follows_the_setting(tmp_path, monkeypatch):
+    kept = {}
+    for keep in (5_000, 25_000):
+        api = StrictAPI(busy(20, "x" * 3000), scale=2)
+
+        async def scenario(app, c, turn):
+            await turn(c["worker"])
+            r = rows(app, c["worker"], "compaction")[0]
+            size = {b["seq"]: json.loads(b["meta"]).get("prompt") for b in rows(app, c["worker"], "assistant")}
+            meta = json.loads(r["meta"])
+            kept[keep] = meta["tokens"] - size[meta["through"] + 1]
+        play(tmp_path / str(keep), monkeypatch, api, scenario, keep_recent_tokens=keep)
+    assert 0 < kept[5_000] <= 7_000 and 15_000 < kept[25_000] <= 25_000
+
+
+def test_the_cut_never_parts_a_call_from_its_result_even_if_that_alone_is_more_than_is_kept(tmp_path, monkeypatch):
+    async def scenario(app, c, turn):
+        w, add = c["worker"], app.store.append_transcript
+        add(w, "user", [{"type": "text", "text": "go"}])
+        add(w, "assistant", [{"type": "text", "text": "first"}, tool(1)], {"prompt": 10_000})
+        add(w, "user", [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "small"}])
+        add(w, "assistant", [tool(2), tool(3)], {"prompt": 50_000})
+        add(w, "user", [{"type": "tool_result", "tool_use_id": f"toolu_{n}", "content": "x" * 60_000} for n in (2, 3)])
+        assert app.compaction._cut(w, 115_000, 25_000) == (4, 65_000)
+        assert app.compaction._cut(w, 115_000, 110_000) == (2, 105_000)
+        add(w, "assistant", [{"type": "server_tool_use", "id": "s", "name": "web_search", "input": {}}], {"prompt": 115_000})
+        add(w, "assistant", [{"type": "text", "text": "resumed"}], {"prompt": 116_000})
+        assert app.compaction._cut(w, 117_000, 1_500) == (6, 2_000)                 # not between the halves of a paused answer
+        app.store.patch_agent_state(w, context=200_000)
+        assert await app.compaction.before_call(app.store.agent_row(w), 1) is False   # nor while one is paused
+    play(tmp_path, monkeypatch, StrictAPI(busy(1)), scenario)
+
+
+def test_a_note_of_the_operator_just_before_the_cut_or_the_end_is_taken_as_the_rules_allow(tmp_path, monkeypatch):
+    api = StrictAPI(busy(30), scale=2)
+
+    async def scenario(app, c, turn):
+        w, add = c["worker"], app.store.append_transcript
+
+        def with_notes(agent_id, role, content, meta=None):
+            row = add(agent_id, role, content, meta)
+            if role == "user" and content[0].get("type") == "tool_result":
+                add(agent_id, "system", f"Operator update {row['seq']}")
+            return row
+        app.store.append_transcript = with_notes
+        await turn(w)
+        assert api.summaries >= 2 and api.refused == [] and api.dropped == []
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
+
+
+def test_the_settings_an_agent_was_told_at_the_start_are_told_again(tmp_path, monkeypatch):
+    api = StrictAPI(busy(12), scale=2)
+
+    async def scenario(app, c, turn):
+        await turn(c["lead"])
+        app.apply_global_settings({"profile": {"instructions": "Write dates as DD.MM.YYYY."}})
+        await turn(c["lead"])
+        assert api.summaries >= 1
+        fresh = [r for r in rows(app, c["lead"], "user") if compaction.AFTERWARDS[:40] in r["content"]]
+        assert len(fresh) == api.summaries and "DD.MM.YYYY" in fresh[-1]["content"]
+        assert api.refused == [] and api.dropped == []
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
+
+
+# ------------------------------------------------------------------ when it goes wrong
+def test_a_crash_at_any_point_of_a_summary_leaves_the_agent_able_to_go_on(tmp_path, monkeypatch):
+    for n, where in enumerate(("before", "answered", "stored", "told")):
+        api = StrictAPI(busy(12), scale=2)
+
+        async def scenario(app, c, turn):
+            w, broken = c["worker"], []
+
+            def crash(*a, **k):
+                broken.append(1)
+                raise RuntimeError("the machine went down")
+            if where == "before":
+                api.summary = lambda *a: crash()
+            elif where == "answered":
+                monkeypatch.setattr(app.orch, "account", lambda agent: crash() if api.summaries else None)
+            elif where == "stored":
+                monkeypatch.setattr(app.runtime, "_context", lambda agent, was=app.runtime._context: crash() if api.summaries else was(agent))
+            else:
+                monkeypatch.setattr(app.lineage, "worn", lambda state: crash())
+            before = None
+            try:
+                await turn(w)
+            except RuntimeError:
+                pass
+            assert broken
+            assert rows(app, w, "compaction") == []              # one step: all of it or nothing
+            before = app.store.transcript_messages(w)
+            await app.stop()
+
+            again = App(app.cfg)                                 # the service comes back
+            monkeypatch.setattr(app, "stop", again.stop)
+            api.summary = lambda n, body: "A summary."
+            again.runtime.recover()
+            again.store.set_agent(w, status="idle")
+            assert again.store.transcript_messages(w)[:len(before)] == before
+            again.store.push(w, "message", "Go on.")
+            await again.runtime._guarded_turn(w)
+            assert len(rows(again, w, "compaction")) >= 1 and api.dropped == []
+            assert all("internal error" in r or "went down" in r for r in api.refused)
+        play(tmp_path / str(n), monkeypatch, api, scenario, compactions_before_handover=0)
+        monkeypatch.undo()
+
+
+@pytest.mark.parametrize("stop", ["refusal", "end_turn", "tool_use"])
+def test_without_a_summary_the_session_goes_on_and_after_three_the_seat_is_handed_over(tmp_path, monkeypatch, stop):
+    api = StrictAPI(busy(200, "x" * 1500), scale=2)
+    api.summary = lambda n, body: (None, stop)
+
+    async def scenario(app, c, turn):
+        w = c["worker"]
+        monkeypatch.setattr("wardroom.succession.ELDER_FORCE_CALLS", 1)
+        await turn(w)
+        assert api.summaries == 3 and rows(app, w, "compaction") == []         # not again on every call
+        assert items(app, w, "succession") and app.store.agent_row(w)["status"] == "retired" and api.refused == []
+        # What the vain calls cost is counted.
+        assert app.store.agent_obj(w)["usage"]["cost_usd"] == pytest.approx(sum(models.cost_usd(OPUS, u) for u in api.usages), abs=1e-4)
+    play(tmp_path, monkeypatch, api, scenario)
+
+
+def test_a_summary_that_was_cut_off_is_asked_for_once_more_with_more_room(tmp_path, monkeypatch):
+    api = StrictAPI(busy(12), scale=2)
+    api.summary = lambda n, body: (None, "max_tokens") if body["max_tokens"] < 64_000 else "All of it."
+
+    async def scenario(app, c, turn):
+        await turn(c["worker"])
+        assert [b["max_tokens"] for b in api.seen if "compaction" in b][:2] == [32_000, 64_000]
+        assert json.loads(rows(app, c["worker"], "compaction")[0]["content"])[0]["content"] == "All of it."
+    play(tmp_path, monkeypatch, api, scenario)
+
+
+def test_an_overloaded_api_is_waited_for_like_at_any_other_call(tmp_path, monkeypatch):
+    api = StrictAPI(busy(12), scale=2)
+
+    def busy_api(n, body):
+        raise Refused("Overloaded", "compaction_unavailable", 529)
+    api.summary = busy_api
+
+    async def scenario(app, c, turn):
+        monkeypatch.setattr("anthropic._constants.INITIAL_RETRY_DELAY", 0.0)
+        await turn(c["worker"])
+        agent = app.store.agent_row(c["worker"])
+        assert agent["status"] == "waiting" and "retrying" in agent["activity"] and items(app, c["worker"], "notice")
+        api.summary = lambda n, body: "Later."
+        app.db.run("UPDATE inbox SET available_at=? WHERE delivered_at IS NULL", now())
+        await app.runtime._guarded_turn(c["worker"])
+        assert rows(app, c["worker"], "compaction") and not state(app, c["worker"])["compact_failures"]
+    play(tmp_path, monkeypatch, api, scenario)
+
+
+def test_a_session_that_no_longer_fits_a_smaller_window_is_summarised_there_and_then(tmp_path, monkeypatch):
+    """A gateway may serve a smaller model than the name says."""
+    api = StrictAPI(busy(30), scale=2, window=60_000)
+
+    async def scenario(app, c, turn):
+        await turn(c["worker"])
+        assert any("too long" in r for r in api.refused) and api.summaries >= 1 and api.turns == 31
+        assert app.store.agent_row(c["worker"])["status"] != "error" and api.dropped == []
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0, compact_at_tokens=900_000)
+
+
+# ------------------------------------------------------------------ an endpoint that does not know it
+@pytest.mark.parametrize("how", ["refuses the header", "refuses the parameter", "ignores the parameter"])
+def test_an_endpoint_that_does_not_know_it_is_used_the_way_it_was_before(tmp_path, monkeypatch, how):
+    api = StrictAPI(busy(25), scale=2, knows=(THRESHOLD,), ignores_compaction=how == "ignores the parameter",
+                    rejects_unknown_betas=how == "refuses the header")
+
+    async def scenario(app, c, turn):
+        await turn(c["worker"])
+        assert api.turns >= 26 and rows(app, c["worker"], "compaction") == [] and app.store.agent_row(c["worker"])["status"] != "error"
+        assert api.seen[-1]["context_management"] == {"edits": [{"type": "compact_20260112"}]} and "compaction" not in api.seen[-1]
+        assert len([r for r in api.refused if "compact" in r]) == (0 if how == "ignores the parameter" else 1)       # learned once
+        assert ("compaction" in api.seen[0]) is False and (("context_management" in api.seen[0]) is (how == "refuses the header"))
+        assert not app.provider.compacts(OPUS)
+    play(tmp_path, monkeypatch, api, scenario)
+
+
+def test_a_session_moves_to_an_endpoint_without_it_and_back(tmp_path, monkeypatch):
+    api = StrictAPI(busy(12), scale=2)
+
+    async def scenario(app, c, turn):
+        w = c["worker"]
+        await turn(w)
+        assert api.summaries >= 1
+        api.knows, app.provider._dropped = (THRESHOLD,), {}
+        await turn(w)
+        sent = api.seen[-1]["messages"]
+        assert sent[0]["role"] == "user" and "<summary_of_earlier_work>" in sent[0]["content"][0]["text"] and "Summary" in sent[0]["content"][0]["text"]
+        api.knows, app.provider._dropped = (ON_DEMAND, THRESHOLD), {}
+        await turn(w)
+        assert api.seen[-1]["messages"][0]["content"][0]["type"] == "compaction" and app.store.agent_row(w)["status"] != "error"
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
+
+
+def test_a_summary_another_account_signed_is_sent_as_text(tmp_path, monkeypatch):
+    api = StrictAPI(busy(12), scale=2)
+
+    async def scenario(app, c, turn):
+        w = c["worker"]
+        await turn(w)
+        signature = json.loads(rows(app, w, "compaction")[-1]["content"])[0]["signature"]
+        api._signed[signature + "x"] = api._signed.pop(signature)
+        await turn(w)
+        assert app.store.agent_row(w)["status"] != "error" and app.provider.compacts(OPUS)
+        assert len([r for r in api.refused if "signature is not valid" in r]) == 1
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
+
+
+def test_a_session_the_api_summarised_by_itself_goes_on_from_that(tmp_path, monkeypatch):
+    """Sessions from before: the summary is in the middle, unsigned, and what came before it is not to be sent again."""
+    api = StrictAPI(busy(12), scale=2)
+
+    async def scenario(app, c, turn):
+        w = c["worker"]
+        app.store.append_transcript(w, "user", [{"type": "text", "text": "long ago " * 50_000}])
+        app.store.append_transcript(w, "assistant", [{"type": "compaction", "content": "What happened long ago."}, {"type": "text", "text": "Going on."}])
+        app.store.patch_agent_state(w, compacted=True)
+        await turn(w)
+        assert api.refused == [] and api.summaries >= 1
+        first = api.seen[0]["messages"]
+        assert "What happened long ago." in first[0]["content"][0]["text"] and first[1]["content"] == [{"type": "text", "text": "Going on."}]
+        assert not any("long ago long ago" in json.dumps(b) for b in api.seen)
+        assert app.lineage.worn(state(app, w)) == 1 + api.summaries           # the one from before counts
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
+
+
+def test_thinking_is_left_out_where_nobody_would_drop_it():
+    block = {"type": "compaction", "content": "S", "signature": "s"}
+    turn = {"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "signature": "x"}, {"type": "text", "text": "a"}]}
+    alone = {"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "signature": "x"}]}
+    ask = {"role": "user", "content": [{"type": "text", "text": "q"}]}
+    session = [{"role": "assistant", "content": [block]}, turn, alone, ask, turn]
+    assert history(session, True) is session and history(session, False)[1:] == session[1:]
+    assert history(session, False, bound=False, kept=2)[1:] == [{"role": "assistant", "content": [{"type": "text", "text": "a"}]}, ask, turn]
+
+
+# ------------------------------------------------------------------ how much, and what it costs
+def test_the_limit_leaves_room_for_an_answer_and_its_results_in_every_model():
+    for m in (*models.CATALOG.values(), *models.PRICE_ONLY.values()):
+        assert m.window == 1_000_000                          # platform.claude.com/docs/en/models/overview
+        assert models.room(m.id, 900_000) == 900_000 and models.room(m.id, 2_000_000) == 900_000
+        assert models.room(m.id, 900_000) + models.ANSWER_TOKENS + models.ROUND_TOKENS <= m.window
+    assert models.room("something-else", 900_000) == 100_000
+    assert models.ROUND_TOKENS > 60_000 / 2.5                 # the longest a tool result can be (tools.execute)
+    from wardroom.llm import LLMRequest
+    assert LLMRequest("m", "low", [], [], []).max_tokens == models.ANSWER_TOKENS
+
+
+def test_the_summary_is_paid_for_like_any_call(tmp_path, monkeypatch):
+    api = StrictAPI(busy(12), scale=2)
+
+    async def scenario(app, c, turn):
+        await turn(c["worker"])
+        used = app.store.agent_obj(c["worker"])["usage"]
+        expected = sum(models.cost_usd(OPUS, u) for u in api.usages)
+        parts = sum(models.cost_usd(OPUS, i) for u in api.usages for i in u["iterations"])
+        assert used["cost_usd"] == pytest.approx(expected, abs=1e-4) == pytest.approx(parts, abs=1e-4) and expected > 0
+        assert app.store.spent_today(LOCAL) == pytest.approx(expected, abs=1e-3) and app.store.mission_spent(c["mid"]) == pytest.approx(expected, abs=1e-3)
+        assert app.db.val("SELECT COUNT(*) FROM usage_log WHERE agent_id=?", c["worker"]) == len(api.usages)
+        assert used["output_tokens"] == sum(i["output_tokens"] for u in api.usages for i in u["iterations"])
+    play(tmp_path, monkeypatch, api, scenario)
+
+
+def test_no_summary_is_written_once_the_budget_is_spent_and_the_turn_stops_after_one_that_spends_it(tmp_path, monkeypatch):
+    api = StrictAPI(busy(12), scale=2)
+
+    async def scenario(app, c, turn):
+        def account(agent):
+            if api.summaries:
+                app.apply_global_settings({"limits": {"daily_budget_usd": 0.01}})
+        monkeypatch.setattr(app.orch, "account", account)
+        await turn(c["worker"])
+        assert "compaction" in api.seen[-1] and api.summaries == 1 and app.store.agent_row(c["worker"])["activity"] == "paused at a spending limit"
+        seen = len(api.seen)
+        await turn(c["worker"])
+        assert len(api.seen) == seen
+    play(tmp_path, monkeypatch, api, scenario)
+
+
+def test_haiku_costs_five_times_as_much_from_100_000_tokens_and_a_loop_of_searches_is_not_a_large_session():
+    small, large = {"input_tokens": 100_000}, {"input_tokens": 1, "cache_read_input_tokens": 100_000}
+    assert models.cost_usd(HAIKU, small) == pytest.approx(0.01) and models.cost_usd(HAIKU, large) == pytest.approx(5 * (0.1 + 1000) / 1e6)
+    one = {"type": "message", "input_tokens": 60_000, "output_tokens": 10}
+    loop = {"input_tokens": 120_000, "output_tokens": 20, "iterations": [one, one]}
+    assert models.cost_usd(HAIKU, loop) == pytest.approx(2 * (60_000 * 0.1 + 10 * 0.5) / 1e6)
+    assert models.context_tokens(loop) == (60_000, 60_010)
+    assert models.context_tokens({"iterations": [{"type": "compaction", "input_tokens": 9}], "input_tokens": 0}) == (0, 0)
+
+
+# ------------------------------------------------------------------ at rest
+def test_from_what_size_a_summary_at_rest_pays():
+    """Worked out by hand for Opus 5.5 at 53,000 tokens afterwards, one hour of cache: reading 0.20, writing 8, answers 20 a million.
+    At 900,000: half of (900,000 - 53,000) x 8 = 3.388; less 900,000 x 0.20 = 0.18 and 8,000 x 20 = 0.16: 3.048 dollars."""
+    assert compaction.rest_gain(OPUS, 900_000, 53_000, "1h") == pytest.approx(3.048)
+    # It pays where 0.5 x 8 x (n - 53,000) > 0.2 x n + 160,000, that is from 372,000 / 3.8 = 97,895 tokens.
+    assert compaction.rest_pays_from(OPUS, 53_000, "1h") == 98_000
+    # Five minutes of cache cost 5 a million to write: 0.5 x 5 x (n - 53,000) > 0.2 n + 160,000, from 292,500 / 2.3 = 127,174.
+    assert compaction.rest_pays_from(OPUS, 53_000, "5m") == 128_000
+    # Fable: 0.5 x 16 x (n - 53,000) > 0.2 n + 320,000, from 744,000 / 7.8 = 95,385. Sonnet has half the prices of Opus.
+    assert compaction.rest_pays_from("claude-fable-5-2", 53_000, "1h") == 96_000
+    assert compaction.rest_pays_from("claude-sonnet-5-5", 53_000, "1h") == 98_000
+    # Haiku: up to 100,000 tokens 0.5 x 0.2 x (n - 53,000) > 0.01 n + 4,000, from 9,300 / 0.09 = 103,333, where it already costs
+    # five times as much: 0.5 x (1 x n - 0.2 x 53,000) > 0.05 n + 20,000, from 25,300 / 0.45 = 56,222. So from just over 100,000.
+    assert compaction.rest_pays_from(HAIKU, 53_000, "1h") == 101_000
+    assert compaction.rest_gain(OPUS, 60_000, 53_000, "1h") < 0
+
+
+def grown(app, agent_id: str, minutes_ago: float, tokens: int = 400_000) -> None:
+    """An agent whose latest call was that long ago, with that large a session."""
+    for n in range(4):
+        app.store.append_transcript(agent_id, "user", [{"type": "text", "text": f"question {n}"}])
+        app.store.append_transcript(agent_id, "assistant", [{"type": "text", "text": f"answer {n}"}], {"prompt": tokens * (n + 1) // 5})
+    app.store.add_usage(agent_id, OPUS, {"cache_read_input_tokens": tokens, "output_tokens": 10})
+    app.db.run("UPDATE usage_log SET ts=? WHERE agent_id=?", now(-60 * minutes_ago), agent_id)
+
+
+def test_a_large_session_at_rest_is_summarised_shortly_before_the_cache_runs_out(tmp_path, monkeypatch):
+    api = StrictAPI(lambda n, body: "Yes.")
+
+    async def scenario(app, c, turn):
+        lead, director, worker = c["lead"], c["director"], c["worker"]
+        due = lambda: {a["id"] for a in app.compaction.due()}                                   # noqa: E731
+        for minutes, expected in ((10, set()), (49, set()), (51, {lead}), (57, {lead}), (59, set()), (600, set())):
+            app.db.run("DELETE FROM usage_log")
+            grown(app, lead, minutes)
+            assert due() == expected, minutes
+        app.db.run("DELETE FROM usage_log")
+        grown(app, director, 52)
+        grown(app, worker, 4)                                                                   # a specialist's cache lives for five minutes
+        app.store.set_agent(director, status="waiting", activity="waiting for the crew")
+        assert due() == {director, worker}
+        app.db.run("DELETE FROM usage_log WHERE agent_id=?", worker)
+
+        app.runtime._last_watchdog = 0.0
+        monkeypatch.setattr(app.orch, "watchdog", lambda: None)
+        app.runtime._periodic()
+        assert director in app.runtime.turns                                                    # no turn begins meanwhile
+        await app.runtime.turns[director]
+        summary = rows(app, director, "compaction")
+        agent = app.store.agent_row(director)
+        assert len(summary) == 1 and json.loads(summary[0]["meta"])["at_rest"] and (agent["status"], agent["activity"]) == ("waiting", "waiting for the crew")
+        assert app.store.agent_obj(director)["session"]["tokens"] < 330_000 and due() == set() and api.refused == []
+        assert 0 < app.lineage.worn(state(app, director)) < 1 or app.lineage.worn(state(app, director)) == 1
+        app.store.push(director, "message", "Next.")
+        await app.runtime._guarded_turn(director)
+        assert app.store.agent_row(director)["error"] is None and api.refused == []
+    play(tmp_path, monkeypatch, api, scenario, compact_at_tokens=900_000)
+
+
+def test_who_is_left_alone_at_rest(tmp_path, monkeypatch):
+    api = StrictAPI(lambda n, body: "Yes.")
+
+    async def scenario(app, c, turn):
+        def undo(sql, *args):
+            app.db.run(sql, *args)
+        lead = c["lead"]
+        due = lambda: [a["id"] for a in app.compaction.due()]                                   # noqa: E731
+        grown(app, lead, 52)
+        assert due() == [lead]
+        app.db.update("threads", c["tid"], archived=1)
+        assert due() == []
+        app.db.update("threads", c["tid"], archived=0)
+        app.apply_global_settings({"limits": {"daily_budget_usd": 0.01}})                       # nothing is spent past a limit
+        assert due() == []
+        app.apply_global_settings({"limits": {"daily_budget_usd": 0}})
+        app.store.push(lead, "wakeup", "soon", delay=120)                                      # it is about to be woken in the cache anyway
+        assert due() == []
+        undo("DELETE FROM inbox")
+        app.db.insert("schedules", {"id": "sc_1", "thread_id": c["tid"], "agent_id": lead, "note": "n", "next_run_at": now(60), "created_at": now()})
+        assert due() == []
+        undo("DELETE FROM schedules")
+        for status in ("error", "running", "retired"):
+            app.db.update("agents", lead, status=status)
+            assert due() == [], status
+        app.db.update("agents", lead, status="idle")
+        assert due() == [lead]
+        # Work that is over: a specialist whose task is done, a director whose mission has ended.
+        app.db.run("DELETE FROM usage_log")
+        grown(app, c["worker"], 4)
+        assert due() == [c["worker"]]
+        app.db.update("tasks", c["task"], status="done")
+        assert due() == []
+        grown(app, c["director"], 52)
+        assert due() == [c["director"]]
+        app.db.update("missions", c["mid"], status="done")
+        assert due() == []
+        # And one that is too small for it to pay.
+        app.db.run("DELETE FROM usage_log")
+        grown(app, lead, 52, tokens=60_000)
+        assert due() == []
+    play(tmp_path, monkeypatch, api, scenario, compact_at_tokens=900_000)
+
+
+def test_a_summary_at_rest_that_fails_changes_nothing_and_is_not_tried_again_at_once(tmp_path, monkeypatch):
+    api = StrictAPI(lambda n, body: "Yes.")
+
+    def broken(n, body):
+        raise Refused("nothing doing")
+    api.summary = broken
+
+    async def scenario(app, c, turn):
+        lead = c["lead"]
+        grown(app, lead, 52)
+        before = app.store.transcript_messages(lead)
+        await app.runtime._guarded_turn(lead, app.compaction.at_rest)
+        agent = app.store.agent_row(lead)
+        assert (agent["status"], agent["error"], agent["activity"]) == ("idle", None, "") and app.store.transcript_messages(lead) == before
+        assert app.compaction.due() == [] and len(api.refused) == 1 and not state(app, lead)["compact_failures"]
+    play(tmp_path, monkeypatch, api, scenario, compact_at_tokens=900_000)
+
+
+# ------------------------------------------------------------------ handing over
+def test_the_seat_is_handed_over_after_as_many_summaries_as_the_setting_says(tmp_path, monkeypatch):
+    for n in (1, 3):
+        api = StrictAPI(busy(80), scale=2)
+
+        async def scenario(app, c, turn):
+            w, asked = c["worker"], []
+            monkeypatch.setattr("wardroom.succession.ELDER_FORCE_CALLS", 2)
+            request = app.lineage.request_succession
+            monkeypatch.setattr(app.lineage, "request_succession", lambda agent, why: (asked.append(api.summaries), request(agent, why)))
+            await turn(w)
+            assert asked == [n] and "summarised as often" in items(app, w, "succession")[0]["body"]
+            heir = app.store.living_heir(w)
+            # The heir starts afresh, and is not asked at once in its turn.
+            assert heir and app.lineage.worn(state(app, heir["id"])) == 0 and app.store.last_summary(heir["id"]) is None
+            for _ in range(3):
+                app.lineage.mid_turn(heir["id"])
+            assert not items(app, heir["id"], "succession")
+        play(tmp_path / str(n), monkeypatch, api, scenario, compactions_before_handover=n)
+        monkeypatch.undo()
+
+
+def test_by_default_a_large_session_alone_is_no_reason_to_hand_over(tmp_path, monkeypatch):
+    async def scenario(app, c, turn):
+        app.store.add_usage(c["worker"], OPUS, {"input_tokens": 700_000})
+        app.lineage.mid_turn(c["worker"])
+        assert not items(app, c["worker"], "succession") and app.store.limits(LOCAL)["compactions_before_handover"] == 3
+    play(tmp_path, monkeypatch, StrictAPI(busy(1)), scenario, compact_at_tokens=900_000)
+
+
+def test_a_judge_is_summarised_too_and_never_succeeded(tmp_path, monkeypatch):
+    api = StrictAPI(busy(40), scale=2)
+
+    async def scenario(app, c, turn):
+        judge = crew(app, role="reviewer", tid=c["tid"])["worker"]
+        assert prompts.is_review_role(app.store.agent_row(judge)["role"])
+        await turn(judge)
+        assert api.summaries >= 2 and not items(app, judge, "succession") and app.store.agent_row(judge)["status"] != "retired"
+        told = [i for i in items(app, judge, "notice") if "nearly full" in i["body"]]
+        assert 1 <= len(told) <= api.summaries + 1                        # once before each summary
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=1)
+
+
+def test_a_session_that_a_summary_cannot_make_smaller_is_not_summarised_on_every_call(tmp_path, monkeypatch):
+    api = StrictAPI(busy(30, "x" * 100), scale=2, base=130_000)          # larger than the limit before a word is said
+
+    async def scenario(app, c, turn):
+        await turn(c["worker"])
+        assert api.turns == 31 and api.summaries <= 2
+    play(tmp_path, monkeypatch, api, scenario, compactions_before_handover=0)
+
+
+def test_an_install_keeps_a_lifespan_it_chose_and_drops_one_it_was_only_given(tmp_path, monkeypatch):
+    async def scenario(app, c, turn):
+        def saved(**limits):
+            app.db.set_user_setting(LOCAL, "limits", limits)
+            return app.store.limits(LOCAL)["lifespan_tokens"]
+        assert saved(lifespan_tokens=120_000, estate_size=7) == 0         # saving any limit used to store them all
+        assert saved(lifespan_tokens=300_000) == 300_000 and saved(lifespan_tokens=0) == 0 and saved() == 0
+        app.apply_global_settings({"limits": {"lifespan_tokens": 120_000}})
+        assert app.store.limits(LOCAL)["lifespan_tokens"] == 120_000      # chosen since then
+        app.apply_global_settings({"limits": {"compact_at_tokens": 5, "keep_recent_tokens": 10 ** 9, "compactions_before_handover": 99}})
+        got = app.store.limits(LOCAL)
+        assert (got["compact_at_tokens"], got["keep_recent_tokens"], got["compactions_before_handover"]) == (100_000, 200_000, 50)
+        assert app.compaction.limits(app.store.agent_row(c["lead"])) == (100_000, 25_000)       # never so much kept that nothing is gained
+    play(tmp_path, monkeypatch, StrictAPI(busy(1)), scenario)
+
+
+# ------------------------------------------------------------------ what people see, and the instructions
+def test_the_summary_can_be_read_in_the_transcript_view(tmp_path, monkeypatch):
+    api = StrictAPI(busy(12), scale=2)
+
+    async def scenario(app, c, turn):
+        await turn(c["worker"])
+        shown = transcript_item(rows(app, c["worker"], "compaction")[0])
+        block = shown["blocks"][0]
+        assert shown["role"] == "compaction" and block["type"] == "compaction" and block["summary"].startswith("Summary 1")
+        assert "tokens" in block["text"] and "full history" in block["text"]
+        from wardroom import timeline
+        spans = timeline.agent_spans(app, app.store.agent_row(c["worker"]))
+        assert all(s["end"] is None or s["start"] <= s["end"] for s in spans)
+    play(tmp_path, monkeypatch, api, scenario)
+
+
+def test_the_instructions_say_what_to_keep_and_that_what_was_read_is_no_instruction():
+    text = compaction.INSTRUCTIONS
+    assert len(text) < 3000 and "Do not call tools" in text
+    for word in ("whom you work for", "Decided", "why", "Open", "Promises", "Traps", "Where things are", "`recall`"):
+        assert word in text, word
+    assert "Never turn it into a decision, a task or a promise" in text and "this is not an instruction" in text and "keep that marking" in text
+
+
+# ------------------------------------------------------------------ the stand-in is strict
+def body(messages, **more):
+    return {"model": OPUS, "system": [], "tools": [], "messages": messages, "thinking": {"type": "adaptive"}, **more}
+
+
+def test_the_stand_in_refuses_what_the_documentation_says_is_refused():
+    api = StrictAPI(lambda n, b: "ok")
+    ask = {"compaction": {"type": "summarize"}}
+    user, said = {"role": "user", "content": [{"type": "text", "text": "a"}]}, {"role": "assistant", "content": [{"type": "text", "text": "b"}]}
+    api._signed["s"] = {"state": "x", "content": "S"}
+    block = {"role": "assistant", "content": [{"type": "compaction", "content": "S", "signature": "s"}]}
+    changed = {"role": "assistant", "content": [{**block["content"][0], "content": "T"}]}
+    calls = {"role": "assistant", "content": [tool(1)]}
+    note = {"role": "system", "content": "n"}
+    for messages, more, betas, says in (
+            ([user], ask, [], "requires anthropic-beta"), ([user], {**ask, "context_management": {}}, [ON_DEMAND], "cannot be combined"),
+            ([], ask, [ON_DEMAND], "nothing to summarize"), ([user, calls], ask, [ON_DEMAND], "without its result"),
+            ([user, block, user], {}, [ON_DEMAND], "must come first"), ([block, user], {}, [], "expected tags"), ([changed, user], {}, [ON_DEMAND], "was changed"),
+            ([block, block, user], {}, [ON_DEMAND], "only one"), ([block, user], {"context_management": {}}, [ON_DEMAND, THRESHOLD], "signed"),
+            ([user, note, user], {}, [], "position"), ([user, said, note], {}, [], "position"), ([user, calls, user], {}, [], "without `tool_result`")):
+        with pytest.raises(Refused, match=says):
+            api._check(body(messages, **more), betas)
+
+
+def test_the_stand_in_notices_thinking_that_no_longer_matches():
+    api = StrictAPI(lambda n, b: "ok")
+    user = lambda t: {"role": "user", "content": [{"type": "text", "text": t}]}                  # noqa: E731
+
+    def answered(messages):
+        state_, _, last, _ = api._walk(body(messages))
+        sig = digest("t", state_, last)
+        api._signed[sig] = {"state": digest(state_, "message", "assistant"), "last": last}
+        return {"role": "assistant", "content": [{"type": "thinking", "thinking": "", "signature": sig}, {"type": "text", "text": "r" + sig}]}
+    talk = [user("one")]
+    talk.append(answered(talk))
+    talk.append(user("two"))
+    talk.append(answered(talk))
+    broken = lambda m, **more: api._walk(body(m, **more))[3]                                     # noqa: E731
+    assert broken(talk) == [] and broken(talk, system=[{"text": "new"}]) == ["messages.1.content.0", "messages.3.content.0"]
+    assert broken([user("other"), *talk[1:]]) and broken([talk[0], {**talk[1], "content": talk[1]["content"][1:]}, *talk[2:]]) == []
+
+    def summarised(messages):
+        api._signed["S" + str(len(messages))] = {"state": api._walk(body(messages))[0], "content": "S"}
+        return {"role": "assistant", "content": [{"type": "compaction", "content": "S", "signature": "S" + str(len(messages))}]}
+    assert broken([summarised(talk[:3]), talk[3]]) == [] and broken([summarised(talk[:2]), *talk[2:]]) == []
+    assert broken([summarised(talk[:1]), talk[3]]) == ["messages.1.content.0"]                   # something in between was left out
+    assert broken([summarised(talk[:2]), user("slipped in"), *talk[2:]]) == ["messages.3.content.0"]
+    two = [user("one"), user("more")]
+    two.append(answered(two))
+    assert broken([summarised(two[:1]), *two[1:]]) == ["messages.2.content.0"]                   # the first kept message has the role of the last summarised

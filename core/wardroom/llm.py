@@ -7,7 +7,8 @@ LiveProvider talks to the Claude API. The request shape is built for long-lived 
   top-level automatic caching that follows the growing transcript.
 * Transcripts are append-only and replayed verbatim (thinking blocks included), which is what keeps both the
   prompt cache and preserved thinking valid across thousands of turns.
-* Server-side compaction so a permanent agent never runs out of context.
+* Summaries of a long session are written by the API when Wardroom asks for one (compaction.py), and take the place of
+  what they cover. Where the API does not know that, it summarises by itself at a threshold, as it did before.
 * Server-side refusal fallbacks so a classifier false positive doesn't stall a mission.
 * Optional features are negotiated: if the API rejects one for a model, it is dropped for that model and the
   request is retried, rather than failing the agent.
@@ -56,6 +57,8 @@ class LLMRequest:
     messages: list[dict]
     max_tokens: int = 64000
     tail_ttl: str = "5m"            # cache TTL for the conversation tail: "5m" | "1h"
+    compact: str = ""               # not a turn: ask for a summary of `messages`, following these instructions
+    kept: int = 0                   # how many messages after a leading summary are older than the summary itself
     hints: dict = field(default_factory=dict)   # structured context for MockProvider; ignored by LiveProvider
 
 
@@ -77,11 +80,12 @@ class Provider(Protocol):
 
 # ------------------------------------------------------------------------------------------------ live
 
-ALL_FEATURES = {"compaction", "fallbacks", "binding", "mid_system", "ttl1h", "eager", "summaries"}
+ALL_FEATURES = {"ondemand", "compaction", "fallbacks", "binding", "mid_system", "ttl1h", "eager", "summaries"}
 
 # Substrings of a 400 message -> the optional feature to drop before retrying.
 CULPRITS = [
     ("fallback", "fallbacks"),
+    ("compact", "ondemand"),        # summaries on request; without them, `compaction`: at the API's own threshold
     ("compact", "compaction"),
     ("context_management", "compaction"),
     ("block_binding", "binding"),
@@ -91,6 +95,43 @@ CULPRITS = [
     ("ttl", "ttl1h"),
     ("display", "summaries"),
 ]
+
+# Said of a summary that this endpoint did not write, or that was changed on the way: it can still be sent as text.
+NOT_OURS = ("compaction_signature_invalid", "compaction_content_mismatch")
+
+
+def is_summary(block: object) -> bool:
+    return isinstance(block, dict) and block.get("type") == "compaction"
+
+
+def without_thinking(m: dict) -> dict:
+    return m if m["role"] != "assistant" else {**m, "content": [b for b in m["content"] if b.get("type") not in ("thinking", "redacted_thinking")]}
+
+
+def history(messages: list[dict], signed: bool, bound: bool = True, kept: int = 0) -> list[dict]:
+    """The session as this endpoint can take it. A signed summary goes first, as it came, where `signed` summaries are
+    understood; elsewhere its text does. The other way round, a summary the API wrote at its own threshold has no
+    signature: it goes as text too, and nothing from before it is sent. Thinking from before a summary that is sent as text
+    no longer matches what precedes it. The API drops it where it was told to (`bound`); elsewhere it is left out here."""
+    def as_text(block: dict) -> dict:
+        return {"role": "user", "content": [{"type": "text", "text": f"<summary_of_earlier_work>\n{block['content']}\n</summary_of_earlier_work>"}]}
+    if signed:
+        at = max((i for i, m in enumerate(messages) if m["role"] == "assistant" and any(is_summary(b) and not b.get("signature") for b in m["content"])), default=None)
+        if at is None:
+            return messages
+        blocks = messages[at]["content"]
+        n = max((i for i, b in enumerate(blocks) if is_summary(b) and b.get("content")), default=None)
+        if n is None:                        # it tried and wrote nothing
+            return history([{**m, "content": [b for b in m["content"] if not is_summary(b)]} if i == at else m for i, m in enumerate(messages)], signed)
+        rest = [{**messages[at], "content": blocks[n + 1:]}] if blocks[n + 1:] else []
+        return [as_text(blocks[n]), *rest, *messages[at + 1:]]
+    first = messages[0]["content"] if messages else None
+    if not isinstance(first, list) or not first or not is_summary(first[0]) or not first[0].get("signature"):
+        return messages
+    rest = messages[1:]
+    if not bound:
+        rest = [m for m in (without_thinking(m) if i < kept else m for i, m in enumerate(rest)) if m["content"]]
+    return [as_text(first[0]), *rest]
 
 
 class LiveProvider:
@@ -102,6 +143,7 @@ class LiveProvider:
         self._client = None
         self._client_key: tuple | None = None
         self._dropped: dict[str, set[str]] = {}
+        self._as_text: set[str] = set()          # signatures of summaries this endpoint did not accept
 
     # -- credentials -----------------------------------------------------------------------------
     # Resolution order (first match wins). Nothing here ever returns, logs or copies a secret.
@@ -194,18 +236,29 @@ class LiveProvider:
         if not m.fallbacks:
             feats.discard("fallbacks")
         if not m.compaction:
-            feats.discard("compaction")
+            feats -= {"compaction", "ondemand"}
         if not m.mid_system:
             feats.discard("mid_system")
         return feats - self._dropped.get(model_id, set())
 
+    def compacts(self, model_id: str) -> bool:
+        """Whether a summary can be asked for."""
+        return "ondemand" in self._features(model_id)
+
+    def cannot_compact(self, model_id: str) -> None:
+        """It was asked for a summary and answered as if it had been a turn: whoever is there does not know the parameter."""
+        self._dropped.setdefault(model_id, set()).add("ondemand")
+
+    def cache_ttl(self, model_id: str, wanted: str) -> str:
+        return wanted if "ttl1h" in self._features(model_id) else "5m"
+
     @staticmethod
     def _messages(messages: list[dict], mid_system: bool) -> list[dict]:
-        if mid_system:
-            return messages
+        def out_of_place(i: int) -> bool:          # a system message is only taken at the end, or before an answer
+            return next((m["role"] for m in messages[i:] if m["role"] != "system"), "") == "user"
         out = []
-        for m in messages:
-            if m["role"] == "system":
+        for i, m in enumerate(messages):
+            if m["role"] == "system" and (not mid_system or out_of_place(i)):
                 out.append({"role": "user", "content": [
                     {"type": "text", "text": f"<system-notice>\n{m['content']}\n</system-notice>"}]})
             else:
@@ -229,6 +282,13 @@ class LiveProvider:
             # degrade (drop the unreadable block) instead of failing the agent.
             thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
             betas.append("thinking-binding-controls-2026-08-01")
+        first = req.messages[0]["content"] if req.messages else None
+        refused = isinstance(first, list) and bool(first) and is_summary(first[0]) and first[0].get("signature") in self._as_text
+        sent = req.messages
+        if "ondemand" not in feats or refused:
+            sent = history(sent, False, "binding" in feats, req.kept)
+        if "ondemand" in feats:
+            sent = history(sent, True)
         kw: dict = dict(
             # The name this model goes by at the user's endpoint, if they set one. Only this string changes: features,
             # prices and everything stored keep the catalogue id in `req.model`.
@@ -236,15 +296,19 @@ class LiveProvider:
             max_tokens=req.max_tokens,
             system=system,
             tools=tools,
-            messages=self._messages(req.messages, "mid_system" in feats),
+            messages=self._messages(sent, "mid_system" in feats),
             thinking=thinking,
             output_config={"effort": req.effort},
             cache_control=long_ttl if req.tail_ttl == "1h" else {"type": "ephemeral"},
         )
-        if "compaction" in feats:
+        if "ondemand" in feats:             # on every request, so that a gateway that refuses it says so early and not at the first summary
+            betas.append("compact-2026-09-04")
+            if req.compact:
+                kw["compaction"] = {"type": "summarize", "instructions": req.compact}
+        elif "compaction" in feats:
             betas.append("compact-2026-01-12")
             kw["context_management"] = {"edits": [{"type": "compact_20260112"}]}
-        if "fallbacks" in feats:
+        if "fallbacks" in feats and not req.compact:      # a summary that is declined does not fall back
             betas.append("server-side-fallback-2026-07-01")
             kw["fallbacks"] = "default"
         if betas:
@@ -300,10 +364,19 @@ class LiveProvider:
         feats = self._features(req.model)
         json_retries = 0
         while True:
+            if req.compact and "ondemand" not in feats:
+                raise LLMError("unsupported", "This endpoint does not write summaries on request.")
             try:
                 return await self._stream(self._kwargs(req, feats), on_delta)
             except anthropic.BadRequestError as e:
                 text = str(e).lower()
+                if "prompt is too long" in text:
+                    raise LLMError("too_long", f"The session no longer fits the model: {e}") from e
+                block = req.messages[0]["content"][0] if req.messages and isinstance(req.messages[0]["content"], list) and req.messages[0]["content"] else {}
+                if is_summary(block) and block.get("signature") not in self._as_text and any(code in text for code in NOT_OURS):
+                    self._as_text.add(block.get("signature"))
+                    logging.getLogger("wardroom.llm").warning("the API did not accept a summary written earlier; it is sent as text from now on: %s", str(e)[:300])
+                    continue
                 culprit = next((f for needle, f in CULPRITS if needle in text and f in feats), None)
                 if culprit is None:
                     raise LLMError("bad_request", f"The API rejected the request: {e}") from e
@@ -327,7 +400,7 @@ class LiveProvider:
             except anthropic.APIStatusError as e:
                 if e.status_code >= 500:
                     raise LLMError("overloaded", f"Claude API error {e.status_code}: {e}", retryable=True) from e
-                raise LLMError("other", f"Claude API error {e.status_code}: {e}") from e
+                raise LLMError("too_long" if e.status_code == 413 else "other", f"Claude API error {e.status_code}: {e}") from e
             except anthropic.APIConnectionError as e:
                 raise LLMError("connection", f"Could not reach the Claude API: {e}{custom}", retryable=True) from e
             except anthropic.AnthropicError as e:
@@ -365,6 +438,8 @@ class MockProvider:
         return {"present": True, "source": "mock", "kind": "none", "detail": "Scripted offline model; no credentials are used"}
 
     async def complete(self, req: LLMRequest, on_delta: DeltaFn) -> LLMResult:
+        if req.compact:
+            return self._summary(req)
         h = req.hints
         role = h.get("role", "lead")
         if role == "lead":
@@ -392,6 +467,16 @@ class MockProvider:
         usage = {"input_tokens": 40, "output_tokens": max(len(text) // 4, 1) + 20 * len(calls),
                  "cache_read_input_tokens": prompt_chars // 4, "cache_creation_input_tokens": 60}
         return LLMResult(content, "tool_use" if calls else "end_turn", usage, req.model)
+
+    def compacts(self, model_id: str) -> bool:
+        return True
+
+    @staticmethod
+    def _summary(req: LLMRequest) -> LLMResult:
+        size = sum(len(str(m.get("content", ""))) for m in req.messages) // 4
+        block = {"type": "compaction", "content": f"(mock model) Summary of {len(req.messages)} messages.", "signature": "mock_" + secrets.token_hex(6)}
+        return LLMResult([block], "compaction", {"input_tokens": 0, "output_tokens": 0, "iterations": [
+            {"type": "compaction", "input_tokens": 40, "output_tokens": 300, "cache_read_input_tokens": size, "cache_creation_input_tokens": 0}]}, req.model)
 
     @staticmethod
     def _done(h: dict) -> set[str]:

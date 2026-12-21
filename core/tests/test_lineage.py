@@ -285,11 +285,12 @@ def test_consult_ancestors_searches_the_line_nearest_first(tmp_path):
     assert [(a["name"], a["generation"]) for a in out["ancestors"]] == [("Engineer 2", 2), ("Engineer 1", 1)]
     near, far = out["ancestors"]
     assert near["testament"].startswith("Handover: the staging database") and len(near["testament"]) == 1500 and near["snippets"] == []
-    assert far["testament"] is None and [s["from"] for s in far["snippets"]] == ["the output it got", "what it wrote", "what it ran", "what it was sent"]
-    at = long.index("Staging Database")                                            # 300 characters either side of the match
-    assert far["snippets"][1]["text"] == "… " + long[at - 300:at + len("Staging Database") + 300] + " …"
-    assert far["snippets"][3]["text"] == '<item kind="message" from="Director">Use the staging database for the dry run.</item>'
-    assert "staging database dump" in far["snippets"][0]["text"]                   # commands and their output are evidence too
+    assert far["testament"] is None
+    by = {s["from"]: s["text"] for s in far["snippets"]}                           # commands and their output are evidence too
+    assert set(by) == {"the output it got", "what it wrote", "what it ran", "what it was sent"} and len(far["snippets"]) == 4
+    assert by["what it wrote"] == long
+    assert by["what it was sent"] == '<item kind="message" from="Director">Use the staging database for the dry run.</item>'
+    assert "staging database dump" in by["the output it got"]
     assert not any("session_context" in s["text"] for s in far["snippets"])
     assert len(call(app, me, "consult_ancestors", query="staging database", limit=1)[0]["ancestors"][1]["snippets"]) == 1
     assert call(app, me, "consult_ancestors", query="no such words")[0]["ancestors"][1]["snippets"] == []

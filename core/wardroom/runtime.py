@@ -41,6 +41,7 @@ OUTAGE_AFTER = 3               # consecutive failures of one agent, with no succ
 PROBE_SECONDS = (30, 60, 120, 300)      # while it is down, one agent tries again this often (the last one repeats)
 LEAD_SLOTS = 6                 # turns leads may take on top of the agent limit, so the user can always reach one
 DIRECTOR_SLOTS = 2             # ... and directors, so a full crew cannot keep its own director from running
+CUT_OFF = ("max_tokens", "model_context_window_exceeded")
 INTERRUPTED_TOOL = ("Interrupted: the system restarted before this tool call finished, so its effects are unknown. "
                     "Check the current state before retrying.")
 
@@ -282,6 +283,9 @@ class Runtime:
             self._last_watchdog = time.monotonic()
             self.app.orch.watchdog()
             asyncio.create_task(self._reap())
+            for a in [] if self.outage else self.app.compaction.due():       # large sessions at rest, before the prompt cache runs out
+                self.turn_seats[a["id"]] = (a["role"], self.store.owner_of(a["thread_id"]))
+                self.turns[a["id"]] = asyncio.create_task(self._guarded_turn(a["id"], self.app.compaction.at_rest))
 
     async def _reap(self) -> None:
         try:
@@ -326,16 +330,17 @@ class Runtime:
         self.poke()
 
     # ================================================================== a turn
-    async def _guarded_turn(self, agent_id: str) -> None:
+    async def _guarded_turn(self, agent_id: str, work=None) -> None:
+        """`work`: what to do for a resting agent in the place of a turn; its status is not touched for that."""
         try:
             if self.app.db.seal:
                 thread = self.app.db.val("SELECT thread_id FROM agents WHERE id=?", agent_id)
                 await self.app.db.seal.warm([self.store.namespace_of(thread)] if thread else [])
-            await self._turn(agent_id)
+            await (work or self._turn)(agent_id)
         except asyncio.CancelledError:
             if self._resting(agent_id):
                 self._rest(agent_id)
-            else:
+            elif work is None:
                 self.app.db.run("UPDATE agents SET status='idle', activity='' WHERE id=? AND status != 'retired'", agent_id)
             raise
         except CryptoError as e:
@@ -473,8 +478,14 @@ class Runtime:
             system=prompts.system_blocks(agent["role"]),
             tools=self._tool_lists["lead" if agent["role"] == "lead" else "crew"],
             messages=self.store.transcript_messages(agent["id"]),
-            tail_ttl="1h" if agent["role"] in ("lead", "director") else "5m",
+            tail_ttl=self.tail_ttl(agent["role"]),
+            kept=(self.store.last_summary(agent["id"]) or {}).get("kept", 0),
             hints=hints)
+
+    @staticmethod
+    def tail_ttl(role: str) -> str:
+        """How long the prompt cache keeps the conversation of an agent: those who often wait for people or for a crew, longer."""
+        return "1h" if role in ("lead", "director") else "5m"
 
     async def _call_model(self, agent: dict, req: LLMRequest, turn: int) -> LLMResult:
         emit, aid, tid = self.app.events.emit, agent["id"], agent["thread_id"]
@@ -554,8 +565,15 @@ class Runtime:
                 held = self.app.orch.spending_hold(agent)
                 if held:
                     raise Held(held)
+                if await self.app.compaction.before_call(agent, turn):
+                    continue          # that was a call too: look again at whether to go on
                 store.set_agent(agent_id, activity="thinking", last_active_at=now())
-                res = await self._call_model(agent, self._request(agent, inbox_hint, result_hint), turn)
+                try:
+                    res = await self._call_model(agent, self._request(agent, inbox_hint, result_hint), turn)
+                except LLMError as e:
+                    if e.kind == "too_long" and await self.app.compaction.before_call(agent, turn, overflow=True):
+                        continue
+                    raise
                 made += 1
                 store.add_usage(agent_id, models.billing_id(res.model, agent["model"]), res.usage)
                 self.app.lineage.note_birth(agent_id)
@@ -569,14 +587,14 @@ class Runtime:
                     self._refused(agent, res)
                     break
                 if res.content:
-                    store.append_transcript(agent_id, "assistant", res.content)
-                if any(b.get("type") == "compaction" for b in res.content):
-                    store.patch_agent_state(agent_id, compacted=True)      # it has outgrown its context, whatever its size now
+                    store.append_transcript(agent_id, "assistant", res.content, {"prompt": models.context_tokens(res.usage)[0]})
+                if any(b.get("type") == "compaction" and b.get("content") for b in res.content):
+                    self.app.lineage.note_compacted(agent_id)      # by the API itself, at its own threshold
                 if res.stop_reason == "pause_turn":
                     continue          # a server-side tool loop paused; re-sending resumes it
                 calls = [b for b in res.content if b.get("type") == "tool_use"]
                 if not calls:
-                    if res.stop_reason == "max_tokens" and continuations < 3:
+                    if res.stop_reason in CUT_OFF and continuations < 3:
                         continuations += 1
                         store.append_transcript(agent_id, "user", [{"type": "text", "text":
                             "Your reply was cut off by the output limit. Continue exactly where you stopped."}],
@@ -586,7 +604,7 @@ class Runtime:
                     break
 
                 # ---- tool round
-                if res.stop_reason == "max_tokens":
+                if res.stop_reason in CUT_OFF:
                     outcomes = [("This tool call was cut off by the output limit and was NOT executed. Retry it with a "
                                  "smaller input (for large files, write in several steps).", True)] * len(calls)
                 else:

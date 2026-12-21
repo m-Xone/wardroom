@@ -20,10 +20,13 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   "max_review_rounds": 3, "mission_budget_usd": 20.0, "daily_budget_usd": 100.0,
                   # minutes after which the lead reminds the user, once, of a question they have not answered; 0 = never
                   "question_reminder_minutes": 0,
-                  # Lineage (lineage.py). lifespan_tokens: prompt size at which an agent is asked to hand its seat to
-                  # an heir (0 = agents never retire of old age). estate_size: active lessons kept per bucket.
+                  # Long sessions (compaction.py): the size at which an agent's earlier history is summarised, how much of
+                  # the latest is kept word for word, and after how many summaries it hands its seat to an heir (0 = never)
+                  "compact_at_tokens": 900_000, "keep_recent_tokens": 40_000, "compactions_before_handover": 3,
+                  # Lineage (lineage.py). lifespan_tokens: a prompt size at which an agent is asked to hand over whatever
+                  # it was summarised (0 = none). estate_size: active lessons kept per bucket.
                   # legacy_reflection: 1 = an agent whose work has settled is asked once what to pass on; 0 = never.
-                  "lifespan_tokens": 120_000, "estate_size": 12, "legacy_reflection": 1,
+                  "lifespan_tokens": 0, "estate_size": 12, "legacy_reflection": 1,
                   # 1 = a crew mission's report is checked by an independent inspector before it is delivered
                   # (acceptance.py); 0 = it is delivered as soon as the director hands it in.
                   "acceptance": 1,
@@ -40,6 +43,7 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
 
 FAIR_SHARE = {"max_agents_per_user": 6, "daily_budget_per_user_usd": 100.0}        # the two above, where people sign in
 AWAY_DAYS = 30
+OLD_LIFESPAN = 120_000         # the default until sessions were summarised at a size the user sets
 
 TERMINAL_TASK = ("done", "failed", "cancelled")
 # `disputed`: the review rounds ran out with reviewers still objecting. The author's part is over, but the task is not
@@ -159,7 +163,10 @@ class Store(MemoryMixin):
         return {k: saved.get(k, standard[k]) for k in SHARED_LIMITS}
 
     def limits(self, user_id: str | None) -> dict:
-        return {**DEFAULT_LIMITS, **self._own(user_id, "limits"), **self.shared_limits()}
+        own = self._own(user_id, "limits")
+        if "compact_at_tokens" not in own and own.get("lifespan_tokens") == OLD_LIFESPAN:
+            own = {k: v for k, v in own.items() if k != "lifespan_tokens"}       # not their choice: saving any limit stored them all
+        return {**DEFAULT_LIMITS, **own, **self.shared_limits()}
 
     def daily_cap(self, user_id: str | None) -> tuple[float, bool]:
         """What this user's agents may cost today (0 = no limit), and whether that is the install's rule for everyone
@@ -292,7 +299,8 @@ class Store(MemoryMixin):
             row = self.agent_row(row)
         pending = self.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL", row["id"])
         tokens = self.age_tokens(row["id"])
-        lifespan = int(self.limits(self.owner_of(row["thread_id"])).get("lifespan_tokens") or 0)
+        limits, state = self.limits(self.owner_of(row["thread_id"])), json.loads(row.get("state") or "{}")
+        lifespan = int(limits.get("lifespan_tokens") or 0)
         return {
             "id": row["id"], "thread_id": row["thread_id"], "mission_id": row["mission_id"], "task_id": row["task_id"],
             "role": row["role"], "name": row["name"], "model": row["model"], "effort": row["effort"],
@@ -301,14 +309,20 @@ class Store(MemoryMixin):
             "usage": {**ZERO_USAGE, **json.loads(row["usage"])}, "error": row["error"],
             # lineage: who it descends from, who took its seat over, and how far through its life it is
             "parent_id": row.get("parent_id"), "heir_id": row.get("heir_id"), "generation": row.get("generation") or 1,
-            "retired_at": row.get("retired_at"), "elder": bool(json.loads(row.get("state") or "{}").get("elder")),
+            "retired_at": row.get("retired_at"), "elder": bool(state.get("elder")),
             "age": {"tokens": tokens, "lifespan": lifespan,
                     "pct": round(100 * tokens / lifespan, 1) if lifespan else 0.0},
+            # how large its session may get before the earlier part is summarised, and how often it has been
+            "session": {"tokens": tokens, "compact_at": models.room(row["model"], int(limits["compact_at_tokens"])),
+                        "compactions": int(state.get("compactions") or 0), "handover_after": int(limits["compactions_before_handover"])},
         }
 
     def age_tokens(self, agent_id: str) -> int:
         """An agent's age: the prompt size of its most recent model request (uncached input + cache read + cache
-        write). That is how much it carries into every further call, which is what succession exists to shed."""
+        write). That is how much it carries into every further call."""
+        known = self.agent_state(agent_id).get("prompt")
+        if known is not None:
+            return known
         row = self.db.one("SELECT input_tokens, cache_read_tokens, cache_write_tokens FROM usage_log WHERE agent_id=? "
                           "ORDER BY id DESC LIMIT 1", agent_id)
         return sum(row[k] or 0 for k in row) if row else 0
@@ -439,9 +453,20 @@ class Store(MemoryMixin):
         self.events.emit("agent.step", {"agent_id": agent_id, "item": item}, thread_id, agent_id)
         return row
 
-    def transcript_messages(self, agent_id: str) -> list[dict]:
-        rows = self.db.all("SELECT role, content FROM transcript WHERE agent_id=? ORDER BY seq", agent_id)
-        return [{"role": r["role"], "content": json.loads(r["content"])} for r in rows]
+    def last_summary(self, agent_id: str) -> dict | None:
+        """The row that stands for an agent's earlier history, if some of it was summarised: {seq, content, through, kept}.
+        `through` is the last row it covers. Nothing it covers is deleted (compaction.py)."""
+        row = self.db.one("SELECT seq, content, meta FROM transcript WHERE agent_id=? AND role='compaction' ORDER BY seq DESC LIMIT 1", agent_id)
+        return {"seq": row["seq"], "content": json.loads(row["content"]), **json.loads(row["meta"])} if row else None
+
+    def transcript_messages(self, agent_id: str, before: int | None = None) -> list[dict]:
+        """What the model is sent: the latest summary, if there is one, and every row after what it covers. The same rows give
+        the same messages every time, which the prompt cache and the thinking in them depend on. `before`: only rows up to there."""
+        summary = self.last_summary(agent_id)
+        rows = self.db.all("SELECT role, content FROM transcript WHERE agent_id=? AND seq > ? AND seq < ? AND role != 'compaction' ORDER BY seq",
+                           agent_id, summary["through"] if summary else 0, before if before is not None else 1 << 62)
+        head = [{"role": "assistant", "content": summary["content"]}] if summary else []
+        return head + [{"role": r["role"], "content": json.loads(r["content"])} for r in rows]
 
     # ------------------------------------------------------------------ missions / tasks / bus
     def mission_row(self, mission_id: str) -> dict:
@@ -607,6 +632,13 @@ class Store(MemoryMixin):
         delta = {"input_tokens": usage.get("input_tokens") or 0, "output_tokens": usage.get("output_tokens") or 0,
                  "cache_read_tokens": usage.get("cache_read_input_tokens") or 0,
                  "cache_write_tokens": usage.get("cache_creation_input_tokens") or 0, "cost_usd": cost}
+        for part in models.summary_usage(usage):           # which the API leaves out of its totals
+            for key, name in (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
+                              ("cache_read_tokens", "cache_read_input_tokens"), ("cache_write_tokens", "cache_creation_input_tokens")):
+                delta[key] += part.get(name) or 0
+        prompt, context = models.context_tokens(usage)
+        if prompt:                                         # not of a request for a summary, which is no turn of the session
+            self.patch_agent_state(agent_id, prompt=prompt, context=context)
         total = {**ZERO_USAGE, **json.loads(agent["usage"])}
         for k, v in delta.items():
             total[k] = round(total[k] + v, 6) if k == "cost_usd" else total[k] + v
@@ -671,11 +703,18 @@ def _server_result_summary(block: dict) -> str:
     return "result"
 
 
+def _summary_line(meta: dict) -> str:
+    size = f" when the session had grown to about {meta['tokens']:,} tokens" if meta.get("tokens") else ""
+    return f"Earlier work was summarised{size}{', while the agent was at rest' if meta.get('at_rest') else ''}. The full history above is kept."
+
+
 def transcript_item(row: dict) -> dict:
     content = json.loads(row["content"]) if isinstance(row["content"], str) else row["content"]
     meta = json.loads(row["meta"]) if isinstance(row["meta"], str) else row["meta"]
     blocks: list[dict] = []
-    if row["role"] == "system":
+    if row["role"] == "compaction":
+        blocks.append({"type": "compaction", "text": _summary_line(meta), "summary": _flatten("\n".join(str(b.get("content") or "") for b in content), 60_000)})
+    elif row["role"] == "system":
         blocks.append({"type": "system", "text": content if isinstance(content, str) else _flatten(content)})
     elif row["role"] == "user":
         tags = list(meta.get("tags", []))
@@ -699,7 +738,7 @@ def transcript_item(row: dict) -> dict:
             elif t == "server_tool_use":
                 blocks.append({"type": "server_tool", "name": b.get("name"), "input": b.get("input", {})})
             elif t == "compaction":
-                blocks.append({"type": "compaction", "text": "Earlier context was compacted into a summary."})
+                blocks.append({"type": "compaction", "text": _summary_line({}), "summary": _flatten(b.get("content") or "", 60_000)})
             elif t == "fallback":
                 blocks.append({"type": "system", "text": "A fallback model continued this turn."})
             elif t and t.endswith("_tool_result"):
