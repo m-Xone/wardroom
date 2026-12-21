@@ -1,8 +1,8 @@
 // Settings: limits. Two forms over the same `limits` slice, each sending only its own keys:
 //   Limits                 how much runs at once and what it may cost
-//   Lifespan and lessons   when an agent hands over to a successor, and how much a family keeps
+//   Memory and lessons     when a long session is summarised, when its agent hands over, and how much a family keeps
 import { html } from '../../lib/preact.js';
-import { fmtTokens, roleLabel } from '../../lib/format.js';
+import { roleLabel } from '../../lib/format.js';
 import { ErrorBox, Field } from '../../components/ui.js';
 import { SaveRow, Section, Switch, useSlice } from './common.js';
 
@@ -30,8 +30,8 @@ const LIMITS = [
 // Spending ceilings are dollar amounts (estimated at list prices) and may be 0; the rest are counts of at least 1.
 const MONEY = ['mission_budget_usd', 'long_mission_budget_usd', 'goal_budget_usd', 'daily_budget_usd', 'daily_budget_per_user_usd'];
 const ZERO_OK = [...MONEY, 'question_reminder_minutes', 'max_agents_per_user', 'max_apps_per_namespace', 'max_apps_per_user', 'max_apps', 'max_apps_running', 'app_idle_minutes'];
-// These three have a section of their own (below).
-const LINEAGE = ['lifespan_tokens', 'estate_size', 'legacy_reflection'];
+// These have a section of their own (below).
+const LINEAGE = ['compact_at_tokens', 'rest_compact_at_tokens', 'keep_recent_tokens', 'compactions_before_handover', 'lifespan_tokens', 'estate_size', 'legacy_reflection'];
 // 0 | 1 limits are switches, not number fields.
 const SWITCHES = ['acceptance', 'question_defaults'];
 
@@ -76,42 +76,41 @@ export function LimitsSection({ settings }) {
   <//>`;
 }
 
-const LIFESPAN_MAX = 2000000;
-const ESTATE_MIN = 3;
-const ESTATE_MAX = 40;
+// [limit, name, lowest, highest, step, what it means]
+const COUNTS = [
+  ['compact_at_tokens', 'Summarise a session at (tokens)', 100000, 900000, 10000,
+    'When an agent’s session grows past this, its earlier part is replaced by a summary. The full history is kept, and agents can search it. '
+    + 'Each step costs little while a large session is in the model’s cache, but waking an agent after an hour or more reads all of it again at full price: about $7 at 900,000 tokens with Opus.'],
+  ['rest_compact_at_tokens', 'Summarise early at rest at (tokens)', 0, 900000, 10000,
+    'An agent that has been quiet for most of an hour is summarised from this size on, so that waking it later costs little. Lower saves money and loses detail. 0 for never.'],
+  ['keep_recent_tokens', 'Kept word for word (tokens)', 5000, 200000, 5000,
+    'How much of the latest part stays as it is when the rest is summarised, at most. It can be less, where that lets the summary be made from what is in the model’s cache. Never more than a quarter of the size above, but the latest answer always stays.'],
+  ['compactions_before_handover', 'Summaries before handing over', 0, 50, 1,
+    'After this many, the agent writes a handover note (its testament) and a successor takes over. 0 for never.'],
+  ['lifespan_tokens', 'Hand over at (tokens)', 0, 2000000, 1000,
+    'Optional: hand over as soon as a session reaches this size, summarised or not. 0 to leave it to the number of summaries.'],
+  ['estate_size', 'Lessons kept per family', 3, 40, 1,
+    'Maximum lessons kept for a role, and shown to each new agent, at each level. At the limit, a new lesson replaces the lowest-ranked one that is not pinned or locked.'],
+];
 
 export function LineageSection({ settings }) {
   const have = LINEAGE.filter((k) => k in (settings.limits || {}));
-  const s = useSlice(settings, 'limits', have, { lifespan_tokens: 'Agent lifespan', estate_size: 'Lessons kept per family', legacy_reflection: 'Ask agents for lessons' });
+  const s = useSlice(settings, 'limits', have, { ...Object.fromEntries(COUNTS.map(([k, label]) => [k, label])), legacy_reflection: 'Ask agents for lessons' });
   if (!have.length) return null;          // an older backend without lineage
-  const life = s.form.lifespan_tokens;
-  const estate = s.form.estate_size;
-  const problems = [];
-  if ('lifespan_tokens' in s.form && !(isNumber(life) && Number.isInteger(life) && life >= 0 && life <= LIFESPAN_MAX)) {
-    problems.push(`Agent lifespan is a whole number of tokens from 0 to ${LIFESPAN_MAX.toLocaleString('en-US')}.`);
-  }
-  if ('estate_size' in s.form && !(isNumber(estate) && Number.isInteger(estate) && estate >= ESTATE_MIN && estate <= ESTATE_MAX)) {
-    problems.push(`Lessons kept per family is a whole number from ${ESTATE_MIN} to ${ESTATE_MAX}.`);
-  }
+  const fits = ([k, , lo, hi]) => Number.isInteger(s.form[k]) && s.form[k] >= lo && s.form[k] <= hi;
+  const counts = COUNTS.filter(([k]) => k in s.form);
+  const problems = counts.filter((c) => !fits(c)).map(([, label, lo, hi]) =>
+    `${label}: a whole number from ${lo.toLocaleString('en-US')} to ${hi.toLocaleString('en-US')}.`);
   const valid = !problems.length;
-  const lifeNote = !isNumber(life) ? '' : life === 0 ? 'Agents never retire of old age.'
-    : `Currently ${fmtTokens(life)} tokens. Leads reach this after a long conversation; most specialists never do.`;
-  return html`<${Section} id="set-lineage" title="Lifespan and lessons"
-    desc="When an agent hands over to a successor, and how many lessons it passes on.">
+  return html`<${Section} id="set-lineage" title="Memory and lessons"
+    desc="How long an agent’s session may get, when it hands over to a successor, and how many lessons it passes on.">
     <form class="set-form" onSubmit=${(e) => { e.preventDefault(); if (valid) s.save(); }}>
-      <div class="field-row">
-        ${'lifespan_tokens' in s.form ? html`<${Field} label="Agent lifespan (tokens)"
-          hint=${`When an agent’s context grows past this, it writes a handover note (its testament) and a successor takes over. 0 for never. ${lifeNote}`}>
-          <input class="input" type="number" min="0" max=${LIFESPAN_MAX} step="1000" inputmode="numeric" value=${life == null ? '' : life}
-            aria-invalid=${problems.length && !(isNumber(life) && life >= 0 && life <= LIFESPAN_MAX && Number.isInteger(life)) ? 'true' : null}
-            onInput=${(e) => s.patch({ lifespan_tokens: numberOrNull(e.target.value) })} />
-        <//>` : null}
-        ${'estate_size' in s.form ? html`<${Field} label="Lessons kept per family"
-          hint=${`Maximum lessons kept for a role, and shown to each new agent, at each level (${ESTATE_MIN} to ${ESTATE_MAX}). At the limit, a new lesson replaces the lowest-ranked one that is not pinned or locked.`}>
-          <input class="input" type="number" min=${ESTATE_MIN} max=${ESTATE_MAX} step="1" inputmode="numeric" value=${estate == null ? '' : estate}
-            aria-invalid=${problems.length && !(isNumber(estate) && estate >= ESTATE_MIN && estate <= ESTATE_MAX && Number.isInteger(estate)) ? 'true' : null}
-            onInput=${(e) => s.patch({ estate_size: numberOrNull(e.target.value) })} />
-        <//>` : null}
+      <div class="limit-grid">
+        ${counts.map((c) => { const [k, label, lo, hi, step, hint] = c; return html`<${Field} key=${k} label=${label} hint=${hint}>
+          <input class="input" type="number" min=${lo} max=${hi} step=${step} inputmode="numeric" value=${s.form[k] == null ? '' : s.form[k]}
+            aria-invalid=${fits(c) ? null : 'true'}
+            onInput=${(e) => s.patch({ [k]: numberOrNull(e.target.value) })} />
+        <//>`; })}
       </div>
       ${'legacy_reflection' in s.form ? html`<${Switch} checked=${s.form.legacy_reflection === 1} label="Ask agents for lessons when they finish"
         hint="Each agent is asked once, when its work is done, what to pass on. When off, no new lessons are requested, but existing ones are still inherited."

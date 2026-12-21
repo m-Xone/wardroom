@@ -373,8 +373,8 @@ async def test_a_refused_request_does_not_turn_it_on(here):
 async def test_what_was_turned_down_is_remembered_without_the_client(here):
     await here.save("ann")
     core, key = here.core, here.core.keys.credential(here.ids["ann"])
-    core.provider._dropped_of(key)["m"] = {"fallbacks"}
+    core.provider._turned_down(key).models["m"] = {"fallbacks"}
     core.provider._own.clear()                                                   # let go of, for others
-    assert core.provider._dropped_of(key) == {"m": {"fallbacks"}}
+    assert core.provider._turned_down(key).models == {"m": {"fallbacks"}}
     await here.save("ann", "ann2")
-    assert core.provider._dropped_of(core.keys.credential(here.ids["ann"])) == {}
+    assert core.provider._turned_down(core.keys.credential(here.ids["ann"])).models == {}

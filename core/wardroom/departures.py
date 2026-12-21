@@ -396,6 +396,7 @@ class Departures:
                 return
             self.db.seal.ring.destroy_user(user_id)
             threads, memory = clear(self.db.conn, user_id)
+        self.app.provider.forget_sessions(agents)
         self._forget(user_id)
         log.warning("the private data of %s, who left, was destroyed: its key, %d threads and %d items of memory. What they did in shared namespaces stays", user_id, threads, memory)
         self._copies()
@@ -403,6 +404,7 @@ class Departures:
     def _forget(self, user_id: str) -> None:
         self.store.drop_fact(LEAVING + user_id)
         self.app.events.forget_members(user_id)
+        self.app.history.forget_namespace(user_id)       # the search index over their agents' transcripts (recall.py)
         self.app.provider.forget(user_id)                # the client that has their own API key
         if self.db.seal.wake(user_id):                   # there is nothing left to leave out
             self.db.shadow()

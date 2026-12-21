@@ -195,6 +195,7 @@ class Keyring:
             raise ValueError("keys cannot stay longer unused than at all")
         self.mode, self._store, self._kms, self._previous, self._recovery = mode, store, kms, tuple(previous), recovery_key
         self._idle, self._max_age, self._clock = idle_seconds, max_age_seconds, clock
+        self.on_forget: Callable[[str], None] | None = None      # told whose keys are gone or were replaced, to drop what was opened with them
         # Newest last. There are two while an older one, still held by open scopes, runs out.
         self._users: dict[str, list[_Loaded]] = {}
         self._loading: dict[str, asyncio.Task] = {}
@@ -518,6 +519,10 @@ class Keyring:
             self._users.setdefault(user_id, []).append(_Loaded(user_id, row["key_id"], raw, now, renew_at))
         self._plan_sweep()
 
+    def _gone(self, user_id: str) -> None:
+        if self.on_forget:
+            self.on_forget(user_id)
+
     def evict(self, user_id: str) -> None:
         """Forget a user's keys now, in every open scope too, and drop what is being loaded. They can be loaded again: to
         keep a disabled user out, do not open scopes for them."""
@@ -525,6 +530,7 @@ class Keyring:
             self._loading.pop(user_id, None)
             for loaded in self._users.pop(user_id, ()):
                 loaded.forget()
+        self._gone(user_id)
 
     def close(self) -> None:
         for user_id in {*self._users, *self._loading}:
@@ -552,13 +558,17 @@ class Keyring:
     def sweep(self) -> None:
         """Forget what has run out. Runs by itself while anything is loaded; without it an unused key would only be
         noticed to be too old when somebody next asks for it."""
+        gone = []
         with self.lock:
             for user_id, entries in list(self._users.items()):
                 entries[:] = [e for e in entries if self._alive(e)]
                 if not entries:
                     del self._users[user_id]
+                    gone.append(user_id)
             for key_id in [k for k, (loaded, _) in self._found.items() if loaded.dead]:
                 del self._found[key_id]
+        for user_id in gone:
+            self._gone(user_id)
 
     def _plan_sweep(self) -> None:
         try:
@@ -659,6 +669,8 @@ class Keyring:
         row = {"key_id": key_id, "user_id": loaded.user_id, "kind": kind, "scope_id": scope_id}
         wrapped = values.seal(loaded.aead, os.urandom(32), data_key_aad(row, loaded.key_id))
         added = self._store.add_data_key(loaded.user_id, kind, scope_id, loaded.key_id, key_id, wrapped, replacing=replacing)
+        if added and replacing:
+            self._gone(loaded.user_id)
         return key_id if added else None
 
     # -- replacing and destroying ------------------------------------------------------------------------------------
@@ -728,6 +740,7 @@ class Keyring:
                 for loaded in self._users.get(user_id, ()):      # their thread keys are still right, so scopes stay open
                     if not loaded.dead and loaded.key_id == row["key_id"]:
                         loaded.key_id, loaded.aead = key_id, new
+                self._gone(user_id)
                 return key_id
         raise self._unsettled(user_id)
 
@@ -831,3 +844,4 @@ class Keyring:
                 if keys is not None:
                     keys.current = None
                     keys.by_id.clear()
+        self._gone(user_id)
