@@ -341,7 +341,7 @@ handover the agent writes itself with a clear head. So succession comes after se
   the share of a full session it covered. This is checked between the model calls of a turn as well as at its end. You can ask any such
   agent to retire at once (`POST /agents/{id}/retire`). If the API gives no summary three times in a row, the agent is asked too.
 * `lifespan_tokens` asks at a prompt size as well, for those who set it (0, the default, does not). It was 120,000 before
-  sessions were summarised at a size you choose; an install that had changed it keeps its value. An agent is not asked on
+  sessions were summarised at a size you choose; an install that had changed it keeps its value, and one that had set it to 0 is not handed over after summaries either. An agent is not asked on
   account of size until its prompt has at least doubled since its first request, so a value below a seat's starting size cannot
   cause a succession on every turn. An heir starts with no summaries, so the count cannot either.
 * Judges are not succeeded, because their verdict is their own. Their sessions are summarised like any other, and they are told
@@ -390,7 +390,7 @@ The system is built to spend tokens freely on reasoning and almost nothing on re
   specialists in tight tool loops).
 * **Long sessions** are summarised at a size you set, and searched afterwards: see below.
 * **Resilience.** Server-side refusal fallbacks are on by default; optional API features are negotiated per model
-  (a rejected feature is dropped and the request retried); transient errors are retried with backoff through the
+  (a rejected feature is dropped and the request retried; for everybody only if the endpoint says that it does not know it, otherwise for that one session); transient errors are retried with backoff through the
   agent's own queue.
 
 ### Long sessions (`compaction.py`)
@@ -405,8 +405,11 @@ When a session has grown to `compact_at_tokens` (default 900,000), Wardroom asks
   as it stands, so the database version was raised (9).
 * **Where the cut is.** The kept part begins with an answer of the model, so what is summarised is exactly what the request for
   that answer held. That is one of the cuts for which the API accepts the thinking in the kept part as unchanged. It
-  never parts a tool call from its result, and the prompt cache holds an entry that ends there, so the call for the summary is
-  read from the cache.
+  never parts a tool call from its result, and the prompt cache has had an entry that ends there. An entry lives for an hour (five
+  minutes for specialists) from the start of the latest request that used it, and the documentation does not plainly say that
+  reading a longer entry renews the shorter ones in it. So it is assumed not to: where the cut that keeps the most would have to be written anew,
+  a later one is taken whose entry is still alive, and less stays word for word. For a lead that is spoken to every forty minutes
+  that is its last two answers.
 * **How large.** The limit is lowered where the model's window (`models.py`) would not have room for one more answer (64,000
   tokens) and what its tool calls bring back (36,000). With a window of a million that is 900,000, the highest that can be set.
   The size is what the API counted for the latest request, plus an estimate of what was added since. If the API says all the same
@@ -416,7 +419,9 @@ When a session has grown to `compact_at_tokens` (default 900,000), Wardroom asks
   instruction by being summarised, so the instructions say to keep it apart and marked, and the agent is told again after the summary.
   After it, the agent is also given its session context anew (your preferences, the memory, decisions in force), as it is by then.
 * **What it costs.** It is a model call like any other: under the same spending limits, in the same accounts, and paid for even if no
-  summary comes of it. It is asked for again when the session has grown a little more, then twice as much more.
+  summary comes of it. It is asked for again when the session has grown a little more, then twice as much more. If the API is
+  overloaded or limits the rate, the agent goes on working and asks again after five minutes, then ten, up to an hour; it only waits
+  for the summary when the session does not fit any more.
 * **At rest.** While a session is in the prompt cache, a step costs little however large it is: $0.18 to read 900,000 tokens
   with Opus 5.5. Once the cache has run out, waking the agent writes all of it anew: $7.20. So an agent at rest with work
   ahead is summarised 50 to 58 minutes after its last call (3 to 4.5 for specialists, whose cache lives for five minutes), if its session has at least `rest_compact_at_tokens` (default 400,000; 0 = never) and on average that is cheaper.
@@ -424,9 +429,13 @@ When a session has grown to `compact_at_tokens` (default 900,000), Wardroom asks
   with, the summary, what is kept), that is so from about 116,000 tokens with Opus 5.5 and Sonnet 5.5, 113,000 with Fable 5.2 and
   101,000 with Haiku 5.5. The default is far above that because a summary loses detail. It is not done for an agent
   whose work is over, whose thread is archived, that is held by a spending limit, or that will be woken before the cache runs out anyway.
+  A session whose cut is no longer in the cache is left as it is, since writing it there first costs more than is saved. At most three run at a
+  time, in places that no agent needs, and one is called off when its agent is woken. What such a call has cost by then
+  is not known and not counted, as with any call that is interrupted. Looking for candidates opens nothing that is encrypted, so it
+  keeps no keys in memory.
 * **Elsewhere.** An endpoint that rejects the beta or the parameter, or ignores it, is used the way it was before: the API summarises
   by itself at its own threshold (`compact-2026-01-12`), and Wardroom counts that. A signed summary goes to such an endpoint as text.
-  The thinking from before it no longer matches then; the API drops it, or Wardroom does where the API was not told to.
+  It is said to be no message of the user's, and cannot end or imitate one. The thinking from before it no longer matches then; the API drops it, or Wardroom does where the API was not told to.
 
 **Finding things again.** `recall` (one's own history, or that of everyone on the mission) and `consult_ancestors` share one search
 (`recall.py`): ranked full-text search with stems, phrases in quotation marks, and filters by agent, kind (written, commands, output, received,
@@ -434,7 +443,7 @@ summaries), time and file name. Passages of output are indexed with the command 
 transcript, and `read_from` reads on from there. The index is SQLite FTS5 in memory only, on every install, built when a history is
 first searched and bounded in size (48 million characters in all, the latest 24 million of one agent). It is dropped when the
 thread is deleted and when the keys of its namespace leave memory, so nothing encrypted reaches the disk in clear text through
-it. Without FTS5 the same ranking is worked out in Python, more slowly.
+it. A search looks for at most 24 words, and gives other work a turn every 20 milliseconds. Without FTS5 the same ranking is worked out in Python, more slowly.
 
 **Credentials** resolve in this order: an API key saved in Settings (a passthrough), an OAuth token saved in
 Settings, then whatever the SDK finds in the service's own environment, which normally means the OAuth sign-in

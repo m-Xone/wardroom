@@ -169,6 +169,8 @@ class Store(MemoryMixin):
         own = self._own(user_id, "limits")
         if "compact_at_tokens" not in own and own.get("lifespan_tokens") == OLD_LIFESPAN:
             own = {k: v for k, v in own.items() if k != "lifespan_tokens"}       # not their choice: saving any limit stored them all
+        elif "compact_at_tokens" not in own and own.get("lifespan_tokens") == 0:
+            own = {**own, "compactions_before_handover": 0}                      # that was their choice: never to hand over by itself
         return {**DEFAULT_LIMITS, **own, **self.shared_limits()}
 
     def daily_cap(self, user_id: str | None) -> tuple[float, bool]:

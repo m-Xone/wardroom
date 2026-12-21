@@ -2,7 +2,8 @@
 mid-conversation system messages, the context window and the prompt cache (not a test module).
 
 From https://platform.claude.com/docs/en/build-with-claude/ : compaction-on-demand, compaction-keep-recent-turns,
-compaction-thinking-blocks, preserved-thinking/prefix-checks, mid-conversation-system-messages, prompt-caching.
+compaction-thinking-blocks, preserved-thinking/prefix-checks, mid-conversation-system-messages, prompt-caching,
+refusals-and-fallback/server-side-fallback/responses and /troubleshooting.
 
 It is a model of what is written there. Where the documentation leaves something open it takes the stricter reading, and the
 real API may differ from it all the same.
@@ -18,6 +19,7 @@ from aiohttp import web
 from test_live_provider import sse
 
 ON_DEMAND, THRESHOLD, BINDING = "compact-2026-09-04", "compact-2026-01-12", "thinking-binding-controls-2026-08-01"
+FALLBACK = "server-side-fallback-2026-07-01"
 THINKING = ("thinking", "redacted_thinking")
 
 
@@ -44,7 +46,7 @@ class StrictAPI:
     (blocks, stop_reason). `base` tokens are the system prompt and the tools; a character of a message is `scale` tokens."""
 
     def __init__(self, reply: Callable[[int, dict], Any], *, window: int = 1_000_000, scale: float = 0.4, base: int = 5_000,
-                 knows: tuple[str, ...] = (ON_DEMAND, THRESHOLD), ignores_compaction: bool = False, rejects_unknown_betas: bool = True):
+                 knows: tuple[str, ...] = (ON_DEMAND, THRESHOLD, FALLBACK), ignores_compaction: bool = False, rejects_unknown_betas: bool = True):
         self.reply, self.window, self.scale, self.base, self.knows = reply, window, scale, base, knows
         self.ignores_compaction, self.rejects_unknown_betas = ignores_compaction, rejects_unknown_betas
         self.summary: Callable[[int, dict], Any] = lambda n, body: f"Summary {n}: the work goes on."
@@ -61,10 +63,19 @@ class StrictAPI:
 
     # ------------------------------------------------------------------ the rules
     def _check(self, body: dict, betas: list[str]) -> None:
-        unknown = [b for b in betas if b.startswith("compact-") and b not in self.knows]
+        unknown = [b for b in betas if b.startswith(("compact-", "server-side-")) and b not in self.knows]
         if unknown and self.rejects_unknown_betas:
             raise Refused(f"Unexpected value(s) `{unknown[0]}` for the `anthropic-beta` header")
         ask, messages = body.get("compaction"), body["messages"]
+        if "fallbacks" in body and (FALLBACK not in betas or FALLBACK not in self.knows):
+            raise Refused("fallbacks: Extra inputs are not permitted")
+        marks = [b for part in (body.get("system") or [], body.get("tools") or [], *(blocks_of(m) for m in messages)) for b in part if b.get("cache_control")]
+        if len(marks) + bool(body.get("cache_control")) > 4:
+            raise Refused("A maximum of 4 blocks with cache_control may be provided")
+        for i, m in enumerate(messages):
+            self._message(i, m, betas)
+        if ask is None and messages and messages[-1]["role"] == "assistant" and "server" not in str(blocks_of(messages[-1])[-1].get("type")):
+            raise Refused("This model does not support assistant message prefill. The conversation must end with a user message.")
         if ask is not None and not self.ignores_compaction:
             if ON_DEMAND not in self.knows:
                 raise Refused("compaction: Extra inputs are not permitted")
@@ -89,6 +100,23 @@ class StrictAPI:
                 after = next((x for x in messages[i + 1:] if x["role"] != "system"), None)
                 if before is None or before["role"] != "user" or (after is not None and after["role"] != "assistant"):
                     raise Refused(f"messages.{i}: role 'system' is not allowed at this position")
+
+    def _message(self, i: int, m: dict, betas: list[str]) -> None:
+        blocks, types = blocks_of(m), [b.get("type") for b in blocks_of(m)]
+        if any(b.get("type") == "text" and not b.get("text", "").strip() for b in blocks):
+            raise Refused(f"messages.{i}: text content blocks must be non-empty")
+        if "tool_result" in types and "text" in types[:len(types) - types[::-1].index("tool_result")]:
+            raise Refused(f"messages.{i}: `tool_result` blocks must come first")
+        if "fallback" not in types:
+            return
+        n = types.index("fallback")
+        if FALLBACK not in betas or FALLBACK not in self.knows:
+            raise Refused(f"messages.{i}.content.{n}: Input tag 'fallback' found using 'type' does not match any of the expected tags: 'text'")
+        if any(set(b) != {"type", "from", "to", "trigger"} for b in blocks if b["type"] == "fallback"):
+            raise Refused(f"messages.{i}.content.{n}.fallback.from: Field required")
+        last = len(types) - 1 - types[::-1].index("fallback")
+        if any(t in ("thinking", "redacted_thinking", "connector_text", "tool_use") for t in types[:last]):
+            raise Refused(f"messages.{i}: blocks of the declined model before a `fallback` block must be left out")
 
     def _summaries(self, messages: list[dict], betas: list[str], body: dict) -> None:
         found = [(i, n, b) for i, m in enumerate(messages) for n, b in enumerate(blocks_of(m)) if b.get("type") == "compaction"]
@@ -228,7 +256,13 @@ class StrictAPI:
             stop = stop or ("tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn")
             signature = digest("thinking", state, last, self.turns)
             self._signed[signature] = {"state": digest(state, "message", "assistant"), "last": last}        # the answer is a message of its own
-            content = [{"type": "thinking", "thinking": f"Thought {self.turns}.", "signature": signature}, *content]
+            thought = {"type": "thinking", "thinking": f"Thought {self.turns}.", "signature": signature}
+            ahead = 1 + max((i for i, b in enumerate(content) if b["type"] == "fallback"), default=-1)
+            if ahead:                     # the model that took over thinks after it, and is bound to what is sent back of what is before
+                for b in content[:ahead]:
+                    if b["type"] in ("fallback", "text"):
+                        self._signed[signature]["state"] = digest(self._signed[signature]["state"], "assistant", b)
+            content = [*content[:ahead], thought, *content[ahead:]]
             usage = {**used, "output_tokens": 100, "iterations": [{"type": "message", **used, "output_tokens": 100}]}
         self.seen.append(body)
         self.usages.append(usage)

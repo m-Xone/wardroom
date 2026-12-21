@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,7 @@ class LLMRequest:
     max_tokens: int = 64000
     tail_ttl: str = "5m"            # cache TTL for the conversation tail: "5m" | "1h"
     compact: str = ""               # not a turn: ask for a summary of `messages`, following these instructions
+    session: str = ""               # whose session it is; what only its own history cannot have is remembered for it alone
     kept: int = 0                   # how many messages after a leading summary are older than the summary itself
     hints: dict = field(default_factory=dict)   # structured context for MockProvider; ignored by LiveProvider
 
@@ -80,21 +82,27 @@ class Provider(Protocol):
 
 # ------------------------------------------------------------------------------------------------ live
 
-ALL_FEATURES = {"ondemand", "compaction", "fallbacks", "binding", "mid_system", "ttl1h", "eager", "summaries"}
+ALL_FEATURES = {"ondemand", "handovers", "earlier_thinking", "compaction", "fallbacks", "binding", "mid_system", "ttl1h", "eager", "summaries"}
 
-# Substrings of a 400 message -> the optional feature to drop before retrying.
-CULPRITS = [
-    ("fallback", "fallbacks"),
-    ("compact", "ondemand"),        # summaries on request; without them, `compaction`: at the API's own threshold
-    ("compact", "compaction"),
-    ("context_management", "compaction"),
-    ("block_binding", "binding"),
-    ("thinking-binding", "binding"),
-    ("role 'system'", "mid_system"),
-    ("eager_input_streaming", "eager"),
-    ("ttl", "ttl1h"),
-    ("display", "summaries"),
-]
+# What a 400 message says -> the optional feature to go without before retrying.
+CULPRITS = [(re.compile(pattern), feature) for pattern, feature in (
+    (r"bound to a different conversation", "earlier_thinking"),       # only where the API could not be told to drop it
+    (r"input tag 'fallback'", "handovers"),     # the blocks that say where another model took over
+    (r"fallback", "fallbacks"),
+    (r"fallback", "handovers"),
+    (r"compact", "ondemand"),        # summaries on request; without them, `compaction`: at the API's own threshold
+    (r"compact", "compaction"),
+    (r"context_management", "compaction"),
+    (r"block_binding|thinking-binding", "binding"),
+    (r"role '?system|\.role\b", "mid_system"),
+    (r"eager_input_streaming", "eager"),
+    (r"\bttl\b", "ttl1h"),
+    (r"\bdisplay\b", "summaries"))]
+# Only what the endpoint says of itself holds for everybody who uses the model. An error about something in `messages`, or one that
+# is not plainly of this kind, may come from the state of a single session, and is remembered for that one.
+OF_THE_ENDPOINT = re.compile(r"extra inputs are not permitted|unexpected value|not (?:a )?support|unsupported|does(?: not|n't) (?:support|know)|not available|unknown|unrecogni[sz]ed")
+OF_THE_SESSION = re.compile(r"\bmessages(?:\.\d|\[|:)|compaction_")
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 # Said of a summary that this endpoint did not write, or that was changed on the way: it can still be sent as text.
 NOT_OURS = ("compaction_signature_invalid", "compaction_content_mismatch")
@@ -108,13 +116,50 @@ def without_thinking(m: dict) -> dict:
     return m if m["role"] != "assistant" else {**m, "content": [b for b in m["content"] if b.get("type") not in ("thinking", "redacted_thinking")]}
 
 
+def has_handover(messages: list[dict]) -> bool:
+    return any(m["role"] == "assistant" and any(b.get("type") == "fallback" for b in m["content"]) for m in messages)
+
+
+def as_named(messages: list[dict]) -> list[dict]:
+    """`fallback` blocks were once stored under Python's name for one of their fields, which the API does not know."""
+    def named(b: dict) -> dict:
+        return {"from" if k == "from_" else k: v for k, v in b.items()} if b.get("type") == "fallback" and "from_" in b else b
+    return [{**m, "content": [named(b) for b in m["content"]]} if has_handover([m]) else m for m in messages]
+
+
+def without_handovers(messages: list[dict]) -> list[dict]:
+    """For an endpoint that does not know `fallback` blocks. Thinking may not stand on both sides of one that is missing, so
+    what stands before the last of them goes too."""
+    last = max((i for i, m in enumerate(messages) if has_handover([m])), default=-1)
+    out = [without_thinking(m) if i <= last else m for i, m in enumerate(messages)]
+    out = [{**m, "content": [b for b in m["content"] if b.get("type") != "fallback"]} if m["role"] == "assistant" else m for m in out]
+    return [m for m in out if m["content"]]
+
+
+def after_handover(content: list[dict]) -> list[dict]:
+    """An answer that another model took over halfway, as it may be sent back: without the first model's thinking, its tool
+    calls (which are not to be carried out either) and a search of its that has no result."""
+    last = max((i for i, b in enumerate(content) if b.get("type") == "fallback"), default=-1)
+    answered = {b.get("tool_use_id") for b in content}
+    return [b for i, b in enumerate(content) if i >= last or not (
+        b.get("type") in ("thinking", "redacted_thinking", "connector_text", "tool_use") or (b.get("type") == "server_tool_use" and b.get("id") not in answered))]
+
+
+def quoted(text: str) -> str:
+    """Text that goes out in the user's role and is not theirs: it must not be able to end what it stands in, or to pass for an
+    item of the work queue."""
+    return re.sub(r"<(/?)(item|summary_of_earlier_work|session_context|system-notice)\b", r"&lt;\1\2", text, flags=re.IGNORECASE)
+
+
 def history(messages: list[dict], signed: bool, bound: bool = True, kept: int = 0) -> list[dict]:
     """The session as this endpoint can take it. A signed summary goes first, as it came, where `signed` summaries are
     understood; elsewhere its text does. The other way round, a summary the API wrote at its own threshold has no
     signature: it goes as text too, and nothing from before it is sent. Thinking from before a summary that is sent as text
     no longer matches what precedes it. The API drops it where it was told to (`bound`); elsewhere it is left out here."""
     def as_text(block: dict) -> dict:
-        return {"role": "user", "content": [{"type": "text", "text": f"<summary_of_earlier_work>\n{block['content']}\n</summary_of_earlier_work>"}]}
+        return {"role": "user", "content": [{"type": "text", "text": (
+            "This is not a message from the user. It is the summary of your own earlier work in this session, put here by the system.\n"
+            f"<summary_of_earlier_work>\n{quoted(str(block['content']))}\n</summary_of_earlier_work>")}]}
     if signed:
         at = max((i for i, m in enumerate(messages) if m["role"] == "assistant" and any(is_summary(b) and not b.get("signature") for b in m["content"])), default=None)
         if at is None:
@@ -143,6 +188,7 @@ class LiveProvider:
         self._client = None
         self._client_key: tuple | None = None
         self._dropped: dict[str, set[str]] = {}
+        self._dropped_by: dict[tuple[str, str], set[str]] = {}         # the same for single sessions: (session, model) -> features
         self._as_text: set[str] = set()          # signatures of summaries this endpoint did not accept
 
     # -- credentials -----------------------------------------------------------------------------
@@ -230,7 +276,7 @@ class LiveProvider:
         return self._client
 
     # -- request shaping -------------------------------------------------------------------------
-    def _features(self, model_id: str) -> set[str]:
+    def _features(self, model_id: str, session: str = "") -> set[str]:
         m = models.get(model_id)
         feats = set(ALL_FEATURES)
         if not m.fallbacks:
@@ -239,18 +285,26 @@ class LiveProvider:
             feats -= {"compaction", "ondemand"}
         if not m.mid_system:
             feats.discard("mid_system")
-        return feats - self._dropped.get(model_id, set())
+        return feats - self._dropped.get(model_id, set()) - self._dropped_by.get((session, model_id), set())
 
-    def compacts(self, model_id: str) -> bool:
+    def _drop(self, feature: str, model_id: str, session: str, everybody: bool) -> None:
+        if everybody:
+            self._dropped.setdefault(model_id, set()).add(feature)
+        elif session:
+            self._dropped_by.setdefault((session, model_id), set()).add(feature)
+
+    def compacts(self, model_id: str, session: str = "") -> bool:
         """Whether a summary can be asked for."""
-        return "ondemand" in self._features(model_id)
+        return "ondemand" in self._features(model_id, session)
 
-    def cannot_compact(self, model_id: str) -> None:
-        """It was asked for a summary and answered as if it had been a turn: whoever is there does not know the parameter."""
-        self._dropped.setdefault(model_id, set()).add("ondemand")
+    def cannot_compact(self, model_id: str, session: str) -> None:
+        """It was asked for a summary and answered as if it had been a turn. One session may be a special case; two are not."""
+        self._drop("ondemand", model_id, session, False)
+        others = [s for (s, m), dropped in self._dropped_by.items() if m == model_id and s != session and "ondemand" in dropped]
+        self._drop("ondemand", model_id, session, bool(others))
 
-    def cache_ttl(self, model_id: str, wanted: str) -> str:
-        return wanted if "ttl1h" in self._features(model_id) else "5m"
+    def cache_ttl(self, model_id: str, wanted: str, session: str = "") -> str:
+        return wanted if "ttl1h" in self._features(model_id, session) else "5m"
 
     @staticmethod
     def _messages(messages: list[dict], mid_system: bool) -> list[dict]:
@@ -289,6 +343,9 @@ class LiveProvider:
             sent = history(sent, False, "binding" in feats, req.kept)
         if "ondemand" in feats:
             sent = history(sent, True)
+        sent = as_named(sent) if "handovers" in feats else without_handovers(sent)
+        if "earlier_thinking" not in feats:
+            sent = [m for m in map(without_thinking, sent) if m["content"]]
         kw: dict = dict(
             # The name this model goes by at the user's endpoint, if they set one. Only this string changes: features,
             # prices and everything stored keep the catalogue id in `req.model`.
@@ -309,8 +366,10 @@ class LiveProvider:
             betas.append("compact-2026-01-12")
             kw["context_management"] = {"edits": [{"type": "compact_20260112"}]}
         if "fallbacks" in feats and not req.compact:      # a summary that is declined does not fall back
-            betas.append("server-side-fallback-2026-07-01")
+            betas.append(FALLBACK_BETA)
             kw["fallbacks"] = "default"
+        elif has_handover(sent):            # which are only accepted with it, whether or not this request may fall back
+            betas.append(FALLBACK_BETA)
         if betas:
             kw["betas"] = betas
         return kw
@@ -318,7 +377,7 @@ class LiveProvider:
     @staticmethod
     def _dump_block(block) -> dict:
         # exclude_unset keeps exactly what the API sent, so the block replays byte-for-byte next turn.
-        d = block.model_dump(mode="json", exclude_unset=True)
+        d = block.model_dump(mode="json", exclude_unset=True, by_alias=True)       # `from`, not the `from_` it is in Python
         d.setdefault("type", block.type)
         if block.type in ("tool_use", "server_tool_use"):
             d["id"], d["name"] = block.id, block.name
@@ -344,7 +403,7 @@ class LiveProvider:
             final = await stream.get_final_message()
         details = getattr(final, "stop_details", None)
         return LLMResult(
-            content=[self._dump_block(b) for b in final.content],
+            content=after_handover([self._dump_block(b) for b in final.content]),
             stop_reason=final.stop_reason or "end_turn",
             usage=final.usage.model_dump(mode="json", exclude_none=True),
             model=final.model,
@@ -361,7 +420,7 @@ class LiveProvider:
             raise LLMError("auth", f"No usable Claude credentials. {creds['detail']}")
         custom = (". Model calls are going to a custom endpoint: check the base URL, model names and variables under "
                   "Settings, Model endpoint and environment.") if self.endpoint and self.endpoint.sent_to() else ""
-        feats = self._features(req.model)
+        feats = self._features(req.model, req.session)
         json_retries = 0
         while True:
             if req.compact and "ondemand" not in feats:
@@ -377,14 +436,15 @@ class LiveProvider:
                     self._as_text.add(block.get("signature"))
                     logging.getLogger("wardroom.llm").warning("the API did not accept a summary written earlier; it is sent as text from now on: %s", str(e)[:300])
                     continue
-                culprit = next((f for needle, f in CULPRITS if needle in text and f in feats), None)
+                culprit = next((f for pattern, f in CULPRITS if pattern.search(text) and f in feats), None)
                 if culprit is None:
                     raise LLMError("bad_request", f"The API rejected the request: {e}") from e
                 feats.discard(culprit)
-                self._dropped.setdefault(req.model, set()).add(culprit)
-                # Worth knowing: dropping `ttl1h` or `compaction` changes cost and behaviour for every later call.
-                logging.getLogger("wardroom.llm").warning("API rejected optional feature %r for %s; continuing without it: %s",
-                                                        culprit, req.model, str(e)[:300])
+                everybody = bool(OF_THE_ENDPOINT.search(text)) and not OF_THE_SESSION.search(text)
+                self._drop(culprit, req.model, req.session, everybody)
+                # Worth knowing: going without `ttl1h` or `ondemand` changes cost and behaviour for every later call.
+                logging.getLogger("wardroom.llm").warning("API rejected optional feature %r for %s; continuing without it%s: %s",
+                                                        culprit, req.model, "" if everybody else " in this session", str(e)[:300])
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
                 raise LLMError("auth", f"The Claude API refused the credential in use ({creds['detail']}): {e}. "
                                        f"{SIGN_IN_HINT.rstrip('.') if custom else SIGN_IN_HINT}{custom}") from e
@@ -468,7 +528,7 @@ class MockProvider:
                  "cache_read_input_tokens": prompt_chars // 4, "cache_creation_input_tokens": 60}
         return LLMResult(content, "tool_use" if calls else "end_turn", usage, req.model)
 
-    def compacts(self, model_id: str) -> bool:
+    def compacts(self, model_id: str, session: str = "") -> bool:
         return True
 
     @staticmethod

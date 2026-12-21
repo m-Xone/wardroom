@@ -287,3 +287,59 @@ def test_two_searches_at_once_read_the_transcript_once(tmp_path, monkeypatch):
         await asyncio.gather(*(app.history.search([w], "plum", 3) for _ in range(4)))
     asyncio.run(main())
     assert app.history._open[w].conn.execute("SELECT COUNT(*) FROM p").fetchone()[0] == 200
+
+
+@pytest.mark.parametrize("fts", [True, False], ids=["fts5", "without fts5"])
+def test_no_question_and_no_text_holds_up_everything_else(tmp_path, fts):
+    """Long questions, and texts without spaces, which used to take time in the square of their length."""
+    app = make_app(tmp_path)
+    app.history.fts = fts and app.history.fts
+    w = crew(app)["worker"]
+    fill(app, w, [*transcript(2_000_000, facts=[]), *ran(1, "xxd big", "0123456789abcdef" * 60_000), *ran(2, "x", "a/" * 200_000), *ran(3, "x", "aA" * 200_000),
+                  said("a walnut")])
+    many = " ".join(f"{a}{b}" for a in ("import", "export", "ledger", "session", "retry") for b in range(400))
+    asked = ["walnut", many, "a" * 40_000, "a." * 20_000, '"' + "retry policy " * 3000 + '"', "retry policy ledger export session user limit commit render save"]
+
+    async def main():
+        longest, last, stop = 0.0, time.monotonic(), False
+
+        async def others():
+            nonlocal longest, last
+            while not stop:
+                await asyncio.sleep(0)
+                longest, last = max(longest, time.monotonic() - last), time.monotonic()
+        side = asyncio.create_task(others())
+        began = time.monotonic()
+        for q in asked:
+            await app.history.search([w], q, 8)
+        stop = True
+        await side
+        return longest, time.monotonic() - began
+    longest, whole = asyncio.run(main())
+    # About 0.05 s and 1 s where this was written, and 10 s in all without FTS5.
+    assert longest < 0.6 and whole < 90
+
+
+def test_names_in_long_texts_are_still_found():
+    assert recall.files_in("see src/a/main.py:12, docs/x.md. and ../lib/core.rs; not v1.2 or this") == ["src/a/main.py", "docs/x.md", "../lib/core.rs"]
+    assert recall.camel_words("parseHTTPDate and plain and aB") == "parse HTTPDate a B"
+
+
+def test_no_more_is_held_during_a_search_over_a_whole_mission(tmp_path, monkeypatch):
+    import gc
+    app = make_app(tmp_path)
+    c = crew(app, workers=8)
+    for w in c["workers"]:
+        fill(app, w, [said("walnut " + "z " * 2000)])
+    monkeypatch.setattr(recall, "MAX_CHARS", 9000)                       # room for two of them
+    held, search, others = [], recall._Index.search, {id(o) for o in gc.get_objects() if isinstance(o, recall._Index)}
+
+    def watched(self, *a):
+        held.append(sum(o.chars for o in gc.get_objects() if isinstance(o, recall._Index) and id(o) not in others))
+        return search(self, *a)
+    monkeypatch.setattr(recall._Index, "search", watched)
+
+    async def both():
+        return await asyncio.gather(*(app.history.search(c["workers"], "walnut", 30) for _ in range(2)))
+    found, _ = asyncio.run(both())
+    assert len(held) == 16 and max(held) <= 9000 + 4100 and len(found) == 1          # all say the same

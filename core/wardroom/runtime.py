@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from . import models, prompts, tools
 from .crypto import CryptoError
+from .compaction import REST_AT_ONCE
 from .db import now
 from .llm import SILENT, LLMError, LLMRequest, LLMResult
 from .orch_common import finish_tool
@@ -104,6 +105,7 @@ class Runtime:
         self._last_watchdog = 0.0
         self.look_at = 0.0                      # when to see whether it can be
         self.locked: str | None = None          # why nothing can be decrypted at the moment
+        self.at_rest: set[str] = set()          # agents in `turns` whose session is only being summarised
         self.claimed: dict[str, list[int]] = {}         # what an agent took from its queue and has not written down yet
         self.turn_seats: dict[str, tuple[str, str | None]] = {}          # role and user of each agent in `turns`
         self.outage: dict | None = None         # {kind, detail, since, probes, next_probe} while the model API is down
@@ -239,6 +241,9 @@ class Runtime:
             return self._periodic()
         waiting: dict[str | None, deque] = {}            # user -> their agents with something to do, longest waiting first
         for agent_id in self.store.wakeable_agents():
+            if agent_id in self.at_rest:       # somebody wants something of it: that comes first, and it goes on in the cache
+                self.turns[agent_id].cancel()
+                continue
             agent = self.app.db.one("SELECT id, thread_id, mission_id, role FROM agents WHERE id=?", agent_id) if agent_id not in self.turns else None
             if agent:
                 waiting.setdefault(self.store.owner_of(agent["thread_id"]), deque()).append(agent)
@@ -283,9 +288,23 @@ class Runtime:
             self._last_watchdog = time.monotonic()
             self.app.orch.watchdog()
             asyncio.create_task(self._reap())
-            for a in [] if self.outage else self.app.compaction.due():       # large sessions at rest, before the prompt cache runs out
-                self.turn_seats[a["id"]] = (a["role"], self.store.owner_of(a["thread_id"]))
-                self.turns[a["id"]] = asyncio.create_task(self._guarded_turn(a["id"], self.app.compaction.at_rest))
+            self._summarise_at_rest()
+
+    def _summarise_at_rest(self) -> None:
+        """Large sessions, before the prompt cache runs out: a few at a time, and only in places that are free."""
+        shared, owners = self.store.shared_limits(), Counter(owner for _, owner in self.turn_seats.values())
+        each = shared["max_agents_per_user"]
+        for a in [] if self.outage else self.app.compaction.due():
+            if len(self.at_rest) >= REST_AT_ONCE or len(self.turns) >= shared["max_concurrent_agents"]:
+                break
+            owner = self.store.owner_of(a["thread_id"])
+            if each and owners[owner] >= each:
+                continue
+            self.app.compaction.looked_at(a)
+            owners[owner] += 1
+            self.at_rest.add(a["id"])
+            self.turn_seats[a["id"]] = (a["role"], owner)
+            self.turns[a["id"]] = asyncio.create_task(self._guarded_turn(a["id"], self.app.compaction.at_rest))
 
     async def _reap(self) -> None:
         try:
@@ -362,6 +381,7 @@ class Runtime:
             self.turn_seats.pop(agent_id, None)
             self.claimed.pop(agent_id, None)
             self.interrupts.discard(agent_id)
+            self.at_rest.discard(agent_id)
             self.poke()
 
     def _repair(self, agent_id: str) -> None:
@@ -480,7 +500,7 @@ class Runtime:
             messages=self.store.transcript_messages(agent["id"]),
             tail_ttl=self.tail_ttl(agent["role"]),
             kept=(self.store.last_summary(agent["id"]) or {}).get("kept", 0),
-            hints=hints)
+            session=agent["id"], hints=hints)
 
     @staticmethod
     def tail_ttl(role: str) -> str:
@@ -587,7 +607,8 @@ class Runtime:
                     self._refused(agent, res)
                     break
                 if res.content:
-                    store.append_transcript(agent_id, "assistant", res.content, {"prompt": models.context_tokens(res.usage)[0]})
+                    store.append_transcript(agent_id, "assistant", res.content, {
+                        "prompt": models.context_tokens(res.usage)[0], "by": f"{models.billing_id(res.model, agent['model'])}/{agent['effort']}"})
                 if any(b.get("type") == "compaction" and b.get("content") for b in res.content):
                     self.app.lineage.note_compacted(agent_id)      # by the API itself, at its own threshold
                 if res.stop_reason == "pause_turn":
