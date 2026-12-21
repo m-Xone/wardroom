@@ -18,6 +18,7 @@ counts the things that wait on you or that you should know about, in every threa
 * a report that was delivered **without passing its independent check**, until you have opened the thread;
 * a lead, or an agent of a running mission, that stopped on an error;
 * a site a sandbox asked for in the last day and was refused, which you could allow;
+* on a shared install, your agents waiting for an API key: none was saved and you need one, or yours does not work;
 * the daily spending limit being reached.
 
 Click it for the list; each line takes you to the place where you deal with it. The same amber words appear on the
@@ -32,6 +33,8 @@ with.
 
 *Worth knowing:*
 
+* The number on a row is how much the lead has said since *you* last had the thread open. Reading a shared thread does not
+  mark it as read for the others in it.
 * When the lead hands work out, the conversation shows one block for it that updates in place. It is either a
   **solo order** (one specialist does all of it and reports to the lead) or a **crew mission** (a director plans it
   and staffs a crew). A crew's report is checked by an inspector that took no part in the work before you get it;
@@ -124,13 +127,17 @@ drops soon shows in **Spent each day**.
 
 *Worth knowing:* costs are at list prices. **Saved** is the difference to the same tokens without a cache; it can be below zero for somebody whose
 agents write to the cache and seldom read it again. There are names and numbers here and nothing about the work.
+Where people sign in, **By whose credential paid** says how much went to the organization's credential and how much to each person's own API key.
 
 ## Settings
 
 Each section has its own address (`#/settings/limits`, …), and the links at the top jump to one. The ones you are
 most likely to want:
 
-* **Model access**: how Wardroom signs in to the model.
+* **Model access**: how Wardroom signs in to the model. Where people sign in, an administrator also decides here whether that credential is for everybody
+  who has no key of their own, or whether everybody has to bring one.
+* **Your API key** (where people sign in): an Anthropic API key of your own, for agents in the threads you own. It says whether it works, and if your
+  key would not go to Anthropic directly, where it would go. If that changes, your agents wait until you choose *Send it there*. A key is never shown again.
 * **Model endpoint and environment**: for sending model calls through a gateway or to another deployment. The first
   line says where calls go now. Below it: Claude Code's own settings, which Wardroom can use in place (it tells you
   what it found and asks before anything changes; *Re-read* picks up an edit to the file); the base URL; the name

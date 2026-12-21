@@ -43,7 +43,7 @@ from .upgrade import DatabaseError
 log = logging.getLogger("wardroom")
 INSTALL = "@install"           # whose keys what belongs to no namespace is under: events for everybody or for administrators
 MARK = "encryption"            # the setting that says how much of the database is encrypted
-NEVER_LEFT_OUT = ("user_settings", "namespaces")
+NEVER_LEFT_OUT = ("user_settings", "namespaces", "own_keys")
 ONE_ROW = ("memory", "memory_events", "memory_log")        # nothing else depends on one of these, so only the row is left out
 RETRY_SECONDS = 60             # before the engine looks again at what it left out
 EMPTY = ("", "{}", "[]")       # stored as they are: there is nothing in them to hide
@@ -73,6 +73,7 @@ COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "memory_log": (("title",), UID, "namespace_id"),
     "namespaces": (("name",), ID, "id"),
     "user_settings": (("value",), ("user_id", "key"), "user_id"),
+    "own_keys": (("secret", "goes_to"), ("user_id",), "user_id"),
 }
 
 
@@ -269,20 +270,26 @@ class Seal:
         return ", ".join(["rowid AS rowid", *(f"CASE WHEN {rule} THEN wr_open('{table}', '{c}', {c}, {', '.join(bound)}) END AS {c}" if c in sealed else c for c in have)])
 
     # ------------------------------------------------------------------ what the engine cannot read
+    def concerns(self, e: Exception) -> str | None:
+        """The namespace an error while reading is about; None if it is about more than one, or may pass by itself."""
+        table, bound = getattr(e, "place", ("", ()))
+        if not isinstance(e, CryptoError) or isinstance(e, KMSUnavailable) or table not in COLUMNS or None in bound:
+            return None
+        where = " AND ".join(f"{c}=?" for c in COLUMNS[table][1])
+        found = self.conn.execute(f"SELECT * FROM main.{table} WHERE {where}", bound).fetchone()
+        which = self.scope_of(table, dict(found))[0] if found else INSTALL
+        return None if which == INSTALL else which
+
     def set_aside(self, e: Exception) -> bool:
         """After an error while the engine was reading: leave out what cannot be read, so that the rest goes on. False if
         the error is not about one namespace; then trying again later is all there is."""
         table, bound = getattr(e, "place", ("", ()))
-        if not isinstance(e, CryptoError) or isinstance(e, KMSUnavailable) or table not in COLUMNS or None in bound:
+        kind, which = "namespace", self.concerns(e)
+        if which is None:
             return False
-        where = " AND ".join(f"{c}=?" for c in COLUMNS[table][1])
-        found = self.conn.execute(f"SELECT * FROM main.{table} WHERE {where}", bound).fetchone()
-        if not found:
-            return False
-        kind, which = "namespace", self.scope_of(table, dict(found))[0]
         if table in ONE_ROW and not isinstance(e, (KMSRefused, KeysDestroyed)):
             kind, which = table, str(bound[0])
-        if which in self.broken.get(kind, ()) or which == INSTALL:
+        if which in self.broken.get(kind, ()):
             return False
         self.broken.setdefault(kind, set()).add(which)
         self.broken_changed, self._looked = True, time.monotonic()
@@ -490,6 +497,8 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
         _set_state(conn, state)
     began, count, on = time.monotonic(), 0, going == "encrypting"
     log.info("%s what is in the database. This is done once, and starting again continues it", going)
+    if not on and conn.execute("DELETE FROM main.own_keys").rowcount:
+        log.warning("People's own API keys are not kept where nothing is encrypted, so they were removed")
     if on:
         for namespace in _namespaces(conn):
             seal.new_namespace(namespace)
@@ -534,7 +543,7 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
     done = {t: [*state["columns"].get(t, []), *todo.get(t, [])] for t in {**state["columns"], **todo}}
     _set_state(conn, {"state": "on", "columns": done} if on else None)
     log.info("%d rows done in %.1f s", count, time.monotonic() - began)
-    copies = list((home / "backups").glob("wardroom-v*.db")) if on else []
+    copies = list((home / "backups").glob("wardroom-v*.db")) if on and count else []          # none, where only a new and empty table was added
     if copies:
         log.warning("%d copies of the database from before encryption are in %s. They are removed 30 days after they were made; delete them sooner "
                     "if you do not need them", len(copies), home / "backups")
@@ -612,7 +621,8 @@ def repair(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, do
                 optional = {r["name"] for r in conn.execute(f"PRAGMA main.table_info({table})").fetchall() if not r["notnull"]}
                 for rid, columns in rows.items():
                     row = _row(conn, table, rid)
-                    keep(table, row)
+                    if table != "own_keys":                 # a key is gone when it is removed, and that file is not looked at then
+                        keep(table, row)
                     new = {c: JSON_COLUMNS.get(c) or (None if c in optional else f"unreadable-{rid}" if c == "key" else GONE) for c in columns}
                     seal._open(seal.scope_of(table, row), create=True)
                     closed = seal.close(table, row, new)
