@@ -661,6 +661,10 @@ async def test_wardroom_sends_no_token_and_believes_nobody_but_stoa(tmp_path):
                 return r.status
         assert await again(**{"X-Stoa-Time": str(int(time.time()) - 40)}) == 401 and await again(**{"X-Stoa-Body": "0" * 64}) == 401 and await again(**{"X-Stoa-Nonce": "x"}) == 401
         assert await again(**{"X-Stoa-Guarded": ""}) == 401
+        for off, status in ((-40, 401), (40, 401), (-5, 200)):                                 # signed as it should be, only not from just now
+            at, nonce = str(int(time.time()) + off), f"n{off}"
+            about = " ".join([at, method, path, *(headers.get(f"X-Stoa-{name}", "") for name in ("Body", "Manifest", "Guarded"))])
+            assert await again(**{"X-Stoa-Time": at, "X-Stoa-Nonce": nonce, "X-Stoa-Sign": sign(token.encode(), "call", nonce, about, b"")}) == status
         assert await again() == 200 and await again() == 401                                    # within half a minute, and once
         it.core.stoa.cfg = cfg
         assert (await ann.wardroom.get("/api/apps"))[1]["apps"][0]["status"] == "stopped"
