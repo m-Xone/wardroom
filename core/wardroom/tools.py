@@ -200,7 +200,16 @@ IN_WORKSPACE = {"fs_import", "fs_read", "fs_write", "fs_edit", "fs_list", "fs_se
 
 
 async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, bool]:
-    """Run one tool call. Returns (result text, is_error)."""
+    """Run one tool call. Returns (result text, is_error). The security watch looks on (watch.py)."""
+    paused = app.watch.before(agent, name, args)
+    if paused:
+        return paused, True
+    text, is_error = await _execute(app, agent, name, args)
+    app.watch.after(agent, name, args, text, is_error)
+    return text, is_error
+
+
+async def _execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, bool]:
     t = REGISTRY.get(name)
     kind = "lead" if agent["role"] == "lead" else "crew"
     if t is None or t.who not in (kind, "both"):

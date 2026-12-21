@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from . import models
 from .db import LOCAL, today
 from .own_keys import ORGANIZATION
+from .watch import PAYER
 
 if TYPE_CHECKING:
     from .app import App
@@ -50,7 +51,7 @@ def fleet(core: "App", days: int = 30) -> dict:
         return found
     by_day, by_user, by_model = split("day"), split("user_id"), split("model")
     names = {u["id"]: u for u in db.all("SELECT id, name, email FROM users")}
-    people = [{"id": u, "name": names.get(u, {}).get("name") or ("You" if u == LOCAL else None), "email": names.get(u, {}).get("email"), **figures(r)}
+    people = [{"id": u, "name": "Security watch" if u == PAYER else names.get(u, {}).get("name") or ("You" if u == LOCAL else None), **({"watch": True} if u == PAYER else {}), "email": names.get(u, {}).get("email"), **figures(r)}
               for u, r in by_user.items()]
     # Whose credential paid, by name. On a local install there is only one.
     paid = {"by_credential": sorted(({"name": "The organization" if u == ORGANIZATION else names.get(u, {}).get("name"), "organization": u == ORGANIZATION, **figures(r)}

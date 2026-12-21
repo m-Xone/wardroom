@@ -39,7 +39,7 @@ def make_old(path: Path) -> None:
     conn.execute("ALTER TABLE bus DROP COLUMN other_thread_id")
     conn.execute("ALTER TABLE missions DROP COLUMN goal_id")
     conn.execute("ALTER TABLE usage_log DROP COLUMN paid_by")
-    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions", "thread_reads", "own_keys", "legal_holds", "people_log"):
+    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions", "thread_reads", "own_keys", "legal_holds", "people_log", "watch_signals", "watch_findings", "watch_log"):
         conn.execute(f"DROP TABLE {table}")
     conn.execute("ALTER TABLE threads ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")
     conn.execute("UPDATE threads SET unread=(SELECT COUNT(*) FROM messages WHERE thread_id=threads.id AND role='agent')")

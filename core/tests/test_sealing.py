@@ -50,6 +50,8 @@ READABLE = {
     "schedules": "id thread_id agent_id next_run_at created_at", "decisions": "id thread_id mission_id kind status supersedes superseded_by agent_id author created_at",
     "workspace_versions": "id thread_id task_id manifest created_at",
     "jobs": "id thread_id agent_id sandbox_id pid log_path status started_at finished_at keep_until expect_until",
+    "watch_signals": "id thread_id mission_id agent_id kind first_at last_at", "watch_log": "at what finding_id thread_id agent_id by_id uid",
+    "watch_findings": "id thread_id mission_id agent_id scope source kinds level status verdict sure unlooked held held_at agreed_owner agreed_admin decided decided_by decided_at created_at updated_at",
     "events": "ts thread_id agent_id type owner_id uid", "usage_log": "ts thread_id agent_id model paid_by"}
 
 

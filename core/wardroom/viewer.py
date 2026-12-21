@@ -38,7 +38,7 @@ IN_NAMESPACE = "EXISTS (SELECT 1 FROM main.members n WHERE n.user_id='{me}' AND 
 RULES: dict[str, str] = {
     "threads": IN_NAMESPACE,
     **{t: OF_THREAD for t in ("messages", "agents", "inbox", "missions", "tasks", "sandboxes", "egress_log", "schedules",
-                              "decisions", "workspace_versions", "jobs", "usage_log")},
+                              "decisions", "workspace_versions", "jobs", "usage_log", "watch_signals", "watch_findings", "watch_log")},
     "bus": f"EXISTS (SELECT 1 FROM {THREAD} WHERE o.id IN ({{table}}.thread_id, {{table}}.other_thread_id))",
     "transcript": f"EXISTS (SELECT 1 FROM main.agents a JOIN {THREAD} WHERE o.id=a.thread_id AND a.id={{table}}.agent_id)",
     "memory": IN_NAMESPACE, "memory_log": IN_NAMESPACE, "requests": IN_NAMESPACE, "goals": IN_NAMESPACE, "goal_parts": IN_NAMESPACE, "members": IN_NAMESPACE,
@@ -133,7 +133,7 @@ class Viewer:
             log_rows=lambda *args: egress.log_rows(*args, db=self.db)))
         self.own_key = lambda: (core.keys.trouble(self.id), core.keys.words(self.id))
         self.resting = lambda: core.db.seal.resting_of(self.db) if core.db.seal else []
-        self.reminders = lambda: core.care.reminders(user["id"]) if user["role"] == "admin" else []
+        self.reminders = lambda: [*core.watch.reminders(self), *core.care.reminders(user["id"])] if user["role"] == "admin" else []
         self.lineage = Lineage(self)
         self.feed = Feed(self)
 

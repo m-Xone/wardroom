@@ -24,9 +24,9 @@ PUBLIC, USER, MEMBER, STEWARD, ADMIN = "public", "user", "member", "steward", "a
 # path parameter -> (table, what the record is called)
 RECORDS = {"thread_id": ("threads", "thread"), "message_id": ("messages", "message"), "task_id": ("tasks", "task"),
            "schedule_id": ("schedules", "schedule"), "agent_id": ("agents", "agent"), "mission_id": ("missions", "mission"),
-           "sandbox_id": ("sandboxes", "sandbox"), "memory_id": ("memory", "memory"), "namespace_id": ("namespaces", "namespace"), "request_id": ("requests", "request"), "goal_id": ("goals", "goal")}
+           "sandbox_id": ("sandboxes", "sandbox"), "memory_id": ("memory", "memory"), "namespace_id": ("namespaces", "namespace"), "request_id": ("requests", "request"), "finding_id": ("watch_findings", "finding"), "goal_id": ("goals", "goal")}
 # parameters that name no record of a table: the handler looks these up through the caller's view
-OTHER = {"post_id", "role", "name", "verb", "user_id"}
+OTHER = {"post_id", "role", "name", "verb", "user_id", "case_id"}         # case_id: a finding of anybody's, for administrators (watch_api.py)
 
 
 class Routes:

@@ -27,6 +27,7 @@ from .orch_common import finish_tool
 from .own_keys import ORGANIZATION
 from .sandbox import REVIEW_SANDBOX
 from .store import DEFAULT_PROFILE
+from .watch import RESUMED
 
 if TYPE_CHECKING:
     from .app import App
@@ -613,6 +614,7 @@ class Runtime:
                     break
                 if res.content:
                     store.append_transcript(agent_id, "assistant", res.content)
+                    self.app.watch.said(agent, res.content)
                 if any(b.get("type") == "compaction" for b in res.content):
                     store.patch_agent_state(agent_id, compacted=True)      # it has outgrown its context, whatever its size now
                 if res.stop_reason == "pause_turn":
@@ -670,7 +672,7 @@ class Runtime:
             # Everything so far is in the transcript; queue the resumption so it runs as soon as the ceiling lifts.
             stop, why = "held", h.reason
             if store.agent_row(agent_id)["status"] != "retired":       # a retired agent has nothing left to resume
-                store.push(agent_id, "notice", KEY_NOTE if why == "own_key" else HELD_NOTE, sender="mission control")
+                store.push(agent_id, "notice", {"own_key": KEY_NOTE, "watch": RESUMED}.get(why, HELD_NOTE), sender="mission control")
             if h.reason == "daily":
                 self.app.orch.announce_daily_hold(agent["thread_id"])
         except LLMError as e:
@@ -744,7 +746,7 @@ class Runtime:
         pending = self.app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1 AND available_at <= ?",
                                   agent_id, now())
         if stop == "held":
-            store.set_agent(agent_id, status="waiting", activity="waiting for an API key" if why == "own_key" else "paused at a spending limit", last_active_at=now())
+            store.set_agent(agent_id, status="waiting", activity={"own_key": "waiting for an API key", "watch": "paused"}.get(why, "paused at a spending limit"), last_active_at=now())
         else:
             store.set_agent(agent_id, status="queued" if pending else self._rest_status(agent), activity="", last_active_at=now())
         store.events.emit("thread.updated", {"thread": store.thread_obj(agent["thread_id"])}, agent["thread_id"])

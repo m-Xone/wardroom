@@ -517,6 +517,7 @@ class Egress:
             self._save_cursor(offset + len(fresh), self._head(self.log_path))
         for row in denied.values():                      # one event per distinct denial in a batch, not per retry
             self.app.events.emit("egress.event", dict(row), row["thread_id"], to=None if row["thread_id"] else ADMINS)      # a sandbox nobody can place
+        self.app.watch.refused(denied.values())
         return len(rows)
 
     def _save_cursor(self, offset: int, head: str) -> None:

@@ -39,6 +39,8 @@ from .store import Conflict, NotFound, transcript_item
 from .timeline import mission_timeline
 from .usage import fleet
 from .viewer import LOCAL_USER, Viewer, Viewers, audiences
+from .decoys import hidden
+from . import watch_api
 
 # The web app is files of its own and nothing else. Styles are also set on elements, by its own code.
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; "
@@ -496,7 +498,7 @@ def create_app(cfg: Config) -> FastAPI:
             raise NotFound("not a directory") from None
         entries = [{"name": name, "path": f"{rel}/{name}" if rel else name, "type": "dir" if stat.S_ISDIR(st.st_mode) else "file",
                     "size": st.st_size if stat.S_ISREG(st.st_mode) else 0, "modified_at": _iso(st.st_mtime)}
-                   for name, st in sorted(found, key=lambda e: (not stat.S_ISDIR(e[1].st_mode), e[0].lower()))]
+                   for name, st in sorted(found, key=lambda e: (not stat.S_ISDIR(e[1].st_mode), e[0].lower())) if not hidden(rel, name)]
         return {"path": rel, "entries": entries}
 
     def _open(root: Path, path: str):
@@ -809,6 +811,7 @@ def create_app(cfg: Config) -> FastAPI:
             "sandbox": await core.sandboxes.probe(),
             "egress": await core.sandboxes.egress.describe(),
             "stoa": {"available": bool(health), "base_url": cfg.stoa_public_url},
+            "watch": core.watch.describe(),
             "version": __version__,
         }
         if cfg.oidc:               # one's own API key: whether there is one, and what is wrong with it (own_keys.py)
@@ -946,6 +949,7 @@ def create_app(cfg: Config) -> FastAPI:
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
+    watch_api.mount(routes, core)
     routes.check()
     api.include_router(r)
 

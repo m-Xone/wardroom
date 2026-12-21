@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
-from . import state_columns, upgrade
+from . import state_columns, upgrade, watch_tables
 
 if TYPE_CHECKING:
     from .sealing import Seal
@@ -250,6 +250,7 @@ def drop_thread(conn: sqlite3.Connection, thread_id: str) -> None:
     conn.execute("UPDATE main.requests SET status='cancelled', finished_at=? WHERE ? IN (from_thread_id, to_thread_id) AND status IN ('open','accepted')", (now(), thread_id))
     conn.execute("DELETE FROM main.goal_parts WHERE goal_id IN (SELECT id FROM main.goals WHERE thread_id=?)", (thread_id,))
     conn.execute("DELETE FROM main.goals WHERE thread_id=?", (thread_id,))
+    watch_tables.drop_thread(conn, thread_id)
     conn.execute("DELETE FROM main.threads WHERE id=?", (thread_id,))
 
 
@@ -300,7 +301,7 @@ class DB:
         """From nothing, or from any earlier version, to the present one, inside the caller's transaction. A change
         here needs a new `upgrade.VERSION`: this does not run on a database that already has it."""
         statement = ""
-        for line in SCHEMA.splitlines(keepends=True):       # not executescript, which would commit the transaction
+        for line in (SCHEMA + watch_tables.SCHEMA).splitlines(keepends=True):       # not executescript, which would commit the transaction
             statement += line
             if sqlite3.complete_statement(statement):
                 self.conn.execute(statement)

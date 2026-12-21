@@ -27,6 +27,7 @@ from .stoa_client import Stoa
 from .sealing import open_seal
 from .store import Store
 from .upgrade import DatabaseError
+from .watch import SETTING as WATCH, Watch
 from .workspaces import Workspaces
 
 VERBOSITY = ("terse", "normal", "detailed")
@@ -69,6 +70,7 @@ class App:
         self.workspaces = Workspaces(self)
         self.decisions = Decisions(self)
         self.namespaces = Namespaces(self)
+        self.watch = Watch(self)           # for agents that try to get out of what they are allowed
         self.runtime = Runtime(self)
         self.care = Care(self)             # of the keys, and of the data of people who left
         self._runner: asyncio.Task | None = None
@@ -93,6 +95,7 @@ class App:
         self.endpoint.ensure()             # the user's variables are in the process before the first model call
         await self.sandboxes.start()       # know the sandbox tier before the first agent is told about it
         self._runner = asyncio.create_task(self.runtime.run())
+        self.watch.start()
         if self.db.seal:
             self._carer = asyncio.create_task(self.care.run())
 
@@ -101,6 +104,7 @@ class App:
             self._carer.cancel()
             await asyncio.gather(self._carer, return_exceptions=True)
         await self.runtime.shutdown()
+        await self.watch.stop()
         if self._runner:
             self._runner.cancel()
             await asyncio.gather(self._runner, return_exceptions=True)
@@ -267,7 +271,7 @@ class App:
     def shared_part(patch: dict) -> list[str]:
         """What in a settings change is the install's rather than the user's own, and so for an administrator."""
         limits = patch.get("limits")
-        return [k for k in ("endpoint", "egress", "sandbox", REQUIRED) if patch.get(k) is not None] + \
+        return [k for k in ("endpoint", "egress", "sandbox", REQUIRED, WATCH) if patch.get(k) is not None] + \
             [k for k in SHARED_LIMITS if isinstance(limits, dict) and limits.get(k) is not None]
 
     def apply_global_settings(self, patch: dict, user_id: str = LOCAL) -> None:
@@ -279,6 +283,8 @@ class App:
         endpoint = self.endpoint.check(patch["endpoint"]) if patch.get("endpoint") is not None else None
         if patch.get(REQUIRED) is not None:
             self.keys.check_required(patch[REQUIRED])
+        if patch.get(WATCH) is not None:
+            self.watch.check(patch[WATCH])
         if isinstance(patch.get("egress"), dict):       # the sandbox network policy; validated before anything is stored
             self.sandboxes.egress.apply(patch["egress"])
         if isinstance(patch.get("sandbox"), dict) and "basic" in patch["sandbox"]:
@@ -348,6 +354,8 @@ class App:
             self.runtime.resume_errors()        # the next model call uses it; agents stopped on an error get another go
         if patch.get(REQUIRED) is not None:     # last: a request that is refused must not have turned it on
             self.keys.require(patch[REQUIRED])
+        if patch.get(WATCH) is not None:
+            self.watch.change(patch[WATCH], user_id)
         self.events.emit("settings.changed", {}, to=EVERYONE if self.shared_part(patch) else user_id)
         self.runtime.poke()
 
