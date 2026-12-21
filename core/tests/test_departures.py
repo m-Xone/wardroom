@@ -132,6 +132,12 @@ def test_ninety_days_after_they_left(office, caplog):
     assert "the private data of ann, who left, was destroyed: its key, 1 threads" in caplog.text and not any(w in caplog.text for w in MARK.values())
     office.look()
     assert db.get_setting(departures.REMAINS) == {"folders": [], "sandboxes": []}
+    apps = lambda: [tuple(r) for r in db.conn.execute("SELECT id, gone_at IS NOT NULL, name FROM main.apps WHERE namespace_id='ann'").fetchall()]  # noqa: E731
+    assert apps() == [("app-ann", 1, "")] and app.hosting.may_open("ann", "app-ann") is None        # closed, until the app host has removed it
+    assert not db.val("SELECT COUNT(*) FROM main.app_people WHERE user_id='ann'") and not db.val("SELECT COUNT(*) FROM main.visits WHERE user_id='ann'")
+    db.conn.execute("UPDATE main.apps SET gone_at=NULL WHERE id='app-ann'")                    # as an older copy of the database would have it
+    office.look()
+    assert apps() == [("app-ann", 1, "")]
     put_back(office, {})                                               # and the service starts as ever
     assert office.there("bob") and office.people.about("ann")["data_destroyed_at"] and office.people.about("ann")["data_until"] is None
 

@@ -87,7 +87,7 @@ class Walls:
         if network.ipv6 or not network.subnet or not network.gateway:
             return f"The network {name!r} is not one that ops/firewall.sh makes, which has an IPv4 range of its own and no IPv6. Remove it (docker network rm {name}). {RUN_IT}", network, False
         targets = [MARK, *((host, 9) for host in PRIVATE), ("169.254.169.254", 80)]
-        for host in {network.gateway, *own_addresses()}:
+        for host in sorted({network.gateway, *await asyncio.to_thread(own_addresses)}):  # which may ask a name server
             targets += [(host, port) for port in (9, 22, self._config.port)]
         try:
             said = json.loads(await self._docker.try_out(name, network.last(1), runtime, self._config.image, SCRIPT, json.dumps(targets)))
