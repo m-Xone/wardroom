@@ -14,10 +14,11 @@ from .memory import MemoryMixin
 DEFAULT_PROFILE = {"verbosity": "normal", "tone": "", "instructions": ""}
 DEFAULT_DEFAULTS = {"lead_model": models.DEFAULT_MODEL, "lead_effort": "medium",
                     "crew_model": models.DEFAULT_MODEL, "crew_effort": "high", "role_models": {}}
-# Spending ceilings are in US dollars estimated at list prices; 0 switches a ceiling off. They are the user's
+# Spending ceilings are in US dollars estimated at list prices; 0 switches a ceiling off. They are meant for real work
+# with a crew for days, and to stop what has run away, not to keep an ordinary piece of work small. They are the user's
 # control: agents are told about them but have no tool that raises them.
 DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "max_concurrent_missions": 4,
-                  "max_review_rounds": 3, "mission_budget_usd": 20.0, "daily_budget_usd": 100.0,
+                  "max_review_rounds": 3, "mission_budget_usd": 250.0, "daily_budget_usd": 1000.0,
                   # minutes after which the lead reminds the user, once, of a question they have not answered; 0 = never
                   "question_reminder_minutes": 0,
                   # Lineage (lineage.py). lifespan_tokens: prompt size at which an agent is asked to hand its seat to
@@ -31,14 +32,14 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   # when the user has not answered by the time it names
                   "max_inspections": 2, "question_defaults": 1,
                   # the budget of a mission commissioned as long; 0 = the same as any other
-                  "long_mission_budget_usd": 0.0,
+                  "long_mission_budget_usd": 1500.0,
                   # what all the missions of one goal may cost together
-                  "goal_budget_usd": 100.0,
+                  "goal_budget_usd": 2500.0,
                   # Fair use on an install that several people share: how many agents one user may have running at a
                   # time, and what one user's agents may cost in a day. Set for everyone alike; 0 = no such limit.
                   "max_agents_per_user": 0, "daily_budget_per_user_usd": 0.0}
 
-FAIR_SHARE = {"max_agents_per_user": 6, "daily_budget_per_user_usd": 100.0}        # the two above, where people sign in
+FAIR_SHARE = {"max_agents_per_user": 6, "daily_budget_per_user_usd": 500.0}        # the two above, where people sign in
 AWAY_DAYS = 30
 
 TERMINAL_TASK = ("done", "failed", "cancelled")

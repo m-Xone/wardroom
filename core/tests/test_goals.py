@@ -10,6 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from wardroom.store import DEFAULT_LIMITS  # noqa: E402
 from wardroom import goals  # noqa: E402
 from wardroom.attention import attention  # noqa: E402
 from wardroom.viewer import LOCAL_USER, Viewer  # noqa: E402
@@ -260,7 +261,7 @@ def test_a_workstream_and_a_thread_that_accepted_count_too(team):
 
 def test_the_budget_is_the_users_and_a_paused_goal_is_not_prompted(tmp_path):
     app, t = goal(tmp_path)
-    assert g_row(app)["budget_usd"] == 100                                # the standard one, from Settings
+    assert g_row(app)["budget_usd"] == DEFAULT_LIMITS["goal_budget_usd"]                                # the standard one, from Settings
     from wardroom import tools
     assert not [n for n, x in tools.REGISTRY.items() if n.startswith("goal") and "budget_usd" in x.properties]
     app.db.run("UPDATE goals SET paused=1, status='active'")

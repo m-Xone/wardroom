@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from wardroom.store import DEFAULT_LIMITS  # noqa: E402
 from wardroom import config  # noqa: E402
 from wardroom.api import create_app  # noqa: E402
 from wardroom.store import data_object  # noqa: E402
@@ -96,7 +97,7 @@ def test_a_mission_whose_data_is_garbage_still_reads(tmp_path, caplog, bad):
             status, one = await http(api, "GET", f"/api/missions/{c['mid']}")
             assert status == 200 and one["mode"] == "crew" and one["acceptance"] is None
             status, everything = await http(api, "GET", "/api/activity")
-            assert status == 200 and {m["id"]: m["budget_usd"] for m in everything["missions"]} == {c["mid"]: 0, other["mid"]: 20.0}
+            assert status == 200 and {m["id"]: m["budget_usd"] for m in everything["missions"]} == {c["mid"]: 0, other["mid"]: DEFAULT_LIMITS["mission_budget_usd"]}
             status, activity = await http(api, "GET", f"/api/threads/{c['tid']}/activity")
             assert status == 200 and [m["id"] for m in activity["missions"]] == [c["mid"]]
             # The event stream: a task of the mission changing announces the mission too.

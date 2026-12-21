@@ -22,6 +22,7 @@ from test_succession import hand_over  # noqa: E402
 
 def test_a_solo_order_is_dispatched_to_one_specialist_with_no_director(tmp_path):
     app = make_app(tmp_path)
+    app.apply_global_settings({"limits": {"mission_budget_usd": 20}})
     thread = app.store.create_thread("Solo")
     tid, lead = thread["id"], thread["lead_agent_id"]
     out, err = call(app, lead, "submit_work_order", title="Fix the importer", brief=BRIEF, mode="solo", role="engineer",
@@ -160,6 +161,7 @@ def test_a_message_to_the_director_reaches_the_lead(tmp_path):
 
 def test_the_budget_warning_goes_to_the_specialist_and_the_pause_works_as_ever(tmp_path):
     app = make_app(tmp_path)
+    app.apply_global_settings({"limits": {"mission_budget_usd": 20}})
     s = solo(app)
     spend(app, s["worker"], 17)                                    # 85% of $20
     warned = inbox(app, s["worker"], "notice")

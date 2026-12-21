@@ -313,7 +313,7 @@ async def test_hosting_is_off_and_there_are_fair_shares(tmp_path):
     async with install(tmp_path) as it:
         bob = await it.sign_in()
         limits = (await bob.get("/api/settings"))[1]["limits"]
-        assert (limits["max_agents_per_user"], limits["daily_budget_per_user_usd"]) == (6, 100)
+        assert (limits["max_agents_per_user"], limits["daily_budget_per_user_usd"]) == (6, 500)
         tid = (await bob.change("POST", "/api/threads", {"title": "t"}))[1]["id"]
         c = crew(it.core, tid=tid)
         for name, args in (("deploy_app", {"name": "abc", "source_dir": ".", "kind": "static"}), ("app_status", {"name": "abc"}), ("list_apps", {}),
