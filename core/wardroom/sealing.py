@@ -29,21 +29,23 @@ import shutil
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from .crypto import (CryptoError, DecryptError, KeysDestroyed, KeyStore, Keyring, KMSRefused, KMSUnavailable, LocalKeyFile, Mode, NoKeys, PlaintextError,
                      VaultTransit, recovery, values)
 from .crypto.keyring import PERSONAL, THREAD
 from .db import drop_thread, now
+from .departures import clear
 from .recovery_kit import copy_beside, from_setting, older_kit, practised
 from .upgrade import DatabaseError
 
 log = logging.getLogger("wardroom")
 INSTALL = "@install"           # whose keys what belongs to no namespace is under: events for everybody or for administrators
 MARK = "encryption"            # the setting that says how much of the database is encrypted
-NEVER_LEFT_OUT = ("user_settings", "namespaces")
+NEVER_LEFT_OUT = ("user_settings", "namespaces", "legal_holds")
 ONE_ROW = ("memory", "memory_events", "memory_log")        # nothing else depends on one of these, so only the row is left out
 RETRY_SECONDS = 60             # before the engine looks again at what it left out
 EMPTY = ("", "{}", "[]")       # stored as they are: there is nothing in them to hide
@@ -73,6 +75,7 @@ COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "memory_log": (("title",), UID, "namespace_id"),
     "namespaces": (("name",), ID, "id"),
     "user_settings": (("value",), ("user_id", "key"), "user_id"),
+    "legal_holds": (("reason",), ("user_id",), "user_id"),
 }
 
 
@@ -361,8 +364,23 @@ def _set_state(conn: sqlite3.Connection, state: dict | None) -> None:
         conn.execute("INSERT INTO main.settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (MARK, json.dumps(state)))
 
 
+@contextmanager
+def on_disk(conn: sqlite3.Connection) -> Iterator[None]:
+    """What is committed in here is on the disk when the commit returns, and not a little later as usual. The key store and the files
+    that change along with it always are, and must not get ahead of the database if the power goes."""
+    def certain(yes: bool) -> None:
+        conn.execute(f"PRAGMA fullfsync={'ON' if yes else 'OFF'}").fetchall()
+        conn.execute(f"PRAGMA synchronous={'FULL' if yes else 'NORMAL'}").fetchall()
+    certain(True)
+    try:
+        yield
+    finally:
+        certain(False)
+
+
 def open_seal(conn: sqlite3.Connection, home: Path, wanted: Encryption | None) -> Seal | None:
     """The database as the settings want it, encrypted first if it is not. Nothing else may be using it yet."""
+    from . import rekey
     state = state_of(conn)
     if wanted is None:
         if state:
@@ -377,6 +395,8 @@ def open_seal(conn: sqlite3.Connection, home: Path, wanted: Encryption | None) -
     try:
         if state.get("state") == "on":
             _has_its_keys(conn, seal, home, wanted, state["columns"])
+        else:
+            _stay_gone(conn, seal.ring.store)
         while True:
             state = state_of(conn)
             # What was begun is finished as it was begun. Then come the columns that a newer Wardroom encrypts and that one did not.
@@ -384,6 +404,7 @@ def open_seal(conn: sqlite3.Connection, home: Path, wanted: Encryption | None) -
             if not todo:
                 break
             _convert(conn, seal, home, state, "encrypting", todo)
+        rekey.go_on(conn, seal, home, state["columns"])
         seal.ring.patience = 0.0
     except BaseException:
         seal.ring.release()
@@ -416,10 +437,27 @@ def _keyring(home: Path, wanted: Encryption, create: bool) -> Keyring:
     return ring
 
 
+def _stay_gone(conn: sqlite3.Connection, store: KeyStore) -> None:
+    """People whose keys were destroyed after they left (departures.py), and of whom there is something here all the same: it was cut
+    off in between, or this is an older copy of the database. Without it they would look like people whose keys were lost."""
+    for user_id in store.destroyed_users():
+        if conn.execute("SELECT 1 FROM main.namespaces WHERE id=?1 AND kind='private' UNION ALL SELECT 1 FROM main.threads WHERE namespace_id=?1", (user_id,)).fetchone():
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                clear(conn, user_id)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            log.info("the keys of %s were destroyed, so what this database still had of their private data is deleted", user_id)
+
+
 def _has_its_keys(conn: sqlite3.Connection, seal: Seal, home: Path, wanted: Encryption, encrypted: dict, done: dict | None = None) -> None:
     """An older key store, put back, lacks the keys of what is newer. Going on would make new ones beside those that are
     still in the right store somewhere, and what is written under them would be lost when that one returns."""
+    from . import rekey
     store = seal.ring.store
+    _stay_gone(conn, store)
     have, destroyed = seal.ring.scopes(), seal.ring.destroyed_threads()
     threads = [i for (i,) in conn.execute("SELECT id FROM main.threads").fetchall() if (THREAD, i) not in have]
     deleted = [i for i in threads if i in destroyed]
@@ -432,13 +470,15 @@ def _has_its_keys(conn: sqlite3.Connection, seal: Seal, home: Path, wanted: Encr
             shutil.rmtree(home / "threads" / thread, ignore_errors=True)
         log.info("%d threads in this copy of the database were deleted after it was made, and are deleted again", len(deleted))
     missing = [i for i in threads if i not in destroyed]
+    missing += sorted(rekey.lost(conn, store) - set(threads))
     spaces = [i for (i,) in conn.execute("SELECT id FROM main.namespaces").fetchall() if (PERSONAL, i) not in have]
     count = len(missing) + len(spaces)
     if not count:
         _clear_events(conn, seal)
         if _agreed(conn, store):                      # it was stopped after the new keys were made, and before the rest
-            repair(conn, seal, home, encrypted, done or {})
-            _settle(conn, store)
+            with on_disk(conn):
+                repair(conn, seal, home, encrypted, done or {})
+                _settle(conn, store)
         return
     said = f"the key store has no keys for {len(missing)} threads and {len(spaces)} namespaces that are in the database"
     if wanted.keys_are_lost != str(count) and not _agreed(conn, store):            # the number, so that the setting, forgotten, does not agree to the next loss
@@ -446,13 +486,15 @@ def _has_its_keys(conn: sqlite3.Connection, seal: Seal, home: Path, wanted: Encr
                             f"no better one, start with WARDROOM_KEYS_ARE_LOST={count}: what those keys open cannot be read again, and the rest can be used.")
     log.warning("%s. They get new ones, and what cannot be read is set aside", said)
     mark = secrets.token_hex(8)
-    conn.execute("INSERT INTO main.settings VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value", (ACCEPTED, json.dumps(mark)))
-    store.set_fact(ACCEPTED, mark, instead_of=store.fact(ACCEPTED))
-    for namespace in spaces:
-        seal.new_namespace(namespace)
-    _clear_events(conn, seal)
-    repair(conn, seal, home, encrypted, done or {})
-    _settle(conn, store)
+    with on_disk(conn):          # the marks go together, and so do the new keys and what is put in place of what they do not open
+        conn.execute("INSERT INTO main.settings VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value", (ACCEPTED, json.dumps(mark)))
+        store.set_fact(ACCEPTED, mark, instead_of=store.fact(ACCEPTED))
+        for namespace in spaces:
+            seal.new_namespace(namespace)
+        _clear_events(conn, seal)
+        repair(conn, seal, home, encrypted, done or {})
+        rekey.forget_lost(conn, store)
+        _settle(conn, store)
 
 
 def _agreed(conn: sqlite3.Connection, store: KeyStore) -> bool:
@@ -524,10 +566,7 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
             count += len(rows)
     try:
         convert_history(conn, seal, home, on)
-        # What was there is still in pages that are free now, and in the log beside the file.
-        conn.execute("VACUUM")
-        if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-            raise sqlite3.OperationalError("another program has it open")
+        clean(conn)
     except (sqlite3.Error, OSError) as e:
         raise DatabaseError(f"The database is converted, but what was in it before could not be cleared away: {e}. Close whatever else uses it, make room "
                             "for a second copy of it, and start again.") from e
@@ -538,6 +577,13 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
     if copies:
         log.warning("%d copies of the database from before encryption are in %s. They are removed 30 days after they were made; delete them sooner "
                     "if you do not need them", len(copies), home / "backups")
+
+
+def clean(conn: sqlite3.Connection) -> None:
+    """What was there is still in pages that are free now, and in the log beside the file."""
+    conn.execute("VACUUM")
+    if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+        raise sqlite3.OperationalError("another program has it open")
 
 
 def _namespaces(conn: sqlite3.Connection) -> set[str]:
@@ -665,6 +711,16 @@ def _give_up(seal: Seal, path: Path, namespace_id: str, sure: bool, ask: Callabl
     log.info("The key of %s is forgotten. Start Wardroom: it says how to go on without it. What the namespace had written cannot be read again.", namespace_id)
 
 
+def alone(conn: sqlite3.Connection) -> None:
+    """Nobody else gets at the database while `conn` is open."""
+    conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+    try:
+        conn.execute("BEGIN EXCLUSIVE")
+        conn.execute("COMMIT")
+    except sqlite3.OperationalError:
+        raise DatabaseError("Wardroom is running. Stop it first.") from None
+
+
 def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
     """`python -m wardroom.sealing decrypt | repair | give-up`, with the service stopped."""
     from . import config
@@ -679,12 +735,7 @@ def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
             raise DatabaseError("There is no database here, or WARDROOM_ENCRYPTION is not set as it was.")
         db, seal = DB(cfg.db_path), None
         try:
-            db.conn.execute("PRAGMA locking_mode=EXCLUSIVE")
-            try:
-                db.conn.execute("BEGIN EXCLUSIVE")
-                db.conn.execute("COMMIT")
-            except sqlite3.OperationalError:
-                raise DatabaseError("Wardroom is running. Stop it first.") from None
+            alone(db.conn)
             state = state_of(db.conn)
             if state.get("state") not in ("on", "decrypting"):
                 raise DatabaseError("The database is not encrypted, or encrypting it was not finished. Start Wardroom to finish that.")

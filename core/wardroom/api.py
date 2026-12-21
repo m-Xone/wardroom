@@ -660,17 +660,34 @@ def create_app(cfg: Config) -> FastAPI:
 
     @routes.get("/people", ADMIN)
     async def people():
-        """Everybody who has signed in: `[{id, name, email, email_verified, role, status, created_at, last_seen_at, running_agents, spent_today_usd}]`."""
+        """Everybody who has signed in: `[{id, name, email, email_verified, role, status, created_at, last_seen_at, running_agents, spent_today_usd,
+        data_until, data_destroyed_at, hold: {by: {id, name}, at, reason}}]`: until when the private data of somebody who is disabled is kept, and whether it is held."""
         return core.people()
 
     @routes.patch("/people/{user_id}", ADMIN)
     async def set_person(user_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
-        """`{status: active | disabled}`. Disabling ends the person's sessions and pauses their agents."""
+        """`{status: active | disabled}`. Disabling ends the person's sessions, pauses their agents, and begins the 90 days after which their
+        private data is destroyed. Enabling cancels that. If it has happened already they get a new account when they next sign in, and
+        the old one, which is answered here for the last time, stays disabled."""
         if user_id == v.id:
             raise ValueError("you cannot disable yourself")
-        core.set_user_status(user_id, str(need(body, "status")))
+        before = next((p for p in core.people() if p["id"] == user_id), None)
+        if not core.set_user_status(user_id, str(need(body, "status"))):
+            return before or {}
         if body["status"] == "disabled":
             await core.stop_sandboxes_of(user_id)
+        return next(p for p in core.people() if p["id"] == user_id)
+
+    @routes.put("/people/{user_id}/hold", ADMIN)
+    async def hold_person(user_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        """`{reason}`. A legal hold: their private data is not destroyed until it is released."""
+        core.care.people.hold(user_id, v.id, str(need(body, "reason")))
+        return next(p for p in core.people() if p["id"] == user_id)
+
+    @routes.delete("/people/{user_id}/hold", ADMIN)
+    async def release_person(user_id: str, v: Viewer = Depends(routes.viewer)):
+        """The date counts again, and is at least a week away."""
+        core.care.people.release(user_id, v.id)
         return next(p for p in core.people() if p["id"] == user_id)
 
     @routes.post("/threads/{thread_id}/take", MEMBER)

@@ -3,6 +3,8 @@
     <thread>/history/blobs/<xx>/<name>, base-<task>.json              readable; a name is the SHA-256 of the content
     <thread>/history/sealed/blobs/<xx>/<name>, base-<task>.json       encrypted; a name is a keyed hash, because a plain one
                                                                       tells whether a file somebody knows is in there
+    <thread>/history/sealed/renamed.json                              encrypted; after the thread's key was replaced (rekey.py): what each
+                                                                      file was called before. An older copy of the database asks for those
 """
 from __future__ import annotations
 
@@ -17,11 +19,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .crypto import DecryptError, KMSRefused, NoKeys, values
+from .secretfile import settle
 
 if TYPE_CHECKING:
     from .sealing import Seal
 
-PLACE = "history"
+PLACE, RENAMED = "history", "renamed.json"
 log = logging.getLogger("wardroom")
 
 
@@ -58,7 +61,19 @@ class Files:
         return name
 
     def get(self, name: str) -> bytes:
-        return self._read(self._blob(name), name)
+        try:
+            return self._read(self._blob(name), name)
+        except FileNotFoundError:
+            name = self.renamed().get(name) or ""
+            if not name:
+                raise
+            return self._read(self._blob(name), name)
+
+    def renamed(self) -> dict[str, str]:
+        try:
+            return json.loads(self._read(self.root / RENAMED, RENAMED)) if self.seal else {}
+        except FileNotFoundError:
+            return {}
 
     def base(self, task_id: str) -> dict:
         name = f"base-{task_id}.json"
@@ -96,6 +111,85 @@ def damaged_history(conn: sqlite3.Connection, seal: "Seal", home: Path, apart: s
                 except (DecryptError, NoKeys):
                     bad.append(path)
     return bad
+
+
+def rekey_history(conn: sqlite3.Connection, seal: "Seal", home: Path, thread_id: str, old: set[str]) -> list[Path]:
+    """One thread's, from the keys in `old` to its current one. A file's name depends on the key, so each gets another. New files are
+    written beside the old ones, which go last, after the new ones have been read back: this can be cut off anywhere and started
+    again. Returns what cannot be read. It is left as it is."""
+    files = Files(home / "threads" / thread_id / "history", thread_id, seal, durable=True)
+    if not files.root.is_dir():
+        return []
+    left: list[Path] = []
+
+    def under_old(path: Path) -> bool:
+        try:
+            with open(path, "rb") as f:
+                return values.blob_key_id(f.read(200)) in old
+        except DecryptError:
+            left.append(path)
+            return False
+
+    def manifest_in(data: bytes) -> dict:
+        found = json.loads(data)
+        if not isinstance(found, dict):
+            raise ValueError("not a manifest")
+        return found
+    for torn in [*(files.root / "blobs").glob("*/*.tmp"), *files.root.glob("*.tmp")]:
+        torn.unlink()
+    paths = {p.name: p for p in (files.root / "blobs").glob("*/*") if under_old(p)}
+    bases = [p.name[5:-5] for p in files.root.glob("base-*.json") if p not in left]
+    versions = conn.execute("SELECT id, manifest FROM main.workspace_versions WHERE thread_id=?", (thread_id,)).fetchall()
+    known: dict[str, dict] = {}                                    # manifests that can be read, by name
+    for name in {m for _, m in versions}:
+        try:
+            known[name] = manifest_in(files.get(name))
+        except (DecryptError, ValueError, FileNotFoundError):      # as before; what is damaged is found below
+            pass
+    task_bases = {}
+    for task_id in bases:
+        try:
+            task_bases[task_id] = files.base(task_id)
+        except (DecryptError, ValueError):
+            left.append(files.root / f"base-{task_id}.json")
+    used = {entry[0] for m in (*known.values(), *task_bases.values()) for entry in m.values()}
+    moved: dict[str, str] = {}
+    earlier = files.renamed()
+    for name, path in paths.items():
+        if name not in used and files._blob(earlier.get(name) or "none").exists():
+            moved[name] = earlier[name]                            # cut off while the old ones were being deleted
+        elif name not in known or name in used:                    # content, and not only a manifest
+            try:
+                moved[name] = files.put(files.get(name))
+            except DecryptError:
+                left.append(path)
+
+    def renamed(manifest: dict) -> dict:
+        return {path: [moved.get(entry[0], entry[0]), *entry[1:]] for path, entry in manifest.items()}
+    became = {name: files.put(json.dumps(renamed(m), sort_keys=True).encode("utf-8")) for name, m in known.items()}
+    for task_id, manifest in task_bases.items():
+        files.set_base(task_id, renamed(manifest))
+    names = {**moved, **{name: new for name, new in became.items() if new != name}}
+    if names:
+        whole = {**{name: names.get(new, new) for name, new in earlier.items()}, **names}
+        files._write(files.root / RENAMED, RENAMED, json.dumps(whole).encode("utf-8"))
+    for folder in {files._blob(new).parent for new in names.values()} | {files.root / "blobs", files.root}:
+        settle(folder)
+    for new in set(names.values()):
+        files._read(files._blob(new), new)                         # an error here is before anything was changed or deleted
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for version_id, manifest in versions:
+            if manifest in became:
+                conn.execute("UPDATE main.workspace_versions SET manifest=? WHERE id=?", (became[manifest], version_id))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    for name, path in paths.items():
+        if name in names and names[name] != name:
+            path.unlink()
+    return left
 
 
 def convert_history(conn: sqlite3.Connection, seal: "Seal", home: Path, on: bool) -> None:

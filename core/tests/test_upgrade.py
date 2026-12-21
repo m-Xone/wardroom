@@ -38,7 +38,7 @@ def make_old(path: Path) -> None:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     conn.execute("ALTER TABLE bus DROP COLUMN other_thread_id")
     conn.execute("ALTER TABLE missions DROP COLUMN goal_id")
-    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions"):
+    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions", "legal_holds"):
         conn.execute(f"DROP TABLE {table}")
     conn.execute("PRAGMA user_version=0")
     conn.close()

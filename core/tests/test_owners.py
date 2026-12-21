@@ -67,6 +67,7 @@ def records(app, user: str) -> dict:
     db.insert("usage_log", {"ts": now(), "thread_id": tid, "agent_id": c["worker"], "model": "m", "input_tokens": 1, "output_tokens": 1,
                             "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
     db.insert("sessions", {"id_hash": f"{word}hash", "user_id": user, "created_at": 1.0, "last_used_at": 1.0})
+    db.insert("legal_holds", {"user_id": user, "set_by": user, "set_at": now(), "reason": word})
     db.set_user_setting(user, "profile", {"instructions": word})
     db.add_usage(user, "m", {"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
     for scope, kind in (("global", "memory"), ("family", "lesson"), ("thread", "lesson"), ("mission", "memory")):
@@ -356,7 +357,8 @@ def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
     for user in (ANN, BOB):
         db, rows = viewer.ReadDB(world.app.cfg.db_path, user, world.app.db.seal), world.rows(user["id"])
         for table in rows:
-            assert sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, rows[table])), table
+            seen = [] if table == "legal_holds" else rows[table]       # which not even the one it is about sees this way
+            assert sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, seen)), table
 
 
 def test_a_row_without_an_owner_is_nobodys(world):
