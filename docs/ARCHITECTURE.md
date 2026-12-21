@@ -607,6 +607,23 @@ missions, threads, and restarts of the core.
 * `sandbox_expose` gives a temporary **preview URL** for a dev server running inside an agent sandbox. This needs
   a host that reaches container addresses directly: where ports must be published instead, a port cannot be added
   to a sandbox that is already running, so Stoa answers `501` with an explanation that the agent sees as is.
+* **Where people sign in**, an app belongs to the namespace of its thread, and only those it is for can open it (`hosting.py`, `stoa/stoa/gate.py`).
+  Apps are on a domain of their own, because their code is written by agents and Wardroom's cookie must not reach them:
+  * *The address says nothing.* It is `app-` and ten random characters. The name is encrypted in Wardroom's database, and Stoa does not know it. A browser
+    without access is answered the same whether or not there is such an app.
+  * *The way in.* Stoa sends the browser to `/auth/app` with a `state`, whose origin stays behind in a cookie. Wardroom looks at its own session and at who
+    may open the app, and sends the browser back with a code. Stoa has the code redeemed by Wardroom directly, and the browser gets a *visit*: a random value in
+    a `__Host-` cookie, HttpOnly, for that one host. A code works once, for that app and that browser. Neither Wardroom's session nor the visit is in any address.
+  * *Every request is asked about.* Stoa has no copy of who may do what. It asks Wardroom and uses the answer for two seconds; for a WebSocket or a stream it
+    asks again as long as that is open, and cuts it off when the answer is no. The visit is good only with its session, so signing out, being disabled, leaving and
+    being taken off a list all work alike. While Wardroom does not answer, what is open goes on for ten seconds, and nobody new gets in.
+  * *Apps among each other* are one site to a browser, which therefore sends an app's cookie along with what another app's page asks for. Stoa goes by `Origin`
+    and `Sec-Fetch-*` and accepts only an app's own pages and people following a link. It allows no frames but an app's own, no service workers (one would go on answering after
+    access has ended), and nothing to be taken from a cache without asking; it takes the `Domain` out of cookies apps set, and its own cookies and all headers that could pass
+    for somebody's identity out of what visitors send.
+  * *One way in only.* Service apps need container addresses that nobody but the host reaches, so not a published port, and a network whose containers cannot reach each other.
+  * *Shares of the machine.* Apps have limits for number, memory and disk, and stop when nobody uses them; the next visit starts them again (`Settings → Limits`).
+  * An app deployed where people sign in is not served by a Stoa that runs without, nor the other way round. Core and Stoa compare how they are set up on every call.
 * The Apps page lists, opens, restarts, rolls back and deletes apps and shows logs.
 
 ## 9. Trust boundaries
@@ -619,6 +636,8 @@ missions, threads, and restarts of the core.
   a random id in a `__Host-` cookie; the database has only its hash, and every request reads the session and the user again, so ending
   one or disabling the other works at once. Who is an administrator is what the provider said at the last sign-in. Only the
   public address is answered, and changes need its `Origin`.
+* Hosted apps on a shared install are another site than Wardroom, get no session of its, and are asked about on every request (§8). The two services know each other by Stoa's
+  token; what comes to `/api/gate/` through the public address is refused even with it.
 * Pages run only the app's own script files, on every install: `script-src 'self'`, and no page may be framed.
 * Every record belongs to a user, and the API reads only through the caller's own view of the database (§10, Namespaces and owners).
   An install without sign-in has one user, `local`, who is its administrator.
@@ -701,6 +720,7 @@ core/wardroom/          the control plane
   sandbox_probe.py      `python -m wardroom.sandbox_probe`: the tier in force, as JSON
   egress.py             the egress policy: validation, the proxy's policy file and container, its decision log
   stoa_client.py        client for Stoa
+  hosting.py            hosted apps: whose they are, who may open them, the way in from Wardroom to an app's host
   api.py                REST + SSE + static web app
   routes.py             who may call each route: public, any user, members of the record's namespace, its stewards, administrators
   shared.py             an install with sign-in: its settings, its rules for requests, the sign-in pages
@@ -795,8 +815,9 @@ without a namespace is seen by nobody.
   fewest missions. An administrator can also cap the agents and the daily cost of each user (`SHARED_LIMITS` in `db.py`).
   `usage_daily` adds up requests, tokens and cost by user, day and model; it is what the daily limit counts, and it stays
   when a thread is deleted.
-* **Not separated yet: hosted apps.** Apps on Stoa have no owners, so on a shared install agents cannot deploy or look at any, nor
-  open previews.
+* **Hosted apps** belong to the namespace of the thread that deployed them (`apps`, and `app_people` for whoever else may open one; §8). Members manage them,
+  stewards share and delete them, and agents see those of their own namespace. They outlive their thread. `visits` says who is in an app now. The local user of an install without
+  sign-in has all apps there, under their names; rows for those Stoa had before are made when it is first asked.
 
 ## 11. Platforms
 

@@ -83,6 +83,8 @@ class Namespaces:
         if role == "manager" and self._managers(namespace_id) == 1:
             raise ValueError("a namespace keeps at least one manager: make somebody else one first")
         self.db.run("DELETE FROM members WHERE namespace_id=? AND user_id=?", namespace_id, user_id)
+        # They may have been let in to an app before they joined. Leaving ends that, too; it can be given again.
+        self.db.run("DELETE FROM app_people WHERE user_id=? AND app_id IN (SELECT id FROM main.apps WHERE namespace_id=?)", user_id, namespace_id)
         for a in self.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.namespace_id=? AND t.owner_id=? "
                              "AND a.status='running'", namespace_id, user_id):
             self.app.runtime.interrupt(a["id"])

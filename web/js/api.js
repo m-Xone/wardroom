@@ -208,13 +208,15 @@ export const api = {
   egressLog: (params) => get('/egress/log', params),
   egressBlocked: (threadId) => get('/egress/blocked', { thread_id: threadId }),
 
-  // apps (proxied to Stoa by core)
+  // hosted apps; an app's id is its name on a local install, and its address on a shared one
   apps: () => get('/apps'),
-  app: (name) => get(`/apps/${enc(name)}`),
-  appAction: (name, action) => post(`/apps/${enc(name)}/${action}`),
-  rollbackApp: (name, release) => post(`/apps/${enc(name)}/rollback`, release == null ? {} : { release }),
-  deleteApp: (name) => del(`/apps/${enc(name)}`),
-  appLogs: (name, tail) => get(`/apps/${enc(name)}/logs`, { tail }),
+  appAction: (id, action) => post(`/apps/${enc(id)}/${action}`),
+  rollbackApp: (id, release) => post(`/apps/${enc(id)}/rollback`, release == null ? {} : { release }),
+  deleteApp: (id) => del(`/apps/${enc(id)}`),
+  appLogs: (id, tail) => get(`/apps/${enc(id)}/logs`, { tail }),
+  setAppAccess: (id, body) => patch(`/apps/${enc(id)}`, body),
+  letIntoApp: (id, who) => post(`/apps/${enc(id)}/people`, { who }),
+  takeOffApp: (id, userId) => del(`/apps/${enc(id)}/people/${enc(userId)}`),
 
   // settings & system
   settings: () => get('/settings'),

@@ -20,6 +20,7 @@ from .config import Config
 from .errors import ApiError
 from .manifest import parse_manifest_header, validate_name
 from .previews import ID_RE, Previews
+from .state import Store
 
 log = logging.getLogger("stoa.api")
 
@@ -37,13 +38,22 @@ PREVIEWS_UNSUPPORTED = (
 )
 
 
+MISMATCH = (
+    "The app host (Stoa) was started with other settings than Wardroom: one of them is set up for people who sign in, and the other is not. "
+    "Start both with the same WARDROOM_ variables."
+)
+#: What an administrator may let each app use, on an install that people share.
+_LIMITS = {"memory_mb": (64, 65_536), "disk_mb": (50, 1_048_576), "idle_minutes": (0, 43_200)}
+
+
 def json_response(payload: Any, status: int = 200, headers: dict[str, str] | None = None) -> web.Response:
     return web.json_response(payload, status=status, headers={**_HEADERS, **(headers or {})})
 
 
 class AdminApi:
-    def __init__(self, config: Config, token: str, manager: AppManager, previews: Previews) -> None:
+    def __init__(self, config: Config, token: str, manager: AppManager, previews: Previews, store: Store) -> None:
         self._config = config
+        self._store = store
         self._token = token.encode("utf-8")
         self._manager = manager
         self._previews = previews
@@ -53,9 +63,10 @@ class AdminApi:
             ("GET", re.compile(rf"/api/apps/{_NAME}"), self._get_app),
             ("DELETE", re.compile(rf"/api/apps/{_NAME}"), self._delete_app),
             ("PUT", re.compile(rf"/api/apps/{_NAME}/releases"), self._deploy),
-            ("POST", re.compile(rf"/api/apps/{_NAME}/(?P<action>start|stop|restart)"), self._lifecycle),
+            ("POST", re.compile(rf"/api/apps/{_NAME}/(?P<action>start|stop|restart|sleep)"), self._lifecycle),
             ("POST", re.compile(rf"/api/apps/{_NAME}/rollback"), self._rollback),
             ("GET", re.compile(rf"/api/apps/{_NAME}/logs"), self._logs),
+            ("PUT", re.compile(r"/api/limits"), self._set_limits),
             ("POST", re.compile(r"/api/previews"), self._create_preview),
             ("DELETE", re.compile(r"/api/previews/(?P<id>[A-Za-z0-9_-]{1,64})"), self._delete_preview),
         ]
@@ -78,6 +89,9 @@ class AdminApi:
         path = request.path
         if not (request.method == "GET" and path == "/api/health") and not self._authorized(request):
             return json_response({"error": "missing or invalid bearer token"}, 401, {"WWW-Authenticate": "Bearer"})
+        if path != "/api/health" and (request.headers.get("X-Stoa-Guarded") == "1") != self._config.guarded:
+            # Otherwise an app meant for a few could be put where everybody can open it.
+            return json_response({"error": MISMATCH}, 503)
         allowed: list[str] = []
         for method, pattern, handler in self._routes:
             match = pattern.fullmatch(path)
@@ -106,6 +120,7 @@ class AdminApi:
                 # "runsc", another configured runtime, "default" (the engine's own), or null when service apps cannot run
                 "runtime": choose_runtime(self._config.runtime, info),
                 "isolation": describe_isolation(self._config.runtime, info),
+                **({"apps_url": self._config.apps_url} if self._config.guarded else {}),
             }
         )
 
@@ -123,6 +138,8 @@ class AdminApi:
         name, action = match["name"], match["action"]
         if action == "stop":
             return json_response(await self._manager.stop(name))
+        if action == "sleep":
+            return json_response(await self._manager.sleep(name))
         return json_response(await self._manager.start(name, restart=action == "restart"))
 
     async def _rollback(self, request: web.Request, match: re.Match[str]) -> web.Response:
@@ -137,6 +154,19 @@ class AdminApi:
             raise ApiError(400, "'tail' must be a non-negative integer")
         tail = min(int(raw), _MAX_LOG_TAIL)
         return json_response({"text": await self._manager.logs(match["name"], tail)})
+
+    async def _set_limits(self, request: web.Request, match: re.Match[str]) -> web.Response:
+        """What each app may use, for all guarded ones. Memory counts from an app's next start."""
+        body = await _json_object(request)
+        for key, (low, high) in _LIMITS.items():
+            value = body.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise ApiError(400, f"'{key}' must be an integer in {low}-{high}")
+        wanted = {key: body[key] for key in _LIMITS}
+        if wanted != self._store.limits:
+            self._store.limits = wanted
+            await self._store.save()
+        return json_response(wanted)
 
     async def _create_preview(self, request: web.Request, match: re.Match[str]) -> web.Response:
         if self._config.publish:
@@ -155,7 +185,11 @@ class AdminApi:
         manifest, note = parse_manifest_header(request.headers.get("X-Stoa-Manifest"))
         if manifest.kind == "service":
             await self._manager.require_docker()  # fail before accepting a large upload
-        limit = self._config.max_upload_bytes
+        limit, room = self._config.max_upload_bytes, self._config.max_extract_bytes
+        if self._config.guarded:
+            if not self._config.apps_url:
+                raise ApiError(503, "this install has no address for apps (WARDROOM_APPS_URL)")
+            limit, room = (min(size, self._store.limits["disk_mb"] * 1_048_576) for size in (limit, room))
         if request.content_length is not None and request.content_length > limit:
             raise ApiError(413, f"upload is larger than the {limit // (1024 * 1024)} MB limit")
         scratch = self._config.tmp_dir
@@ -165,7 +199,7 @@ class AdminApi:
         try:
             await _receive(request, upload, limit)
             await asyncio.to_thread(
-                extract_archive, upload, staged, max_bytes=self._config.max_extract_bytes, max_files=self._config.max_files
+                extract_archive, upload, staged, max_bytes=room, max_files=self._config.max_files
             )
             return json_response(await self._manager.deploy(name, manifest, note, staged))
         finally:

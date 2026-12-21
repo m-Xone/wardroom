@@ -36,6 +36,9 @@ depends on the machine, and `GET /api/health` reports it (`docker`, `runtime`, a
 | `STOA_MAX_UPLOAD_MB` | `512` | Upload cap; a release may expand to four times this on disk |
 | `STOA_HEALTH_TIMEOUT` | `120` | Seconds a new service release has to accept connections on its port |
 
+On an install that people sign in to, Stoa takes these from Wardroom's settings ([docs/SHARED.md](../docs/SHARED.md)): `WARDROOM_OIDC_ISSUER` (which one it
+is), `WARDROOM_APPS_URL`, `WARDROOM_PUBLIC_URL`, `WARDROOM_PORT`; and `STOA_CORE_URL` if Wardroom is not on this machine's loopback.
+
 The admin token is the contents of `$STOA_HOME/token`, created on first start (mode 0600 where the OS has file modes).
 
 ```
@@ -118,7 +121,9 @@ Stoa fronts code written by AI agents, on the user's machine. The boundaries it 
   containers named `wardroom-sbx-*`. Client-supplied `X-Forwarded-*` headers are replaced. The upstream client
   keeps no cookies between requests.
 
-Known limits: apps share the `localhost` registrable domain, so they are isolated from each other only as far
+* **Who may open an app**, where people sign in, is asked of Wardroom on every request (`gate.py`; docs/ARCHITECTURE.md, section 8).
+
+Known limits, on an install for one user: apps share the `localhost` registrable domain, so they are isolated from each other only as far
 as the browser isolates subdomains; apps and previews are reachable by anything that can connect to the
 listen address, without authentication; under `STOA_PUBLISH=1` each service app is also reachable directly on
 its published loopback port by any program on this computer; a release directory is writable by its own service

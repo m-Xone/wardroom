@@ -38,6 +38,8 @@ class FakeDocker:
         self.log_text = "Error: something broke\n"
         self.networks: set[str] = {"stoa-apps"}
         self.published: dict[str, int] = {}  # container -> loopback host port (containers run with publish=True)
+        self.connected: set[str] = set()  # networks whose containers can reach each other
+        self.uses: dict[str, tuple[int, float, int]] = {}
         self._next_ip = 2
 
     def _check(self) -> None:
@@ -72,6 +74,15 @@ class FakeDocker:
         created = name not in self.networks
         self.networks.add(name)
         return created
+
+    async def isolated_network(self, name: str) -> bool:
+        self._check()
+        self.networks.add(name)
+        return name not in self.connected
+
+    async def usage(self, *names: str) -> dict[str, tuple[int, float, int]]:
+        self._check()
+        return {name: self.uses.get(name, (50_000_000, 1.5, 0)) for name in names if name in self.containers}
 
     async def published_port(self, name: str, port: int) -> int | None:
         self._check()
@@ -165,7 +176,8 @@ class Harness:
     token: str
 
     def auth(self, host: str = ADMIN) -> dict[str, str]:
-        return {"Host": host, "Authorization": f"Bearer {self.token}"}
+        guarded = {"X-Stoa-Guarded": "1"} if self.config.guarded else {}
+        return {"Host": host, "Authorization": f"Bearer {self.token}", **guarded}
 
     async def api(self, method: str, path: str, **kwargs: Any) -> tuple[int, Any]:
         headers = {**self.auth(), **kwargs.pop("headers", {})}
@@ -189,12 +201,12 @@ class Harness:
 
 @contextlib.asynccontextmanager
 async def running(home: Path, *, docker: FakeDocker | None = None, resolver: FakeResolver | None = None,
-                  **overrides: Any) -> AsyncIterator[Harness]:  # fmt: skip
+                  ask: Any = None, **overrides: Any) -> AsyncIterator[Harness]:  # fmt: skip
     """A Stoa server on an ephemeral local port, with fakes for docker and upstream resolution."""
     config = Config(home=home, **{"health_timeout": 0.2, "health_interval": 0.01, **overrides})
     docker = docker or FakeDocker()
     resolver = resolver or FakeResolver()
-    app = create_app(config, docker=docker, resolver=resolver, prober=docker.probe, run_monitor=False)  # type: ignore[arg-type]
+    app = create_app(config, docker=docker, resolver=resolver, prober=docker.probe, run_monitor=False, ask=ask)  # type: ignore[arg-type]
     server = TestServer(app)
     await server.start_server(**SERVER_LIMITS)
     client = TestClient(server)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -62,6 +63,7 @@ class RunSpec:
     network: str
     resolv_conf: Path | None = None  # mounted read-only over /etc/resolv.conf when set
     publish: bool = False  # also publish `port` on a random loopback port of the host
+    memory_mb: int | None = None  # None: an install for one user, with room to spare
 
 
 def container_name(app: str) -> str:
@@ -89,8 +91,7 @@ def run_args(spec: RunSpec) -> list[str]:
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
         "--pids-limit", "512",
-        "--memory", "2g",
-        "--cpus", "2",
+        *(("--memory", "2g", "--cpus", "2") if spec.memory_mb is None else _share(spec.memory_mb)),
         "--restart", "unless-stopped",
         "--label", f"stoa.app={spec.app}",
         "--label", f"stoa.release={spec.release}",
@@ -114,6 +115,15 @@ def run_args(spec: RunSpec) -> list[str]:
         args += ["-e", f"{key}={value}"]
     args += [spec.image, "sh", "-c", build_script(spec.install, spec.start)]
     return args
+
+
+def _share(memory_mb: int) -> tuple[str, ...]:
+    """What one app gets of a machine that many people use. What it prints is kept by the engine, on the engine's disk."""
+    return ("--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m", "--cpus", "1", "--log-driver", "json-file", "--log-opt", "max-size=10m")
+
+
+_SIZE = re.compile(r"^([0-9.]+)\s*([kKMGT]?i?)B")
+_UNIT = {"": 1, "k": 1000, "K": 1000, "Ki": 1024, "ki": 1024, "M": 1000**2, "Mi": 1024**2, "G": 1000**3, "Gi": 1024**3, "T": 1000**4, "Ti": 1024**4}
 
 
 class Docker:
@@ -189,6 +199,43 @@ class Docker:
                     raise
                 return False
         return True
+
+    async def isolated_network(self, name: str) -> bool:
+        """Whether the containers on `name` cannot reach each other. The network is made, that way, if there is none."""
+        option = "com.docker.network.bridge.enable_icc"
+        shown = ("network", "inspect", "--format", '{{index .Options "' + option + '"}}', name)
+        try:
+            return (await self._exec(*shown)).strip() == "false"
+        except DockerUnavailable:
+            raise
+        except DockerError as exc:
+            if not any(marker in str(exc).lower() for marker in _NO_SUCH_NETWORK):
+                raise
+        try:
+            await self._exec("network", "create", "--driver", "bridge", "-o", f"{option}=false", name)
+        except DockerUnavailable:
+            raise
+        except DockerError as exc:
+            if "already exists" not in str(exc).lower():
+                return False  # an engine that does not know the option
+        return (await self._exec(*shown)).strip() == "false"
+
+    async def usage(self, *names: str) -> dict[str, tuple[int, float, int]]:
+        """What running containers use: bytes of memory, percent of one processor, and bytes written outside their volumes."""
+        if not names:
+            return {}
+        out = await self._exec("stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}", *names, missing_ok=True)
+        used = {}
+        for line in out.splitlines():
+            name, _, rest = line.partition("\t")
+            memory, _, cpu = rest.partition("\t")
+            size = _SIZE.match(memory.strip())
+            if name in names and size:
+                percent = cpu.strip().rstrip("%")
+                used[name] = (int(float(size[1]) * _UNIT.get(size[2], 1)), float(percent) if percent.replace(".", "", 1).isdigit() else 0.0)
+        written = json.loads(await self._exec("inspect", "--size", "--type", "container", *names, missing_ok=True) or "[]")
+        sizes = {str(d.get("Name", "")).lstrip("/"): int(d.get("SizeRw") or 0) for d in written}
+        return {name: (*what, sizes.get(name, 0)) for name, what in used.items()}
 
     async def inspect(self, *names: str) -> dict[str, ContainerInfo]:
         """Inspect containers by name. Containers that do not exist are absent from the result."""

@@ -74,6 +74,11 @@ def file_not_found_page() -> str:
     return _page("Not found", '<h1>Not found</h1><p class="muted">This app has no page at this address.</p>')
 
 
+def try_again_page(message: str) -> str:
+    """The way into an app did not work out. Going on is left to the person: by itself it could go round for ever."""
+    return _page("Not opened", f'<h1>The app was not opened</h1><p class="muted">{escape(message)}</p><p><a href="/">Open it again</a></p>')
+
+
 def starting_page(name: str) -> str:
     return _page(
         "Starting",

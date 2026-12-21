@@ -1,0 +1,339 @@
+"""Who may open an app on an install that several people share. Wardroom knows; this asks it, on every request.
+
+Apps are on host names of their own, and their code is written by agents, so Wardroom's session must never reach them. What
+an app's host gets instead is a *visit*: a random value in a cookie of that one host, which means something to Wardroom only
+together with the app it was made for, and which ends with the session of the person it was made for.
+
+    1  a browser without a visit is sent to Wardroom with `state`, the hash of a random value it keeps in a cookie here
+    2  Wardroom sees its own session, and whether this person may open this app, and sends the browser back with a code
+    3  `/.wardroom/enter` takes the code to Wardroom itself. A code works once, for half a minute, for this app and this state
+
+So a code that leaks (a log, the app's own code) is of no use without the cookie of the browser that began, and the visit
+itself is in no address. The cookies have the ``__Host-`` prefix: a browser takes them from this very host only, so that
+another app cannot plant one.
+
+A positive answer is used for `gate_fresh` seconds. Whatever is still open then (a WebSocket, a download, a stream) is asked
+about again and again, and cut once the answer is no, or if Wardroom has not answered for `gate_stale` seconds.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import logging
+import re
+import secrets
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
+from urllib.parse import urlencode
+
+import aiohttp
+from aiohttp import web
+from multidict import CIMultiDict
+
+from . import pages
+from .config import Config
+from .static import html_response
+
+log = logging.getLogger("stoa.gate")
+
+#: Asks Wardroom: (path, body) -> (status, answer). Tests connect it to the service without a network.
+Ask = Callable[[str, dict[str, str]], Awaitable[tuple[int, dict[str, Any]]]]
+
+OWN_COOKIES = "__host-wardroom"  # every cookie of ours, on any host, begins like this (compared in lower case)
+VISIT_COOKIE = "__Host-wardroom-app"
+TRY_COOKIE = "__Host-wardroom-try-"  # and the start of the state, so that two tabs can be on their way at once
+OWN_PATH = "/.wardroom"  # on every app's host; never reaches the app
+VISIT_SECONDS = 86_400  # as long as a session of Wardroom's can last
+TRY_SECONDS = 900  # signing in may come in between
+MAX_TRIES = 8
+MAX_ANSWERS = 10_000
+_RANDOM = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+def _key(name: str, kind: type) -> Any:
+    """A key for `request[...]`. aiohttp has a type for them from 3.14 on, and warns about plain text."""
+    return web.RequestKey(name, kind) if hasattr(web, "RequestKey") else name
+
+
+GUARDED = _key("guarded", bool)  # what is answered passes through `harden`
+OURS = _key("ours", bool)  # the answer is the gate's own, and may set its cookies
+SCHEME = _key("scheme", str)  # how the browser reached the proxy in front of this service
+
+
+class GateAway(Exception):
+    """Wardroom does not answer, so nobody can be let in."""
+
+
+@dataclass(frozen=True)
+class Visit:
+    """Somebody who may open the app. The name and address are there only if the app is to be told them."""
+
+    token: str
+    name: str | None = None
+    email: str | None = None
+    verified: bool = False
+
+
+@dataclass(frozen=True)
+class _Answer:
+    at: float
+    visit: Visit | None
+
+
+class Gate:
+    def __init__(self, config: Config, token: str, used: Callable[[str], None], ask: Ask | None = None) -> None:
+        self._config = config
+        self._token = token
+        self._used = used
+        self._ask = ask or self._over_http
+        self._client: aiohttp.ClientSession | None = None
+        self._answers: OrderedDict[tuple[str, str], _Answer] = OrderedDict()
+        self._asking: dict[tuple[str, str], asyncio.Task[Visit | None]] = {}
+
+    async def close(self) -> None:
+        for task in list(self._asking.values()):
+            task.cancel()
+        if self._client is not None:
+            await self._client.close()
+
+    async def _over_http(self, path: str, body: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        if self._client is None:
+            self._client = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5), cookie_jar=aiohttp.DummyCookieJar())
+        headers = {"Authorization": f"Bearer {self._token}"}
+        async with self._client.post(self._config.core_url + path, json=body, headers=headers, allow_redirects=False) as response:
+            answer = await response.json(content_type=None)
+            return response.status, answer if isinstance(answer, dict) else {}
+
+    # -- asking ------------------------------------------------------------------------------------
+
+    async def visit(self, label: str, token: str) -> Visit | None:
+        """Whose visit this is, if they may open the app at this moment. `GateAway` if that cannot be found out."""
+        key = (label, hashlib.sha256(token.encode()).hexdigest())
+        known = self._answers.get(key)
+        if known is not None and time.monotonic() - known.at < self._config.gate_fresh:
+            return known.visit
+        asking = self._asking.get(key)
+        if asking is None:  # one question for all requests that wait for the same answer
+            asking = asyncio.create_task(self._find_out(key, label, token))
+            self._asking[key] = asking
+            asking.add_done_callback(lambda _: self._asking.pop(key, None))
+        try:
+            return await asyncio.shield(asking)
+        except GateAway:
+            # Wardroom may only be restarting. A no is never made up for, and a yes only for a moment.
+            if known is not None and known.visit and time.monotonic() - known.at < self._config.gate_stale:
+                return known.visit
+            raise
+
+    async def _find_out(self, key: tuple[str, str], label: str, token: str) -> Visit | None:
+        at = time.monotonic()  # before asking: what changes while the answer is on its way is asked about in time
+        try:
+            status, answer = await self._ask("/api/gate/check", {"app": label, "visit": token})
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
+            log.warning("wardroom does not answer", extra={"error": type(exc).__name__})
+            raise GateAway from None
+        if status != 200:
+            log.warning("wardroom refused to answer", extra={"status": status})
+            raise GateAway
+        visit = None
+        if answer.get("ok") is True:
+            told = answer.get("visitor") or {}
+            visit = Visit(token, told.get("name"), told.get("email"), told.get("email_verified") is True)
+        self._answers[key] = _Answer(at, visit)
+        self._answers.move_to_end(key)
+        while len(self._answers) > MAX_ANSWERS:
+            self._answers.popitem(last=False)
+        return visit
+
+    # -- letting in --------------------------------------------------------------------------------
+
+    async def admit(self, request: web.Request, label: str) -> Visit | web.Response:
+        """The visit a request belongs to, or what to answer instead. Nothing here says whether there is such an app: a
+        browser without a visit is sent to Wardroom in any case, and that says the same to whoever may not open it."""
+        request[OURS] = True
+        if request.path == OWN_PATH or request.path.startswith(OWN_PATH + "/"):
+            return await self._enter(request, label)
+        if "Service-Worker" in request.headers:
+            # One would go on answering in this browser after its person may not open the app any more.
+            return _plain(403, "Service workers are not available to apps on this install.")
+        if _from_elsewhere(request, self._config.url_for(label).rstrip("/")):
+            return _plain(403, "This app only answers requests from its own pages.")
+        token = _own_cookie(request, VISIT_COOKIE)
+        try:
+            visit = await self.visit(label, token) if token else None
+        except GateAway:
+            page = pages.unavailable_page("Wardroom is not answering", "Without it, it cannot be checked who may open this app. This page tries again by itself.", refresh=4)
+            return html_response(page, 503, {"Retry-After": "4"})
+        if visit is None:
+            return self._begin(request, label) if _is_navigation(request) else _plain(401, "Open the app again: you are not signed in to it any more.")
+        request[OURS] = False
+        self._used(label)
+        return visit
+
+    def _begin(self, request: web.Request, label: str) -> web.Response:
+        nonce = secrets.token_urlsafe(32)
+        state = _state(nonce)
+        to = request.raw_path if len(request.raw_path) <= 512 else "/"
+        query = urlencode({"app": label, "state": state, "to": here(to)})
+        response = _redirect(f"{self._config.wardroom_url}/auth/app?{query}")
+        left = [name for name in request.cookies if name.startswith(TRY_COOKIE)]
+        for name in left if len(left) >= MAX_TRIES else []:  # given up; many would make a request too large to accept
+            _set(response, name, "", 0)
+        _set(response, TRY_COOKIE + state[:16], nonce, TRY_SECONDS)
+        return response
+
+    async def _enter(self, request: web.Request, label: str) -> web.Response:
+        if request.path != OWN_PATH + "/enter" or request.method != "GET":
+            return html_response(pages.file_not_found_page(), 404)
+        codes, states = request.query.getall("code", []), request.query.getall("state", [])
+        fine = len(codes) == len(states) == 1 and _RANDOM.fullmatch(codes[0]) and _RANDOM.fullmatch(states[0])
+        name = TRY_COOKIE + states[0][:16] if fine else ""
+        nonce = _own_cookie(request, name) if fine else ""
+        if not nonce or not secrets.compare_digest(_state(nonce), states[0]):
+            return html_response(pages.try_again_page("This browser did not begin opening the app, or it took too long."), 403)
+        try:
+            status, answer = await self._ask("/api/gate/redeem", {"app": label, "code": codes[0], "state": states[0]})
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
+            status, answer = 503, {}
+        token = str(answer.get("visit") or "")
+        if status != 200 or not _RANDOM.fullmatch(token):
+            said = "Wardroom is not answering." if status >= 500 else "The way in was used already, or it took too long."
+            response: web.Response = html_response(pages.try_again_page(said), 503 if status >= 500 else 403)
+        else:
+            response = _redirect(here(str(answer.get("to") or "/")))
+            _set(response, VISIT_COOKIE, token, VISIT_SECONDS)
+        _set(response, name, "", 0)
+        return response
+
+    # -- while it lasts ----------------------------------------------------------------------------
+
+    async def attend(self, request: web.Request, label: str, visit: Visit, serving: Awaitable[web.StreamResponse]) -> web.StreamResponse:
+        """Wait for `serving` to be done with the request, and cut the connection if the visit ends first."""
+        work = asyncio.ensure_future(serving)
+        watch = asyncio.ensure_future(self._over(request, label, visit))
+        try:
+            await asyncio.wait({work, watch}, return_when=asyncio.FIRST_COMPLETED)
+            if work.done():
+                return work.result()
+            log.info("connection cut", extra={"app": label})
+            if request.transport is not None:
+                request.transport.abort()  # first: a polite end would wait for the browser's answer
+            return _plain(401, "You may not open this app any more.")  # reaches nobody
+        finally:
+            for task in (work, watch):
+                task.cancel()
+            await asyncio.gather(work, watch, return_exceptions=True)
+
+    async def _over(self, request: web.Request, label: str, visit: Visit) -> None:
+        """Returns once the visit has ended, or the browser has gone."""
+        while True:
+            await asyncio.sleep(self._config.gate_fresh)
+            if request.transport is None or request.transport.is_closing():
+                return
+            try:
+                if await self.visit(label, visit.token) is None:
+                    return
+            except GateAway:
+                return
+            self._used(label)
+
+
+# ---------------------------------------------------------------------- requests
+
+
+def _from_elsewhere(request: web.Request, origin: str) -> bool:
+    """Whether another site's page made the request. Apps are one site to a browser, so it sends this app's cookie along with what
+    another app's page asks for: forms, frames, scripts and WebSockets, whose answers that page could read. All that may
+    come from elsewhere is somebody following a link."""
+    origins = request.headers.getall("Origin", [])
+    if any(value.strip().lower() != origin for value in origins):
+        return True
+    if request.headers.get("Sec-Fetch-Site", "none") in ("none", "same-origin"):
+        return False
+    return not (request.method in ("GET", "HEAD") and request.headers.get("Sec-Fetch-Mode") == "navigate" and request.headers.get("Sec-Fetch-Dest") == "document")
+
+
+def _is_navigation(request: web.Request) -> bool:
+    """A person opening a page, whom it makes sense to send elsewhere, and not a page asking for something."""
+    if request.method != "GET":
+        return False
+    if "Sec-Fetch-Dest" in request.headers:
+        return request.headers["Sec-Fetch-Dest"] == "document"
+    return "text/html" in request.headers.get("Accept", "")
+
+
+def _own_cookie(request: web.Request, name: str) -> str:
+    """One of ours, or "". Read from the header itself: the parsed form drops all cookies after one it cannot read."""
+    found = [value.strip() for raw in request.headers.getall("Cookie", []) for key, _, value in (part.partition("=") for part in raw.split(";")) if key.strip() == name]
+    return found[0] if len(found) == 1 and _RANDOM.fullmatch(found[0]) else ""
+
+
+def without_own_cookies(headers: CIMultiDict[str]) -> None:
+    """Take ours out of the request before it goes to the app, and leave the app's own as they are."""
+    kept = [part.strip() for raw in headers.popall("Cookie", []) for part in raw.split(";")]
+    kept = [part for part in kept if part and not part.lower().startswith(OWN_COOKIES)]
+    if kept:
+        headers["Cookie"] = "; ".join(kept)
+
+
+def here(path: str) -> str:
+    """`path` if a browser cannot take it for another site, else "/"."""
+    if not re.fullmatch(r"/[!-~]*", path) or path.startswith("//") or "\\" in path or path.startswith(OWN_PATH):
+        return "/"
+    return path
+
+
+def _state(nonce: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(nonce.encode()).digest()).decode().rstrip("=")
+
+
+# ---------------------------------------------------------------------- answers
+
+
+def _set(response: web.Response, name: str, value: str, max_age: int) -> None:
+    response.set_cookie(name, value, max_age=max_age, path="/", secure=True, httponly=True, samesite="Lax")
+
+
+def _redirect(location: str) -> web.Response:
+    return web.Response(status=303, headers={"Location": location, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+def _plain(status: int, text: str) -> web.Response:
+    return web.Response(status=status, text=text + "\n", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+#: What an app may not say, because it would be about more than the app: other apps' cookies, or where its host is.
+_DROPPED = ("Clear-Site-Data", "Alt-Svc", "Service-Worker-Allowed", "Expires", "Pragma")
+
+
+def harden(headers: CIMultiDict[str], ours: bool) -> None:
+    """The headers of an answer from an app's host, before they are sent."""
+    if not ours:
+        cookies = [_host_only(value) for value in headers.popall("Set-Cookie", [])]
+        for cookie in cookies:
+            if cookie:
+                headers.add("Set-Cookie", cookie)
+        for name in _DROPPED:
+            headers.popall(name, None)
+        # Nothing may come from a cache without asking here first: whoever uses this browser next may be somebody else.
+        stated = ",".join(headers.popall("Cache-Control", [])).lower()
+        headers["Cache-Control"] = "no-store" if "no-store" in stated else "private, no-cache"
+    # No other app may frame this one, load parts of it, or hold on to its window.
+    headers.add("Content-Security-Policy", "frame-ancestors 'self'")
+    headers["X-Frame-Options"] = "SAMEORIGIN"
+    headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
+    headers["Origin-Agent-Cluster"] = "?1"
+    headers.setdefault("Referrer-Policy", "same-origin")
+
+
+def _host_only(cookie: str) -> str:
+    """A cookie an app sets, kept to the app's own host: with a Domain it would reach every other app. "" if it is one of ours."""
+    parts = [part.strip() for part in cookie.split(";")]
+    if parts[0].lower().startswith(OWN_COOKIES):
+        return ""
+    return "; ".join(part for part in parts if part.partition("=")[0].strip().lower() != "domain")

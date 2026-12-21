@@ -29,7 +29,7 @@ class Stoa:
         self.cfg = cfg
         self._session: aiohttp.ClientSession | None = None
 
-    def _token(self) -> str:
+    def token(self) -> str:
         try:
             return self.cfg.stoa_token_path.read_text(encoding="utf-8").strip()
         except OSError:
@@ -46,7 +46,9 @@ class Stoa:
 
     async def _call(self, method: str, path: str, **kw):
         http = await self._http()
-        headers = {"Authorization": f"Bearer {self._token()}", **kw.pop("headers", {})}
+        headers = {"Authorization": f"Bearer {self.token()}", **kw.pop("headers", {})}
+        if self.cfg.oidc:                # it refuses if it is not set up for people who sign in, where an app would be open to all
+            headers["X-Stoa-Guarded"] = "1"
         try:
             async with http.request(method, f"{self.cfg.stoa_url}{path}", headers=headers, **kw) as resp:
                 text = await resp.text()
@@ -80,6 +82,10 @@ class Stoa:
 
     async def logs(self, name: str, tail: int = 200) -> dict:
         return await self._call("GET", f"/api/apps/{name}/logs", params={"tail": str(tail)})
+
+    async def set_limits(self, limits: dict) -> None:
+        """What each app of a shared install may use."""
+        await self._call("PUT", "/api/limits", json=limits)
 
     async def create_preview(self, container: str, port: int, label: str = "") -> dict:
         return await self._call("POST", "/api/previews", json={"container": container, "port": port, "label": label})

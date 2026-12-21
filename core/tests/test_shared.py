@@ -320,7 +320,7 @@ async def test_hosting_is_off_and_there_are_fair_shares(tmp_path):
                            ("sandbox_expose", {"port": 80})):
             who = next(a for a in (c["worker"], c["director"], c["lead"]) if tools.REGISTRY[name].who in ("both", "lead" if a == c["lead"] else "crew"))
             text, is_error = await tools.execute(it.core, it.core.store.agent_row(who), name, args)
-            assert is_error and "not available on a shared" in text, (name, text)
+            assert is_error and "no address for them yet" in text and "could not be hosted" in text, (name, text)
 
 
 @sync

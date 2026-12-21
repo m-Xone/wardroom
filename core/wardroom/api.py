@@ -25,13 +25,13 @@ from .crews import request_list
 from .goals import goal_obj
 from .config import Config
 from .crypto import CryptoError, KMSUnavailable
-from .db import ADMINS, EVERYONE, SHARED_LIMITS, day_start, dumps
+from .db import APP_LIMITS, EVERYONE, SHARED_LIMITS, day_start, dumps
 from .memory_outline import memory_outline
 from .namespaces import listing
 from .orchestrator import OrchestrationError
 from .sandbox import SandboxError, confine
 from .secretfile import write_private
-from .routes import ADMIN, MEMBER, PUBLIC, RECORDS, STEWARD, USER, Routes, known
+from .routes import ADMIN, HOST, MEMBER, PUBLIC, RECORDS, STEWARD, USER, Routes, known
 from .safefs import Tree
 from .stoa_client import StoaError
 from .store import Conflict, NotFound, transcript_item
@@ -73,7 +73,8 @@ def create_app(cfg: Config) -> FastAPI:
         from . import shared
         from .sessions import SessionStore
         from .signin import SignIn
-        access: Any = shared.SharedAccess(cfg.public_url, SignIn(cfg.oidc, SessionStore(core.db.conn, joined=core.db.private_namespace)))
+        core.hosting.sessions = SessionStore(core.db.conn, joined=core.db.private_namespace)
+        access: Any = shared.SharedAccess(cfg.public_url, SignIn(cfg.oidc, core.hosting.sessions))
     else:
         access = Access(cfg.home / "secrets" / "api_token")
 
@@ -91,7 +92,7 @@ def create_app(cfg: Config) -> FastAPI:
     api.state.access = access
     viewers = Viewers(core)
     r = APIRouter(prefix="/api")
-    routes = Routes(r, viewers)
+    routes = Routes(r, viewers, core.stoa.token)
     api.state.routes = routes
 
     # ---------------------------------------------------------------- guards & errors
@@ -107,7 +108,7 @@ def create_app(cfg: Config) -> FastAPI:
                 return JSONResponse({"error": refused}, 403)
             if request.url.path.startswith("/api"):
                 request.state.user = identify(request, access)
-                if not request.state.user and (request.method, request.url.path) not in access.OPEN:
+                if not request.state.user and (request.method, request.url.path) not in access.OPEN and not request.url.path.startswith("/api/gate/"):
                     return JSONResponse({"error": "Not signed in."}, 401)
         elif ours:
             if _host_only(request.headers.get("host", "")) not in LOCAL_HOSTS:
@@ -117,7 +118,7 @@ def create_app(cfg: Config) -> FastAPI:
                 return JSONResponse({"error": "cross-origin request refused"}, 403)
             # Being on this machine is not enough: containers can reach its loopback too (access.py).
             request.state.user = identify(request, access)
-            if not request.state.user and (request.method, request.url.path) not in Access.OPEN:
+            if not request.state.user and (request.method, request.url.path) not in Access.OPEN and not request.url.path.startswith("/api/gate/"):
                 return JSONResponse({"error": "Not signed in. Open Wardroom from its launcher."}, 401, {"WWW-Authenticate": "Bearer"})
         response = await call_next(request)
         response.headers.setdefault("Content-Security-Policy", CSP)
@@ -671,6 +672,7 @@ def create_app(cfg: Config) -> FastAPI:
         core.set_user_status(user_id, str(need(body, "status")))
         if body["status"] == "disabled":
             await core.stop_sandboxes_of(user_id)
+            await core.hosting.rest_with(user_id)
         return next(p for p in core.people() if p["id"] == user_id)
 
     @routes.post("/threads/{thread_id}/take", MEMBER)
@@ -723,45 +725,78 @@ def create_app(cfg: Config) -> FastAPI:
     async def withdraw_request(request_id: str):
         return core.orch.withdraw_request(request_id)
 
-    # ---------------------------------------------------------------- hosted apps (proxied to Stoa)
-    @routes.get("/apps", ADMIN)
-    async def apps():
+    # ---------------------------------------------------------------- hosted apps (hosting.py; Stoa runs them)
+    @routes.get("/apps", USER)
+    async def apps(v: Viewer = Depends(routes.viewer)):
+        """The apps of the caller's namespaces, and `open_to_you`: those of others that they may open (docs/API.md §1.5)."""
+        base = cfg.apps_url if cfg.oidc else cfg.stoa_public_url
         try:
-            return {"available": True, "base_url": cfg.stoa_public_url, "apps": await core.stoa.apps()}
+            return {"available": True, "reason": "", "base_url": base, "apps": await core.hosting.listing(v), "open_to_you": await core.hosting.open_to(v.id)}
         except StoaError as e:
             if e.status in (502, 503):
-                return {"available": False, "base_url": cfg.stoa_public_url, "apps": []}
+                return {"available": False, "reason": await core.hosting.why_not() if cfg.oidc else "", "base_url": base, "apps": [], "open_to_you": []}
             raise
 
-    @routes.get("/apps/{name}", ADMIN)
-    async def get_app(name: str):
-        return await core.stoa.app(name)
+    @routes.get("/apps/{app_id}", MEMBER)
+    async def get_app(app_id: str, v: Viewer = Depends(routes.viewer)):
+        return await core.hosting.one(v, app_id)
 
-    @routes.get("/apps/{name}/logs", ADMIN)
-    async def app_logs(name: str, tail: int = 200):
-        return await core.stoa.logs(name, max(1, min(tail, 5000)))
+    @routes.get("/apps/{app_id}/logs", MEMBER)
+    async def app_logs(app_id: str, tail: int = 200):
+        return await core.stoa.logs(app_id, max(1, min(tail, 5000)))
 
-    @routes.post("/apps/{name}/{verb}", ADMIN)
-    async def app_action(name: str, verb: str, body: dict = Body(default={})):
+    @routes.post("/apps/{app_id}/people", STEWARD)
+    async def let_in(app_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        """`{who}`: the email address, name or id of somebody on this install, who can open the app from now on."""
+        core.hosting.let_in(app_id, str(need(body, "who")), v.id)
+        return await core.hosting.one(v, app_id)
+
+    @routes.delete("/apps/{app_id}/people/{user_id}", STEWARD)
+    async def let_out(app_id: str, user_id: str, v: Viewer = Depends(routes.viewer)):
+        core.hosting.let_out(app_id, user_id)
+        return await core.hosting.one(v, app_id)
+
+    @routes.patch("/apps/{app_id}", STEWARD)
+    async def app_access(app_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        """`{everyone?, tell_visitor?}`: open to everybody who can sign in here; whether the app is told each visitor's name and address."""
+        wanted = [body.get(k) for k in ("everyone", "tell_visitor")]
+        if any(w is not None and not isinstance(w, bool) for w in wanted):
+            raise ValueError("'everyone' and 'tell_visitor' are true or false")
+        core.hosting.set_access(app_id, *wanted)
+        return await core.hosting.one(v, app_id)
+
+    @routes.post("/apps/{app_id}/{verb}", MEMBER)
+    async def app_action(app_id: str, verb: str, body: dict = Body(default={}), v: Viewer = Depends(routes.viewer)):
         if verb not in ("start", "stop", "restart", "rollback"):
             raise NotFound("unknown action")
-        result = await core.stoa.action(name, verb, body)
-        core.events.emit("app.changed", {"name": name}, to=ADMINS)
-        return result
+        return await core.hosting.act(v, app_id, verb, body)
 
-    @routes.delete("/apps/{name}", ADMIN)
-    async def delete_app(name: str):
-        await core.stoa.delete(name)
-        core.events.emit("app.changed", {"name": name}, to=ADMINS)
+    @routes.delete("/apps/{app_id}", STEWARD)
+    async def delete_app(app_id: str):
+        await core.hosting.delete(app_id)
         return {"ok": True}
+
+    @routes.post("/gate/redeem", HOST)
+    async def redeem_code(body: dict = Body(...)):
+        """A code from `/auth/app` for a visit, once."""
+        found = core.hosting.redeem(*(str(body.get(k) or "") for k in ("app", "code", "state")))
+        return JSONResponse(found or {"error": "That code is not good."}, 200 if found else 403, {"Cache-Control": "no-store"})
+
+    @routes.post("/gate/check", HOST)
+    async def check_visit(body: dict = Body(...)):
+        """Whether a visit is good at this moment."""
+        return JSONResponse(core.hosting.check(str(body.get("app") or ""), str(body.get("visit") or "")), 200, {"Cache-Control": "no-store"})
 
     # ---------------------------------------------------------------- settings & system
     async def settings_obj(user: dict) -> dict:
         health = await core.stoa.health()
+        why = await core.hosting.why_not() if cfg.oidc else ""
         limits, admin = core.store.limits(user["id"]), user["role"] == "admin"
         shared = core.store.several_users()
         if not shared:             # rules between users mean nothing to the only one
             limits = {k: v for k, v in limits.items() if k not in ("max_agents_per_user", "daily_budget_per_user_usd")}
+        if not cfg.apps_url:       # nor do those of hosted apps where these are nobody's in particular, or there are none
+            limits = {k: v for k, v in limits.items() if k not in APP_LIMITS}
         out = {
             "user": {"id": user["id"], "role": user["role"], **(core.store.identity(user["id"]) if cfg.oidc else {})},
             "sign_in": bool(cfg.oidc),          # people sign in here, and can sign out
@@ -781,7 +816,7 @@ def create_app(cfg: Config) -> FastAPI:
             "profile": core.store.profile(user["id"]), "defaults": core.store.defaults(user["id"]), "limits": limits,
             "sandbox": await core.sandboxes.probe(),
             "egress": await core.sandboxes.egress.describe(),
-            "stoa": {"available": bool(health), "base_url": cfg.stoa_public_url},
+            "stoa": {"available": not why, "reason": why, "base_url": cfg.apps_url} if cfg.oidc else {"available": bool(health), "base_url": cfg.stoa_public_url},
             "version": __version__,
         }
         if not admin:              # how the install reaches the model is for those who run it

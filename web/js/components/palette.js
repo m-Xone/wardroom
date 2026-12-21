@@ -71,7 +71,6 @@ function useItems(route, onHelp) {
   const threads = useStore((s) => s.threads);
   const storeAgents = useStore((s) => s.agents);
   const attention = useStore((s) => s.attention);
-  const noApps = useStore((s) => !!(s.settings && s.settings.sign_in));       // nothing is hosted on a shared install yet
   const admin = useStore((s) => !!(s.settings && s.settings.user && s.settings.user.role === 'admin'));
   const roles = useStore((s) => (s.settings && s.settings.roles) || NONE);
   const theme = useTheme();
@@ -99,7 +98,7 @@ function useItems(route, onHelp) {
       run: () => theme.setPref(theme.resolved === 'dark' ? 'light' : 'dark'), keywords: 'appearance colour color mode' });
     out.push({ id: 'act:keys', kind: 'action', label: 'Keyboard shortcuts', icon: 'info', run: onHelp, keywords: 'help keys hotkeys', keys: '?' });
 
-    for (const [label, href, icon, keywords] of PAGES) if ((label !== 'Apps' || !noApps) && (label !== 'Usage' || admin)) out.push({ id: `page:${label}`, kind: 'page', label, href, icon, keywords });
+    for (const [label, href, icon, keywords] of PAGES) if (label !== 'Usage' || admin) out.push({ id: `page:${label}`, kind: 'page', label, href, icon, keywords });
 
     const recent = Object.values(threads).sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
     for (const t of recent) {

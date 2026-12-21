@@ -8,6 +8,7 @@ import re
 import sqlite3
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -38,7 +39,7 @@ def make_old(path: Path) -> None:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     conn.execute("ALTER TABLE bus DROP COLUMN other_thread_id")
     conn.execute("ALTER TABLE missions DROP COLUMN goal_id")
-    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions"):
+    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions", "apps", "app_people", "visits"):
         conn.execute(f"DROP TABLE {table}")
     conn.execute("PRAGMA user_version=0")
     conn.close()
@@ -93,6 +94,38 @@ def test_an_old_database_is_copied_upgraded_and_reads_the_same(tmp_path, monkeyp
         assert copies[0].stat().st_mode & 0o777 == 0o600
     DB(path).conn.close()                                             # opened again: nothing to do, no further copy
     assert len(list((path.parent / "backups").iterdir())) == 1
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_a_database_from_before_hosted_apps_gets_room_for_them(tmp_path, encrypted):
+    from wardroom import config, sealing
+    from wardroom.app import App
+    cfg = replace(config.load(), home=tmp_path / "home", llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off", encryption=sealing.Encryption("file") if encrypted else None)
+
+    def close(app):
+        app.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        app.db.conn.close()
+        if app.db.seal:
+            app.db.seal.ring.release()
+    app = App(cfg)
+    app.store.create_thread("kept")
+    close(app)
+    conn = sqlite3.connect(cfg.db_path, isolation_level=None)                  # as version 8 left it
+    for table in ("apps", "app_people", "visits"):
+        conn.execute(f"DROP TABLE {table}")
+    if encrypted:
+        state = json.loads(conn.execute("SELECT value FROM settings WHERE key='encryption'").fetchone()[0])
+        del state["columns"]["apps"]
+        conn.execute("UPDATE settings SET value=? WHERE key='encryption'", (json.dumps(state),))
+    conn.execute("PRAGMA user_version=8")
+    conn.close()
+    app = App(cfg)
+    assert upgrade.version_of(app.db.conn) == upgrade.VERSION == 9 and len(list((tmp_path / "home" / "backups").glob("wardroom-v8-*.db"))) == 1
+    app.hosting._adopt([{"name": "trip-planner", "created_at": "2026-01-01T00:00:00.000Z", "manifest": {"thread_id": "th_none"}}])
+    row = app.db.one("SELECT * FROM apps")
+    assert (row["id"], row["name"], row["namespace_id"], row["thread_id"]) == ("trip-planner", "trip-planner", "local", None) and app.db.val("SELECT title FROM threads") == "kept"
+    assert app.db.conn.execute("SELECT name FROM main.apps").fetchone()[0].startswith("wr-enc:") == encrypted
+    close(app)
 
 
 def test_a_new_database_is_at_the_present_version_and_needs_no_copy(tmp_path):

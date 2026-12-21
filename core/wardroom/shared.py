@@ -4,9 +4,11 @@
     token (access.py) does nothing here
   * the service answers under one public address, and changes are accepted from pages of that address alone
   * the user of a local install is set aside, with whatever threads it had
-  * hosted apps and previews are off, because they have no owners yet and would be open to everybody
+  * hosted apps and previews are at an address of their own, for the people they are meant for (hosting.py), and off without one
 
     WARDROOM_PUBLIC_URL            https://wardroom.example.org: how browsers reach it (behind a proxy that does TLS)
+    WARDROOM_APPS_URL              https://apps.example.net: hosted apps are at <id>.apps.example.net, which has to be another
+                                   site than Wardroom's to a browser
     WARDROOM_OIDC_ISSUER           the provider, exactly as it names itself
     WARDROOM_OIDC_CLIENT_ID        <public url>/auth/callback has to be registered with the provider
     WARDROOM_OIDC_CLIENT_SECRET_FILE   a file with the secret; none for a public client
@@ -18,16 +20,17 @@
 from __future__ import annotations
 
 import html
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from .oidc import ConfigError, OidcConfig, SignInError, usable_url
+from .oidc import ConfigError, OidcConfig, SignInError, is_loopback, usable_url
 from .sealing import not_practised
-from .signin import HEADERS, SignIn
+from .signin import HEADERS, SESSION_COOKIE, SignIn
 
 if TYPE_CHECKING:
     from .app import App
@@ -50,6 +53,42 @@ def from_environment(env: Mapping[str, str]) -> tuple[str, OidcConfig] | None:
         after_sign_out=env.get("WARDROOM_OIDC_AFTER_SIGN_OUT", "").strip())
 
 
+# Second-level names under a country's that many organizations register below, as in example.co.uk. Not all of them: with one that
+# is missing here, an address that would be fine is refused.
+SHARED_SECOND = {"ac", "co", "com", "edu", "go", "gob", "gov", "gv", "ltd", "me", "ne", "net", "or", "org"}
+
+
+def one_site(a: str, b: str) -> bool:
+    """Whether a browser could take two hosts for parts of one site, or one of them is below the other."""
+    x, y = (h.lower().split(".")[::-1] for h in (a, b))
+    same = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+    return same in (len(x), len(y)) or (same >= 2 and not (same == 2 and len(x[0]) == 2 and x[1] in SHARED_SECOND))
+
+
+def apps_address(env: Mapping[str, str], public: str) -> str:
+    """Where hosted apps are, or "" if that is not set: then there are none. ConfigError says what is wrong with it.
+
+    Apps run code that agents wrote. On the same site as Wardroom, a browser would send Wardroom's cookie along with what an app's
+    page asks for, and might run both in one process. So it has to be another site: checked here as well as can be done without
+    the list of all public suffixes, and on the strict side."""
+    url = env.get("WARDROOM_APPS_URL", "").strip().rstrip("/").lower()
+    if not url:
+        return ""
+    parts = urlsplit(url) if usable_url(url, True) else None
+    host = (parts.hostname or "") if parts else ""
+    here = urlsplit(public).hostname or ""
+    if parts is None or parts.path or "?" in url or not re.fullmatch(r"localhost|([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]", host) or len(host) > 200:
+        raise ConfigError("WARDROOM_APPS_URL must be the https address under which every hosted app gets a name of its own, without a path: with https://apps.example.net "
+                          "an app is at https://app-….apps.example.net (http is accepted for localhost only).")
+    if host == "localhost" or parts.scheme == "http":          # to try it out: every name under localhost is this machine, and a site of its own
+        if host != "localhost" or not is_loopback(here):
+            raise ConfigError("WARDROOM_APPS_URL can be at localhost only if WARDROOM_PUBLIC_URL is on this machine, too.")
+    elif one_site(host, here):
+        raise ConfigError(f"WARDROOM_APPS_URL has to be on another domain than WARDROOM_PUBLIC_URL, not one beside or below it: apps run code that agents wrote, and "
+                          f"a browser would take {host} and {here} for one site. Use a domain that is registered separately.")
+    return url.removesuffix(":443" if parts.scheme == "https" else ":80")
+
+
 class SharedAccess:
     """Stands where `access.Access` does on a local install."""
     OPEN = (("GET", "/api/health"),)
@@ -70,6 +109,8 @@ class SharedAccess:
         """Why a request is not looked at further, whoever it is from."""
         if (request.method, request.url.path) == ("GET", "/api/health"):       # asked by the cluster, by address
             return None
+        if request.url.path.startswith("/api/gate/"):          # asked by the app host, by address, with its own token (routes.py)
+            return "forbidden host" if request.headers.get("host", "").lower() == self.host else None
         if request.headers.get("host", "").lower() != self.host:
             return "forbidden host"
         if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("origin", "").lower() != self.origin:
@@ -80,11 +121,11 @@ class SharedAccess:
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · Wardroom</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.5 system-ui,sans-serif;
 background:Canvas;color:CanvasText;color-scheme:light dark}}main{{max-width:30rem;padding:24px}}h1{{font-size:22px;margin:0 0 8px}}</style></head>
-<body><main><h1>{title}</h1><p>{text}</p><p><a href="/auth/sign-in">{link}</a></p></main></body></html>"""
+<body><main><h1>{title}</h1><p>{text}</p><p><a href="{at}">{link}</a></p></main></body></html>"""
 
 
-def page(title: str, text: str, link: str, status: int = 200) -> HTMLResponse:
-    return HTMLResponse(PAGE.format(title=html.escape(title), text=html.escape(text), link=html.escape(link)), status)
+def page(title: str, text: str, link: str, status: int = 200, at: str = "/auth/sign-in") -> HTMLResponse:
+    return HTMLResponse(PAGE.format(title=html.escape(title), text=html.escape(text), link=html.escape(link), at=at), status)
 
 
 def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
@@ -116,6 +157,20 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
         gone = await signin.sign_out(request.cookies)
         return answer(JSONResponse({"location": gone.location if gone.location != "/" else "/auth/signed-out"}), gone.cookies)
 
+    @api.get("/auth/app")
+    async def open_app(request: Request, app: str = "", state: str = "", to: str = "/"):
+        """On the way into a hosted app (hosting.py). What it answers is the same for one that does not exist and one that is not for
+        this person. A page cannot do this in the background or in a frame, only take somebody here."""
+        if request.headers.get("sec-fetch-dest", "document") != "document":
+            return answer(page("Not opened", "An app can only be opened as a page of its own.", "Wardroom", 403), ())
+        if not signin.current(request.cookies, touch=False):
+            return answer(RedirectResponse("/auth/sign-in?" + urlencode({"to": f"/auth/app?{request.url.query}"}), 303), ())
+        location = core.hosting.begin(request.cookies.get(SESSION_COOKIE, ""), app, state, to)
+        if not location:
+            return answer(page("You cannot open this app", "There is no app at this address, or it is not shared with you. Whoever gave you the address can share it "
+                               "with you on their Apps page.", "Go to Wardroom", 404, "/"), ())
+        return answer(RedirectResponse(location, 303), ())
+
     @api.get("/auth/signed-out")
     async def signed_out():
         return answer(page("You are signed out", "Your agents carry on with what you gave them.", "Sign in again"), ())
@@ -125,4 +180,4 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
         return answer(page("You were not signed in", str(e), "Try again", e.status), e.cookies)
 
 
-__all__ = ["ConfigError", "SharedAccess", "from_environment", "mount"]
+__all__ = ["ConfigError", "SharedAccess", "apps_address", "from_environment", "mount"]

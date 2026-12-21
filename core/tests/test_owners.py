@@ -29,7 +29,8 @@ BODIES = {"/api/threads/{thread_id}": {"title": "CHANGED"}, "/api/threads/{threa
           "/api/messages/{message_id}/answer": {"text": "CHANGED"}, "/api/threads/{thread_id}/todos": {"title": "CHANGED"},
           "/api/tasks/{task_id}": {"title": "CHANGED"}, "/api/agents/{agent_id}/message": {"content": "CHANGED"},
           "/api/agents/{agent_id}": {"effort": "low"}, "/api/missions/{mission_id}/budget": {"budget_usd": 5},
-          "/api/memory/{memory_id}": {"title": "CHANGED"}, "/api/namespaces/{namespace_id}": {"name": "CHANGED"}}
+          "/api/memory/{memory_id}": {"title": "CHANGED"}, "/api/namespaces/{namespace_id}": {"name": "CHANGED"},
+          "/api/apps/{app_id}": {"tell_visitor": True}, "/api/apps/{app_id}/people": {"who": "root"}}
 
 
 def records(app, user: str) -> dict:
@@ -66,6 +67,10 @@ def records(app, user: str) -> dict:
                        "log_path": word, "status": "done", "started_at": now(), "keep_until": now()})
     db.insert("usage_log", {"ts": now(), "thread_id": tid, "agent_id": c["worker"], "model": "m", "input_tokens": 1, "output_tokens": 1,
                             "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
+    db.insert("apps", {"id": f"app-{user}", "namespace_id": user, "thread_id": tid, "name": word, "description": word, "created_by": user, "created_at": now()})
+    db.insert("app_people", {"app_id": f"app-{user}", "user_id": user, "added_at": now()})
+    db.insert("visits", {"id_hash": f"{word}visit", "session_hash": f"{word}hash", "user_id": user, "app_id": f"app-{user}", "created_at": now()})
+    ids.update(app_id=f"app-{user}", verb="stop")
     db.insert("sessions", {"id_hash": f"{word}hash", "user_id": user, "created_at": 1.0, "last_used_at": 1.0})
     db.set_user_setting(user, "profile", {"instructions": word})
     db.add_usage(user, "m", {"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
@@ -79,6 +84,13 @@ def records(app, user: str) -> dict:
     return ids
 
 
+async def app_host(method, path, **_):
+    """Stoa, as far as these tests need it. (What there is to say about apps of several people is in test_hosting.py.)"""
+    if path == "/api/apps":
+        return []
+    return {"name": path.split("/")[-1], "status": "running", "text": ""}
+
+
 class World:
     def __init__(self, tmp_path, monkeypatch):
         cfg = replace(config.load(), home=tmp_path / "home", llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off")
@@ -87,6 +99,7 @@ class World:
         self.declared = self.api.state.routes.declared
         self.user = ANN
         self.loop = asyncio.new_event_loop()          # one for the whole test: the client to Stoa keeps to the loop it was made in
+        monkeypatch.setattr(self.app.stoa, "_call", app_host)
         monkeypatch.setattr(api_module, "identify", lambda request, access: self.user)
         self.ids = {u: records(self.app, u) for u in MARK}
 
@@ -107,7 +120,7 @@ class World:
             where = ("namespace_id=?1" if "namespace_id" in columns else "id=?1" if table == "namespaces" else "owner_id=?1" if "owner_id" in columns else "thread_id=?2" if "thread_id" in columns else
                      "agent_id IN (SELECT id FROM agents WHERE thread_id=?2)" if table == "transcript" else
                      "memory_id IN (SELECT id FROM memory WHERE namespace_id=?1)" if table == "memory_events" else
-                     "user_id=?1" if "user_id" in columns else "id=?1" if table == "users" else None)
+                     "app_id IN (SELECT id FROM apps WHERE namespace_id=?1)" if table == "app_people" else "user_id=?1" if "user_id" in columns else "id=?1" if table == "users" else None)
             if where:
                 out[table] = self.app.db.all(f"SELECT * FROM {table} WHERE {where} AND ?1 != ?2", user, tid)
         return out
@@ -136,7 +149,7 @@ def queries(path: str) -> str:
 
 def in_order(declared):
     """Deleting last, and the thread after everything in it."""
-    return sorted(declared, key=lambda r: (r[0] == "DELETE", r[1] == "/api/threads/{thread_id}", r[1], r[0]))
+    return sorted(declared, key=lambda r: (r[0] == "DELETE", r[1] == "/api/threads/{thread_id}", r[1] == "/api/apps/{app_id}", r[1], r[0]))
 
 
 # ------------------------------------------------------------------ the routes
@@ -255,7 +268,7 @@ def test_what_an_agent_writes_belongs_to_whoever_it_works_for(world):
 
 def test_the_install_is_for_administrators(world):
     admin = [r for r, access in world.declared.items() if access == ADMIN]
-    assert len(admin) > 10
+    assert len(admin) >= 10
     for method, path in admin:
         assert world.ask(ANN, method, fill(path, {}), {} if method != "GET" else None)[0] == 403, (method, path)
     assert world.ask(ROOT, "GET", "/api/apps")[0] == 200 and world.ask(ROOT, "POST", "/api/login-code")[0] == 200
@@ -405,4 +418,4 @@ def test_the_sole_user_of_an_install_without_sign_in_has_everything(tmp_path):
     async def go():
         return [(await http(api, "GET", p))[0] for p in (f"/api/threads/{c['tid']}", f"/api/agents/{c['worker']}", "/api/apps", "/api/settings")]
     assert asyncio.run(go()) == [200] * 4
-    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id", "goal_id"}
+    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id", "goal_id", "app_id"}

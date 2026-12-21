@@ -12,6 +12,7 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Protocol
+from urllib.parse import quote
 
 import aiohttp
 from aiohttp import WSMsgType, web
@@ -19,6 +20,7 @@ from multidict import CIMultiDict
 from yarl import URL
 
 from .docker import Docker, DockerError
+from .gate import SCHEME, Visit, without_own_cookies
 
 log = logging.getLogger("stoa.proxy")
 
@@ -32,6 +34,8 @@ _WS_HANDSHAKE = frozenset(
      "sec-websocket-accept"}
 )  # fmt: skip
 _UNSENDABLE_CLOSE_CODES = frozenset({1005, 1006, 1015})
+#: Headers an app may take for the word of a proxy on who is there. From a visitor they are only a claim.
+_IDENTITY = ("x-wardroom-", "x-forwarded-", "x-auth-request-", "x-remote-", "remote-", "x-user", "x-email", "x-real-ip", "x-original-")
 _CHUNK = 64 * 1024
 _WS_CLOSE_GRACE = 12.0
 
@@ -160,13 +164,14 @@ class Proxy:
             raise RuntimeError("proxy used before start()")
         return self._client
 
-    async def handle(self, request: web.Request, target: Target, public_host: str) -> web.StreamResponse:
-        """Proxy `request` to `target`. Raises `UpstreamError` if nothing has been sent to the client yet."""
+    async def handle(self, request: web.Request, target: Target, public_host: str, visit: Visit | None = None) -> web.StreamResponse:
+        """Proxy `request` to `target`. Raises `UpstreamError` if nothing has been sent to the client yet. `visit` says
+        whose request it is, where apps are only for some (gate.py)."""
         upstream = await self._resolver.resolve(target)
         if upstream is None:
             raise UpstreamError("the container is not running or has no address", status=503)
         try:
-            return await self._forward(request, upstream, public_host)
+            return await self._forward(request, upstream, public_host, visit)
         except aiohttp.ClientConnectorError:
             # Nothing was sent. The address may be stale (container restarted): look it up again, once.
             self._resolver.invalidate(target.container)
@@ -174,12 +179,12 @@ class Proxy:
             if fresh is None or fresh == upstream:
                 raise UpstreamError("connection to the app failed") from None
         try:
-            return await self._forward(request, fresh, public_host)
+            return await self._forward(request, fresh, public_host, visit)
         except aiohttp.ClientConnectorError:
             self._resolver.invalidate(target.container)
             raise UpstreamError("connection to the app failed") from None
 
-    async def _forward(self, request: web.Request, upstream: Upstream, public_host: str) -> web.StreamResponse:
+    async def _forward(self, request: web.Request, upstream: Upstream, public_host: str, visit: Visit | None) -> web.StreamResponse:
         url = URL.build(
             scheme="http",
             host=upstream.host,
@@ -188,7 +193,7 @@ class Proxy:
             query_string=request.rel_url.raw_query_string,
             encoded=True,
         )
-        headers = _request_headers(request, public_host)
+        headers = _request_headers(request, public_host, visit)
         if _is_websocket(request):
             return await self._websocket(request, url, headers)
         return await self._http(request, url, headers)
@@ -309,15 +314,24 @@ def _connection_tokens(values: list[str]) -> frozenset[str]:
     return frozenset(token.strip().lower() for value in values for token in value.split(",") if token.strip())
 
 
-def _request_headers(request: web.Request, public_host: str) -> CIMultiDict[str]:
+def _request_headers(request: web.Request, public_host: str, visit: Visit | None = None) -> CIMultiDict[str]:
     """End-to-end request headers plus the forwarding headers; ``Host`` stays the public host."""
     dropped = HOP_BY_HOP | _REPLACED | _connection_tokens(request.headers.getall("Connection", []))
     headers: CIMultiDict[str] = CIMultiDict()
     for name, value in request.headers.items():
         if name.lower() not in dropped:
             headers.add(name, value)
+    if visit is not None:
+        for name in set(headers):  # many servers read "_" as "-", so a name with one could pass for a header that is set here
+            if "_" in name or name.lower().startswith(_IDENTITY):
+                headers.popall(name, None)
+        without_own_cookies(headers)
+        if visit.name is not None or visit.email is not None:  # the app's owner has it told who is there
+            headers["X-Wardroom-Name"] = quote(visit.name or "", safe=" ")
+            headers["X-Wardroom-Email"] = quote(visit.email or "", safe="@+")
+            headers["X-Wardroom-Email-Verified"] = "yes" if visit.verified else "no"
     headers["Host"] = public_host
     headers["X-Forwarded-For"] = request.remote or "unknown"
-    headers["X-Forwarded-Proto"] = request.scheme
+    headers["X-Forwarded-Proto"] = request.scheme if visit is None else request[SCHEME]
     headers["X-Forwarded-Host"] = public_host
     return headers

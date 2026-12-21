@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import api as api_module, config, recovery_kit, sealing, tools  # noqa: E402
 
+from helpers_hosting import FRESH, PAGE, VISIT, Visitor, app_host, deploy, label_of, with_apps  # noqa: E402
 from helpers_oidc import provider  # noqa: E402
 from test_pipeline import until  # noqa: E402
 from test_recovery_kit import People, run  # noqa: E402
@@ -36,7 +37,7 @@ PEOPLE = max(6, int(os.environ.get("WARDROOM_TEST_PEOPLE", "12")))
 TEAMS = {"Payments": 0.34, "Research": 0.34, "Website": 0.34, "Everybody": 1.0}         # and the share of people in each
 MARK = re.compile(r"zq[0-9a-f]{10}")
 IDS = {"thread_id": "threads", "agent_id": "agents", "mission_id": "missions", "task_id": "tasks", "memory_id": "memory", "goal_id": "goals", "request_id": "requests",
-       "namespace_id": "namespaces", "message_id": "messages"}
+       "namespace_id": "namespaces", "message_id": "messages", "app_id": "apps"}
 
 
 class Organization:
@@ -51,18 +52,20 @@ class Organization:
         self.members: dict[str, set[str]] = {}        # namespace id -> names
         self.word: dict[str, str] = {}                # namespace id -> its word
         self.team: dict[str, str] = {}                # name of a shared namespace -> its id
+        self.let_in: dict[str, set[str]] = {}         # name -> addresses of apps they were added to
         self.settings = replace(FILE, recovery_key=self.public)
 
     @asynccontextmanager
     async def open(self, running: bool = True):
         """The service, with everybody signed in."""
-        async with provider(self.tmp, time.time) as (fake, oidc):
+        async with app_host(self.tmp / "stoa") as host, provider(self.tmp, time.time) as (fake, oidc):
             fake_issuer = "http://127.0.0.1"                       # the provider has another port each time, and people are its subjects
-            cfg = replace(config.load(), home=self.tmp / "home", llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off",
-                          public_url=PUBLIC, oidc=oidc, encryption=self.settings)
+            cfg = with_apps(replace(config.load(), home=self.tmp / "home", llm_mode="mock", docker="none", sandbox_mode="off",
+                                    public_url=PUBLIC, oidc=oidc, encryption=self.settings), host)
             self.cfg = cfg
             api = api_module.create_app(cfg)
             it, self.core = Install(api, fake), api.state.core
+            self.host, host.api = host, api
             self.core.provider.delay = 0.0005
             ask_model, self.sent = self.core.runtime._call_model, []
 
@@ -166,6 +169,56 @@ class Organization:
                      "count": {t: db.val(f"SELECT COUNT(*) FROM {t}") for t in ("agents", "missions", "transcript", "events")}, "last": db.all("SELECT ts, type FROM events ORDER BY id DESC LIMIT 5")}
             raise AssertionError(f"{e}: {json.dumps(open_, default=str)}") from None
 
+    # ------------------------------------------------------------------ hosted apps
+    async def host_apps(self) -> None:
+        """In every namespace an app of the same name, static or with a server of its own, with a preview beside it."""
+        self.apps: dict[str, str] = {}                # address -> namespace id
+        for n, (space, names) in enumerate(self.members.items()):
+            name, word = sorted(names)[0], self.word[space]
+            thread = (await self.do(name, "POST", "/api/threads", {"namespace_id": space, "title": f"apps {word}"}))["id"]
+            made, refused = await deploy(self.core, thread, "dashboard", word, "service" if n % 2 else "static")
+            assert not refused, made
+            self.apps[label_of(made)] = space
+            box = f"wardroom-sbx-{n}"
+            self.core.db.insert("sandboxes", {"id": f"sb_app{n}", "thread_id": thread, "name": "main", "image": "i", "runtime": "docker", "network": "egress", "status": "running",
+                                              "container": box, "created_at": "2026-01-01T00:00:00.000Z", "last_used_at": "2026-01-01T00:00:00.000Z", "mode": "container"})
+            url = await self.core.sandboxes.expose(self.core.db.one("SELECT * FROM sandboxes WHERE id=?", f"sb_app{n}"), 3000)
+            self.apps[label_of({"url": url})] = space
+        self.host.words = {label: self.word[space] for label, space in self.apps.items()}
+        assert len(self.apps) == 2 * len(self.members)
+
+    async def nobody_else_gets_into_an_app(self) -> int:
+        """Everybody at every address: by the front door, and then with everything they can lay their hands on. Returns how many answers had
+        something in them, which is right for as many as there are members."""
+        await asyncio.sleep(FRESH * 1.5)
+        visitors = {name: Visitor(self.host, self.browsers[name]) for name in self.names}
+        opened, allowed = 0, {name: {label for label, space in self.apps.items() if name in self.members[space]} | self.let_in.get(name, set()) for name in self.names}
+        for name, visitor in visitors.items():
+            for label in self.apps:
+                status, _, text = await visitor.open(label)
+                words = set(MARK.findall(text))
+                assert (words == {self.host.words[label]} and status == 200) if label in allowed[name] else (not words and status == 404), (name, label, status, text[:200])
+                opened += bool(words)
+        for name, visitor in visitors.items():
+            own = {label: visitor.cookies(label).get(VISIT) for label in allowed[name]}
+            session = self.browsers[name].cookies["__Host-wardroom"]
+            for label in self.dice.sample(sorted(set(self.apps) - allowed[name]), min(6, len(self.apps) - len(allowed[name]))):
+                mine = next(iter(own))
+                host = f"{label}.apps.example.net"
+                cookies = [f"{VISIT}={own[mine]}", f"{VISIT}={session}", f"__Host-wardroom={session}", f"{VISIT}={own[mine]}; {VISIT}={session}", f"{VISIT}={'A' * 43}", ""]
+                headers = [{}, PAGE, {"X-Forwarded-Host": f"{mine}.apps.example.net"}, {"X-Wardroom-Name": name, "X-Wardroom-Email": "p0@example.com"}, {"X-Stoa-Guarded": "1"},
+                           {"Authorization": f"Bearer {own[mine]}"}, {"Service-Worker": "script"}, {"Origin": f"https://{host}"}]
+                paths = ["/", "/index.html", "/api/apps", f"/api/apps/{label}", "//index.html", "/.wardroom/../index.html", "/.wardroom/enter?code=" + "x" * 43 + "&state=" + "y" * 43,
+                         f"/?host={mine}", "/%2e%2e/" + mine, f"/../{mine}/index.html"]
+                hosts = [host, host.upper(), host + ".", host + ":443", f"{label}.localhost", f"{label}.localhost:7800", label, f"x.{host}", f"{host}.example.org", f"{mine}.{host}",
+                         "localhost", "127.0.0.1", "stoa.localhost", "apps.example.net", "wardroom.example"]
+                tries = [(host, "/", c, h) for c in cookies for h in headers] + [(host, p, cookies[0], {}) for p in paths] + [(h, "/", c, {}) for h in hosts for c in (cookies[0], "")]
+                for at, path, cookie, more in tries:
+                    async with self.host.stoa.client.session.get(self.host.stoa.url(path), headers={"Host": at, **({"Cookie": cookie} if cookie else {}), **more}, allow_redirects=False) as r:
+                        said = str(r.headers) + (await r.read()).decode("utf-8", "replace")
+                        assert not MARK.search(said) and r.status != 200, (name, at, path, cookie, more, r.status, said[:300])
+        return opened
+
     # ------------------------------------------------------------------ what they see
     async def look(self, name: str) -> tuple[set[str], int]:
         """Everything the API will tell somebody: all routes that read, for every record they can find. (words, answers)"""
@@ -175,7 +228,7 @@ class Organization:
             seen[t] = {r["id"] for r in self.core.db.all(f"SELECT id FROM {table} WHERE " + self._theirs(table), self.ids[name])}
         for method, path in self.declared:
             names = re.findall(r"\{(\w+)\}", path)
-            if method != "GET" or path == "/api/events" or [n for n in names if n not in IDS] or path.startswith("/api/apps") or path.endswith(("/raw", "/content")):
+            if method != "GET" or path == "/api/events" or [n for n in names if n not in IDS] or path.endswith(("/raw", "/content")):
                 continue
             for one in sorted(seen[names[0]]) if names else [""]:
                 status, _, text = await browser.ask("GET", path.replace("{%s}" % names[0], one) if names else path)
@@ -189,7 +242,7 @@ class Organization:
         spaces = "(SELECT namespace_id FROM members WHERE user_id=?)"
         if table == "namespaces":
             return f"id IN {spaces}"
-        return f"namespace_id IN {spaces}" if table in ("threads", "memory", "goals", "requests") else f"thread_id IN (SELECT id FROM threads WHERE namespace_id IN {spaces})"
+        return f"namespace_id IN {spaces}" if table in ("threads", "memory", "goals", "requests", "apps") else f"thread_id IN (SELECT id FROM threads WHERE namespace_id IN {spaces})"
 
     async def try_others(self, name: str, count: int = 40) -> None:
         """Records of namespaces they are not in are like none at all, by whatever route."""
@@ -209,7 +262,7 @@ class Organization:
             lead = db.one("SELECT a.* FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.namespace_id=? AND a.role='lead' AND a.status != 'retired'", space)
             if not lead:
                 continue
-            for name, args in (("find_agents", {}), ("memory_search", {"query": "zq"}), ("list_missions", {}), ("read_messages", {}), ("list_tasks", {})):
+            for name, args in (("list_apps", {}), ("app_status", {"name": "dashboard"}), ("find_agents", {}), ("memory_search", {"query": "zq"}), ("list_missions", {}), ("read_messages", {}), ("list_tasks", {})):
                 text, _ = await tools.execute(core, lead, name, args)
                 assert set(MARK.findall(text)) <= {word}, (name, text[:300])
             outside = {t: self.dice.choice([r["id"] for r in db.all(f"SELECT id FROM {t} WHERE " + ("namespace_id != ?" if t in ("threads", "memory", "requests") else
@@ -276,6 +329,7 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
                     words = set(MARK.findall("".join(said)))
                     assert len(said) > 50 and org.word[org.ids[name]] in words and words <= org.of(name), name
             goal = await org.goal_of_several_people()
+            await org.host_apps()
             db = org.core.db
             count = lambda what: db.val(f"SELECT COUNT(*) FROM {what}")  # noqa: E731
             size.update({t: count(t) for t in ("users", "namespaces", "threads", "agents", "missions", "tasks", "messages", "transcript", "memory", "requests", "goals", "events")})
@@ -293,6 +347,20 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
                 assert words == org.of(name), name
                 await org.try_others(name)
             await org.agents_try_to_reach_out()
+            right = sum(len(org.members[space]) for space in org.apps.values())
+            assert await org.nobody_else_gets_into_an_app() == right
+            # Somebody of no team of theirs is let in to one app, and gets that one and nothing beside it.
+            label, space = next((i, s) for i, s in org.apps.items() if i.startswith("app-") and s == org.team["Research"])
+            guest, boss = next(n for n in org.names if n not in org.members[space]), next(n for n in org.names if org.core.db.val(
+                "SELECT 1 FROM members WHERE namespace_id=? AND user_id=? AND role='manager'", space, org.ids[n]))
+            await org.do(boss, "POST", f"/api/apps/{label}/people", {"who": f"p{org.names.index(guest)}@example.com"})
+            org.let_in[guest] = {label}
+            assert await org.nobody_else_gets_into_an_app() == right + 1
+            listed = (await org.browsers[guest].get("/api/apps"))[1]["open_to_you"]
+            assert [a["id"] for a in listed] == [label] and set(MARK.findall(json.dumps(listed))) == {org.word[space]}
+            await org.do(boss, "DELETE", f"/api/apps/{label}/people/{org.ids[guest]}")
+            org.let_in = {}
+            assert await org.nobody_else_gets_into_an_app() == right
             total = (await org.browsers[org.names[0]].get("/api/usage/fleet"))[1]
             assert len(total["people"]) == PEOPLE and sum(p["cost_usd"] for p in total["people"]) == pytest.approx(total["total"]["cost_usd"], abs=0.01)
             assert not MARK.search(json.dumps(total))
@@ -303,12 +371,14 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             await org.do(boss, "DELETE", f"/api/namespaces/{space}/members/{org.ids[leaver]}")
             org.members[space].discard(leaver)
             assert (await org.look(leaver))[0] == org.of(leaver) and org.word[space] not in org.of(leaver)
+            assert await org.nobody_else_gets_into_an_app() == right - 2                  # the team's app, and its preview
             size["leaver"] = leaver
             return told(org.core)
     before = asyncio.run(first_day())
     print({k: v for k, v in size.items() if k != "leaver"})
     for word in org.word.values():                                     # and on disk there is nothing of it, nor in the log
-        assert holds(org.tmp, word) == [] and word not in caplog.text
+        assert [f for f in holds(org.tmp, word) if not re.fullmatch(r"stoa/apps/app-\w{10}/releases/1/index\.html", Path(f).as_posix())] == []      # an app's own files are in its container's reach
+        assert word not in caplog.text
 
     # The organization key is lost. Three people bring everything back.
     (org.tmp / "home" / "keys" / "organization.json").unlink()

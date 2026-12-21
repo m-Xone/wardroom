@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
-from .apps import AppManager, explain
+from .apps import AppManager, explain, size_of
 from .config import Config
 from .docker import CONTAINER_PREFIX, ContainerInfo, Docker, DockerError, container_name
 from .previews import SANDBOX_FILTER, Previews
 from .proxy import Resolver
-from .state import AppRecord, Store
+from .state import AppRecord, Store, utcnow
 
 log = logging.getLogger("stoa.monitor")
 
 _PREVIEW_GC_EVERY = 6  # ticks
+_SHARE_EVERY = 6  # ticks
 _DOCKER_RECHECK = 30.0  # seconds between `docker info` calls while docker is healthy
 
 
@@ -44,16 +46,20 @@ class Monitor:
     async def tick(self) -> None:
         self._ticks += 1
         info = await self._manager.docker_status(max_age=_DOCKER_RECHECK if self._reconciled else 0)
-        services = [app for app in self._store.apps.values() if app["kind"] == "service" and app["desired"] == "running"]
+        services = [app for app in self._store.apps.values() if self._runs(app)]
         if not info.available:
             self._reconciled = False
             await self._mark_docker_down(services)
+            if self._config.guarded and self._ticks % _SHARE_EVERY == 1:
+                await self._share([])  # static apps are there all the same
             return
         try:
             if not self._reconciled:
                 await self.reconcile()
                 self._reconciled = True
             await self._refresh(services)
+            if self._config.guarded and self._ticks % _SHARE_EVERY == 1:
+                await self._share(services)
             if self._ticks % _PREVIEW_GC_EVERY == 0 and self._store.previews:
                 removed = await self._previews.collect(set(await self._docker.list_names(SANDBOX_FILTER)))
                 for preview_id in removed:
@@ -64,15 +70,36 @@ class Monitor:
             if not (await self._manager.docker_status(max_age=0)).available:
                 await self._mark_docker_down(services)
 
+    def _runs(self, app: AppRecord) -> bool:
+        """Whether there should be a container for it."""
+        return app["kind"] == "service" and app["desired"] == "running" and not app["asleep"] and self._manager.here(app)
+
+    async def _share(self, services: list[AppRecord]) -> None:
+        """Where many people share the machine: what each app uses, and what is not used or uses too much is stopped."""
+        if self._manager.touched:
+            self._manager.touched = False
+            await self._store.save()
+        idle = self._store.limits["idle_minutes"] * 60
+        for app in services:
+            if idle and time.time() - app["used_at"] > idle and app["status"] != "starting" and not self._manager.lock(app["name"]).locked():
+                await self._manager.sleep(app["name"])
+        used = await self._docker.usage(*(container_name(app["name"]) for app in services if not app["asleep"]))
+        for app in [a for a in self._store.apps.values() if self._manager.here(a)]:
+            memory, cpu, written = used.get(container_name(app["name"]), (0, 0.0, 0))
+            disk = await asyncio.to_thread(size_of, self._config.app_dir(app["name"]), self._store.limits["disk_mb"] * 3 * 1_048_576)
+            self._manager.usage[app["name"]] = {"memory_bytes": memory, "cpu_percent": cpu, "disk_bytes": disk + written, "measured_at": utcnow()}
+            if not self._manager.lock(app["name"]).locked():  # or everything else would wait for a deploy
+                await self._manager.stop_over_disk(app["name"])
+
     async def reconcile(self) -> None:
         """Make docker match the desired state: remove orphan containers, recreate missing ones."""
         for container in await self._docker.list_names("label=stoa.app"):
             app = self._store.apps.get(container.removeprefix(CONTAINER_PREFIX))
-            if container.startswith(CONTAINER_PREFIX) and (app is None or app["kind"] != "service"):
+            if container.startswith(CONTAINER_PREFIX) and (app is None or app["kind"] != "service" or not self._manager.here(app)):
                 log.info("removing orphan container", extra={"container": container})
                 await self._docker.remove(container)
         for app in list(self._store.apps.values()):
-            if app["kind"] != "service" or app["desired"] != "running" or self._manager.lock(app["name"]).locked():
+            if not self._runs(app) or self._manager.lock(app["name"]).locked():
                 continue
             async with self._manager.lock(app["name"]):
                 container = container_name(app["name"])
@@ -124,7 +151,7 @@ class Monitor:
         detail = await self._manager.failure_detail(name, explain(info)) if status == "crashed" else ""
         # The awaits above may have let a deploy or a stop in: only report on what we actually looked at.
         current = self._store.apps.get(name)
-        if current is not app or app["release"] != release or app["desired"] != "running":
+        if current is not app or app["release"] != release or app["desired"] != "running" or app["asleep"]:
             return False
         if self._manager.lock(name).locked():
             return False
