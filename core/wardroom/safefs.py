@@ -32,17 +32,19 @@ def _parts(rel: str) -> list[str]:
     return parts
 
 
+NAME_SURROGATE = 0x20000000
+
+
 def _is_link(path: Path) -> bool:
-    """A link we must not follow. On Windows `is_symlink` is True only for symbolic links, so a junction (a directory
-    reparse point) would be followed out of the tree; treat every reparse point as a link there."""
-    if path.is_symlink():
-        return True
-    if os.name == "nt":
-        try:
-            return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-        except (OSError, ValueError, AttributeError):
-            return False
-    return False
+    """A link, which is never followed. On Windows there are more kinds than `is_symlink` knows, junctions among them. All that
+    stand for something elsewhere have one bit in their tag; files that OneDrive or deduplication mark do not."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True                      # what cannot be looked at is not followed either
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_reparse_tag", 0) & NAME_SURROGATE)
 
 
 class Tree:

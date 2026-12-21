@@ -70,7 +70,22 @@ def test_a_junction_part_way_down_a_path_blocks_it(tmp_path):
     assert not (outside / "sub" / "new.txt").exists()
 
 
-@junctions
+def test_what_counts_as_a_link(tmp_path, monkeypatch):
+    """By the tag that Windows gives, without a Windows to make one."""
+    import stat
+    from types import SimpleNamespace
+
+    from wardroom import safefs
+    tags = {"junction": 0xA0000003, "symlink": 0xA000000C, "onedrive": 0x9000001A, "deduplicated": 0x80000013, "plain": 0}
+    monkeypatch.setattr(safefs, "os", SimpleNamespace(lstat=lambda p: SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=tags[p.name])))
+    assert [n for n in tags if safefs._is_link(tmp_path / n)] == ["junction", "symlink"]
+
+    def refuse(p):
+        raise PermissionError
+    monkeypatch.setattr(safefs, "os", SimpleNamespace(lstat=refuse))
+    assert safefs._is_link(tmp_path / "x")
+
+
 def test_a_plain_tree_still_reads_writes_and_walks(tmp_path):
     root = tmp_path / "ws"
     (root / "sub").mkdir(parents=True)
