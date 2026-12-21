@@ -94,6 +94,8 @@ async def test_two_namespaces_use_a_name_and_neither_learns_of_the_other(tmp_pat
                 none = await who.wardroom.ask(method, f"/api/apps/app-0000000000{path}", body)
                 assert got[0] == none[0] == 404 and got[2].replace(theirs, "app-0000000000") == none[2]
         assert (await ann.open(a))[0] == 200 and (await bob.open(b))[0] == 200
+        state = (tmp_path / "stoa" / "state.json").read_text()                                        # what they are called stays where it is encrypted
+        assert a in state and not [w for w in ("planner", "zebrafinch", "quagmarsh") if w in state]
 
 
 @sync
@@ -230,11 +232,14 @@ async def test_a_code_is_for_one_use_one_app_one_browser_and_half_a_minute(tmp_p
             status, head, _ = await visitor.wardroom.ask("GET", head["Location"].removeprefix(PUBLIC))
             assert status == 303 and head["cache-control"] == "no-store" and head["referrer-policy"] == "no-referrer"
             return urlsplit(head["location"])
+        for who, label in ((bob, a), (ann, b), (Visitor(it.host, Browser(it.api)), a)):          # another person's browser, another app, nobody's
+            came = await way_in(ann, a)
+            enter = f"{came.path}?{came.query}"
+            assert came.netloc == f"{a}.apps.example.net" and came.path == "/.wardroom/enter"
+            assert (await who.ask(label, enter, headers=PAGE))[0] == 403 and VISIT not in who.cookies(label)
+            assert (await ann.ask(a, enter, headers=PAGE))[0] == 403                              # and with that it is used up, for whoever read it on the way
         came = await way_in(ann, a)
         enter = f"{came.path}?{came.query}"
-        assert came.netloc == f"{a}.apps.example.net" and came.path == "/.wardroom/enter"
-        for who, label in ((bob, a), (ann, b), (Visitor(it.host, Browser(it.api)), a)):          # another person's browser, another app, nobody's
-            assert (await who.ask(label, enter, headers=PAGE))[0] == 403 and VISIT not in who.cookies(label)
         kept = dict(ann.cookies(a))
         status, head, _ = await ann.ask(a, enter, headers=PAGE)
         assert (status, head["Location"]) == (303, "/") and VISIT in ann.cookies(a)
@@ -244,6 +249,8 @@ async def test_a_code_is_for_one_use_one_app_one_browser_and_half_a_minute(tmp_p
         # The code of one app, taken by that app to Wardroom for another.
         q = parse_qs((await way_in(bob, a)).query)
         assert it.core.hosting.redeem(b, q["code"][0], q["state"][0]) is None and it.core.hosting.redeem(a, q["code"][0], q["state"][0]) is None
+        q = parse_qs((await way_in(bob, a)).query)
+        assert it.core.hosting.redeem(a, q["code"][0], "x" * 43) is None
         # Too late.
         came, real = await way_in(bob, b), time.monotonic
         monkeypatch.setattr(hosting_module.time, "monotonic", lambda: real() + hosting_module.CODE_SECONDS + 1)
@@ -446,7 +453,7 @@ async def test_the_gate_answers_the_app_host_alone(tmp_path):
                                 ({**good, "host": "wardroom.example"}, 403)):         # what comes through the public address is not from Stoa, token or not
             for path in ("check", "redeem"):
                 assert (await ann.wardroom.ask("POST", f"/api/gate/{path}", body, headers))[0] == status
-        it.core.stoa.token = lambda: ""                                               # no token file: that is nobody's password
+        it.core.cfg.stoa_token_path.write_text("")                                    # no token: that is nobody's password
         assert (await Browser(it.api).ask("POST", "/api/gate/check", body, {**good, "authorization": "Bearer "}))[0] == 401
 
 

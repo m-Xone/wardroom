@@ -8,8 +8,8 @@ together with the app it was made for, and which ends with the session of the pe
     2  Wardroom sees its own session, and whether this person may open this app, and sends the browser back with a code
     3  `/.wardroom/enter` takes the code to Wardroom itself. A code works once, for half a minute, for this app and this state
 
-So a code that leaks (a log, the app's own code) is of no use without the cookie of the browser that began, and the visit
-itself is in no address. The cookies have the ``__Host-`` prefix: a browser takes them from this very host only, so that
+So a code that leaks (a log, a script of the app) is of no use without the cookie of the browser that began, and is used up when it
+arrives without that. The visit itself is in no address. The cookies have the ``__Host-`` prefix: a browser takes them from this very host only, so that
 another app cannot plant one.
 
 A positive answer is used for `gate_fresh` seconds. Whatever is still open then (a WebSocket, a download, a stream) is asked
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import logging
 import re
@@ -194,6 +195,9 @@ class Gate:
         name = TRY_COOKIE + states[0][:16] if fine else ""
         nonce = _own_cookie(request, name) if fine else ""
         if not nonce or not secrets.compare_digest(_state(nonce), states[0]):
+            if fine:  # A script of the app can open this address in a window and read the code there. It is worth nothing by then.
+                with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
+                    await self._ask("/api/gate/redeem", {"app": label, "code": codes[0], "state": ""})
             return html_response(pages.try_again_page("This browser did not begin opening the app, or it took too long."), 403)
         try:
             status, answer = await self._ask("/api/gate/redeem", {"app": label, "code": codes[0], "state": states[0]})
@@ -219,7 +223,7 @@ class Gate:
             await asyncio.wait({work, watch}, return_when=asyncio.FIRST_COMPLETED)
             if work.done():
                 return work.result()
-            log.info("connection cut", extra={"app": label})
+            log.info("connection ended with the visit", extra={"app": label})
             if request.transport is not None:
                 request.transport.abort()  # first: a polite end would wait for the browser's answer
             return _plain(401, "You may not open this app any more.")  # reaches nobody

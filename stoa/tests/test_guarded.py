@@ -129,6 +129,20 @@ def test_size_of_counts_small_files_and_gives_up(tmp_path: Path) -> None:
     assert size_of(tmp_path, 10**9) == (51 if os.name == "posix" else 50) * 4096 and size_of(tmp_path, 10_000) < 20_000 and size_of(tmp_path / "none", 10) == 0
 
 
+@pytest.mark.skipif(os.name != "posix" or not os.getuid(), reason="needs folders that can be locked")
+async def test_a_locked_folder_hides_nothing_and_is_deleted_too(tmp_path: Path) -> None:
+    async with guarded(tmp_path) as stoa:
+        await stoa.deploy(APP, SERVICE)
+        locked = stoa.config.data_dir(APP) / "a" / "b"
+        locked.mkdir(parents=True)
+        (locked / "secret").write_text("x")
+        locked.chmod(0)
+        await tick(stoa)
+        assert stoa.app[STORE].apps[APP]["status"] == "stopped"
+        assert (await stoa.api("DELETE", f"/api/apps/{APP}"))[0] == 200
+        assert not stoa.config.app_dir(APP).exists() and list(stoa.config.tmp_dir.iterdir()) == []
+
+
 async def test_services_need_a_network_and_a_host_where_the_gate_is_the_only_way(tmp_path: Path) -> None:
     async with guarded(tmp_path / "a", publish=True) as stoa:
         status, body = await stoa.deploy(APP, SERVICE)
@@ -159,6 +173,30 @@ async def test_usage_is_read_from_the_engine(tmp_path: Path) -> None:
     docker, _ = fake(tmp_path, replies)
     assert await docker.usage("stoa-app-a", "stoa-app-b", "stoa-app-c") == {"stoa-app-a": (13_107_200, 0.42, 4096), "stoa-app-b": (1_200_000_000, 0.0, 0)}
     assert await docker.usage() == {}
+
+
+async def test_a_visitor_is_not_told_what_went_wrong_in_an_app(tmp_path: Path) -> None:
+    async with guarded(tmp_path) as stoa:
+        stoa.docker.crashing_releases.add(1)
+        assert "something broke" in (await stoa.deploy(APP, SERVICE))[1]["status_detail"]
+        failed = await stoa.get(HOST, headers=COOKIE)
+        await stoa.api("POST", f"/api/apps/{APP}/start")
+        await tick(stoa)
+        crashed = await stoa.get(HOST, headers=COOKIE)
+        assert "something broke" in (await stoa.api("GET", f"/api/apps/{APP}"))[1]["status_detail"]
+        for status, _, body in (failed, crashed):
+            assert status == 503 and b"This app" in body and b"broke" not in body and APP.encode() not in body
+
+
+async def test_a_preview_is_served_the_way_it_was_made(tmp_path: Path) -> None:
+    for first, second in ((running, guarded), (guarded, running)):
+        home = tmp_path / first.__name__
+        async with first(home) as stoa:
+            made = (await stoa.api("POST", "/api/previews", json={"container": "wardroom-sbx-a", "port": 80}))[1]["id"]
+            assert (await stoa.get(f"p-{made}.apps.example.net" if first is guarded else f"p-{made}.localhost", headers=COOKIE))[0] == 502
+        async with second(home) as stoa:
+            assert (await stoa.get(f"p-{made}.apps.example.net" if second is guarded else f"p-{made}.localhost", headers=COOKIE))[0] == 404
+            assert (await stoa.api("POST", "/api/previews", json={"container": "wardroom-sbx-a", "port": 80}))[1]["id"] != made
 
 
 async def test_without_an_address_nothing_is_served(tmp_path: Path) -> None:

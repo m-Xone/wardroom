@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import secrets
@@ -41,7 +42,8 @@ OVER_GRACE = 600.0  # seconds an app that is over its disk limit is left running
 
 def size_of(folder: Path, stop_at: int) -> int:
     """Bytes on disk of everything in `folder`, following no link. An app can make as much of it as it likes, so this gives up
-    at `stop_at`, and a file counts as 4 KB at least."""
+    at `stop_at`, and a file counts as 4 KB at least. A folder that cannot be looked into counts as too much: an app that locked
+    one could hide anything in it."""
     total, folders = 0, [str(folder)]
     while folders and total <= stop_at:
         try:
@@ -56,9 +58,22 @@ def size_of(folder: Path, stop_at: int) -> int:
                     total += max(4096, getattr(info, "st_blocks", 0) * 512 or info.st_size)
                     if total > stop_at:
                         break
+        except PermissionError:
+            return stop_at + 1
         except OSError:
             continue
     return total
+
+
+def remove_all(folder: Path) -> bool:
+    """Delete `folder` and what an app put there, also in folders it locked. Nothing of the app may be running any more."""
+    for path, folders, _ in os.walk(folder):
+        for name in folders:
+            if not os.path.islink(os.path.join(path, name)):
+                with contextlib.suppress(OSError):
+                    os.chmod(os.path.join(path, name), 0o700)
+    shutil.rmtree(folder, ignore_errors=True)
+    return not folder.exists()
 
 
 async def tcp_probe(host: str, port: int) -> bool:
@@ -351,7 +366,7 @@ class AppManager:
         await self.stop(name)
         app["status_detail"] = (
             f"Stopped because it uses {self._disk(app) / 1_048_576:,.0f} MB of disk and may use {limit / 1_048_576:,.0f} MB. After a start it has ten minutes "
-            "to delete something."
+            "to delete something. (A folder in /data that the app host may not look into counts as full.)"
         )
         await self._store.save()
         log.warning("stopped for its disk use", extra={"app": name})
@@ -525,4 +540,5 @@ class AppManager:
             return
         trash = self._config.tmp_dir / f"trash-{name}-{secrets.token_hex(4)}"
         directory.rename(trash)
-        shutil.rmtree(trash, ignore_errors=True)
+        if not remove_all(trash):  # tried again at the next start
+            log.error("not all of a deleted app could be removed", extra={"app": name, "left": str(trash)})

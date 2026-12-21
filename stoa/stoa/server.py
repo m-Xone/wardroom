@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import logging
 import re
-import shutil
 from typing import AsyncIterator
 
 from aiohttp import web
@@ -24,7 +23,7 @@ from aiohttp.http import SERVER_SOFTWARE
 
 from . import pages
 from .api import AdminApi
-from .apps import AppManager, Prober, tcp_probe
+from .apps import AppManager, Prober, remove_all, tcp_probe
 from .config import Config, ensure_resolv_conf, load_or_create_token
 from .docker import Docker, container_name
 from .gate import GUARDED, OURS, SCHEME, Ask, Gate, Visit, harden
@@ -196,7 +195,7 @@ def create_app(
         directory.mkdir(parents=True, exist_ok=True)
     for leftover in config.tmp_dir.iterdir():  # uploads and trash from a previous run
         if leftover.is_dir():
-            shutil.rmtree(leftover, ignore_errors=True)
+            remove_all(leftover)
         else:
             leftover.unlink(missing_ok=True)
     store = Store.load(config.state_path)

@@ -407,6 +407,8 @@ class Hosting:
             self._poked.clear()
             try:
                 await self.sweep()
+                if not self.shared:
+                    return                   # what Stoa had is known now, and what is new comes through here
             except StoaError:
                 pass                         # it is not running, or not yet
             except Exception:
