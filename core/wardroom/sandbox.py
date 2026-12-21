@@ -19,6 +19,7 @@ import asyncio
 import json
 import os
 import secrets
+import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -110,6 +111,12 @@ class Sandboxes:
     async def start(self) -> None:
         """Probe once before the first agent turn, so that agents are told what this machine offers. An engine
         that hangs must not hold up the service: after a while we go on, and the probe is retried on first use."""
+        system = basic.SYSTEMS.get(sys.platform)
+        if system and system.clean:
+            try:                              # before anything new runs, and also if basic protection is off by now
+                await asyncio.to_thread(system.clean, self.cfg)
+            except Exception:
+                self.app.log.exception("could not end what basic protection had left running")
         try:
             await asyncio.wait_for(self.detection(), 25)
         except asyncio.TimeoutError:
