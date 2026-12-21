@@ -330,7 +330,7 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             await org.agents_try_to_reach_out()
             await org.reading_is_ones_own()
             total = (await org.browsers[org.names[0]].get("/api/usage/fleet"))[1]
-            assert len(total["people"]) == PEOPLE and sum(p["cost_usd"] for p in total["people"]) == pytest.approx(total["total"]["cost_usd"], abs=0.01)
+            assert len([p for p in total["people"] if not p.get("watch")]) == PEOPLE and sum(p["cost_usd"] for p in total["people"]) == pytest.approx(total["total"]["cost_usd"], abs=0.01)
             assert not MARK.search(json.dumps(total)) and not KEY.search(json.dumps(total))
             assert {c["name"] for c in total["by_credential"]} == {"The organization", *org.keys}
             assert sum(c["cost_usd"] for c in total["by_credential"]) == pytest.approx(total["total"]["cost_usd"], abs=0.01)
