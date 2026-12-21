@@ -326,7 +326,7 @@ class App:
                       "lifespan_tokens": (0, 2_000_000), "estate_size": (3, 40), "legacy_reflection": (0, 1),
                       # 1 = a crew mission's report is checked by an independent inspector before delivery (0 | 1)
                       "acceptance": (0, 1), "max_inspections": (1, 10), "question_defaults": (0, 1),
-                      "max_apps_per_namespace": (0, 1000), "max_apps_per_user": (0, 1000), "app_memory_mb": (64, 65_536), "app_disk_mb": (50, 1_048_576), "app_idle_minutes": (0, 43_200)}
+                      "max_apps_per_namespace": (0, 1000), "max_apps_per_user": (0, 1000), "max_apps": (0, 10_000), "max_apps_running": (0, 10_000), "app_memory_mb": (64, 65_536), "app_disk_mb": (50, 1_048_576), "app_idle_minutes": (0, 43_200)}
             for key, (lo, hi) in bounds.items():
                 if patch["limits"].get(key) is not None:
                     limits[key] = max(lo, min(int(patch["limits"][key]), hi))

@@ -14,6 +14,8 @@ const LIMITS = [
   ['daily_budget_per_user_usd', 'Daily limit per person ($)', 'What one person’s agents may cost in a day, whatever limit they set themselves. 0 for no limit'],
   ['max_apps_per_namespace', 'Apps per namespace', 'Hosted apps one namespace can have. 0 for no limit'],
   ['max_apps_per_user', 'Apps per person', 'Hosted apps one person’s threads can have, in all namespaces together. 0 for no limit'],
+  ['max_apps', 'Apps altogether', 'Hosted apps on this Wardroom. 0 for no limit'],
+  ['max_apps_running', 'Apps running at a time', 'Those with a server of their own. One that nobody uses makes way for another. 0 for no limit'],
   ['app_memory_mb', 'Memory per app (MB)', 'Counts from the app’s next start'],
   ['app_disk_mb', 'Disk per app (MB)', 'Its releases and its data. An app that goes over it is stopped'],
   ['app_idle_minutes', 'Unused apps stop after (minutes)', 'The next visit starts them again. 0 for never'],
@@ -27,7 +29,7 @@ const LIMITS = [
 ];
 // Spending ceilings are dollar amounts (estimated at list prices) and may be 0; the rest are counts of at least 1.
 const MONEY = ['mission_budget_usd', 'long_mission_budget_usd', 'goal_budget_usd', 'daily_budget_usd', 'daily_budget_per_user_usd'];
-const ZERO_OK = [...MONEY, 'question_reminder_minutes', 'max_agents_per_user', 'max_apps_per_namespace', 'max_apps_per_user', 'app_idle_minutes'];
+const ZERO_OK = [...MONEY, 'question_reminder_minutes', 'max_agents_per_user', 'max_apps_per_namespace', 'max_apps_per_user', 'max_apps', 'max_apps_running', 'app_idle_minutes'];
 // These three have a section of their own (below).
 const LINEAGE = ['lifespan_tokens', 'estate_size', 'legacy_reflection'];
 // 0 | 1 limits are switches, not number fields.

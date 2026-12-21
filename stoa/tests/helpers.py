@@ -16,12 +16,20 @@ from aiohttp.test_utils import TestClient, TestServer
 from multidict import CIMultiDictProxy
 from yarl import URL
 
+from stoa import walls
 from stoa.config import Config
-from stoa.docker import ContainerInfo, DockerError, DockerInfo, DockerUnavailable, RunSpec, container_name
+from stoa.docker import ContainerInfo, DockerError, DockerInfo, DockerUnavailable, Network, RunSpec, container_name
 from stoa.proxy import Target, Upstream
 from stoa.server import SERVER_LIMITS, TOKEN, create_app
 
 ADMIN = "localhost:7800"
+
+
+async def _not_refused() -> bool:
+    return False
+
+
+walls._refused_here = _not_refused  # no test goes to the network, and none waits for it
 
 
 class FakeDocker:
@@ -39,6 +47,8 @@ class FakeDocker:
         self.networks: set[str] = {"stoa-apps"}
         self.published: dict[str, int] = {}  # container -> loopback host port (containers run with publish=True)
         self.connected: set[str] = set()  # networks whose containers can reach each other
+        self.answers: dict[str, str] = {}  # what a trial on the apps' network gets, by address (walls.py); the rest is silent
+        self.trials = 0
         self.uses: dict[str, tuple[int, float, int]] = {}
         self._next_ip = 2
 
@@ -59,7 +69,7 @@ class FakeDocker:
         self.containers[name] = ContainerInfo(
             name=name, status="restarting" if crashing else "running", running=True, restarting=crashing,
             restart_count=4 if crashing else 0, exit_code=1 if crashing else 0, started_at=f"t{len(self.calls)}",
-            ips={spec.network: f"10.87.16.{self._next_ip}"},
+            ips={spec.network: spec.address or f"10.87.16.{self._next_ip}"},
             labels={"stoa.app": spec.app, "stoa.release": str(spec.release)},
         )  # fmt: skip
         self.specs[name] = spec
@@ -75,10 +85,15 @@ class FakeDocker:
         self.networks.add(name)
         return created
 
-    async def isolated_network(self, name: str) -> bool:
+    async def network(self, name: str) -> Network | None:
         self._check()
-        self.networks.add(name)
-        return name not in self.connected
+        return Network(name not in self.connected, False, "10.87.16.0/20", "10.87.16.1") if name in self.networks else None
+
+    async def try_out(self, network: str, address: str, runtime: str | None, image: str, script: str, argument: str) -> str:
+        self._check()
+        self.trials += 1
+        said = {"192.0.2.87": "refused", **self.answers}
+        return json.dumps({f"{host}:{port}": said.get(f"{host}:{port}", said.get(host, "silent")) for host, port in json.loads(argument)})
 
     async def usage(self, *names: str) -> dict[str, tuple[int, float, int]]:
         self._check()

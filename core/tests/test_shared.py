@@ -49,9 +49,9 @@ class Browser:
                 "query_string": query.encode(), "root_path": "", "scheme": "http", "server": ("10.0.0.1", 7700), "client": ("10.0.0.2", 1),
                 "headers": [(k.encode(), v.encode()) for k, v in sent.items() if v is not None]}
 
-    async def ask(self, method, target, body=None, headers=None):
+    async def ask(self, method, target, body=None, headers=None, raw=None):
         """(status, headers, text)"""
-        inbound, sent = [{"type": "http.request", "body": json.dumps(body or {}).encode(), "more_body": False}], []
+        inbound, sent = [{"type": "http.request", "body": json.dumps(body or {}).encode() if raw is None else raw.encode(), "more_body": False}], []
 
         async def receive():
             if inbound:

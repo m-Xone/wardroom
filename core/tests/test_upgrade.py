@@ -39,7 +39,7 @@ def make_old(path: Path) -> None:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     conn.execute("ALTER TABLE bus DROP COLUMN other_thread_id")
     conn.execute("ALTER TABLE missions DROP COLUMN goal_id")
-    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions", "apps", "app_people", "visits"):
+    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions", "apps", "app_people", "app_told", "visits"):
         conn.execute(f"DROP TABLE {table}")
     conn.execute("PRAGMA user_version=0")
     conn.close()
@@ -111,7 +111,7 @@ def test_a_database_from_before_hosted_apps_gets_room_for_them(tmp_path, encrypt
     app.store.create_thread("kept")
     close(app)
     conn = sqlite3.connect(cfg.db_path, isolation_level=None)                  # as version 8 left it
-    for table in ("apps", "app_people", "visits"):
+    for table in ("apps", "app_people", "app_told", "visits"):
         conn.execute(f"DROP TABLE {table}")
     if encrypted:
         state = json.loads(conn.execute("SELECT value FROM settings WHERE key='encryption'").fetchone()[0])

@@ -18,6 +18,7 @@ no longer so:
 * `goal_stuck`   nothing is happening on a goal, and prompting its coordinating lead changed nothing
 * `ownerless`    a thread's owner has left its namespace: its agents wait until a member takes the thread over
 * `unreadable`   something in a namespace cannot be decrypted, so its agents rest (sealing.py)
+* `unknown_apps` administrators only: the app host has apps that the database does not know (hosting.py)
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
 * `daily_soon`   it is close to that, and agents are at work: a last chance to raise it before they pause
 
@@ -138,6 +139,9 @@ def _attention(core) -> dict:
 
     for namespace_id in core.resting():
         add("unreadable", "", "Agents are resting", UNREADABLE, None, key=namespace_id)
+
+    for r in core.unknown_apps():
+        add(r["kind"], "", r["title"], r["detail"], r["since"], key="host")
 
     cap, _ = core.store.daily_cap(core.id)
     spent = core.store.spent_today(core.id)

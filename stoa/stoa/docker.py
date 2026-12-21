@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 CONTAINER_PREFIX = "stoa-app-"
+TRIAL = "stoa-walls"  # the container of walls.py
 INSTALL_FAILED_EXIT = 70
 _DAEMON_DOWN = (
     "cannot connect to the docker daemon",
@@ -22,6 +24,14 @@ _NO_SUCH_NETWORK = ("not found", "no such network")
 
 class DockerError(RuntimeError):
     """A docker command failed."""
+
+
+class Refused(DockerError):
+    """Nothing went wrong: it is not to be started, and the message says why. `status` is for the API."""
+
+    def __init__(self, message: str, status: int = 409) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class DockerUnavailable(DockerError):
@@ -49,6 +59,22 @@ class ContainerInfo:
 
 
 @dataclass(frozen=True)
+class Network:
+    apart: bool  # its containers cannot reach each other
+    ipv6: bool
+    subnet: str
+    gateway: str
+
+    def addresses(self) -> range:
+        """The addresses for apps, as numbers: without the first few, which the engine gives out, and the last, for trials."""
+        net = ipaddress.ip_network(self.subnet)
+        return range(int(net.network_address) + 16, int(net.broadcast_address) - 16)
+
+    def last(self, n: int) -> str:
+        return str(ipaddress.ip_network(self.subnet).broadcast_address - n)
+
+
+@dataclass(frozen=True)
 class RunSpec:
     app: str
     release: int
@@ -63,6 +89,7 @@ class RunSpec:
     network: str
     resolv_conf: Path | None = None  # mounted read-only over /etc/resolv.conf when set
     publish: bool = False  # also publish `port` on a random loopback port of the host
+    address: str = ""  # a fixed one on `network`, which no other app ever has
     memory_mb: int | None = None  # None: an install for one user, with room to spare
 
 
@@ -88,6 +115,7 @@ def run_args(spec: RunSpec) -> list[str]:
         "--name", container_name(spec.app),
         *(("--runtime", spec.runtime) if spec.runtime else ()),
         "--network", spec.network,
+        *(("--ip", spec.address) if spec.address else ()),
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
         "--pids-limit", "512",
@@ -200,25 +228,31 @@ class Docker:
                 return False
         return True
 
-    async def isolated_network(self, name: str) -> bool:
-        """Whether the containers on `name` cannot reach each other. The network is made, that way, if there is none."""
-        option = "com.docker.network.bridge.enable_icc"
-        shown = ("network", "inspect", "--format", '{{index .Options "' + option + '"}}', name)
+    async def network(self, name: str) -> Network | None:
+        """What there is to know about a network, or None if there is none of that name."""
         try:
-            return (await self._exec(*shown)).strip() == "false"
+            found = json.loads(await self._exec("network", "inspect", "--format", "{{json .}}", name))
         except DockerUnavailable:
             raise
         except DockerError as exc:
-            if not any(marker in str(exc).lower() for marker in _NO_SUCH_NETWORK):
-                raise
-        try:
-            await self._exec("network", "create", "--driver", "bridge", "-o", f"{option}=false", name)
-        except DockerUnavailable:
+            if any(marker in str(exc).lower() for marker in _NO_SUCH_NETWORK):
+                return None
             raise
-        except DockerError as exc:
-            if "already exists" not in str(exc).lower():
-                return False  # an engine that does not know the option
-        return (await self._exec(*shown)).strip() == "false"
+        except ValueError:
+            raise DockerError("unexpected output from docker network inspect") from None
+        ranges = [r for r in ((found.get("IPAM") or {}).get("Config") or []) if ":" not in str(r.get("Subnet") or ":")]
+        first = ranges[0] if ranges else {}
+        return Network(
+            apart=str((found.get("Options") or {}).get("com.docker.network.bridge.enable_icc")).lower() == "false",
+            ipv6=bool(found.get("EnableIPv6")), subnet=str(first.get("Subnet") or ""), gateway=str(first.get("Gateway") or ""),
+        )  # fmt: skip
+
+    async def try_out(self, network: str, address: str, runtime: str | None, image: str, script: str, argument: str) -> str:
+        """Run a few lines of Python in a container on `network`, and return what they print."""
+        await self._exec("rm", "-f", TRIAL, missing_ok=True)
+        return await self._exec("run", "--rm", "--name", TRIAL, *(("--runtime", runtime) if runtime else ()), "--network", network, "--ip", address,
+                                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "256m", "--read-only",
+                                image, "python3", "-c", script, argument)  # fmt: skip
 
     async def usage(self, *names: str) -> dict[str, tuple[int, float, int]]:
         """What running containers use: bytes of memory, percent of one processor, and bytes written outside their volumes."""

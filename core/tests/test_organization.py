@@ -353,7 +353,9 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             label, space = next((i, s) for i, s in org.apps.items() if i.startswith("app-") and s == org.team["Research"])
             guest, boss = next(n for n in org.names if n not in org.members[space]), next(n for n in org.names if org.core.db.val(
                 "SELECT 1 FROM members WHERE namespace_id=? AND user_id=? AND role='manager'", space, org.ids[n]))
-            await org.do(boss, "POST", f"/api/apps/{label}/people", {"who": f"p{org.names.index(guest)}@example.com"})
+            status, said = await org.browsers[boss].change("POST", f"/api/apps/{label}/people", {"who": f"p{org.names.index(guest)}@example.com"})
+            assert status == 409 and said["found"]["name"] == guest                      # this provider confirms no addresses
+            await org.do(boss, "POST", f"/api/apps/{label}/people", {"who": said["found"]["id"]})
             org.let_in[guest] = {label}
             assert await org.nobody_else_gets_into_an_app() == right + 1
             listed = (await org.browsers[guest].get("/api/apps"))[1]["open_to_you"]

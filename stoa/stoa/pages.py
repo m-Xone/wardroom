@@ -74,6 +74,13 @@ def file_not_found_page() -> str:
     return _page("Not found", '<h1>Not found</h1><p class="muted">This app has no page at this address.</p>')
 
 
+def enter_page(action: str, fields: dict[str, str], nonce: str) -> str:
+    """Sends its form by itself. Without scripts there is a button."""
+    inputs = "".join(f'<input type="hidden" name="{escape(k)}" value="{escape(v, quote=True)}">' for k, v in fields.items())
+    form = f'<form method="post" action="{escape(action, quote=True)}">{inputs}<noscript><button>Open the app</button></noscript></form>'
+    return _page("Opening the app", f'<p class="muted">Opening the app…</p>{form}<script nonce="{nonce}">document.forms[0].submit()</script>')
+
+
 def try_again_page(message: str) -> str:
     """The way into an app did not work out. Going on is left to the person: by itself it could go round for ever."""
     return _page("Not opened", f'<h1>The app was not opened</h1><p class="muted">{escape(message)}</p><p><a href="/">Open it again</a></p>')

@@ -69,6 +69,7 @@ def records(app, user: str) -> dict:
                             "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
     db.insert("apps", {"id": f"app-{user}", "namespace_id": user, "thread_id": tid, "name": word, "description": word, "created_by": user, "created_at": now()})
     db.insert("app_people", {"app_id": f"app-{user}", "user_id": user, "added_at": now()})
+    db.insert("app_told", {"app_id": f"app-{user}", "user_id": user, "told_at": now()})
     db.insert("visits", {"id_hash": f"{word}visit", "session_hash": f"{word}hash", "user_id": user, "app_id": f"app-{user}", "created_at": now()})
     ids.update(app_id=f"app-{user}", verb="stop")
     db.insert("sessions", {"id_hash": f"{word}hash", "user_id": user, "created_at": 1.0, "last_used_at": 1.0})

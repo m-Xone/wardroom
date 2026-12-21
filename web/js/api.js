@@ -3,8 +3,9 @@
 import { forgetDrafts, lsGet, lsSet } from './lib/storage.js';
 
 export class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, data = null) {
     super(message);
+    this.data = data;
     this.name = 'ApiError';
     this.status = status;
   }
@@ -111,7 +112,7 @@ async function request(method, path, { params, body, signal } = {}) {
   if (res.status === 401) signedOut();
   if (!res.ok) {
     const msg = (data && typeof data.error === 'string' && data.error) || `Request failed (${res.status})`;
-    throw new ApiError(msg, res.status);
+    throw new ApiError(msg, res.status, data);
   }
   return data;
 }

@@ -10,7 +10,7 @@ import { api } from '../api.js';
 import { useStore } from '../store.js';
 import { links } from '../router.js';
 import { Button, Empty, ErrorBox, IconButton, Loading, Select, StatusPill, cx } from '../components/ui.js';
-import { Modal, attempt, confirmDialog, openMenu } from '../components/overlays.js';
+import { Modal, attempt, confirmDialog, openMenu, toast } from '../components/overlays.js';
 import { Switch } from './settings/common.js';
 
 function LogsModal({ app, onClose }) {
@@ -87,7 +87,21 @@ function ShareModal({ app, ns, onClose, onChanged }) {
   const add = async (e) => {
     e.preventDefault();
     if (!who.trim() || busy) return;
-    if (await run(() => api.letIntoApp(app.id, who.trim()), 'Added')) setWho('');
+    setBusy(true);
+    try {
+      await api.letIntoApp(app.id, who.trim());
+      toast('Added', 'ok');
+      setWho('');
+      await onChanged();
+    } catch (err) {
+      const found = err.data && err.data.found;
+      if (!found) toast(err.message, 'error');
+      else if (await confirmDialog({ title: 'Is this who you mean?', confirmLabel: 'Add them',
+        body: html`<p><strong>${found.name || 'No name'}</strong><br />${found.email || 'No email address'}${found.email && !found.email_verified ? ' (unconfirmed address)' : ''}</p>
+          <p>People can choose their name here themselves${found.email && !found.email_verified ? ', and your organization has not confirmed that this address is theirs' : ''}. If you are not sure, ask them first.</p>` })
+        && await run(() => api.letIntoApp(app.id, found.id), 'Added')) setWho('');
+    }
+    setBusy(false);
   };
   const known = (data || []).filter((u) => u.id !== me && !people.some((p) => p.id === u.id) && !(ns && ns.members.some((m) => m.id === u.id)));
   return html`<${Modal} title=${`Share ${app.name}`} onClose=${onClose} class="share-modal">
@@ -105,10 +119,10 @@ function ShareModal({ app, ns, onClose, onChanged }) {
       </li>`)}
     </ul>` : null}
     <${Switch} checked=${everyone} busy=${busy} label="Everybody who can sign in here can open it"
-      hint="Everybody in your organization with access to this Wardroom. An app cannot be opened to the internet."
+      hint="That is everybody your organization gives an account for this Wardroom, now or later. There is no setting that lets in people without one."
       onChange=${(on) => run(() => api.setAppAccess(app.id, { everyone: on }))} />
     <${Switch} checked=${tells} busy=${busy} label="Tell the app who is visiting"
-      hint="The app gets each visitor’s name and email address. Without this it does not know who they are."
+      hint="The app gets each visitor’s name and email address, and can keep them. Visitors are told before they open it for the first time."
       onChange=${(on) => run(() => api.setAppAccess(app.id, { tell_visitor: on }))} />
   <//>`;
 }
@@ -258,6 +272,7 @@ export function AppsPage() {
     </header>
     <div class="page-body">
       ${error && data ? html`<${ErrorBox} error=${error} onRetry=${reload} compact />` : null}
+      ${data && data.services ? html`<p class="net-note apps-note">Only static apps can run here at the moment. ${data.services}</p>` : null}
       ${body}
     </div>
     ${shareFor && byId(shareFor) ? html`<${Sharing} app=${byId(shareFor)} onClose=${() => setShareFor(null)} onChanged=${reload} />` : null}

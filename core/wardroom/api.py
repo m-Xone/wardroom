@@ -31,7 +31,7 @@ from .namespaces import listing
 from .orchestrator import OrchestrationError
 from .sandbox import SandboxError, confine
 from .secretfile import write_private
-from .routes import ADMIN, HOST, MEMBER, PUBLIC, RECORDS, STEWARD, USER, Routes, known
+from .routes import ADMIN, HOST, MEMBER, PUBLIC, RECORDS, STEWARD, USER, Routes, known, sign
 from .safefs import Tree
 from .stoa_client import StoaError
 from .store import Conflict, NotFound, transcript_item
@@ -92,7 +92,7 @@ def create_app(cfg: Config) -> FastAPI:
     api.state.access = access
     viewers = Viewers(core)
     r = APIRouter(prefix="/api")
-    routes = Routes(r, viewers, core.stoa.token)
+    routes = Routes(r, viewers, core.stoa.gate_key)
     api.state.routes = routes
 
     # ---------------------------------------------------------------- guards & errors
@@ -731,7 +731,7 @@ def create_app(cfg: Config) -> FastAPI:
         """The apps of the caller's namespaces, and `open_to_you`: those of others that they may open (docs/API.md §1.5)."""
         base = cfg.apps_url if cfg.oidc else cfg.stoa_public_url
         try:
-            return {"available": True, "reason": "", "base_url": base, "apps": await core.hosting.listing(v), "open_to_you": await core.hosting.open_to(v.id)}
+            return {"available": True, "reason": "", "services": await core.hosting.no_services(), "base_url": base, "apps": await core.hosting.listing(v), "open_to_you": await core.hosting.open_to(v.id)}
         except StoaError as e:
             if e.status in (502, 503):
                 return {"available": False, "reason": await core.hosting.why_not() if cfg.oidc else "", "base_url": base, "apps": [], "open_to_you": []}
@@ -747,8 +747,11 @@ def create_app(cfg: Config) -> FastAPI:
 
     @routes.post("/apps/{app_id}/people", STEWARD)
     async def let_in(app_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
-        """`{who}`: the email address, name or id of somebody on this install, who can open the app from now on."""
-        core.hosting.let_in(app_id, str(need(body, "who")), v.id)
+        """`{who}`: the email address, name or id of somebody on this install, who can open the app from now on. `409 {error, found}` if that
+        could be somebody else than is meant: ask, and send the id of `found`."""
+        found = core.hosting.let_in(app_id, str(need(body, "who")), v.id)
+        if found:
+            return JSONResponse({"error": "Look whether this is who you mean.", "found": found}, 409)
         return await core.hosting.one(v, app_id)
 
     @routes.delete("/apps/{app_id}/people/{user_id}", STEWARD)
@@ -776,16 +779,22 @@ def create_app(cfg: Config) -> FastAPI:
         await core.hosting.delete(app_id)
         return {"ok": True}
 
+    def to_host(request: Request, answer: dict, status: int) -> Response:
+        """Signed, so that Stoa does not take the word of whatever else may be at this address."""
+        raw = dumps(answer).encode()
+        return Response(raw, status, {"Cache-Control": "no-store", "X-Gate-Sign": sign(core.stoa.gate_key(), "answer", request.headers.get("x-gate-nonce", ""),
+                                                                                      f"{request.url.path} {status}", raw)}, "application/json")
+
     @routes.post("/gate/redeem", HOST)
-    async def redeem_code(body: dict = Body(...)):
+    async def redeem_code(request: Request, body: dict = Body(...)):
         """A code from `/auth/app` for a visit, once."""
         found = core.hosting.redeem(*(str(body.get(k) or "") for k in ("app", "code", "state")))
-        return JSONResponse(found or {"error": "That code is not good."}, 200 if found else 403, {"Cache-Control": "no-store"})
+        return to_host(request, found or {"error": "That code is not good."}, 200 if found else 403)
 
     @routes.post("/gate/check", HOST)
-    async def check_visit(body: dict = Body(...)):
-        """Whether a visit is good at this moment."""
-        return JSONResponse(core.hosting.check(str(body.get("app") or ""), str(body.get("visit") or "")), 200, {"Cache-Control": "no-store"})
+    async def check_visit(request: Request, body: dict = Body(...)):
+        """Whether a visit, named by its hash, is good at this moment."""
+        return to_host(request, core.hosting.check(str(body.get("app") or ""), str(body.get("visit") or "")), 200)
 
     # ---------------------------------------------------------------- settings & system
     async def settings_obj(user: dict) -> dict:
@@ -816,7 +825,7 @@ def create_app(cfg: Config) -> FastAPI:
             "profile": core.store.profile(user["id"]), "defaults": core.store.defaults(user["id"]), "limits": limits,
             "sandbox": await core.sandboxes.probe(),
             "egress": await core.sandboxes.egress.describe(),
-            "stoa": {"available": not why, "reason": why, "base_url": cfg.apps_url} if cfg.oidc else {"available": bool(health), "base_url": cfg.stoa_public_url},
+            "stoa": {"available": not why, "reason": why, "services": (health or {}).get("services", ""), "base_url": cfg.apps_url} if cfg.oidc else {"available": bool(health), "base_url": cfg.stoa_public_url},
             "version": __version__,
         }
         if not admin:              # how the install reaches the model is for those who run it

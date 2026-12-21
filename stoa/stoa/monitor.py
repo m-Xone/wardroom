@@ -8,7 +8,7 @@ import time
 
 from .apps import AppManager, explain, size_of
 from .config import Config
-from .docker import CONTAINER_PREFIX, ContainerInfo, Docker, DockerError, container_name
+from .docker import CONTAINER_PREFIX, ContainerInfo, Docker, DockerError, Refused, container_name
 from .previews import SANDBOX_FILTER, Previews
 from .proxy import Resolver
 from .state import AppRecord, Store, utcnow
@@ -17,6 +17,7 @@ log = logging.getLogger("stoa.monitor")
 
 _PREVIEW_GC_EVERY = 6  # ticks
 _SHARE_EVERY = 6  # ticks
+_WALLS_RECHECK = 120.0  # seconds before what was wrong with the apps' network is looked at again, if nobody starts anything
 _DOCKER_RECHECK = 30.0  # seconds between `docker info` calls while docker is healthy
 
 
@@ -79,6 +80,11 @@ class Monitor:
         if self._manager.touched:
             self._manager.touched = False
             await self._store.save()
+        if not self._config.publish and (await self._manager.docker_status(max_age=_DOCKER_RECHECK)).available:
+            problem, _ = await self._manager.check_walls(patience=_WALLS_RECHECK)
+            if problem and self._manager.walls.open:  # not merely that it could not be looked at
+                for app in [a for a in services if not self._manager.lock(a["name"]).locked()]:
+                    await self._manager.sleep(app["name"], problem)
         idle = self._store.limits["idle_minutes"] * 60
         for app in services:
             if idle and time.time() - app["used_at"] > idle and app["status"] != "starting" and not self._manager.lock(app["name"]).locked():
@@ -87,7 +93,7 @@ class Monitor:
         for app in [a for a in self._store.apps.values() if self._manager.here(a)]:
             memory, cpu, written = used.get(container_name(app["name"]), (0, 0.0, 0))
             disk = await asyncio.to_thread(size_of, self._config.app_dir(app["name"]), self._store.limits["disk_mb"] * 3 * 1_048_576)
-            self._manager.usage[app["name"]] = {"memory_bytes": memory, "cpu_percent": cpu, "disk_bytes": disk + written, "measured_at": utcnow()}
+            self._manager.usage[app["name"]] = {"memory_bytes": memory, "cpu_percent": cpu, "disk_bytes": disk + written, "kept_bytes": disk, "measured_at": utcnow()}
             if not self._manager.lock(app["name"]).locked():  # or everything else would wait for a deploy
                 await self._manager.stop_over_disk(app["name"])
 
@@ -109,6 +115,8 @@ class Monitor:
                 log.info("recreating container", extra={"app": app["name"], "release": app["release"]})
                 try:
                     await self._manager.launch(app)
+                except Refused as exc:
+                    app.update(status="asleep", asleep=True, status_detail=str(exc))
                 except DockerError as exc:
                     app.update(status="crashed", status_detail=f"could not start the container: {exc}")
         await self._store.save()

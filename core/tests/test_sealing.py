@@ -36,7 +36,7 @@ READABLE = {
     "requests": "id namespace_id from_thread_id from_agent_id from_mission_id to_thread_id status mission_id created_at answered_at finished_at part_id",
     "goals": "id namespace_id thread_id status created_by created_at finished_at",
     "goal_parts": "id goal_id namespace_id thread_id status request_id created_at updated_at finished_at",
-    "apps": "id namespace_id thread_id created_by created_at gone_at", "app_people": "app_id user_id added_by added_at",
+    "apps": "id namespace_id thread_id created_by created_at gone_at", "app_people": "app_id user_id added_by added_at", "app_told": "app_id user_id told_at",
     "visits": "id_hash session_hash user_id app_id created_at",
     "user_settings": "user_id key", "usage_daily": "user_id day model", "threads": "id created_at updated_at lead_agent_id agent_seq owner_id namespace_id",
     "messages": "id thread_id role agent_id created_at reply_to kind question_status answered_via question_id mission_id",

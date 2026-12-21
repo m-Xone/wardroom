@@ -43,7 +43,9 @@ MISMATCH = (
     "Start both with the same WARDROOM_ variables."
 )
 #: What an administrator may let each app use, on an install that people share.
-_LIMITS = {"memory_mb": (64, 65_536), "disk_mb": (50, 1_048_576), "idle_minutes": (0, 43_200)}
+_LIMITS = {"memory_mb": (64, 65_536), "disk_mb": (50, 1_048_576), "idle_minutes": (0, 43_200), "max_running": (0, 10_000)}
+#: Headers that a proxy in front adds. What came through one is a browser, or somebody outside.
+_VIA_PROXY = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP", "Via")
 
 
 def json_response(payload: Any, status: int = 200, headers: dict[str, str] | None = None) -> web.Response:
@@ -73,6 +75,8 @@ class AdminApi:
 
     async def handle(self, request: web.Request) -> web.Response:
         """Serve one ``/api/*`` request. Every failure becomes ``{"error": ...}`` with a non-2xx status."""
+        if self._config.guarded and any(name in request.headers for name in _VIA_PROXY):
+            return json_response({"error": "not found"}, 404)
         try:
             return await self._dispatch(request)
         except ApiError as exc:
@@ -120,7 +124,7 @@ class AdminApi:
                 # "runsc", another configured runtime, "default" (the engine's own), or null when service apps cannot run
                 "runtime": choose_runtime(self._config.runtime, info),
                 "isolation": describe_isolation(self._config.runtime, info),
-                **({"apps_url": self._config.apps_url} if self._config.guarded else {}),
+                **({"apps_url": self._config.apps_url, "services": self._manager.no_services()} if self._config.guarded else {}),
             }
         )
 

@@ -67,6 +67,8 @@ CREATE INDEX IF NOT EXISTS apps_namespace ON apps (namespace_id);
 -- Who else may open one, besides the members of its namespace
 CREATE TABLE IF NOT EXISTS app_people (
   app_id TEXT NOT NULL, user_id TEXT NOT NULL, added_by TEXT, added_at TEXT NOT NULL, PRIMARY KEY (app_id, user_id));
+-- Who has been told that an app learns who visits it, and opened it all the same
+CREATE TABLE IF NOT EXISTS app_told (app_id TEXT NOT NULL, user_id TEXT NOT NULL, told_at TEXT NOT NULL, PRIMARY KEY (app_id, user_id));
 -- Somebody who is in an app now. Like a session: the hash of what the browser has, and nothing without the session it came from.
 CREATE TABLE IF NOT EXISTS visits (id_hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL, user_id TEXT NOT NULL, app_id TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS visits_session ON visits (session_hash, app_id);
@@ -229,7 +231,7 @@ OWNED = {"threads": ("owner_id", "namespace_id"), "memory": ("namespace_id",), "
 
 
 # The limits that are about the machine or the organization rather than about one user's work.
-APP_LIMITS = ("max_apps_per_namespace", "max_apps_per_user", "app_memory_mb", "app_disk_mb", "app_idle_minutes")         # hosted apps of a shared install
+APP_LIMITS = ("max_apps_per_namespace", "max_apps_per_user", "max_apps", "max_apps_running", "app_memory_mb", "app_disk_mb", "app_idle_minutes")         # hosted apps of a shared install
 SHARED_LIMITS = ("max_concurrent_agents", "max_concurrent_missions", "max_agents_per_user", "daily_budget_per_user_usd", *APP_LIMITS)
 
 

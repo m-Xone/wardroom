@@ -20,14 +20,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wardroom import api as api_module, config, hosting as hosting_module, shared, tools  # noqa: E402
 from wardroom.db import LOCAL, now  # noqa: E402
 from wardroom.oidc import ConfigError  # noqa: E402
-from wardroom.signin import SESSION_COOKIE  # noqa: E402
+from wardroom.signin import SESSION_COOKIE, read_cookies  # noqa: E402
 
 from helpers_hosting import APPS, FRESH, PAGE, VISIT, Visitor, app_host, deploy, label_of, with_apps  # noqa: E402
 from helpers_oidc import provider, sync  # noqa: E402
+from stoa.gate import sign, signed  # noqa: E402
 from test_shared import BOB, PUBLIC, ROOT, Browser, Install, me  # noqa: E402
 
 ANN = {"sub": "ann-1", "email": "ann@example.com", "name": "Ann", "groups": []}
-CY = {"sub": "cy-1", "email": "cy@example.com", "name": "Cy", "groups": []}
+CY = {"sub": "cy-1", "email": "cy@example.com", "name": "Cy", "groups": [], "email_verified": True}
 
 
 class Place(Install):
@@ -56,6 +57,15 @@ class Place(Install):
         return label_of(made)
 
 
+    async def let_in(self, visitor: Visitor, label: str, who: str) -> dict:
+        """As on the Apps page: look at who was found, if asked to, and add them."""
+        status, said = await visitor.wardroom.change("POST", f"/api/apps/{label}/people", {"who": who})
+        if status == 409:
+            status, said = await visitor.wardroom.change("POST", f"/api/apps/{label}/people", {"who": said["found"]["id"]})
+        assert status == 200, said
+        return said
+
+
 @asynccontextmanager
 async def place(tmp_path, **config_of_stoa):
     async with app_host(tmp_path / "stoa", **config_of_stoa) as host, provider(tmp_path, time.time) as (fake, settings):
@@ -67,6 +77,18 @@ async def place(tmp_path, **config_of_stoa):
             yield it
         finally:
             await it.core.stoa.close()
+
+
+async def agree(visitor, label) -> str:
+    """Open an app that is told who visits, read that, and go on. Returns what was said."""
+    status, head, text = await visitor.open(label)
+    assert status == 200 and "is told who visits it" in text and "script" not in text, text
+    assert "form-action 'self' https://enter.apps.example.net/;" in head["content-security-policy"] and "frame-ancestors 'none'" in head["content-security-policy"]
+    fields = dict(re.findall(r'name="(\w+)" value="([^"]*)"', text))
+    status, head, _ = await visitor.wardroom.ask("POST", "/auth/app", raw=urlencode(fields))
+    assert status == 303 and head["location"].startswith("/auth/app?")
+    assert (await visitor.open(label))[0] == 200
+    return text
 
 
 async def gone(it, visitor, label) -> None:
@@ -183,7 +205,7 @@ async def test_whoever_cannot_be_added_is_refused_in_the_same_words(tmp_path):
         assert "More than one" in (await ann.wardroom.change("POST", f"/api/apps/{label}/people", {"who": "Bob"}))[1]["error"]
         assert "can open it already" in (await ann.wardroom.change("POST", f"/api/apps/{label}/people", {"who": "ann@example.com"}))[1]["error"]
         assert (await ann.wardroom.change("POST", f"/api/apps/{label}/people", {"who": bob.id}))[0] == 200
-        assert (await ann.wardroom.change("POST", f"/api/apps/{label}/people", {"who": "root"}))[0] == 200
+        await it.let_in(ann, label, "root")
         # It is the person who was let in, and not the address: that may be somebody else's later.
         it.core.db.update("users", bob.id, email="left@example.com")
         new = await it.come({"sub": "bob-3", "email": "bob@example.com", "name": "Bobby"})
@@ -198,7 +220,7 @@ async def test_somebody_whose_key_is_gone_does_not_stand_in_the_way_of_the_other
         label = await it.app(ann)
         at = f"/api/apps/{label}"
         for who in ("Bob", "Cy"):
-            await ann.wardroom.change("POST", f"{at}/people", {"who": who})
+            await it.let_in(ann, label, who)
         assert (await ann.wardroom.change("DELETE", f"{at}/people/usr_nobody"))[0] == 200            # nobody there, and nothing to do
         it.core.db.seal.ring.destroy_user(bob.id)
         for method, path, body in (("PATCH", "", {"everyone": True}), ("PATCH", "", {"everyone": False}), ("DELETE", f"/people/{bob.id}", None), ("DELETE", "", None)):
@@ -229,53 +251,62 @@ async def test_what_an_app_is_told_and_what_never_reaches_it(tmp_path):
         assert plain["cookie"] == "theirs=kept" and plain["x-custom"] == "stays" and plain["x-forwarded-proto"] == "https" and plain["host"] == f"{label}.apps.example.net"
         assert not [k for k in plain if "wardroom" in k] and "example.com" not in json.dumps(plain)
         await ann.wardroom.change("PATCH", f"/api/apps/{label}", {"tell_visitor": True})
+        await asyncio.sleep(FRESH * 1.2)
+        assert (await ann.ask(label, "/data"))[0] == 401                                      # not before she knows
+        await agree(ann, label)
         now_told = await told()
         assert (now_told["x-wardroom-name"], now_told["x-wardroom-email"], now_told["x-wardroom-email-verified"]) == ("%C3%84nn O%27Hara", "ann@example.com", "yes")
         await ann.wardroom.change("PATCH", f"/api/apps/{label}", {"tell_visitor": False})
         assert await told() == plain
-        assert visit not in str(it.core.db.all("SELECT * FROM visits")) and SESSION_COOKIE not in str([r.headers for r in it.host.seen])
+        assert ann.cookies(label)[VISIT] not in str(it.core.db.all("SELECT * FROM visits")) and SESSION_COOKIE not in str([r.headers for r in it.host.seen])
+
+
+async def way_in(visitor, label, to="/"):
+    """Up to the page with the code, which is not followed: the fields of its form."""
+    _, head, _ = await visitor.ask(label, to, headers=PAGE)
+    status, head, _ = await visitor.wardroom.ask("GET", head["Location"].removeprefix(PUBLIC))
+    at = urlsplit(head["location"])
+    assert status == 303 and head["cache-control"] == "no-store" and head["referrer-policy"] == "no-referrer" and head["cross-origin-opener-policy"] == "same-origin"
+    assert at.netloc == "enter.apps.example.net" and at.path == "/"                 # where no app is, whose scripts could read the address
+    status, head, text = await visitor.ask("enter", f"/?{at.query}", headers=PAGE)
+    assert status == 200 and head["Referrer-Policy"] == "strict-origin" and head["Cross-Origin-Opener-Policy"] == "same-origin" and head["Cache-Control"] == "no-store"
+    assert f'action="https://{label}.apps.example.net/.wardroom/enter"' in text and f"form-action https://{label}.apps.example.net/;" in head["Content-Security-Policy"]
+    return dict(re.findall(r'name="(\w+)" value="([^"]*)"', text))
 
 
 @sync
-async def test_a_code_is_for_one_use_one_app_one_browser_and_half_a_minute(tmp_path, monkeypatch):
+async def test_a_code_is_for_one_use_one_app_one_browser_and_ten_seconds(tmp_path, monkeypatch):
+    assert hosting_module.CODE_SECONDS == 10
     async with place(tmp_path) as it:
         ann, bob = await it.come(ANN), await it.come(BOB)
         ns = await it.team(ann, bob)
         a, b = await it.app(ann, "one", namespace=ns), await it.app(ann, "two", "quagmarsh", namespace=ns)
-
-        async def way_in(visitor, label):
-            """Up to the address with the code, which is not followed."""
-            _, head, _ = await visitor.ask(label, "/", headers=PAGE)
-            status, head, _ = await visitor.wardroom.ask("GET", head["Location"].removeprefix(PUBLIC))
-            assert status == 303 and head["cache-control"] == "no-store" and head["referrer-policy"] == "no-referrer"
-            return urlsplit(head["location"])
         for who, label in ((bob, a), (ann, b), (Visitor(it.host, Browser(it.api)), a)):          # another person's browser, another app, nobody's
-            came = await way_in(ann, a)
-            enter = f"{came.path}?{came.query}"
-            assert came.netloc == f"{a}.apps.example.net" and came.path == "/.wardroom/enter"
-            assert (await who.ask(label, enter, headers=PAGE))[0] == 403 and VISIT not in who.cookies(label)
-            assert (await ann.ask(a, enter, headers=PAGE))[0] == 403                              # and with that it is used up, for whoever read it on the way
-        came = await way_in(ann, a)
-        enter = f"{came.path}?{came.query}"
+            fields = await way_in(ann, a)
+            assert (await who.post_code(label, fields))[0] == 403 and VISIT not in who.cookies(label)
+            assert (await ann.post_code(a, fields))[0] == 403                                 # and with that it is used up, for whoever read it on the way
+        fields = await way_in(ann, a)
+        for origin in (f"https://{a}.apps.example.net", f"https://{b}.apps.example.net", PUBLIC, "null", ""):            # only the page in between may send it
+            assert (await ann.post_code(a, fields, Origin=origin))[0] == 403
+        assert (await ann.ask(a, "/.wardroom/enter?" + urlencode(fields), headers=PAGE))[0] == 404 and VISIT not in ann.cookies(a)
         kept = dict(ann.cookies(a))
-        status, head, _ = await ann.ask(a, enter, headers=PAGE)
+        status, head, _ = await ann.post_code(a, fields)
         assert (status, head["Location"]) == (303, "/") and VISIT in ann.cookies(a)
         again = await it.come(ANN)
         again.jar[f"{a}.apps.example.net"] = dict(kept)                                       # everything the first one had, once more
-        assert (await again.ask(a, enter, headers=PAGE))[0] == 403 and VISIT not in again.cookies(a)
+        assert (await again.post_code(a, fields))[0] == 403 and VISIT not in again.cookies(a)
         # The code of one app, taken by that app to Wardroom for another.
-        q = parse_qs((await way_in(bob, a)).query)
-        assert it.core.hosting.redeem(b, q["code"][0], q["state"][0]) is None and it.core.hosting.redeem(a, q["code"][0], q["state"][0]) is None
-        q = parse_qs((await way_in(bob, a)).query)
-        assert it.core.hosting.redeem(a, q["code"][0], "x" * 43) is None
+        q = await way_in(bob, a)
+        assert it.core.hosting.redeem(b, q["code"], q["state"]) is None and it.core.hosting.redeem(a, q["code"], q["state"]) is None
+        q = await way_in(bob, a)
+        assert it.core.hosting.redeem(a, q["code"], "x" * 43) is None
         # Too late.
-        came, real = await way_in(bob, b), time.monotonic
+        fields, real = await way_in(bob, b), time.monotonic
         monkeypatch.setattr(hosting_module.time, "monotonic", lambda: real() + hosting_module.CODE_SECONDS + 1)
-        assert (await bob.ask(b, f"{came.path}?{came.query}", headers=PAGE))[0] == 403 and VISIT not in bob.cookies(b)
+        assert (await bob.post_code(b, fields))[0] == 403 and VISIT not in bob.cookies(b)
         monkeypatch.undo()
         # What the visit to one app is worth at another.
-        cookie = ann.cookies(a)[VISIT]
-        ann.cookies(b)[VISIT] = cookie
+        ann.cookies(b)[VISIT] = ann.cookies(a)[VISIT]
         assert (await ann.ask(b, "/data"))[0] == 401 and (await ann.ask(a, "/data"))[0] == 200
 
 
@@ -288,11 +319,14 @@ async def test_the_way_in_leads_nowhere_else(tmp_path):
             state = "s" * 43
             status, head, _ = await ann.wardroom.ask("GET", "/auth/app?" + urlencode({"app": label, "state": state, "to": to}))
             at = urlsplit(head["location"])
-            assert status == 303 and at.scheme == "https" and at.netloc == f"{label}.apps.example.net" and "evil" not in head["location"]
+            assert status == 303 and at.scheme == "https" and at.netloc == "enter.apps.example.net" and "evil" not in head["location"]
             assert it.core.hosting.redeem(label, parse_qs(at.query)["code"][0], state)["to"] == "/" or to.startswith("/.wardroom")
         for bad in ("evil.example/", f"{label}.evil.example", f"{label}/../x", "", "localhost", f"{label}@evil.example", f"{label}#"):
             status, head, _ = await ann.wardroom.ask("GET", "/auth/app?" + urlencode({"app": bad, "state": "s" * 43}))
             assert status == 404 and "location" not in head
+        for q in ({"app": "evil", "code": "c" * 43, "state": "s" * 43}, {"app": f"{label}.evil.example/", "code": "c" * 43, "state": "s" * 43}, {"app": label, "code": '"><script>', "state": "s" * 43}, {}):
+            status, _, text = await ann.ask("enter", "/?" + urlencode(q), headers=PAGE)
+            assert status == 404 and "evil" not in text and "<form" not in text
         for path in ("//evil.example/x", "/\\evil.example", "/.wardroom/", "/.wardroom/enter", "/.wardroom/enter?code=a&code=b&state=c", "/%2ewardroom/enter?code=x"):
             status, head, _ = await ann.ask(label, path, headers=PAGE)
             assert "evil" not in urlsplit(head.get("Location", "")).netloc and status in (303, 403, 404)
@@ -327,8 +361,8 @@ async def test_signing_in_comes_in_between_and_leads_back(tmp_path):
         status, head, _ = await late.wardroom.ask("GET", "/auth/callback?" + it.fake.authorize(out))
         assert status == 303 and head["location"].startswith("/auth/app?")
         status, head, _ = await late.wardroom.ask("GET", head["location"])
-        at = urlsplit(head["location"])
-        status, head, _ = await late.ask(label, f"{at.path}?{at.query}", headers=PAGE)
+        q = {k: v[0] for k, v in parse_qs(urlsplit(head["location"]).query).items()}
+        status, head, _ = await late.post_code(label, {"code": q["code"], "state": q["state"]})
         assert (status, head["Location"]) == (303, "/page?a=b") and (await late.ask(label, "/data"))[0] == 200
 
 
@@ -416,12 +450,12 @@ async def test_access_ends_within_seconds_whatever_ends_it(tmp_path):
         async def leaves():
             assert (await bob.wardroom.change("POST", f"/api/namespaces/{ns}/leave"))[0] == 200
         await ends(it, bob, ours, leaves)
-        await ann.wardroom.change("POST", f"/api/apps/{hers}/people", {"who": "Bob"})
+        await it.let_in(ann, hers, "Bob")
 
         async def taken_off():
             assert (await ann.wardroom.change("DELETE", f"/api/apps/{hers}/people/{bob.id}"))[0] == 200
         await ends(it, bob, hers, taken_off)
-        await ann.wardroom.change("POST", f"/api/apps/{hers}/people", {"who": "Bob"})
+        await it.let_in(ann, hers, "Bob")
 
         async def signs_out():
             assert (await bob.wardroom.change("POST", "/auth/sign-out"))[0] == 200
@@ -463,15 +497,119 @@ async def test_the_gate_answers_the_app_host_alone(tmp_path):
         ann = await it.come(ANN)
         label = await it.app(ann)
         await ann.open(label)
-        body, token = {"app": label, "visit": ann.cookies(label)[VISIT]}, it.host.stoa.token
-        good = {"host": "127.0.0.1:7700", "authorization": f"Bearer {token}"}
-        assert json.loads((await Browser(it.api).ask("POST", "/api/gate/check", body, good))[2]) == {"ok": True}
-        for headers, status in (({**good, "authorization": None}, 401), ({**good, "authorization": "Bearer "}, 401), ({**good, "authorization": "Bearer x"}, 401),
-                                ({**good, "host": "wardroom.example"}, 403)):         # what comes through the public address is not from Stoa, token or not
-            for path in ("check", "redeem"):
-                assert (await ann.wardroom.ask("POST", f"/api/gate/{path}", body, headers))[0] == status
-        it.core.cfg.stoa_token_path.write_text("")                                    # no token: that is nobody's password
-        assert (await Browser(it.api).ask("POST", "/api/gate/check", body, {**good, "authorization": "Bearer "}))[0] == 401
+        body = {"app": label, "visit": hosting_module.digest(ann.cookies(label)[VISIT])}
+        status, head, text = await it.host.signed_ask("/api/gate/check", body)
+        key = it.host.stoa.config.gate_key_path.read_text().encode()
+        assert json.loads(text) == {"ok": True} and signed(key, "answer", "n1", "/api/gate/check 200", text.encode(), head["x-gate-sign"])
+        good = sign(key, "ask", "n1", "/api/gate/check", json.dumps(body).encode())
+        for changes, status in (({"x-gate-sign": None}, 401), ({"x-gate-sign": ""}, 401), ({"x-gate-sign": "x"}, 401), ({"x-gate-nonce": "n2", "x-gate-sign": good}, 401),
+                                ({"authorization": f"Bearer {it.host.stoa.token}", "x-gate-sign": None}, 401), ({"host": "wardroom.example"}, 403)):         # what comes through the public address is not from Stoa, signed or not
+            assert (await it.host.signed_ask("/api/gate/check", body, **changes))[0] == status, changes
+        assert (await it.host.signed_ask("/api/gate/redeem", body, **{"x-gate-sign": good}))[0] == 401          # for another question
+        assert (await it.host.signed_ask("/api/gate/check", body, key=b"wrong"))[0] == 401
+        it.host.stoa.config.gate_key_path.write_text("")                                  # no key: that is nobody's signature
+        assert (await it.host.signed_ask("/api/gate/check", body, key=b""))[0] == 401
+
+
+SPACES = ("\u2003", "\x85", "\u3000", "\xa0", "\u2028")          # what str.strip() takes for a space, and a browser for part of the name
+
+
+@sync
+async def test_a_cookie_that_only_looks_like_ours_is_not(tmp_path):
+    """A page of any app may set a cookie for all of them. Browsers keep it from names that begin with __Host-, and those alone."""
+    async with place(tmp_path) as it:
+        ann, bob = await it.come(ANN), await it.come(BOB)
+        label = await it.app(ann)
+        await ann.wardroom.change("PATCH", f"/api/apps/{label}", {"everyone": True})
+        await bob.open(label)
+        his = bob.cookies(label)[VISIT]
+        await ann.open(label)
+        good = f"{VISIT}={ann.cookies(label)[VISIT]}"
+        fresh = Visitor(it.host, Browser(it.api))
+        planted = [f"{x}{VISIT}={his}" for x in SPACES] + [f"={VISIT}={his}", f"{VISIT.lower()}={his}", f'"{VISIT}"={his}', f"{VISIT}x={his}", f"x={VISIT}={his}", f"$Path=/;x{VISIT}={his}"]
+        for cookie in planted:
+            assert (await fresh.ask(label, "/data", headers={"Cookie": cookie}))[0] == 401, cookie                   # nobody is let in as somebody else
+            for header in (f"{good}; {cookie}", f"{cookie}; {good}"):                                              # and nobody is locked out
+                status, _, text = await ann.ask(label, "/data", headers={"Cookie": header})
+                assert status == 200 and his not in text and "wardroom-app" not in text, header
+        for x in SPACES:                                                                                         # nor is a code tied to another browser
+            bob.jar.clear()
+            fields = await way_in(bob, label)
+            nonce = [v for k, v in bob.cookies(label).items() if k == "__Host-wardroom-try-" + fields["state"][:16]][0]
+            assert (await fresh.post_code(label, fields, Cookie=f"{x}__Host-wardroom-try-{fields['state'][:16]}={nonce}"))[0] == 403 and VISIT not in fresh.cookies(label)
+
+
+@sync
+async def test_nor_is_one_that_looks_like_wardrooms_session(tmp_path):
+    async with place(tmp_path) as it:
+        ann, bob = await it.come(ANN), await it.come(BOB)
+        his, hers = (v.wardroom.cookies[SESSION_COOKIE] for v in (bob, ann))
+        for x in (*SPACES, "\x0b", "\x1c"):
+            raw = f"{x}{SESSION_COOKIE}={his}"
+            for encoding in ("utf-8", "latin-1"):
+                try:
+                    as_sent = raw.encode(encoding).decode("latin-1")
+                except UnicodeEncodeError:
+                    continue
+                assert SESSION_COOKIE not in read_cookies([as_sent])
+                assert read_cookies([f"{as_sent}; {SESSION_COOKIE}={hers}"])[SESSION_COOKIE] == hers
+        assert read_cookies([f"{SESSION_COOKIE}={hers}; {SESSION_COOKIE}={his}", "a=1;b=2 ; a=3"]) == {"a": "3", "b": "2"}
+        assert (await Browser(it.api).ask("GET", "/api/threads", headers={"cookie": f"\x1c{SESSION_COOKIE}={his}"}))[0] == 401
+        assert (await Browser(it.api).ask("GET", "/api/threads", headers={"cookie": f"\t{SESSION_COOKIE}={his}"}))[0] == 200
+
+
+@sync
+async def test_every_answer_on_the_way_lets_go_of_whoever_opened_the_window(tmp_path):
+    async with place(tmp_path) as it:
+        ann = await it.come(ANN)
+        label = await it.app(ann)
+        for browser, path in ((ann.wardroom, f"/auth/app?app={label}&state={'s' * 43}"), (ann.wardroom, "/auth/app?app=x"), (Browser(it.api), f"/auth/app?app={label}&state={'s' * 43}"),
+                              (Browser(it.api), "/auth/sign-in"), (Browser(it.api), "/auth/signed-out"), (Browser(it.api), "/auth/callback?code=x")):
+            _, head, _ = await browser.ask("GET", path)
+            assert head["cross-origin-opener-policy"] == "same-origin", path
+        assert (await ann.ask(label, "/", headers=PAGE))[1]["Cross-Origin-Opener-Policy"] == "same-origin"
+
+
+# ------------------------------------------------------------------ who it is that is let in, and what they are told
+@sync
+async def test_nobody_is_added_by_a_name_or_an_unconfirmed_address_without_a_look(tmp_path):
+    async with place(tmp_path) as it:
+        ann = await it.come(ANN)
+        fake = await it.come({"sub": "ev-1", "name": "dana@example.com", "email": "mallory@example.com", "email_verified": True})
+        label = await it.app(ann)
+
+        async def add(who):
+            return await ann.wardroom.change("POST", f"/api/apps/{label}/people", {"who": who})
+        assert await add("dana@example.com") == (400, {"error": hosting_module.NOBODY})                     # a name is not an address
+        claims = await it.come({"sub": "ev-2", "name": "Dana", "email": "dana@example.com"})                       # says so, and nobody has confirmed it
+        for who in ("dana@example.com", "dana"):
+            status, said = await add(who)
+            assert status == 409 and said["found"] == {"id": claims.id, "name": "Dana", "email": "dana@example.com", "email_verified": False}
+        assert (await ann.wardroom.get(f"/api/apps/{label}"))[1]["access"]["people"] == [] and (await claims.open(label))[0] == 404
+        dana = await it.come({"sub": "dana-1", "name": "Dana D.", "email": "Dana@example.com", "email_verified": True})
+        status, said = await add("dana@example.com")                                                         # the confirmed one is who is meant
+        assert status == 200 and [p["id"] for p in said["access"]["people"]] == [dana.id]
+        assert (await add(claims.id))[0] == 200 and (await add(fake.id))[0] == 200                           # whoever was looked at is named by id
+
+
+@sync
+async def test_a_visitor_is_told_before_an_app_learns_who_they_are(tmp_path):
+    async with place(tmp_path) as it:
+        ann, bob = await it.come(ANN), await it.come({**BOB, "name": "Bob <b>"})
+        label = await it.app(ann, "planner")
+        await ann.wardroom.change("PATCH", f"/api/apps/{label}", {"everyone": True, "tell_visitor": True})
+        it.host.seen.clear()
+        said = await agree(bob, label)
+        assert "“planner” by Ann" in said and "Bob &lt;b&gt;" in said and "bob@example.com" in said and "<b>" not in said
+        assert len(it.host.seen) == 1 and it.host.seen[0].headers["X-Wardroom-Email"] == "bob@example.com"
+        assert (await bob.open(label))[0] == 200 and it.core.db.val("SELECT COUNT(*) FROM app_told") == 1              # once for each app
+        assert (await ann.open(label))[2].count("is told who visits it") == 1                                     # and by everybody for themselves
+        other = await it.come(CY)
+        for headers in ({"origin": f"https://{label}.apps.example.net"}, {"origin": None}):                        # no page can say it for them
+            assert (await other.wardroom.ask("POST", "/auth/app", headers=headers, raw=urlencode({"app": label})))[0] == 403
+        hidden = await it.app(ann, "hidden")
+        await ann.wardroom.change("PATCH", f"/api/apps/{hidden}", {"tell_visitor": True})
+        assert "planner" not in (await other.open(hidden))[2] and "hidden" not in (await other.open(hidden))[2]
 
 
 # ------------------------------------------------------------------ previews
@@ -533,11 +671,123 @@ async def test_what_an_app_uses_is_shown_to_its_people(tmp_path):
         assert "s3cret" in str(it.host.docker.specs) and "s3cret" not in json.dumps((await ann.wardroom.get("/api/apps"))[1])
         await it.host.stoa.app[MONITOR].tick()
         shown = (await ann.wardroom.get("/api/apps"))[1]["apps"][0]
-        assert shown["usage"]["memory_bytes"] == 50_000_000 and shown["usage"]["disk_bytes"] > 0 and shown["limits"] == {"memory_mb": 512, "disk_mb": 2048, "idle_minutes": 240}
+        assert shown["usage"]["memory_bytes"] == 50_000_000 and shown["usage"]["disk_bytes"] > 0 and shown["limits"] == {"memory_mb": 512, "disk_mb": 2048, "idle_minutes": 240, "max_running": 40}
         assert shown["manifest"]["description"] == "about zebrafinch" and shown["id"] == label
 
 
+@sync
+async def test_there_are_only_so_many_apps_altogether(tmp_path):
+    async with place(tmp_path) as it:
+        ann, bob, root = await it.come(ANN), await it.come(BOB), await it.come(ROOT)
+        await root.wardroom.change("PATCH", "/api/settings", {"limits": {"max_apps": 2, "max_apps_running": 7}})
+        await it.app(ann, "first", kind="static")
+        await it.app(bob, "second", kind="static")
+        assert (await it.host.stoa.api("GET", "/api/apps"))[1][0]["limits"]["max_running"] == 7
+        text, refused = await deploy(it.core, await it.thread(root), "third")
+        assert refused and "as many hosted apps as it may" in text and it.core.db.val("SELECT COUNT(*) FROM apps") == 2
+
+
+@sync
+async def test_what_is_packed_has_a_limit(tmp_path, monkeypatch):
+    from wardroom import stoa_client
+    async with place(tmp_path) as it:
+        ann, root = await it.come(ANN), await it.come(ROOT)
+        await root.wardroom.change("PATCH", "/api/settings", {"limits": {"app_disk_mb": 50}})
+        thread = await it.thread(ann)
+        folder = it.core.cfg.workspace(thread) / "big"
+        folder.mkdir(parents=True)
+        with open(folder / "sparse", "wb") as f:
+            f.truncate(1 << 40)                       # a terabyte that takes up nothing
+        began = time.monotonic()
+        text, refused = await deploy(it.core, thread, "big")
+        assert refused and "more than 50 MB" in text and time.monotonic() - began < 5
+        (folder / "sparse").unlink()
+        monkeypatch.setattr(stoa_client, "MOST_FILES", 20)
+        for n in range(21):
+            (folder / str(n)).touch()
+        assert "more than 20 files" in (await deploy(it.core, thread, "big"))[0]
+        monkeypatch.undo()
+        deep = folder
+        for _ in range(stoa_client.MOST_DEEP + 2):
+            deep = deep / "d"
+            deep.mkdir()
+        assert "deep" in (await deploy(it.core, thread, "big"))[0]
+        assert it.core.db.all("SELECT * FROM apps") == [] and (await it.host.stoa.api("GET", "/api/apps"))[1] == []
+
+
+@sync
+async def test_that_only_static_apps_can_run_is_said(tmp_path):
+    async with place(tmp_path) as it:
+        ann = await it.come(ANN)
+        it.host.docker.answers = {"192.0.2.87": "silent"}
+        text, refused = await deploy(it.core, await it.thread(ann), "svc", kind="service")
+        assert refused and "ops/firewall.sh" in text and it.core.db.all("SELECT * FROM apps") == []
+        assert "ops/firewall.sh" in (await ann.wardroom.get("/api/apps"))[1]["services"] and "ops/firewall.sh" in (await ann.wardroom.get("/api/settings"))[1]["stoa"]["services"]
+        await it.app(ann, kind="static")
+
+
 # ------------------------------------------------------------------ what happens to them
+@sync
+async def test_an_app_deleted_during_its_deploy_does_not_stay(tmp_path, monkeypatch):
+    from stoa import api as stoa_api
+    real = stoa_api.extract_archive
+
+    def slowly(*args, **kwargs):
+        time.sleep(0.4)
+        return real(*args, **kwargs)
+    async with place(tmp_path) as it:
+        ann = await it.come(ANN)
+        thread = await it.thread(ann)
+        for name in ("first", "first"):                # the first release, and then a later one
+            for wait in (True, False):
+                if not wait:
+                    await it.app(ann, name)
+                monkeypatch.setattr(stoa_api, "extract_archive", slowly)
+                going = asyncio.create_task(deploy(it.core, thread, name, "x", "service"))
+                await asyncio.sleep(0.2)
+                label = it.core.db.val("SELECT id FROM apps WHERE gone_at IS NULL ORDER BY created_at DESC")
+                assert (await ann.wardroom.change("DELETE", f"/api/apps/{label}"))[0] == 200
+                text, refused = await going
+                monkeypatch.undo()
+                assert refused and "was deleted while" in text
+                assert (await it.host.stoa.api("GET", "/api/apps"))[1] == [] and it.host.docker.containers == {} and it.core.db.val("SELECT COUNT(*) FROM main.apps") == 0
+                assert not list((tmp_path / "stoa" / "apps").iterdir())
+
+
+@sync
+async def test_apps_that_the_database_does_not_know_are_stopped_at_once_and_deleted_late(tmp_path):
+    async with place(tmp_path) as it:
+        ann, root = await it.come(ANN), await it.come(ROOT)
+        kept, lost, back = await it.app(ann, "kept"), await it.app(ann, "lost"), await it.app(ann, "back", kind="static")
+        hosting = it.core.hosting
+        rows = {i: it.core.db.one("SELECT * FROM apps WHERE id=?", i) for i in (lost, back)}
+        it.core.db.run("DELETE FROM apps WHERE id != ?", kept)                 # an older copy of the database was put back
+        assert (await root.wardroom.get("/api/attention"))[1]["count"] == 0
+        await hosting.sweep()
+
+        async def status():
+            return {a["name"]: a["status"] for a in (await it.host.stoa.api("GET", "/api/apps"))[1]}
+        assert await status() == {kept: "running", lost: "stopped", back: "stopped"}
+        item = (await root.wardroom.get("/api/attention"))[1]["items"][0]
+        assert item["kind"] == "unknown_apps" and "2 are not in the database" in item["detail"] and "in 30 days" in item["detail"] and len(item["detail"]) <= 200
+        assert (await ann.wardroom.get("/api/attention"))[1]["count"] == 0
+        for _ in range(3):
+            await hosting.look_for_unknown(86_400 * 9)
+        assert set(await status()) == {kept, lost, back}
+        it.core.db.insert("apps", rows[back])                                   # the newest copy is back, for one of them
+        await hosting.look_for_unknown(86_400 * 2)
+        assert set(await status()) == {kept, lost, back}
+        await hosting.look_for_unknown(86_400 * 2)
+        assert set(await status()) == {kept, back} and not (tmp_path / "stoa" / "apps" / lost).exists()
+        assert (await root.wardroom.get("/api/attention"))[1]["count"] == 0
+        hosting._swept = time.monotonic() - 86_400 * 400                        # a clock, or a pause, that jumps is not time that passed
+        it.core.db.run("DELETE FROM apps WHERE id=?", back)
+        for _ in range(3):
+            hosting._swept -= 86_400 * 400
+            await hosting.sweep()
+        assert set(await status()) == {kept, back}
+
+
 @sync
 async def test_an_app_stays_when_its_thread_goes_and_when_a_person_leaves(tmp_path):
     async with place(tmp_path) as it:
@@ -568,7 +818,7 @@ async def test_leaving_also_takes_somebody_off_the_list(tmp_path):
         ann, bob = await it.come(ANN), await it.come(BOB)
         ns = await it.team(ann)
         label = await it.app(ann, namespace=ns)
-        await ann.wardroom.change("POST", f"/api/apps/{label}/people", {"who": "Bob"})
+        await it.let_in(ann, label, "Bob")
         await ann.wardroom.change("PUT", f"/api/namespaces/{ns}/members/{bob.id}", {})
         assert (await bob.open(label))[0] == 200
         await ann.wardroom.change("DELETE", f"/api/namespaces/{ns}/members/{bob.id}")
@@ -580,7 +830,7 @@ async def test_what_a_disabled_person_had_for_themselves_rests(tmp_path):
     async with place(tmp_path) as it:
         ann, bob, root = await it.come(ANN), await it.come(BOB), await it.come(ROOT)
         hers, ours = await it.app(ann, "hers"), await it.app(ann, "ours", namespace=await it.team(bob, ann))
-        await ann.wardroom.change("POST", f"/api/apps/{hers}/people", {"who": "Bob"})
+        await it.let_in(ann, hers, "Bob")
         assert (await bob.open(hers))[0] == 200
         await root.wardroom.change("PATCH", f"/api/people/{ann.id}", {"status": "disabled"})
         running = {n for n, c in it.host.docker.containers.items() if c.running}

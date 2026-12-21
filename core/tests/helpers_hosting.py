@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from http.cookies import SimpleCookie
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 from aiohttp import WSMsgType, web
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "core"), str(ROOT / "stoa"), str(ROOT / "stoa" / "tests")]
 
 from helpers import FakeDocker, FakeResolver, Harness, running  # noqa: E402
+from stoa.gate import sign  # noqa: E402
 from stoa.proxy import Upstream  # noqa: E402
 from wardroom import tools  # noqa: E402
 
@@ -50,10 +52,15 @@ class AppHost:
     async def ask(self, path: str, body: dict) -> tuple[int, dict]:
         if self.away or self.api is None:
             raise aiohttp.ClientConnectionError("away")
-        headers = {"host": "127.0.0.1:7700", "authorization": f"Bearer {self.stoa.token}"}
-        from test_shared import Browser
-        status, _, text = await Browser(self.api).ask("POST", path, body, headers)
+        status, _, text = await self.signed_ask(path, body)
         return status, json.loads(text)
+
+    async def signed_ask(self, path: str, body: dict, key: bytes | None = None, **changes):
+        """As the gate asks, and what Browser.ask answers."""
+        from test_shared import Browser
+        key = self.stoa.config.gate_key_path.read_text().encode() if key is None else key
+        headers = {"host": "127.0.0.1:7700", "x-gate-nonce": "n1", "x-gate-sign": sign(key, "ask", "n1", path, json.dumps(body).encode())}
+        return await Browser(self.api).ask("POST", path, body, {**headers, **changes})
 
     async def upstream(self, request: web.Request) -> web.StreamResponse:
         self.seen.append(request)
@@ -144,11 +151,24 @@ class Visitor:
                 status, head, text = await self.ask("", target, headers={**PAGE, **(headers or {})}, host=parts.netloc)
             else:
                 return 0, {}, url                    # the sign-in provider
+            form = re.search(r'<form method="post" action="([^"]+/\.wardroom/enter)">(.*?)<noscript>', text) if status == 200 else None
+            if form and parts.netloc == "enter.apps.example.net":            # the page there sends it by itself
+                url = form[1]
+                self.went.append(url)
+                label = urlsplit(url).hostname.partition(".")[0]
+                status, head, text = await self.post_code(label, dict(re.findall(r'name="(\w+)" value="([^"]*)"', form[2])))
+                parts = urlsplit(url)
             if status != 303:
                 return status, head, text
             location = head.get("Location") or head.get("location")
             url = location if "://" in location else f"https://{parts.netloc}{location}"
         raise AssertionError(f"goes round in circles: {self.went}")
+
+    async def post_code(self, label: str, fields: dict, **headers):
+        """What the page on `enter.<apps>` does."""
+        sent = {"Origin": "https://enter.apps.example.net", "Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document",
+                "Content-Type": "application/x-www-form-urlencoded", **headers}
+        return await self.ask(label, "/.wardroom/enter", "POST", sent, data=urlencode(fields))
 
     def socket(self, label: str, path: str = "/ws", **headers):
         at = f"{label}.apps.example.net"

@@ -34,7 +34,8 @@ ATTEMPT_COOKIE = "__Host-wardroom-signin-"      # and a name made from the state
 ATTEMPT_SECONDS = 600
 MAX_ATTEMPT_COOKIES = 8
 # For the answers of all sign-in routes: the callback's address holds the code, which must not be cached or passed on.
-HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+# Whoever opened the window loses hold of it, or a page of an app could read where Wardroom sent it.
+HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "Cross-Origin-Opener-Policy": "same-origin"}
 
 # What the groups claim said, for explaining why somebody is not an administrator.
 GROUPS = {
@@ -234,6 +235,20 @@ class SignIn:
             back = {"post_logout_redirect_uri": self.config.after_sign_out} if self.config.after_sign_out else {}
             location = with_query(end, {"client_id": self.config.client_id, **back})
         return Redirect(location, (Cookie(SESSION_COOKIE, "", 0),))
+
+
+def read_cookies(headers: list[str]) -> dict[str, str]:
+    """The cookies of a request, exactly as the browser names them. Frameworks take away more than spaces around a name, and then a cookie
+    that any host of the same domain may set looks like one with the __Host- prefix. One of ours that is there twice counts as none."""
+    found: dict[str, str] = {}
+    twice = set()
+    for part in (p for h in headers for p in h.split(";")):
+        name, equals, value = part.strip(" \t").partition("=")
+        if equals:
+            if name in found:
+                twice.add(name)
+            found[name] = value
+    return {k: v for k, v in found.items() if not (k in twice and k.startswith("__Host-"))}
 
 
 def read_answer(query: str) -> dict[str, str]:

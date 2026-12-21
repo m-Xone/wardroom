@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
 import secrets
@@ -13,11 +14,12 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .config import RUNTIME_AUTO, RUNTIME_DEFAULT, RUNTIME_GVISOR, Config
-from .docker import ContainerInfo, Docker, DockerError, DockerInfo, DockerUnavailable, RunSpec, container_name
+from .docker import ContainerInfo, Docker, DockerError, DockerInfo, DockerUnavailable, Network, Refused, RunSpec, container_name
 from .errors import ApiError
 from .manifest import Manifest
 from .proxy import Resolver, Target
 from .state import AppRecord, ReleaseRecord, Store, utcnow
+from .walls import BAD_FOR, Walls
 
 log = logging.getLogger("stoa.apps")
 
@@ -27,15 +29,15 @@ Prober = Callable[[str, int], Awaitable[bool]]
 CRASH_LOOP_RESTARTS = 3
 _DETAIL_LOG_LINES = 30
 _DETAIL_MAX_CHARS = 4000
+_LOG_CHARS = 1_000_000  # a line can be as long as an app likes
 #: Service apps on a shared install, where the app's address must be the only way to it.
 NEEDS_LINUX = (
     "Service apps on a shared Wardroom need a Linux host with Docker: here an app's port would be open to everything on this machine, "
     "past the check of who may open it. Static apps work."
 )
-NOT_ISOLATED = (
-    "The network {0!r} lets its containers reach each other, so apps of different people could. Remove it (docker network rm {0}) "
-    "and it is made again as it should be."
-)
+FULL = "As many service apps as this Wardroom may have at a time are running, and somebody is using each. Try again later, or ask an administrator to raise the limit."
+TOO_BIG = "The app has used far more disk than it may, so it is not started. Delete it, or ask an administrator for a higher limit."
+IN_USE = 300.0  # seconds since its last visitor after which an app can make way for another
 _KEEP_GUARDED = 3  # releases, which count towards the app's disk
 OVER_GRACE = 600.0  # seconds an app that is over its disk limit is left running after a start, to put that right
 
@@ -147,6 +149,9 @@ class AppManager:
         self._waking: dict[str, asyncio.Task[None]] = {}
         self.usage: dict[str, dict[str, Any]] = {}  # guarded: app -> what it was found to use (monitor.py)
         self._launched: dict[str, float] = {}
+        self._launching: set[str] = set()
+        self._counting = asyncio.Lock()
+        self.walls = Walls(config, docker)
         self.touched = False  # an app was used since the state was last saved
 
     def here(self, app: AppRecord) -> bool:
@@ -198,12 +203,30 @@ class AppManager:
             )
         if choose_runtime(self._config.runtime, info) is None:
             raise ApiError(503, f"Docker runtime {self._config.runtime!r} is not registered; refusing to run apps without it")
+        if self._config.guarded:
+            problem, _ = await self.check_walls()
+            if problem:
+                raise ApiError(503, problem)
+
+    def no_services(self) -> str:
+        """Why service apps cannot run where people sign in, as far as is known; "" if they can. Static ones can always be served."""
+        if self._config.publish:
+            return NEEDS_LINUX
+        info = self._docker_info[1] if self._docker_info else None
+        if info is not None and choose_runtime(self._config.runtime, info) is None:
+            return describe_isolation(self._config.runtime, info)
+        return self.walls.problem
+
+    async def check_walls(self, patience: float = BAD_FOR) -> tuple[str, Network | None]:
+        runtime = choose_runtime(self._config.runtime, await self.docker_status())
+        return await self.walls.check(None if runtime == RUNTIME_DEFAULT else runtime, patience)
 
     async def logs(self, name: str, tail: int) -> str:
         if self.record(name)["kind"] != "service":
             return ""
         try:
-            return await self._docker.logs(container_name(name), tail)
+            text = await self._docker.logs(container_name(name), tail)
+            return text[-_LOG_CHARS:] if self._config.guarded else text
         except DockerError as exc:
             raise ApiError(503, f"could not read logs: {exc}") from exc
 
@@ -227,7 +250,7 @@ class AppManager:
             app = existing or AppRecord(
                 name=name, kind=manifest.kind, release=0, next_release=1, releases=[], manifest={},
                 desired="running", status="starting", status_detail="", created_at=now, updated_at=now,
-                guarded=self._config.guarded, asleep=False, used_at=time.time(),
+                guarded=self._config.guarded, asleep=False, used_at=time.time(), address="",
             )  # fmt: skip
             n = app["next_release"]
             await asyncio.to_thread(self._install, name, n, staged)
@@ -268,6 +291,10 @@ class AppManager:
                 raise ApiError(409, f"release {target} is already live")
             if self._release(app, target)["manifest"]["kind"] == "service":
                 await self.require_docker()
+                try:
+                    self._fits(app)
+                except Refused as exc:
+                    raise ApiError(exc.status, str(exc)) from exc
             desired = app["desired"]
             failure = await self._activate(app, target)
             if failure is not None:
@@ -285,13 +312,13 @@ class AppManager:
                 app.update(desired="running", status="running", status_detail="", updated_at=utcnow())
             else:
                 await self.require_docker()
-                if app["guarded"] and self._disk(app) >= 2 * self._limit_bytes():
-                    raise ApiError(409, "The app has used far more disk than it may, so it is not started. Delete it, or ask an administrator for a higher limit.")
                 container = container_name(name)
                 try:
                     info = None if restart else (await self._docker.inspect(container)).get(container)
                     if info is None or not info.running or app["desired"] != "running":
                         await self.launch(app)
+                except Refused as exc:
+                    raise ApiError(exc.status, str(exc)) from exc
                 except DockerError as exc:
                     raise ApiError(502, f"could not start the app: {exc}") from exc
             await self._store.save()
@@ -327,14 +354,14 @@ class AppManager:
         if app is not None:
             app["used_at"], self.touched = time.time(), True
 
-    async def sleep(self, name: str) -> dict[str, Any]:
-        """Stop an app that nobody uses. The next visit starts it again."""
+    async def sleep(self, name: str, why: str = "") -> dict[str, Any]:
+        """Stop an app that nobody uses, or for the reason given. The next visit starts it again."""
         async with self.lock(name):
             app = self.record(name)
             if app["kind"] == "service" and app["desired"] == "running" and not app["asleep"]:
                 await self._docker.stop(container_name(name))
                 self._resolver.invalidate(container_name(name))
-                app.update(asleep=True, status="asleep", status_detail="")
+                app.update(asleep=True, status="asleep", status_detail=why)
                 await self._store.save()
                 log.info("asleep", extra={"app": name})
             return self.describe(app)
@@ -352,6 +379,8 @@ class AppManager:
                 return
             try:
                 await self.launch(app)
+            except Refused as exc:  # it goes on sleeping: a later visit may find room
+                app["status_detail"] = str(exc)
             except DockerError as exc:
                 app.update(status="crashed", status_detail=f"could not start the container: {exc}", asleep=False)
             await self._store.save()
@@ -376,6 +405,41 @@ class AppManager:
 
     def _disk(self, app: AppRecord) -> int:
         return int((self.usage.get(app["name"]) or {}).get("disk_bytes", 0))
+
+    def _fits(self, app: AppRecord) -> None:
+        """Every start comes past here. What an app wrote outside its folder goes with its old container, and does not count."""
+        if app["guarded"] and (self.usage.get(app["name"]) or {}).get("kept_bytes", 0) >= 2 * self._limit_bytes():
+            raise Refused(TOO_BIG)
+
+    async def _have_a_place(self, app: AppRecord) -> None:
+        """Whether one more may run on this machine. The one that was unused for longest makes way for it, if any is unused."""
+        most = self._store.limits["max_running"]
+        running = [a for a in self._store.apps.values() if a is not app and self.here(a) and a["kind"] == "service"
+                   and ((a["desired"] == "running" and not a["asleep"]) or a["name"] in self._launching)]  # fmt: skip
+        for other in sorted(running, key=lambda a: a["used_at"]):
+            if not most or len(running) < most:
+                return
+            if time.time() - other["used_at"] > IN_USE and not self.lock(other["name"]).locked():
+                await self.sleep(other["name"])
+                running.remove(other)
+        if most and len(running) >= most:
+            raise Refused(FULL, 503)
+
+    def _address(self, app: AppRecord, network: Network) -> str:
+        """The app's own address, for as long as there is the app. Stoa remembers for a while where an app was. If the engine gave addresses out,
+        another app could be there by then, and be sent what is meant for this one."""
+        numbers = network.addresses()
+        if not app["address"] or int(ipaddress.ip_address(app["address"])) not in numbers:
+            taken = {a["address"] for a in self._store.apps.values()}
+            for _ in numbers:
+                address = str(ipaddress.ip_address(numbers[self._store.next_address % len(numbers)]))
+                self._store.next_address += 1
+                if address not in taken:
+                    app["address"] = address
+                    break
+            else:
+                raise Refused("There is no address left on the apps' network.", 503)
+        return app["address"]
 
     async def _make_room(self, app: AppRecord | None, name: str, staged: Path) -> None:
         """Whether one more release fits into what the app may use. Older ones make way for it, the live one does not."""
@@ -403,14 +467,29 @@ class AppManager:
                 raise DockerUnavailable(engine.detail or "the container engine is not available")
             raise DockerError(f"runtime {self._config.runtime!r} is not registered with the container engine")
         gvisor = runtime == RUNTIME_GVISOR
-        await self._docker.remove(container)
-        self._resolver.invalidate(container)
+        address = ""
         if app["guarded"]:
             if self._config.publish:
-                raise DockerError(NEEDS_LINUX)
-            if not await self._docker.isolated_network(self._config.network):
-                raise DockerError(NOT_ISOLATED.format(self._config.network))
-        elif not gvisor:
+                raise Refused(NEEDS_LINUX, 501)
+            self._fits(app)
+            problem, network = await self.check_walls()
+            if problem or network is None:
+                raise Refused(problem, 503)
+            address = self._address(app, network)
+            async with self._counting:  # one at a time, or several could take the last place
+                await self._have_a_place(app)
+                self._launching.add(name)
+        try:
+            await self._start_container(app, runtime, gvisor, address)
+        finally:
+            self._launching.discard(name)
+
+    async def _start_container(self, app: AppRecord, runtime: str, gvisor: bool, address: str) -> None:
+        name, manifest = app["name"], app["manifest"]
+        container = container_name(name)
+        await self._docker.remove(container)
+        self._resolver.invalidate(container)
+        if not app["guarded"] and not gvisor:
             # A host set up for gVisor has this network from ops/provision.sh, firewall rules included, and is
             # left alone. Anywhere else nothing has created it yet.
             if await self._docker.ensure_network(self._config.network):
@@ -425,6 +504,7 @@ class AppManager:
                 # Only gVisor needs the real resolv.conf (see docker.run_args); other runtimes use the engine's DNS.
                 resolv_conf=self._config.resolv_conf_path if gvisor else None,
                 publish=self._config.publish,
+                address=address,
                 memory_mb=self._store.limits["memory_mb"] if app["guarded"] else None,
             )  # fmt: skip
         )
@@ -475,6 +555,8 @@ class AppManager:
         try:
             await self.launch(app)
             failure = await self._await_healthy(app)
+        except Refused as exc:
+            failure = str(exc)
         except DockerError as exc:
             failure = f"docker could not start the container: {exc}"
         if failure is None:

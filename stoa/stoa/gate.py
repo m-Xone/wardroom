@@ -5,12 +5,18 @@ an app's host gets instead is a *visit*: a random value in a cookie of that one 
 together with the app it was made for, and which ends with the session of the person it was made for.
 
     1  a browser without a visit is sent to Wardroom with `state`, the hash of a random value it keeps in a cookie here
-    2  Wardroom sees its own session, and whether this person may open this app, and sends the browser back with a code
-    3  `/.wardroom/enter` takes the code to Wardroom itself. A code works once, for half a minute, for this app and this state
+    2  Wardroom sees its own session, and whether this person may open this app, and sends the browser on with a code
+    3  not to the app's host, but to `enter.<apps>`, where no app is. The page there posts the code to `/.wardroom/enter` on
+       the app's host. A script of the app could otherwise read the code in the address, if it saw to it that the request
+       with the code failed (with more cookies than any server takes) or never arrived
+    4  Stoa takes the code to Wardroom itself. A code works once, for ten seconds, for this app and this state
 
-So a code that leaks (a log, a script of the app) is of no use without the cookie of the browser that began, and is used up when it
-arrives without that. The visit itself is in no address. The cookies have the ``__Host-`` prefix: a browser takes them from this very host only, so that
-another app cannot plant one.
+So a code that leaks (a log) is of no use without the cookie of the browser that began, and is used up when it arrives without
+that. The visit itself is in no address. The cookies have the ``__Host-`` prefix: a browser takes them from this very host only,
+so that another app cannot plant one. That holds for the exact name only, so that is what is looked for.
+
+The two services know each other by a secret of their own (`gate-key`), which is never sent. Each signs what it says with it: a
+program that sits on Wardroom's port while Wardroom is down learns nothing it could use, and can let nobody in.
 
 A positive answer is used for `gate_fresh` seconds. Whatever is still open then (a WebSocket, a download, a stream) is asked
 about again and again, and cut once the answer is no, or if Wardroom has not answered for `gate_stale` seconds.
@@ -22,14 +28,16 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import hmac
+import json
 import logging
 import re
 import secrets
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 
 import aiohttp
 from aiohttp import web
@@ -53,10 +61,14 @@ TRY_SECONDS = 900  # signing in may come in between
 MAX_TRIES = 8
 MAX_ANSWERS = 10_000
 _RANDOM = re.compile(r"[A-Za-z0-9_-]{43}")
+_LABEL = re.compile(r"app-[a-z0-9]{10}|p-[a-z0-9]{6,8}")
+ENTER = "enter"  # the host name that the code goes through
+#: What can be open at a time. Each WebSocket may hold a message in memory on both sides (`proxy.WS_MESSAGE`).
+MAX_OPEN = {"visit": (120, 12), "app": (600, 120), "all": (4000, 800)}  # whose: (requests, WebSockets among them)
 
 
 def _key(name: str, kind: type) -> Any:
-    """A key for `request[...]`. aiohttp has a type for them from 3.14 on, and warns about plain text."""
+    """A key for `request[...]`. aiohttp has a type for them from 3.14 on, and warns about plain text. An install for one user may have an older one."""
     return web.RequestKey(name, kind) if hasattr(web, "RequestKey") else name
 
 
@@ -86,10 +98,11 @@ class _Answer:
 
 
 class Gate:
-    def __init__(self, config: Config, token: str, used: Callable[[str], None], ask: Ask | None = None) -> None:
+    def __init__(self, config: Config, key: bytes, used: Callable[[str], None], ask: Ask | None = None) -> None:
         self._config = config
-        self._token = token
+        self._key = key
         self._used = used
+        self._open: Counter[tuple[str, str, bool]] = Counter()
         self._ask = ask or self._over_http
         self._client: aiohttp.ClientSession | None = None
         self._answers: OrderedDict[tuple[str, str], _Answer] = OrderedDict()
@@ -104,15 +117,20 @@ class Gate:
     async def _over_http(self, path: str, body: dict[str, str]) -> tuple[int, dict[str, Any]]:
         if self._client is None:
             self._client = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5), cookie_jar=aiohttp.DummyCookieJar())
-        headers = {"Authorization": f"Bearer {self._token}"}
-        async with self._client.post(self._config.core_url + path, json=body, headers=headers, allow_redirects=False) as response:
-            answer = await response.json(content_type=None)
+        raw, nonce = json.dumps(body).encode(), secrets.token_hex(16)
+        headers = {"X-Gate-Nonce": nonce, "X-Gate-Sign": sign(self._key, "ask", nonce, path, raw), "Content-Type": "application/json"}
+        async with self._client.post(self._config.core_url + path, data=raw, headers=headers, allow_redirects=False) as response:
+            said = await _read(response.content, 16_384)
+            if not signed(self._key, "answer", nonce, f"{path} {response.status}", said, response.headers.get("X-Gate-Sign", "")):
+                raise ValueError("this is not Wardroom")
+            answer = json.loads(said)
             return response.status, answer if isinstance(answer, dict) else {}
 
     # -- asking ------------------------------------------------------------------------------------
 
     async def visit(self, label: str, token: str) -> Visit | None:
-        """Whose visit this is, if they may open the app at this moment. `GateAway` if that cannot be found out."""
+        """Whose visit this is, if they may open the app at this moment. `GateAway` if that cannot be found out. Wardroom is asked
+        by the hash of the visit, which is all it has of it."""
         key = (label, hashlib.sha256(token.encode()).hexdigest())
         known = self._answers.get(key)
         if known is not None and time.monotonic() - known.at < self._config.gate_fresh:
@@ -133,7 +151,7 @@ class Gate:
     async def _find_out(self, key: tuple[str, str], label: str, token: str) -> Visit | None:
         at = time.monotonic()  # before asking: what changes while the answer is on its way is asked about in time
         try:
-            status, answer = await self._ask("/api/gate/check", {"app": label, "visit": token})
+            status, answer = await self._ask("/api/gate/check", {"app": label, "visit": key[1]})
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
             log.warning("wardroom does not answer", extra={"error": type(exc).__name__})
             raise GateAway from None
@@ -181,21 +199,37 @@ class Gate:
         to = request.raw_path if len(request.raw_path) <= 512 else "/"
         query = urlencode({"app": label, "state": state, "to": here(to)})
         response = _redirect(f"{self._config.wardroom_url}/auth/app?{query}")
-        left = [name for name in request.cookies if name.startswith(TRY_COOKIE)]
-        for name in left if len(left) >= MAX_TRIES else []:  # given up; many would make a request too large to accept
+        left = {name for name, _ in _cookies(request) if re.fullmatch(re.escape(TRY_COOKIE) + r"[A-Za-z0-9_-]{16}", name)}
+        for name in sorted(left) if len(left) >= MAX_TRIES else []:  # given up; many would make a request too large to accept
             _set(response, name, "", 0)
         _set(response, TRY_COOKIE + state[:16], nonce, TRY_SECONDS)
         return response
 
+    def pass_on(self, request: web.Request) -> web.Response:
+        """On `enter.<apps>`: the page that posts the code to the app's host."""
+        request[OURS] = True
+        app, code, state = (request.query.getall(key, []) for key in ("app", "code", "state"))
+        fine = len(app) == len(code) == len(state) == 1 and _LABEL.fullmatch(app[0]) and _RANDOM.fullmatch(code[0]) and _RANDOM.fullmatch(state[0])
+        if request.path != "/" or request.method != "GET" or not fine or not _is_navigation(request):
+            return html_response(pages.not_found_page("this address"), 404)
+        nonce = secrets.token_urlsafe(16)
+        page = pages.enter_page(self._config.url_for(app[0]) + OWN_PATH[1:] + "/enter", {"code": code[0], "state": state[0]}, nonce)
+        policy = f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; form-action {self._config.url_for(app[0])}; frame-ancestors 'none'; base-uri 'none'"
+        # `strict-origin`: the app's host has to see where the form came from, and nothing more.
+        return html_response(page, 200, {"Content-Security-Policy": policy, "Referrer-Policy": "strict-origin", "Cross-Origin-Opener-Policy": "same-origin"})
+
     async def _enter(self, request: web.Request, label: str) -> web.Response:
-        if request.path != OWN_PATH + "/enter" or request.method != "GET":
+        if request.path != OWN_PATH + "/enter" or request.method != "POST":
             return html_response(pages.file_not_found_page(), 404)
-        codes, states = request.query.getall("code", []), request.query.getall("state", [])
+        if request.headers.getall("Origin", []) != [self._config.url_for(ENTER).rstrip("/")]:
+            return _plain(403, "This only comes from the page before it.")
+        form = parse_qs((await _read(request.content, 1024)).decode("latin-1"))
+        codes, states = form.get("code", []), form.get("state", [])
         fine = len(codes) == len(states) == 1 and _RANDOM.fullmatch(codes[0]) and _RANDOM.fullmatch(states[0])
         name = TRY_COOKIE + states[0][:16] if fine else ""
         nonce = _own_cookie(request, name) if fine else ""
         if not nonce or not secrets.compare_digest(_state(nonce), states[0]):
-            if fine:  # A script of the app can open this address in a window and read the code there. It is worth nothing by then.
+            if fine:  # whoever brought it here is not who it was for
                 with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
                     await self._ask("/api/gate/redeem", {"app": label, "code": codes[0], "state": ""})
             return html_response(pages.try_again_page("This browser did not begin opening the app, or it took too long."), 403)
@@ -217,6 +251,16 @@ class Gate:
 
     async def attend(self, request: web.Request, label: str, visit: Visit, serving: Awaitable[web.StreamResponse]) -> web.StreamResponse:
         """Wait for `serving` to be done with the request, and cut the connection if the visit ends first."""
+        socket = request.headers.get("Upgrade", "").lower() == "websocket"
+        whose = [("visit", visit.token), ("app", label), ("all", "")]
+        for kind, who in whose:
+            most, sockets = MAX_OPEN[kind]
+            if self._open[kind, who, False] + self._open[kind, who, True] >= most or (socket and self._open[kind, who, True] >= sockets):
+                if asyncio.iscoroutine(serving):
+                    serving.close()
+                return _plain(503, "Too much is open at the same time. Close other pages of this app, or try again in a moment.")
+        for kind, who in whose:
+            self._open[kind, who, socket] += 1
         work = asyncio.ensure_future(serving)
         watch = asyncio.ensure_future(self._over(request, label, visit))
         try:
@@ -231,6 +275,10 @@ class Gate:
             for task in (work, watch):
                 task.cancel()
             await asyncio.gather(work, watch, return_exceptions=True)
+            for kind, who in whose:
+                self._open[kind, who, socket] -= 1
+                if not self._open[kind, who, socket]:
+                    del self._open[kind, who, socket]
 
     async def _over(self, request: web.Request, label: str, visit: Visit) -> None:
         """Returns once the visit has ended, or the browser has gone."""
@@ -254,7 +302,7 @@ def _from_elsewhere(request: web.Request, origin: str) -> bool:
     another app's page asks for: forms, frames, scripts and WebSockets, whose answers that page could read. All that may
     come from elsewhere is somebody following a link."""
     origins = request.headers.getall("Origin", [])
-    if any(value.strip().lower() != origin for value in origins):
+    if any(value.lower() != origin for value in origins):
         return True
     if request.headers.get("Sec-Fetch-Site", "none") in ("none", "same-origin"):
         return False
@@ -270,16 +318,23 @@ def _is_navigation(request: web.Request) -> bool:
     return "text/html" in request.headers.get("Accept", "")
 
 
+def _cookies(request: web.Request) -> list[tuple[str, str]]:
+    """Name and value exactly as the browser means them. Only a space or a tab may be around one: `str.strip` also takes away what
+    looks like a space and is part of the name, and a page of another app may set a cookie of such a name for all apps."""
+    parts = [part.strip(" \t").partition("=") for raw in request.headers.getall("Cookie", []) for part in raw.split(";")]
+    return [(name, value) for name, equals, value in parts if equals]
+
+
 def _own_cookie(request: web.Request, name: str) -> str:
-    """One of ours, or "". Read from the header itself: the parsed form drops all cookies after one it cannot read."""
-    found = [value.strip() for raw in request.headers.getall("Cookie", []) for key, _, value in (part.partition("=") for part in raw.split(";")) if key.strip() == name]
+    """One of ours, or ""."""
+    found = [value for key, value in _cookies(request) if key == name]
     return found[0] if len(found) == 1 and _RANDOM.fullmatch(found[0]) else ""
 
 
 def without_own_cookies(headers: CIMultiDict[str]) -> None:
-    """Take ours out of the request before it goes to the app, and leave the app's own as they are."""
+    """Take ours out of the request before it goes to the app, and whatever an app could take for one of them."""
     kept = [part.strip() for raw in headers.popall("Cookie", []) for part in raw.split(";")]
-    kept = [part for part in kept if part and not part.lower().startswith(OWN_COOKIES)]
+    kept = [part for part in kept if part and OWN_COOKIES not in part.lower()]
     if kept:
         headers["Cookie"] = "; ".join(kept)
 
@@ -291,6 +346,14 @@ def here(path: str) -> str:
     return path
 
 
+async def _read(stream: aiohttp.StreamReader, limit: int) -> bytes:
+    """All of it, or as much as there may be."""
+    read = b""
+    while len(read) < limit and (more := await stream.read(limit - len(read))):
+        read += more
+    return read
+
+
 def _state(nonce: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(nonce.encode()).digest()).decode().rstrip("=")
 
@@ -299,7 +362,17 @@ def _state(nonce: str) -> str:
 
 
 def _set(response: web.Response, name: str, value: str, max_age: int) -> None:
-    response.set_cookie(name, value, max_age=max_age, path="/", secure=True, httponly=True, samesite="Lax")
+    # The one that remembers an attempt has to come with a form from `enter.<apps>`, which can be another site to a browser (at
+    # localhost, or if the apps' domain is a public suffix). It lets nobody in by itself.
+    response.set_cookie(name, value, max_age=max_age, path="/", secure=True, httponly=True, samesite="None" if name.startswith(TRY_COOKIE) else "Lax")
+
+
+def sign(key: bytes, what: str, nonce: str, about: str, body: bytes) -> str:
+    return hmac.new(key, f"{what}\n{nonce}\n{about}\n".encode() + body, "sha256").hexdigest()
+
+
+def signed(key: bytes, what: str, nonce: str, about: str, body: bytes, signature: str) -> bool:
+    return bool(key) and hmac.compare_digest(sign(key, what, nonce, about, body).encode(), signature.encode("utf-8", "surrogateescape"))
 
 
 def _redirect(location: str) -> web.Response:
@@ -330,7 +403,7 @@ def harden(headers: CIMultiDict[str], ours: bool) -> None:
     headers.add("Content-Security-Policy", "frame-ancestors 'self'")
     headers["X-Frame-Options"] = "SAMEORIGIN"
     headers["Cross-Origin-Resource-Policy"] = "same-origin"
-    headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
+    headers["Cross-Origin-Opener-Policy"] = "same-origin" if ours else "same-origin-allow-popups"
     headers["Origin-Agent-Cluster"] = "?1"
     headers.setdefault("Referrer-Policy", "same-origin")
 
@@ -338,6 +411,6 @@ def harden(headers: CIMultiDict[str], ours: bool) -> None:
 def _host_only(cookie: str) -> str:
     """A cookie an app sets, kept to the app's own host: with a Domain it would reach every other app. "" if it is one of ours."""
     parts = [part.strip() for part in cookie.split(";")]
-    if parts[0].lower().startswith(OWN_COOKIES):
+    if OWN_COOKIES in parts[0].lower():
         return ""
     return "; ".join(part for part in parts if part.partition("=")[0].strip().lower() != "domain")

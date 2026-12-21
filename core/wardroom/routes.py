@@ -5,7 +5,7 @@
   MEMBER   the route names a record, which has to be in a namespace the caller is in. Any other is answered exactly like
            one that does not exist, so that nobody can find out which records there are
   STEWARD  the same, and the caller has to be the owner of the thread it belongs to or a manager of the namespace
-  HOST     the app host (Stoa), with its own token and not as anybody: whether a visitor may open an app (hosting.py)
+  HOST     the app host (Stoa), which signs what it asks and is not anybody: whether a visitor may open an app (hosting.py)
   ADMIN    what belongs to the whole install
 
 A route cannot be added without one: `Routes` asks for it, checks it against the names in the path, and `check` refuses
@@ -13,8 +13,8 @@ to start the service if a route was added some other way.
 """
 from __future__ import annotations
 
+import hmac
 import re
-import secrets
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -32,10 +32,19 @@ RECORDS = {"thread_id": ("threads", "thread"), "message_id": ("messages", "messa
 OTHER = {"post_id", "role", "verb", "user_id"}
 
 
+def sign(key: bytes, what: str, nonce: str, about: str, body: bytes) -> str:
+    """What the two services put beside what they say to each other (stoa/stoa/gate.py has the same)."""
+    return hmac.new(key, f"{what}\n{nonce}\n{about}\n".encode() + body, "sha256").hexdigest()
+
+
+def signed(key: bytes, what: str, nonce: str, about: str, body: bytes, signature: str) -> bool:
+    return bool(key) and hmac.compare_digest(sign(key, what, nonce, about, body).encode(), signature.encode())
+
+
 class Routes:
-    def __init__(self, router: APIRouter, viewers: Viewers, host_token: Callable[[], str] = lambda: ""):
+    def __init__(self, router: APIRouter, viewers: Viewers, host_key: Callable[[], bytes] = lambda: b""):
         self.router = router
-        self.host_token = host_token
+        self.host_key = host_key
         self.viewers = viewers
         self.declared: dict[tuple[str, str], str] = {}
 
@@ -49,8 +58,8 @@ class Routes:
             if access == PUBLIC:
                 return
             if access == HOST:
-                token, sent = self.host_token(), request.headers.get("authorization", "")
-                if not token or not secrets.compare_digest(sent.encode(), f"Bearer {token}".encode()):
+                sent = request.headers
+                if not signed(self.host_key(), "ask", sent.get("x-gate-nonce", ""), request.url.path, await request.body(), sent.get("x-gate-sign", "")):
                     raise HTTPException(401, "This is for the app host.")
                 return
             user = getattr(request.state, "user", None)

@@ -39,11 +39,13 @@ log = logging.getLogger("wardroom")
 LABEL = re.compile(r"app-[a-z0-9]{10}|p-[a-z0-9]{6,8}")
 RANDOM = re.compile(r"[A-Za-z0-9_-]{43}")
 LETTERS = "abcdefghijklmnopqrstuvwxyz0123456789"
-CODE_SECONDS = 30
+CODE_SECONDS = 10               # the browser is on its way with it, and stops nowhere
 MAX_CODES = 5000
 CODES_PER_SESSION = 20
 VISITS_PER_SESSION = 10         # to one app: a few tabs that opened at once
 SWEEP_SECONDS = 60
+UNKNOWN = "unknown-apps"        # a setting: apps that Stoa has and this database does not, and for how many seconds that has been so
+KEEP_UNKNOWN = 30 * 86_400      # of time in which the service was there: as long as copies of the database are kept
 NO_ADDRESS = ("Hosted apps and previews are not available on this shared Wardroom, because it has no address for them yet. "
               "An administrator can set one up: docs/SHARED.md, “Hosted apps”.")
 NOBODY = "Nobody who can be added goes by that. Check the spelling. People can be added once they have signed in here for the first time."
@@ -59,6 +61,8 @@ class Hosting:
         self.sessions: SessionStore | None = None          # of a shared install (api.py)
         self._codes: OrderedDict[str, dict] = OrderedDict()
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._deploying: set[str] = set()                  # apps whose deploy is under way
+        self._swept = 0.0
         self._poked = asyncio.Event()
 
     @property
@@ -82,6 +86,10 @@ class Hosting:
                     "it needs the same WARDROOM_ variables.")
         return ""
 
+    async def no_services(self) -> str:
+        """Why no app with a server of its own can run on a shared install, although static ones can."""
+        return ((await self.app.stoa.health()) or {}).get("services", "") if self.shared else ""
+
     async def require(self) -> None:
         why = await self.why_not() if self.shared else ""        # a local install finds out by asking for what it wants
         if why:
@@ -96,6 +104,8 @@ class Hosting:
 
     def _room(self, namespace_id: str, owner: str | None) -> None:
         limits = self.app.store.shared_limits()
+        if limits["max_apps"] and self.db.val("SELECT COUNT(*) FROM main.apps") >= limits["max_apps"]:        # with those still to be removed
+            raise ValueError("This Wardroom has as many hosted apps as it may. An administrator can raise the limit.")
         for column, value, key, whose in (("namespace_id", namespace_id, "max_apps_per_namespace", "This namespace has"), ("created_by", owner, "max_apps_per_user", "This thread's owner has")):
             count, most = self.db.val(f"SELECT COUNT(*) FROM apps WHERE {column}=? AND gone_at IS NULL", value), limits[key]
             if most and count >= most:
@@ -119,16 +129,23 @@ class Hosting:
                 row, new = {"id": "app-" + "".join(secrets.choice(LETTERS) for _ in range(10)), "namespace_id": namespace, "thread_id": thread_id, "name": name,
                             "created_by": store.owner_of(thread_id), "created_at": now()}, True
                 self.db.insert("apps", row)              # before the app: there is never one that is nobody's
+            self._deploying.add(row["id"])
             try:
                 await self._tell_limits()
                 # What it is called and what it is for stay here, where they are encrypted.
-                made = await stoa.deploy(row["id"], source, {k: v for k, v in manifest.items() if k not in ("description", "thread_id")})
+                made = await stoa.deploy(row["id"], source, {k: v for k, v in manifest.items() if k not in ("description", "thread_id")},
+                                         store.shared_limits()["app_disk_mb"] * 1_048_576)
             except BaseException as e:
+                self._deploying.discard(row["id"])
                 if new:
-                    self.db.update("apps", row["id"], gone_at=now())
+                    self.db.run("UPDATE apps SET gone_at=? WHERE id=? AND gone_at IS NULL", now(), row["id"])
                     if isinstance(e, StoaError):
                         await self.clear()
                 raise
+            self._deploying.discard(row["id"])
+            if self.db.val("SELECT 1 FROM main.apps WHERE id=? AND gone_at IS NULL", row["id"]) is None:       # deleted meanwhile, by whichever way
+                await self.clear()
+                raise ValueError(f"The app '{name}' was deleted while it was being deployed, so it was not kept.")
             changes = {"description": str(manifest.get("description") or "")[:2000]}
             if not row["thread_id"]:                      # the thread it was made in is gone: whoever goes on with it is asked from now on
                 changes["thread_id"] = thread_id
@@ -246,13 +263,18 @@ class Hosting:
         self.db.update("apps", app_id, **changes)
         self._changed(before[0], app_id, before[1:])
 
-    def let_in(self, app_id: str, who: str, by: str) -> None:
-        """Add somebody by email, name or id. What is kept is who they are: an address can be somebody else's later."""
+    def let_in(self, app_id: str, who: str, by: str) -> dict | None:
+        """Add somebody by email, name or id. What is kept is who they are: an address can be somebody else's later. People choose their
+        names themselves, and some providers let them enter any address. So unless it is an address that the provider has confirmed, or
+        an id, nobody is added yet: what is known of them is returned, to be looked at."""
         self._only_shared()
         wanted = " ".join(who.split()).casefold()
-        people = self.db.all("SELECT id, name, email FROM users WHERE status='active'")
-        found = [u for u in people if u["id"] == who] or [u for u in people if wanted and wanted == (u["email"] or "").casefold()] \
-            or [u for u in people if wanted and wanted == " ".join((u["name"] or "").split()).casefold()]
+        people = self.db.all("SELECT id, name, email, email_verified FROM users WHERE status='active'")
+        if "@" in wanted:                        # an address is never taken for a name: somebody may have called themselves that
+            found = [u for u in people if wanted == (u["email"] or "").strip().casefold()]
+            found = [u for u in found if u["email_verified"]] or found
+        else:
+            found = [u for u in people if u["id"] == who] or [u for u in people if wanted and wanted == " ".join((u["name"] or "").split()).casefold()]
         if not found:
             raise ValueError(NOBODY)
         if len(found) > 1:
@@ -260,8 +282,11 @@ class Hosting:
         namespace = self._namespace(app_id)
         if self.db.val("SELECT 1 FROM members WHERE namespace_id=? AND user_id=?", namespace, found[0]["id"]):
             raise ValueError(f"{found[0]['name'] or found[0]['email']} is in the app's namespace, and can open it already.")
+        if found[0]["id"] != who and not ("@" in wanted and found[0]["email_verified"]):
+            return {**found[0], "email_verified": bool(found[0]["email_verified"])}
         self.db.run("INSERT OR IGNORE INTO app_people (app_id, user_id, added_by, added_at) VALUES (?, ?, ?, ?)", app_id, found[0]["id"], by, now())
         self._changed(namespace, app_id, [found[0]["id"]])
+        return None
 
     def let_out(self, app_id: str, user_id: str) -> None:
         if self.db.run("DELETE FROM app_people WHERE app_id=? AND user_id=?", app_id, user_id).rowcount:
@@ -290,6 +315,21 @@ class Hosting:
         return None
 
     # ------------------------------------------------------------------ the hand-over
+    def _told(self, user_id: str, label: str) -> bool:
+        return bool(self.db.val("SELECT 1 FROM app_told WHERE app_id=? AND user_id=?", label, user_id))
+
+    def to_be_told(self, user_id: str, label: str) -> dict | None:
+        """{name, by} of an app that learns who visits it, for somebody who may open it and has not been told that yet."""
+        allowed = self.may_open(user_id, label)
+        if not allowed or not allowed["tell"] or self._told(user_id, label):
+            return None
+        by = self.db.val("SELECT created_by FROM main.apps WHERE id=?", label)
+        return {"name": self._said(self.db, label)[0], "by": self.app.store.user_name(by)}
+
+    def was_told(self, user_id: str, label: str) -> None:
+        if self.to_be_told(user_id, label):
+            self.db.run("INSERT OR IGNORE INTO app_told (app_id, user_id, told_at) VALUES (?, ?, ?)", label, user_id, now())
+
     def begin(self, session_id: str, label: str, state: str, to: str) -> str | None:
         """The address to send the browser to, with a code. None if whoever has this session may not open the app."""
         from .signin import local_path
@@ -303,7 +343,7 @@ class Hosting:
         while len(self._codes) >= MAX_CODES:
             self._codes.popitem(last=False)
         self._codes[digest(code)] = {"session": session, "label": label, "state": state, "to": local_path(to), "until": at + CODE_SECONDS}
-        return f"{self.url(label)}.wardroom/enter?{urlencode({'code': code, 'state': state})}"
+        return f"{self.url('enter')}?{urlencode({'app': label, 'code': code, 'state': state})}"          # not the app's own host: its scripts could read this
 
     def redeem(self, label: str, code: str, state: str) -> dict | None:
         """A visit for a code: `{visit, to}`. The code is used up by asking, whatever the answer."""
@@ -322,11 +362,11 @@ class Hosting:
         return {"visit": visit, "to": c["to"]}
 
     def check(self, label: str, visit: str) -> dict:
-        """What Stoa asks on every request: `{ok, visitor?}`. Everything it depends on is looked at anew."""
-        row = self.db.one("SELECT session_hash, user_id FROM visits WHERE id_hash=? AND app_id=?", digest(visit), label)
+        """What Stoa asks on every request: `{ok, visitor?}`. Everything it depends on is looked at anew. `visit` is its hash."""
+        row = self.db.one("SELECT session_hash, user_id FROM visits WHERE id_hash=? AND app_id=?", visit, label)
         user = self.sessions.good(row["session_hash"]) if row and self.sessions else None
         allowed = self.may_open(user.id, label) if user and row and user.id == row["user_id"] else None
-        if user is None or allowed is None:
+        if user is None or allowed is None or (allowed["tell"] and not self._told(user.id, label)):          # then they come by here again, and are told
             return {"ok": False}
         return {"ok": True, **({"visitor": {"name": user.name, "email": user.email, "email_verified": user.email_verified}} if allowed["tell"] else {})}
 
@@ -369,6 +409,8 @@ class Hosting:
     async def clear(self) -> None:
         """Have the app host remove what was deleted here, with its data. What it cannot do now is tried again."""
         for r in self.db.all("SELECT id FROM main.apps WHERE gone_at IS NOT NULL"):
+            if r["id"] in self._deploying:       # Stoa may not have it yet. The deploy looks here again when it is done
+                continue
             try:
                 await self.app.stoa.delete(r["id"])
             except StoaError as e:
@@ -377,6 +419,7 @@ class Hosting:
                     continue
             with self.db.tx():
                 self.db.run("DELETE FROM app_people WHERE app_id=?", r["id"])
+                self.db.run("DELETE FROM app_told WHERE app_id=?", r["id"])
                 self.db.run("DELETE FROM visits WHERE app_id=?", r["id"])
                 self.db.run("DELETE FROM apps WHERE id=?", r["id"])
 
@@ -388,9 +431,38 @@ class Hosting:
                 log.warning("namespace %s is gone, and its apps are removed", r["id"])
                 self.db.run("UPDATE apps SET gone_at=? WHERE namespace_id=? AND gone_at IS NULL", now(), r["id"])
 
+    async def look_for_unknown(self, seconds: float) -> None:
+        """Apps that Stoa has and nobody here knows of. Nobody can open one, and it would go on running. It may be what is left of a deploy
+        that was cut off; or this is an older copy of the database, and the newer one is about to be put back. So it is stopped at once and
+        administrators are told, and it is deleted only after `KEEP_UNKNOWN`, counted in time that the service was there for."""
+        there = {a["name"]: a for a in await self.app.stoa.apps()}
+        known = {r["id"] for r in self.db.all("SELECT id FROM main.apps")}          # after asking: a row is there before its app
+        before = self.db.get_setting(UNKNOWN, {})
+        unknown = {i: before.get(i, -seconds) + seconds for i in there if i not in known and LABEL.fullmatch(i)}
+        for i in unknown:
+            if there[i]["status"] != "stopped":
+                await self.app.stoa.action(i, "stop")
+                log.warning("the app host has an app %s that is not in the database. It is stopped, and deleted after 30 days if that stays so", i)
+        for i in [i for i, age in unknown.items() if age >= KEEP_UNKNOWN]:
+            await self.app.stoa.delete(i)
+            log.warning("the app %s, which was not in the database for 30 days, is deleted with its data", i)
+            del unknown[i]
+        if unknown != before:
+            self.db.set_setting(UNKNOWN, unknown)
+
+    def unknown(self) -> dict | None:
+        """For administrators, while there are any (attention.py)."""
+        found = self.db.get_setting(UNKNOWN, {}) if self.shared else {}
+        if not found:
+            return None
+        days = max(1, round((KEEP_UNKNOWN - max(found.values())) / 86_400))
+        return {"kind": "unknown_apps", "title": "Hosted apps that belong to nobody",
+                "detail": f"{len(found)} {'is' if len(found) == 1 else 'are'} not in the database, and stopped. The first is deleted with its data in {days} {'day' if days == 1 else 'days'}. "
+                          "If an older copy of the database was put back, put back the newest one.", "since": None}
+
     async def _tell_limits(self) -> None:
         limits = self.app.store.shared_limits()
-        await self.app.stoa.set_limits({"memory_mb": limits["app_memory_mb"], "disk_mb": limits["app_disk_mb"], "idle_minutes": limits["app_idle_minutes"]})
+        await self.app.stoa.set_limits({"memory_mb": limits["app_memory_mb"], "disk_mb": limits["app_disk_mb"], "idle_minutes": limits["app_idle_minutes"], "max_running": limits["max_apps_running"]})
 
     def poke(self) -> None:
         self._poked.set()
@@ -404,6 +476,9 @@ class Hosting:
             return
         await self._tell_limits()
         await self.clear()
+        at, last = time.monotonic(), self._swept
+        self._swept = at
+        await self.look_for_unknown(min(at - last, 2 * SWEEP_SECONDS) if last else 0.0)
 
     async def run(self) -> None:
         while True:

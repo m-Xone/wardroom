@@ -23,14 +23,14 @@ import html
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from .oidc import ConfigError, OidcConfig, SignInError, is_loopback, usable_url
 from .sealing import not_practised
-from .signin import HEADERS, SESSION_COOKIE, SignIn
+from .signin import HEADERS, SESSION_COOKIE, SignIn, read_cookies
 
 if TYPE_CHECKING:
     from .app import App
@@ -89,6 +89,10 @@ def apps_address(env: Mapping[str, str], public: str) -> str:
     return url.removesuffix(":443" if parts.scheme == "https" else ":80")
 
 
+def cookies_of(request: Request) -> dict[str, str]:
+    return read_cookies(request.headers.getlist("cookie"))
+
+
 class SharedAccess:
     """Stands where `access.Access` does on a local install."""
     OPEN = (("GET", "/api/health"),)
@@ -102,7 +106,7 @@ class SharedAccess:
         # Pages ask for things by themselves all day. Only what a person does keeps their session from ending.
         # A live stream asks again and again for as long as its page is open, with the headers it was opened with.
         used = request.url.path != "/api/events" and (request.method not in ("GET", "HEAD") or request.headers.get("x-wardroom-active") == "1")
-        user = self.sign_in.current(request.cookies, touch=used)
+        user = self.sign_in.current(cookies_of(request), touch=used)
         return {"id": user.id, "role": user.role} if user else None
 
     def refusal(self, request: Request) -> str | None:
@@ -124,6 +128,9 @@ background:Canvas;color:CanvasText;color-scheme:light dark}}main{{max-width:30re
 <body><main><h1>{title}</h1><p>{text}</p><p><a href="{at}">{link}</a></p></main></body></html>"""
 
 
+ASK = PAGE.replace('<p><a href="{at}">{link}</a></p>', '<form method="post" action="/auth/app">{fields}<button>Open it</button></form><p><a href="/">Do not open it</a></p>')
+
+
 def page(title: str, text: str, link: str, status: int = 200, at: str = "/auth/sign-in") -> HTMLResponse:
     return HTMLResponse(PAGE.format(title=html.escape(title), text=html.escape(text), link=html.escape(link), at=at), status)
 
@@ -143,18 +150,18 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
         if core.db.seal and not_practised(core.db.seal, core.cfg.encryption):       # asked each time: it may just have been done
             return answer(page("Wardroom is not ready yet", "Its recovery kit has not been tried out. Whoever set this up has to run "
                                "“python -m wardroom.recovery_kit practise” with three of the people who hold a share.", "Try again", 503), ())
-        go = await signin.begin(to, request.cookies)
+        go = await signin.begin(to, cookies_of(request))
         return answer(RedirectResponse(go.location, 303), go.cookies)
 
     @api.get("/auth/callback")
     async def callback(request: Request):
-        done = await signin.finish(request.url.query, request.cookies)
+        done = await signin.finish(request.url.query, cookies_of(request))
         return answer(RedirectResponse(done.location, 303), done.cookies)
 
     @api.post("/auth/sign-out")
     async def sign_out(request: Request):
         """`{location}`: where the page goes next, which is the provider's own sign-out if it has one."""
-        gone = await signin.sign_out(request.cookies)
+        gone = await signin.sign_out(cookies_of(request))
         return answer(JSONResponse({"location": gone.location if gone.location != "/" else "/auth/signed-out"}), gone.cookies)
 
     @api.get("/auth/app")
@@ -163,13 +170,31 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
         this person. A page cannot do this in the background or in a frame, only take somebody here."""
         if request.headers.get("sec-fetch-dest", "document") != "document":
             return answer(page("Not opened", "An app can only be opened as a page of its own.", "Wardroom", 403), ())
-        if not signin.current(request.cookies, touch=False):
+        user = signin.current(cookies_of(request), touch=False)
+        if not user:
             return answer(RedirectResponse("/auth/sign-in?" + urlencode({"to": f"/auth/app?{request.url.query}"}), 303), ())
-        location = core.hosting.begin(request.cookies.get(SESSION_COOKIE, ""), app, state, to)
+        about = core.hosting.to_be_told(user.id, app)
+        if about:
+            fields = "".join(f'<input type="hidden" name="{k}" value="{html.escape(v)}">' for k, v in (("app", app), ("state", state), ("to", to)))
+            text = (f"“{about['name']}” by {about['by']} is told who visits it. When you open it, it gets your name, {user.name or 'which is not known'}, and your address, "
+                    f"{user.email or 'which is not known'}. You are asked this once for each app.")
+            told = HTMLResponse(ASK.format(title="This app is told who you are", text=html.escape(text), fields=fields))
+            told.headers["Content-Security-Policy"] = f"default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {core.hosting.url('enter')}; frame-ancestors 'none'; base-uri 'none'"
+            return answer(told, ())
+        location = core.hosting.begin(cookies_of(request).get(SESSION_COOKIE, ""), app, state, to)
         if not location:
             return answer(page("You cannot open this app", "There is no app at this address, or it is not shared with you. Whoever gave you the address can share it "
                                "with you on their Apps page.", "Go to Wardroom", 404, "/"), ())
         return answer(RedirectResponse(location, 303), ())
+
+    @api.post("/auth/app")
+    async def go_on(request: Request):
+        """Somebody was told that the app learns who they are, and goes on. (From another page this is refused, as every change is.)"""
+        user = signin.current(cookies_of(request))
+        form = dict(parse_qsl((await request.body())[:4096].decode("latin-1"), keep_blank_values=True))
+        if user:
+            core.hosting.was_told(user.id, form.get("app", ""))
+        return answer(RedirectResponse("/auth/app?" + urlencode({k: form.get(k, "") for k in ("app", "state", "to")}), 303), ())
 
     @api.get("/auth/signed-out")
     async def signed_out():

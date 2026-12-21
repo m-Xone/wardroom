@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 STATE_VERSION = 2  # 2: whom an app is for (guarded), and when it was last used
-#: What an app of a guarded install may use, until Wardroom says otherwise (`PUT /api/limits`). 0 minutes: never put to sleep.
-DEFAULT_LIMITS = {"memory_mb": 512, "disk_mb": 2048, "idle_minutes": 240}
+#: What an app of a guarded install may use, until Wardroom says otherwise (`PUT /api/limits`). 0: no limit, or never put to sleep.
+DEFAULT_LIMITS = {"memory_mb": 512, "disk_mb": 2048, "idle_minutes": 240, "max_running": 40}
 
 
 class ReleaseRecord(TypedDict):
@@ -37,6 +37,7 @@ class AppRecord(TypedDict):
     guarded: bool  # deployed where people sign in; served there and nowhere else, as one that is not is served only here
     asleep: bool  # stopped because nobody used it; the next visit starts it
     used_at: float  # seconds since 1970
+    address: str  # guarded: its own on the apps' network
 
 
 class PreviewRecord(TypedDict):
@@ -66,6 +67,7 @@ class Store:
         self.apps: dict[str, AppRecord] = {}
         self.previews: dict[str, PreviewRecord] = {}
         self.limits: dict[str, int] = dict(DEFAULT_LIMITS)
+        self.next_address = 0  # they are given out in turn, so that one is not soon somebody else's
 
     @classmethod
     def load(cls, path: Path) -> Store:
@@ -82,19 +84,20 @@ class Store:
             store.previews = dict(document["previews"])
             if document["version"] == 1:  # from before there were shared installs with apps
                 for app in store.apps.values():
-                    app.update(guarded=False, asleep=False, used_at=0.0)
+                    app.update(guarded=False, asleep=False, used_at=0.0, address="")
                 for preview in store.previews.values():
                     preview["guarded"] = False
                 shutil.copy2(path, path.with_name("state.v1.json"))  # an older Stoa refuses the new one
             else:
                 store.limits = {**DEFAULT_LIMITS, **document["limits"]}
+                store.next_address = int(document["next_address"])
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise RuntimeError(f"{path} is not a valid Stoa state file ({exc}); refusing to overwrite it") from exc
         return store
 
     async def save(self) -> None:
         payload = json.dumps(
-            {"version": STATE_VERSION, "apps": self.apps, "previews": self.previews, "limits": self.limits},
+            {"version": STATE_VERSION, "apps": self.apps, "previews": self.previews, "limits": self.limits, "next_address": self.next_address},
             indent=1,
             sort_keys=True,
         )

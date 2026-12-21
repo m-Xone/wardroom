@@ -102,7 +102,7 @@ export function SystemSection({ settings, conn }) {
         value=${conn === 'open' ? 'connected' : conn === 'connecting' ? 'connecting' : 'disconnected'} detail="Server-sent events from /api/events" />
       <${Row} label="Sandbox" tone=${!sb.available ? 'err' : sb.reduced ? 'warn' : 'ok'} value=${TIER_WORD[tier] || tier}
         detail=${[sb.runtime, sb.image].filter(Boolean).join(' · ') || 'See Sandbox, above'} />
-      <${Row} label="Stoa (app hosting)" tone=${stoa.available ? 'ok' : 'warn'} value=${stoa.available ? 'running' : stoa.reason ? 'off' : 'not running'} detail=${stoa.reason || stoa.base_url || ''} />
+      <${Row} label="Stoa (app hosting)" tone=${stoa.available && !stoa.services ? 'ok' : 'warn'} value=${stoa.available ? 'running' : stoa.reason ? 'off' : 'not running'} detail=${stoa.reason || (stoa.services && `Static apps only. ${stoa.services}`) || stoa.base_url || ''} />
       <${Row} label="Version" tone="neutral" value=${settings.version || (health && health.version) || 'unknown'}
         detail=${health && health.uptime_s != null ? `up ${duration(health.uptime_s)}` : ''} />
     </ul>

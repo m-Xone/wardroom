@@ -13,6 +13,7 @@
 .app-meta { color: var(--text-3); font-size: var(--fs-sm); overflow-wrap: anywhere; }
 .app-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .app-actions .btn { text-decoration: none !important; }
+.apps-note { max-width: 980px; margin: 0 auto 14px; }
 .apps-others { max-width: 980px; margin: 28px auto 0; }
 .apps-others .app-rows { margin-top: 8px; }
 .share-modal .modal-body { display: flex; flex-direction: column; gap: 14px; }

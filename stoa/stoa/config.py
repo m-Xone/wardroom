@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
+import aiohttp
+
 _MIB = 1024 * 1024
 _DOCKER_ARG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$")
 
@@ -138,6 +140,10 @@ class Config:
         return self.home / "token"
 
     @property
+    def gate_key_path(self) -> Path:
+        return self.home / "gate-key"
+
+    @property
     def resolv_conf_path(self) -> Path:
         return self.home / "resolv.conf"
 
@@ -163,6 +169,8 @@ def _guard(env: Mapping[str, str]) -> dict[str, Any]:
     """The settings of an install with sign-in, which are Wardroom's own (docs/SHARED.md). It checks them more closely."""
     if not (env.get("WARDROOM_OIDC_ISSUER") or "").strip():
         return {}
+    if tuple(int(n) for n in re.findall(r"\d+", aiohttp.__version__)[:3]) < (3, 14, 5):
+        raise ConfigError(f"aiohttp {aiohttp.__version__} is too old for apps of several people: it keeps messages without end in memory. Install ops/requirements.txt")
     apps, public = _origin(env, "WARDROOM_APPS_URL"), _origin(env, "WARDROOM_PUBLIC_URL")
     if apps and not public:
         raise ConfigError("WARDROOM_APPS_URL needs WARDROOM_PUBLIC_URL, where people are sent to sign in")
@@ -197,10 +205,10 @@ def ensure_resolv_conf(config: Config) -> Path:
     return path
 
 
-def load_or_create_token(config: Config) -> str:
-    """Return the admin token, creating ``$STOA_HOME/token`` (mode 0600) when it is missing."""
+def load_or_create_token(config: Config, path: Path | None = None) -> str:
+    """Return the admin token, creating ``$STOA_HOME/token`` (mode 0600) when it is missing. Or another secret at `path`."""
     config.home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = config.token_path
+    path = path or config.token_path
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:

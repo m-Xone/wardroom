@@ -26,7 +26,7 @@ from .api import AdminApi
 from .apps import AppManager, Prober, remove_all, tcp_probe
 from .config import Config, ensure_resolv_conf, load_or_create_token
 from .docker import Docker, container_name
-from .gate import GUARDED, OURS, SCHEME, Ask, Gate, Visit, harden
+from .gate import ENTER, GUARDED, OURS, SCHEME, Ask, Gate, Visit, harden
 from .manifest import NAME_RE, PREVIEW_PREFIX
 from .monitor import Monitor
 from .previews import ID_RE, Previews
@@ -47,11 +47,12 @@ SERVER_LIMITS = {"max_field_size": 64 * 1024, "max_line_size": 16 * 1024}
 MONITOR = web.AppKey("monitor", Monitor)
 STORE = web.AppKey("store", Store)
 TOKEN = web.AppKey("token", str)
+GATE = web.AppKey("gate", Gate)
 
 
 def split_host(header: str) -> tuple[str, str] | None:
     """Split a ``Host`` header into (lower-cased hostname, public host as sent) or None if malformed."""
-    value = header.strip().lower()
+    value = header.strip(" \t").lower() if header.isascii() else ""  # other letters could become ASCII ones here
     name, separator, port = value.rpartition(":")
     if not separator:
         name, port = value, ""
@@ -103,6 +104,8 @@ class Router:
         label = host.removesuffix(self._apps_suffix) if self._config.apps_url and host.endswith(self._apps_suffix) else ""
         if not (ID_RE.fullmatch(label.removeprefix(PREVIEW_PREFIX)) if label.startswith(PREVIEW_PREFIX) else NAME_RE.fullmatch(label)):
             return html_response(pages.not_found_page(host), 404)
+        if label == ENTER:
+            return self._gate.pass_on(request)
         visit = await self._gate.admit(request, label)
         if isinstance(visit, web.Response):
             return visit
@@ -135,6 +138,9 @@ class Router:
             name, detail = "This app", ""
             if app["asleep"]:
                 self._manager.wake(app["name"])
+                if app["status_detail"]:  # it was tried already, and refused
+                    page = pages.unavailable_page("This app cannot be started now", "Its people can see why in Wardroom. This page tries again by itself.", refresh=15)
+                    return html_response(page, 503, {"Retry-After": "15"})
                 return html_response(pages.starting_page(name), 503, {"Retry-After": "2"})
         if app["desired"] != "running":
             if status == "failed":
@@ -190,6 +196,7 @@ def create_app(
 ) -> web.Application:
     """Build the Stoa application. `docker`, `resolver`, `prober` and `ask` are injection points for tests."""
     token = load_or_create_token(config)
+    key = load_or_create_token(config, config.gate_key_path).encode() if config.guarded else b""
     ensure_resolv_conf(config)
     for directory in (config.apps_dir, config.tmp_dir):
         directory.mkdir(parents=True, exist_ok=True)
@@ -200,16 +207,16 @@ def create_app(
             leftover.unlink(missing_ok=True)
     store = Store.load(config.state_path)
     docker = docker or Docker([config.docker_bin])
-    resolver = resolver or DockerResolver(docker, publish=config.publish)
+    resolver = resolver or DockerResolver(docker, publish=config.publish, sandbox_ttl=1.0 if config.guarded else None)
     manager = AppManager(config, store, docker, resolver, prober)
     previews = Previews(config, store)
     monitor = Monitor(config, store, docker, manager, previews, resolver)
     proxy = Proxy(resolver)
-    gate = Gate(config, token, manager.used, ask)
+    gate = Gate(config, key, manager.used, ask)
     router = Router(config, store, AdminApi(config, token, manager, previews, store), manager, previews, proxy, gate)
 
     app = web.Application()
-    app[MONITOR], app[STORE], app[TOKEN] = monitor, store, token
+    app[MONITOR], app[STORE], app[TOKEN], app[GATE] = monitor, store, token, gate
     app.router.add_route("*", "/{tail:.*}", router.handle)
 
     async def lifespan(app: web.Application) -> AsyncIterator[None]:

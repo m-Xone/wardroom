@@ -42,8 +42,8 @@ class AccessLogger(AbstractAccessLogger):
         self.logger.info(
             "request",
             extra={
-                "method": request.method,
-                "host": request.headers.get("Host", ""),
+                "method": request.method[:20],
+                "host": request.headers.get("Host", "")[:100],
                 # What people do in their apps is not for whoever reads the log.
                 "path": request.path if GUARDED not in request else "",
                 "status": response.status,
