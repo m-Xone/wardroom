@@ -1,5 +1,5 @@
 // Settings: how agent code is kept apart from this machine. One sentence of state, said plainly; no tiles.
-import { html } from '../../lib/preact.js';
+import { html, useState } from '../../lib/preact.js';
 import { api } from '../../api.js';
 import { actions } from '../../store.js';
 import { attempt } from '../../components/overlays.js';
@@ -22,16 +22,19 @@ export function tierWords(mode, runtime) {
 
 /** Turning on the tier that is never chosen by itself. What it does and does not cover is said before the button. */
 function BasicProtection({ basic }) {
+  const [busy, setBusy] = useState(false);
   const set = async (on) => {
-    const s = await attempt(() => api.patchSettings({ sandbox: { basic: on } }), on ? 'Checking basic protection…' : 'Basic protection is off');
+    setBusy(true);
+    const s = await attempt(() => api.patchSettings({ sandbox: { basic: on } }), on ? null : 'Basic protection is off');      // on: the page says how the check went
     if (s) actions.setSettings(s);
+    setBusy(false);
   };
   return html`<div class="sbx-state">
     <p class="sbx-lead"><strong>${basic.on ? 'Basic protection is on.' : 'Basic protection'}</strong></p>
     ${basic.problem ? html`<p class="sbx-line">It is not used, because it did not pass its check: ${basic.problem}.</p>` : null}
     ${basic.on ? null : html`<p class="sbx-line">Lets agents run code on this computer without Docker, inside the operating system’s own sandbox. The code can change only its thread’s workspace, and cannot read your other files or use the network.</p>
       <p class="sbx-line">It is weaker than a container: a flaw in the operating system could let code out. Wardroom checks that it holds each time before relying on it.</p>`}
-    <p><${Button} onClick=${() => set(!basic.on)}>${basic.on ? 'Turn off' : 'Turn on basic protection'}<//></p>
+    <p><${Button} busy=${busy} onClick=${() => set(!basic.on)}>${basic.on ? 'Turn off' : 'Turn on basic protection'}<//></p>
   </div>`;
 }
 
