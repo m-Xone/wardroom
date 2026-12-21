@@ -176,6 +176,7 @@ export const api = {
   users: () => get('/users'),
   people: () => get('/people'),
   fleetUsage: (days) => get('/usage/fleet', { days }),
+  peopleRecord: () => get('/people/record'),
   setPerson: (id, status) => patch(`/people/${enc(id)}`, { status }),
   holdPerson: (id, reason) => put(`/people/${enc(id)}/hold`, { reason }),
   releasePerson: (id) => del(`/people/${enc(id)}/hold`),

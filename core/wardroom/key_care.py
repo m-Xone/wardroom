@@ -17,8 +17,8 @@ import asyncio
 import logging
 import sqlite3
 import sys
-from contextlib import closing
-from typing import TYPE_CHECKING
+from contextlib import closing, contextmanager
+from typing import TYPE_CHECKING, Iterator
 
 from .crypto import CryptoError, KMSError, LocalKeyFile
 from .departures import DAY, Departures, when
@@ -56,21 +56,24 @@ class Care:
                 log.exception("%s failed, and is tried again in an hour", what)
 
     async def wrap_again(self) -> None:
-        done, refused = await self.app.db.seal.ring.wrap_again(STEP_SECONDS)
+        with self.app.db.seal.ring.store.moving_keys() as mine:
+            if not mine:                     # a command is at it
+                return
+            done, refused = await self.app.db.seal.ring.wrap_again(STEP_SECONDS)
         if done:
             log.info("%d namespace keys are now wrapped with the newest organization key", done)
         if refused and refused != self._refused:
             log.error("%s", still_needed(refused))
         self._refused = refused
 
-    def reminders(self) -> list[dict]:
-        """What administrators should see to, for `attention.py`: `[{kind, title, detail, since}]`."""
+    def reminders(self, viewer_id: str) -> list[dict]:
+        """What this administrator should see to, for `attention.py`: `[{kind, title, detail, since, key?}]`."""
         seal, wanted, out = self.app.db.seal, self.app.cfg.encryption, []
         if not seal:
             return out
         try:
             last = practised(seal.ring.store, wanted.recovery_key) if wanted.recovery_key else None
-            soon = self.people.soon()
+            soon, away, released = self.people.soon(), self.people.away(), self.people.released(viewer_id)
         except (sqlite3.Error, CryptoError) as e:            # what else needs them is more important than this
             log.error("whether administrators have to be reminded of something could not be found out: %s", e)
             return out
@@ -81,6 +84,11 @@ class Care:
             names = ", ".join(p["name"] for p in soon[:3]) + (f" and {len(soon) - 3} more" if len(soon) > 3 else "")
             out.append({"kind": "leaving", "title": "Private data is about to be destroyed", "since": None,
                         "detail": f"Of {names}, who left: from {soon[0]['data_until'][:10]} on. To keep it, put a hold on it under People."})
+            if away:
+                out.append({"kind": "leaving", "key": "away", "title": "See who was enabled again or held", "since": away["to"],
+                            "detail": f"The service was away or a backup was put back. What was done since {away['from'][:16].replace('T', ' ')} UTC may be undone, and private data is about to be destroyed."})
+        out += [{"kind": "hold_released", "key": r["user_id"], "title": f"The hold on {r['name']} was released", "since": r["at"],
+                 "detail": f"{r['by']} released it. The private data of {r['name']} can be destroyed again. If that is not right, put a hold on it under People."} for r in released]
         return out
 
 
@@ -113,17 +121,35 @@ def _rewrap(ring) -> int:
 
 def _new_organization_key(cfg, ring) -> int:
     kms = cfg.encryption.kms(cfg.home)
+    refused = [who for who in ring.store.users() if ring.refuses(who)]
+    if refused:                             # moving them is impossible, so the present key could never be given up, and nor could the next
+        log.error("No new organization key was made, because the one there is does not open the keys of these %d namespaces:\n  %s\nIf you have a recovery kit, run "
+                  "`python -m wardroom.recovery_kit restore` with three holders: it brings them back. If that does not help, `python -m wardroom.sealing give-up <namespace>` gives one a "
+                  "new key, and what it had written is lost. Then run this again.", len(refused), "\n  ".join(refused[:20]))
+        return 1
     if kms.versions() > 1:
-        log.info("There is an earlier organization key still, because this was cut off before: going on with it.")
+        log.info("A new organization key was made before, and this was cut off: going on with that one.")
     else:
         kms.rotate()
-    if _rewrap(ring) or not ring.wait_for(ring.all_newest()):
+    if _rewrap(ring):
         log.error("The earlier organization key was kept.")
         return 1
-    before = kms.forget_older()
-    log.info("Every key is under the new organization key. The earlier one is only in %s now, which backups of the key store from before today need. Delete it with the last of those. "
-             "Back up %s: without it nothing can be read.", before, kms.path)
+    with ring.store.unchanging():            # so that nothing gets under the earlier one between looking and deleting it
+        if not ring.wait_for(ring.all_newest()):
+            log.error("Something was wrapped with the earlier organization key meanwhile, so it was kept. Run this again.")
+            return 1
+        there = kms.forget_older()
+    log.info("Every key is under the new organization key. Earlier ones are only in these files now:\n  %s\nBackups of the key store from before today need them. Delete them with the last of "
+             "those. Back up %s: without it nothing can be read.", "\n  ".join(map(str, there)), kms.path)
     return 0
+
+
+@contextmanager
+def alone_with_keys(ring) -> Iterator[None]:
+    with ring.store.moving_keys() as mine:
+        if not mine:
+            raise DatabaseError("The service or another command is moving or replacing keys just now. Nothing was changed. Try again in a minute.")
+        yield
 
 
 def _replace_thread(cfg, thread_id: str) -> int:
@@ -140,7 +166,8 @@ def _replace_thread(cfg, thread_id: str) -> int:
         ring = sealing._keyring(cfg.home, cfg.encryption, create=False)
         seal = sealing.Seal(db.conn, ring)
         sealing._has_its_keys(db.conn, seal, cfg.home, cfg.encryption, state["columns"])
-        left = rekey.replace(db.conn, seal, cfg.home, state["columns"], thread_id)
+        with alone_with_keys(ring):
+            left = rekey.replace(db.conn, seal, cfg.home, state["columns"], thread_id)
     finally:
         db.conn.close()
         if ring:
@@ -181,11 +208,12 @@ def main(argv: list[str]) -> int:
             lock = sqlite3.connect(cfg.db_path, isolation_level=None, timeout=1)        # a service that has the earlier key in its hands could still use it
             sealing.alone(lock)
         ring = sealing._keyring(cfg.home, cfg.encryption, create=False)
-        if command == "rewrap":
-            return _rewrap(ring)
-        if command == "new-organization-key":
-            return _new_organization_key(cfg, ring)
-        ring.wait_for(ring.rotate_user_key(argv[1]))
+        with alone_with_keys(ring):
+            if command == "rewrap":
+                return _rewrap(ring)
+            if command == "new-organization-key":
+                return _new_organization_key(cfg, ring)
+            ring.wait_for(ring.rotate_user_key(argv[1]))
         log.info("%s has a new key, and the keys of its threads are wrapped with it. They are the same as before: if one of them may be known to somebody, "
                  "use `replace-thread`. Copies of the key store from before still have the earlier key.", argv[1])
         return 0

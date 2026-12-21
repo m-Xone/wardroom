@@ -145,7 +145,7 @@ def test_the_test_has_something_of_everything(world):
     """A table that is empty here would make the tests below say nothing about it."""
     for user in MARK:
         rows = world.rows(user)
-        assert set(rows) == set(viewer.RULES) - {"settings"}
+        assert set(rows) == set(viewer.RULES) - {"settings", "people_log"}         # the record is about people, and nobody's
         assert not [t for t, r in rows.items() if not r]
 
 

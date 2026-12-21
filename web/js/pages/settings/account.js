@@ -2,7 +2,7 @@
 import { html, useState } from '../../lib/preact.js';
 import { fmtCost, plural } from '../../lib/format.js';
 import { useAsync, useNow } from '../../lib/hooks.js';
-import { ago } from '../../lib/time.js';
+import { ago, fullTime } from '../../lib/time.js';
 import { api, signOut } from '../../api.js';
 import { Button, ErrorBox } from '../../components/ui.js';
 import { attempt, confirmDialog, promptDialog } from '../../components/overlays.js';
@@ -31,8 +31,29 @@ function fate(p, now) {
   return left > 0 ? `Their private data will be destroyed on ${day(p.data_until)}, in ${plural(left, 'day')}.` : 'Their private data is about to be destroyed.';
 }
 
+// What the record calls it -> in a sentence after the name of whoever did it.
+const DONE = {
+  disabled: 'disabled', enabled: 'enabled', held: 'put a hold on', released: 'released the hold on', 'put off': 'gave another week to',
+  destroyed: 'destroyed the private data of', 'let go of': 'let go of the former account of',
+};
+const called = (p) => p.name || p.email || p.id;
+
+function PeopleRecord({ record }) {
+  if (record.error) return html`<${ErrorBox} error=${record.error} onRetry=${record.reload} compact />`;
+  const rows = record.data || [];
+  if (!rows.length) return null;
+  return html`<details class="wk-more">
+    <summary>What was done about people</summary>
+    <ul class="net-rows" aria-label="What was done about people">
+      ${rows.map((r) => html`<li key=${r.id} class="net-row people-row"><span class="ns-person">${r.by ? called(r.by) : 'Wardroom'} ${DONE[r.what] || r.what} <strong>${called(r.about)}</strong>
+        <br /><span class="net-row-note">${fullTime(r.at)}${r.reason ? ` · ${r.reason}` : ''}</span></span></li>`)}
+    </ul>
+  </details>`;
+}
+
 export function PeopleSection({ me }) {
   const people = useAsync(() => api.people(), []);
+  const record = useAsync(() => api.peopleRecord(), []);
   const [busy, setBusy] = useState(null);
   const now = useNow(60000);
   const change = async (p) => {
@@ -42,7 +63,7 @@ export function PeopleSection({ me }) {
         <p>After 90 days their private threads, files and memory are destroyed for good, unless you put a hold on them. What they did in shared namespaces stays.</p>` }))) return;
     if (p.data_destroyed_at && !(await confirmDialog({ title: `Let ${p.name || p.email} back in?`, confirmLabel: 'Let them back in',
       body: html`<p>Their private data was destroyed on ${day(p.data_destroyed_at)} and does not come back. When they next sign in they get a new account, and have to be added to
-        shared namespaces again. This entry goes away.</p>` }))) return;
+        shared namespaces again. This entry goes away, and the record below keeps what was done.</p>` }))) return;
     await run(p, () => api.setPerson(p.id, off ? 'disabled' : 'active'), off ? 'Disabled' : p.data_destroyed_at ? 'They can sign in again' : 'Enabled');
   };
   const run = async (p, act, said) => {
@@ -50,6 +71,7 @@ export function PeopleSection({ me }) {
     await attempt(act, said);
     setBusy(null);
     people.reload();
+    record.reload();
   };
   const hold = async (p) => {
     const reason = await promptDialog({ title: `Keep the private data of ${p.name || p.email}?`, label: 'Why, for whoever decides later whether it can go',
@@ -59,7 +81,8 @@ export function PeopleSection({ me }) {
   const release = async (p) => {
     if (await confirmDialog({ title: 'Release the hold?', danger: true, confirmLabel: 'Release',
       body: p.status === 'active' ? html`<p>Nothing is destroyed while ${p.name || p.email} is enabled.</p>`
-        : html`<p>The private data of ${p.name || p.email} will be destroyed for good on ${day(Math.max(new Date(p.data_until || 0).getTime(), Date.now() + 7 * DAY))}.</p>` })) {
+        : html`<p>The private data of ${p.name || p.email} will be destroyed for good on ${day(Math.max(new Date(p.data_until || 0).getTime(), Date.now() + 7 * DAY))},
+          or a little later. The other administrators are told that you released it.</p>` })) {
       await run(p, () => api.releasePerson(p.id), 'Released');
     }
   };
@@ -75,5 +98,6 @@ export function PeopleSection({ me }) {
         ${p.id === me ? null : html`<${Button} size="sm" variant=${p.status === 'active' ? 'ghost' : 'default'} busy=${busy === p.id} onClick=${() => change(p)}>${p.status === 'active' ? 'Disable' : 'Enable'}<//>`}
       </li>`)}
     </ul>
+    <${PeopleRecord} record=${record} />
   <//>`;
 }

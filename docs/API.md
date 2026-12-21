@@ -272,8 +272,8 @@ hold a few more than `limit`.
 ```jsonc
 // AttentionItem (GET /attention): one thing that waits on the user, or that they should know about
 { "id": "question:msg_…",       // unique within the list: "<kind>:<what it is about>"
-  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | daily_limit | daily_soon | practice | leaving
-  "thread_id": "th_…", "thread_title": "string",   // null for daily_limit, daily_soon, practice and leaving, and for a refusal the proxy could not place
+  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | daily_limit | daily_soon | practice | leaving | hold_released
+  "thread_id": "th_…", "thread_title": "string",   // null for daily_limit, daily_soon, practice, leaving and hold_released, and for a refusal the proxy could not place
   "mission_id": null, "agent_id": null,            // set when the item is about one
   "title": "string",            // the mission's title, the agent's name, the refused host, or a fixed phrase
   "detail": "at most 200 characters: the question, the hold's detail, the agent's error, the refusal's reason",
@@ -290,7 +290,8 @@ hold a few more than `limit`.
 | `daily_limit` | your spending today has reached `limits.daily_budget_usd`, or `limits.daily_budget_per_user_usd` if that is lower | `spent_usd`, `cap_usd` |
 | `daily_soon` | your spending today has reached 80% of that limit while agents are at work | `spent_usd`, `cap_usd` |
 | `practice` | administrators only: the last practice with the recovery kit is more than a year old | |
-| `leaving` | administrators only: private data of people who left is destroyed within a week. One item for all of them | |
+| `leaving` | administrators only: private data of people who left is destroyed within a week. One item for all of them, and one more if the service was away or a backup was put back in the last week, so that some may have been enabled again or held without it being known here | |
+| `hold_released` | administrators only: another administrator released a hold in the last week, and there is no new one | |
 
 ### 1.4 Memory & notes
 
@@ -371,8 +372,9 @@ hold a few more than `limit`.
 | `POST /settings/endpoint/reload` | | `Settings` (reads Claude Code's settings file again; see "Model endpoint and environment" below) |
 | `GET /usage/fleet?days=30` | | administrators only: what everybody's agents used in the last `days` days, today included. `{days, from, to, total, before, by_day: [{day, …}], by_model: [{model, label, …}], people: [{id, name, email, …}], now: {running_agents, queued_agents, running_missions, queued_missions}}`, where `total`, `before` (as many days before) and each `…` are `{requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, prompt_tokens, cached_pct, cost_usd, uncached_cost_usd}`. `cached_pct` is null when nothing was read; `uncached_cost_usd` is the same tokens at full price |
 | `GET /people` | | administrators only: everybody who has signed in, `[{id, name, email, email_verified, role, status, created_at, last_seen_at, running_agents, spent_today_usd, data_until, data_destroyed_at, hold}]`. `data_until`: when the private data of somebody who is disabled is destroyed, else null; it can move to a later time. `data_destroyed_at`: when that happened, else null. `hold`: a legal hold that keeps it, `{by: {id, name}, at, reason}`, else null; `by` and `reason` are null if they are not known any more or cannot be read |
-| `PATCH /people/{id}` | `{status: "active" \| "disabled"}` | administrators only, and not for yourself: that person. Disabling ends their sessions and live pages, pauses their agents, and begins the 90 days after which their private data is destroyed. Enabling cancels that. If the data has been destroyed already, enabling lets go of the account: it stays `disabled`, is not listed any more, and the person gets a new one when they next sign in |
-| `PUT /people/{id}/hold` | `{reason}` (at most 500 characters are kept) | administrators only: that person. Their private data is not destroyed while there is a hold; one that is there already is replaced. `409` if the data has been destroyed |
+| `PATCH /people/{id}` | `{status: "active" \| "disabled"}` | administrators only, and not for yourself: that person. Disabling ends their sessions and live pages, pauses their agents, and begins the 90 days after which their private data is destroyed (at least a day later, once the date was seen to be past). Enabling cancels that. If the data has been destroyed already, enabling lets go of the account: it stays `disabled`, is not listed any more, and the person gets a new one when they next sign in |
+| `GET /people/record?limit=200` | | administrators only: what was done about people, newest first, `[{id, at, by, what, about, reason}]`. `by` and `about` are `{id, name, email}`; `by` is null for the service itself. `what` is `disabled`, `enabled`, `held`, `released`, `put off` (the service gave them another week), `destroyed`, or `let go of` (enabled after the data was destroyed). Rows are only ever added; no route changes one. `limit` is 1..1000 |
+| `PUT /people/{id}/hold` | `{reason}` (at most 500 characters are kept) | administrators only: that person. Their private data is not destroyed while there is a hold. `409` if there is one already, or if the data has been destroyed |
 | `DELETE /people/{id}/hold` | | administrators only: that person. `data_until` is at least a week away then. `404` if there is no hold |
 | `GET /health` | | `{ok:true, version, uptime_s, sign_in}`; `sign_in` is where to sign in, or null on a local install |
 

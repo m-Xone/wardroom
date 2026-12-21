@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from wardroom import departures, sealing  # noqa: E402
+from wardroom import config, departures, sealing, upgrade  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.crypto import KeysDestroyed, KeyStore  # noqa: E402
 from wardroom.db import DB, LOCAL, Conflict, NotFound  # noqa: E402
@@ -27,7 +27,7 @@ from test_owners import MARK, records  # noqa: E402
 from test_sealing import cfg_at, close, raw  # noqa: E402
 from test_shared import BOB, ROOT, Browser, install, me  # noqa: E402
 
-KEEPS = {"users", "usage_daily", "members", "threads", "agents", "events", "transcript"}      # where the name of somebody who left may still be
+KEEPS = {"users", "people_log", "usage_daily", "members", "threads", "agents", "events", "transcript"}      # where the name of somebody who left may still be
 
 
 class Office:
@@ -68,7 +68,9 @@ class Office:
 
 
 @pytest.fixture
-def office(tmp_path):
+def office(tmp_path, monkeypatch, request):
+    if "hourly" not in request.fixturenames:                  # one look a day is enough for most of these
+        monkeypatch.setattr(departures, "GAP_SECONDS", 1.6 * DAY)
     made = Office(tmp_path)
     for user in ("ann", "bob"):
         records(made.app, user)
@@ -80,13 +82,18 @@ def office(tmp_path):
     close(made.app)
 
 
+@pytest.fixture
+def hourly():
+    """The gap that counts is the real one, so the days have to pass by the hour."""
+
+
 def files(office):
-    return {name: office.tmp / "home" / name for name in ("wardroom.db", "keys/keys.db")}
+    return {name: office.tmp / "home" / name for name in ("wardroom.db", "keys/keys.db", "last-look")}
 
 
 def copy(office, *names) -> dict:
     office.app.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-    return {name: shutil.copy(files(office)[name], office.tmp / f"{time.time_ns()}.copy") for name in names or files(office)}
+    return {name: shutil.copy(files(office)[name], office.tmp / f"{time.time_ns()}.copy") for name in names or ("wardroom.db", "keys/keys.db")}
 
 
 def put_back(office, copies: dict) -> None:
@@ -113,6 +120,8 @@ def test_ninety_days_after_they_left(office, caplog):
     office.days(44.9)
     assert office.there("ann") and [p["id"] for p in office.people.soon()] == ["ann"]
     office.days(0.2)
+    assert office.there("ann")                                         # its date is past, and has to be so for a day
+    office.days(1)
     assert not office.there("ann") and office.there("bob")
     assert app.store.message_row(message)["content"] == "hers, for all of us" and app.store.thread_obj(shared)["owner"] == {"id": "ann", "name": MARK["ann"], "left": True}
     held = {t for t, rows in raw(app.cfg.db_path).items() for r in rows if "ann" in map(str, r.values()) or set(threads) & set(map(str, r.values()))}
@@ -136,7 +145,7 @@ def test_enabling_somebody_cancels_it(office):
     office.app.set_user_status("ann", "disabled")                      # it begins from the start
     office.days(89)
     assert office.there("ann")
-    office.days(2)
+    office.days(3)
     assert not office.there("ann")
 
 
@@ -156,7 +165,7 @@ def test_a_hold_keeps_it_for_as_long_as_it_is_there(office):
         people.release("ann", "bob")
     office.days(6)                                                     # long past the date, and there is still a week to think again
     assert office.there("ann")
-    office.days(2)
+    office.days(3)
     assert not office.there("ann")
     with pytest.raises(Conflict):
         people.hold("ann", "bob", "too late")
@@ -179,7 +188,7 @@ def test_a_hold_does_not_depend_on_the_key_service(tmp_path, monkeypatch):
 # ------------------------------------------------------------------ when not
 def due(office) -> None:
     office.app.set_user_status("ann", "disabled")
-    office.days(89.5)
+    office.days(90.5)
     office.time += DAY
 
 
@@ -199,7 +208,10 @@ BLOCKS = {
     "less than 90 days": lambda o: o.app.db.conn.execute("UPDATE main.users SET disabled_at=? WHERE id='ann'", (stamp(o.time - 50 * DAY),)),
     "another date in the key store": lambda o: o.people._set_fact("leaving:ann", stamp(o.time - DAY)),
     "no date in the key store": lambda o: o.people.store.drop_fact("leaving:ann"),
-    "just started": lambda o: setattr(o.people, "uptime", lambda: o.people.began + 60),
+    "just started": lambda o: setattr(o.people, "uptime", lambda: o.people.began + 11 * 3600),
+    "not seen as past before": sql("UPDATE main.users SET data_due_at=NULL WHERE id='ann'"),
+    "seen as past just now": lambda o: o.app.db.conn.execute("UPDATE main.users SET data_due_at=? WHERE id='ann'", (stamp(o.time - DAY / 2),)),
+    "seen as past before it was": lambda o: o.app.db.conn.execute("UPDATE main.users SET data_due_at=? WHERE id='ann'", (stamp(o.time - 50 * DAY),)),
     "signed in": sql("INSERT INTO main.sessions VALUES ('h', 'ann', 1.0, 1.0)"),
     "somebody else is in it": sql("INSERT INTO main.members VALUES ('bob', 'ann', 'member', 'x')"),
     "it is shared": sql("UPDATE main.namespaces SET kind='shared' WHERE id='ann'"),
@@ -284,7 +296,7 @@ def test_a_clock_that_jumps(office):
     assert office.there("ann") and when(office.row("ann")["data_until"]) == pytest.approx(office.time + 90 * DAY, abs=1)
     office.days(80)
     assert office.there("ann")
-    office.days(11)
+    office.days(12)
     assert not office.there("ann")
 
 
@@ -321,7 +333,7 @@ def test_an_older_database_does_not_know_of_a_hold(office):
     office.days(30)
     assert office.there("ann") and office.people.about("ann")["hold"] == {"by": None, "at": office.people.store.fact("hold:ann"), "reason": None}
     office.people.release("ann", "bob")
-    office.days(8)
+    office.days(9)
     assert not office.there("ann")
 
 
@@ -369,6 +381,223 @@ def test_an_older_key_store_does_not_bring_the_key_back(office):
     assert office.people.store.user("ann")["state"] == "active"
     office.look()
     assert not office.there("ann")
+
+
+# ------------------------------------------------------------------ a backup that is only hours old
+def near(office, hours: float, moved: float | None = None) -> None:
+    """Ann was disabled long ago, and her date is this near. `moved`: so many days ago it was put off."""
+    office.app.set_user_status("ann", "disabled")
+    until = office.time + hours * 3600
+    office.people._count("ann", until - 90 * DAY, until)
+    if moved is not None:
+        office.app.db.run("UPDATE users SET data_moved_at=? WHERE id='ann'", stamp(office.time - moved * DAY))
+    office.look()
+
+
+def restart(office) -> None:
+    put_back(office, {})
+
+
+def runs(office, hours: float, step: float = 2.9) -> None:
+    """The service, from a start, and with the uptime it has."""
+    began = office.time
+    office.people.uptime = lambda: office.people.began + office.time - began
+    office.look()
+    while office.time < began + hours * 3600:
+        office.time += step * 3600
+        office.look()
+
+
+def kinds(office) -> list[str]:
+    return [r["title"] for r in office.app.care.reminders("somebody else")]
+
+
+@pytest.mark.parametrize("whole", [False, True], ids=["both files", "the whole directory"])
+@pytest.mark.parametrize("act", ["enable", "hold"])
+@pytest.mark.parametrize("age", [1, 2, 3, 4, 26, 47])
+def test_a_backup_from_hours_ago(office, hourly, age, act, whole):
+    """Both files agree with each other, and neither knows that she was enabled again or is held."""
+    near(office, 0.5)
+    older = copy(office, "wardroom.db", "keys/keys.db", *(["last-look"] if whole else []))
+    office.app.set_user_status("ann", "active") if act == "enable" else office.people.hold("ann", "bob", "court case")
+    for _ in range(age):
+        office.time += 3600
+        office.look()
+    put_back(office, older)
+    assert office.row("ann")["status"] == "disabled" and not office.people.held("ann")       # undone
+    runs(office, 1)
+    assert when(office.row("ann")["data_until"]) >= office.time - 3 * 3600 + 7 * DAY - 1 and "Private data is about to be destroyed" in kinds(office)
+    assert ("See who was enabled again or held" in kinds(office)) is (not whole or age >= 3)
+    runs(office, 6.8 * 24)
+    assert office.there("ann")
+
+
+def test_a_backup_of_somebody_who_was_put_off_just_before(office, hourly):
+    """The note of that is in the backup, so a start alone does not put her off again. There is half a day, and it is said."""
+    near(office, 0.5, moved=6)
+    older = copy(office, "wardroom.db", "keys/keys.db", "last-look")
+    office.people.hold("ann", "bob", "court case")
+    office.time += 3600
+    office.look()
+    put_back(office, older)
+    runs(office, 11.6)
+    assert office.there("ann") and "Private data is about to be destroyed" in kinds(office)
+    put_back(office, {n: p for n, p in older.items() if n != "last-look"})      # with the two files alone it is noticed, whatever was before
+    runs(office, 6 * 24)
+    assert office.there("ann")
+
+
+def test_a_service_that_is_restarted_every_day_gets_there(office, hourly):
+    near(office, 10 * 24)
+    days = 0
+    while office.there("ann"):
+        restart(office)
+        runs(office, 23.2)
+        office.time += 0.8 * 3600
+        days += 1
+        assert days < 16
+    assert days >= 11 and [r["what"] for r in office.people.record()].count("put off") == 1
+
+
+def test_a_service_that_was_off_for_a_night(office, hourly):
+    near(office, 20 * 24)
+    until = when(office.row("ann")["data_until"])
+    office.time += 10 * 3600
+    restart(office)
+    office.look()
+    assert when(office.row("ann")["data_until"]) == pytest.approx(until + 10 * 3600, abs=1)
+    assert "put off" not in [r["what"] for r in office.people.record()]             # there was more than a week left
+
+
+def test_a_note_that_could_not_be_written(office, monkeypatch, hourly):
+    near(office, 5)
+
+    def full(*a):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(departures, "write_private", full)
+    for _ in range(12):
+        office.time += 3600
+        with pytest.raises(OSError):
+            office.look()
+    assert office.there("ann") and when(office.row("ann")["data_until"]) > office.time + 6 * DAY
+
+
+# ------------------------------------------------------------------ a clock that is behind
+def test_a_clock_that_is_behind_when_somebody_is_disabled(office):
+    real = office.time
+    office.time = real - 120 * DAY
+    office.app.set_user_status("ann", "disabled")
+    office.time = real + 600
+    office.look()
+    assert when(office.row("ann")["data_until"]) >= real + 90 * DAY - 1
+    office.days(89)
+    assert office.there("ann")
+
+
+def test_a_clock_that_is_behind_when_somebody_is_disabled_before_the_first_look(tmp_path):
+    office = Office(tmp_path)
+    records(office.app, "ann")
+    office.app.db.run("DELETE FROM legal_holds")
+    office.app.db.run("DELETE FROM sessions")
+    real = office.time
+    office.time = real - 120 * DAY
+    office.app.set_user_status("ann", "disabled")
+    office.time = real
+    office.look()
+    assert when(office.row("ann")["data_until"]) == pytest.approx(real + 90 * DAY, abs=1)
+    close(office.app)
+
+
+def test_a_clock_that_is_behind_when_a_hold_is_released(office):
+    office.app.set_user_status("ann", "disabled")
+    office.people.hold("ann", "bob", "x")
+    office.days(100)
+    real = office.time
+    office.time = real - 30 * DAY
+    office.people.release("ann", "bob")
+    office.time = real + 600
+    office.look()
+    assert when(office.row("ann")["data_until"]) >= real + 7 * DAY - 1
+    office.days(6)
+    assert office.there("ann")
+
+
+# ------------------------------------------------------------------ the record
+def test_the_record_of_what_was_done(office, caplog):
+    caplog.set_level(logging.INFO)
+    app, people = office.app, office.people
+    app.set_user_status("ann", "disabled", "bob")
+    app.set_user_status("ann", "disabled", "bob")
+    people.hold("ann", "bob", "zebrafinch v. heron")
+    with pytest.raises(Conflict):
+        people.hold("ann", "local", "nothing")                         # not replaced without a trace
+    assert people.about("ann")["hold"]["reason"] == "zebrafinch v. heron"
+    people.release("ann", "local")
+    app.set_user_status("ann", "active", "bob")
+    app.set_user_status("ann", "disabled", "local")
+    office.days(93)
+    assert not office.there("ann") and app.set_user_status("ann", "active", "bob") is False
+    said = [(r["what"], r["by"] and r["by"]["id"], r["reason"]) for r in reversed(people.record())]
+    assert [s for s in said if s[0] != "put off"] == [("disabled", "bob", None), ("held", "bob", "zebrafinch v. heron"), ("released", "local", None), ("enabled", "bob", None),
+                                                      ("disabled", "local", None), ("destroyed", None, None), ("let go of", "bob", None)]
+    assert "ann" not in [p["id"] for p in app.people() if p["data_destroyed_at"] is None]
+    assert all(r["about"]["name"] == MARK["ann"] and when(r["at"]) for r in people.record())
+    stored = [r["reason"] for r in raw(app.cfg.db_path)["people_log"] if r["reason"]]
+    assert len(stored) == 1 and stored[0].startswith("wr-enc:") and "zebrafinch v." not in caplog.text
+    assert "ann: released, by local" in caplog.text
+
+
+def test_the_record_is_only_added_to(office):
+    office.people.hold("ann", "bob", "x")
+    db = office.app.db.conn
+    for statement in ("DELETE FROM main.people_log", "UPDATE main.people_log SET by_id='ann'", "UPDATE main.people_log SET what='released'", "UPDATE main.people_log SET at='x'",
+                      "UPDATE main.people_log SET about_id='bob'"):
+        with pytest.raises(sqlite3.IntegrityError, match="only added to"):
+            db.execute(statement)
+
+
+def test_the_record_can_be_encrypted_and_decrypted(tmp_path, monkeypatch):
+    app = App(cfg_at(tmp_path, None))
+    app.store.add_user("ann", "Ann")
+    app.care.people.hold("ann", "ann", "zebrafinch")
+    close(app)
+    there = cfg_at(tmp_path)
+    app = App(there)
+    assert app.care.people.record()[0]["reason"] == "zebrafinch" and raw(there.db_path)["people_log"][0]["reason"].startswith("wr-enc:")
+    close(app)
+    monkeypatch.setattr(config, "load", lambda: there)
+    assert sealing.main(["decrypt"]) == 0
+    assert raw(there.db_path)["people_log"][0]["reason"] == "zebrafinch"
+
+
+def test_the_other_administrators_are_told_of_a_release(office):
+    people = office.people
+
+    def told(viewer):
+        return [r for r in office.app.care.reminders(viewer) if r["kind"] == "hold_released"]
+    people.hold("ann", "bob", "x")
+    assert not told("ann")
+    people.release("ann", "bob")
+    assert not told("bob") and len(told("ann")) == 1 and MARK["bob"] in told("ann")[0]["detail"] and told("ann")[0]["key"] == "ann"
+    people.hold("ann", "ann", "again")
+    assert not told("ann")
+    people.release("ann", "bob")
+    office.days(6)
+    assert len(told("ann")) == 1
+    office.days(2)
+    assert not told("ann")
+
+
+def test_a_record_that_cannot_be_encrypted_is_kept_without_its_reason(tmp_path, monkeypatch):
+    kms = CountingKMS()
+    monkeypatch.setattr(sealing.Encryption, "kms", lambda self, home: kms)
+    app = App(cfg_at(tmp_path))
+    app.store.add_user("ann", "Ann")
+    app.db.seal.ring.evict(sealing.INSTALL)
+    kms.refuse_context = f"user:{sealing.INSTALL}"
+    app.care.people.hold("ann", "ann", "why")
+    assert [(r["what"], r["reason"]) for r in app.care.people.record()] == [("held", None)] and app.care.people.about("ann")["hold"]["reason"] == "why"
+    close(app)
 
 
 # ------------------------------------------------------------------ cut off
@@ -465,7 +694,8 @@ def test_disabling_works_though_the_key_store_does_not(office, monkeypatch):
 
 
 # ------------------------------------------------------------------ the upgrade
-def test_an_upgrade_begins_to_count(tmp_path):
+def test_an_upgrade_begins_to_count(tmp_path, monkeypatch):
+    monkeypatch.setattr(departures, "GAP_SECONDS", 1.6 * DAY)
     office = Office(tmp_path)
     for user in ("ann", "bob"):
         office.app.store.add_user(user, user)
@@ -473,10 +703,11 @@ def test_an_upgrade_begins_to_count(tmp_path):
     close(office.app)
     path = office.app.cfg.db_path
     with sqlite3.connect(path) as conn:
-        for column in ("disabled_at", "data_until", "data_destroyed_at"):
+        for column in ("disabled_at", "data_until", "data_destroyed_at", "data_due_at", "data_moved_at"):
             conn.execute(f"ALTER TABLE users DROP COLUMN {column}")
         conn.execute("DROP TABLE legal_holds")
-        conn.execute("PRAGMA user_version=8")
+        conn.execute("DROP TABLE people_log")
+        conn.execute(f"PRAGMA user_version={upgrade.DEPARTURES - 1}")
     conn.close()
     db = DB(path)
     rows = {r["id"]: r for r in map(dict, db.conn.execute("SELECT * FROM users"))}
@@ -484,11 +715,11 @@ def test_an_upgrade_begins_to_count(tmp_path):
     assert rows["bob"]["data_until"] is None and rows[LOCAL]["data_until"] is None
     assert db.conn.execute("SELECT COUNT(*) FROM legal_holds").fetchone()[0] == 0
     db.conn.close()
-    assert len(list((path.parent / "backups").glob("wardroom-v8-*"))) == 1
+    assert len(list((path.parent / "backups").glob(f"wardroom-v{upgrade.DEPARTURES - 1}-*"))) == 1
     office.open()
     office.days(89)
     assert office.people.store.user("ann")["state"] == "active"
-    office.days(2)
+    office.days(4)
     assert office.people.store.user("ann")["state"] == "destroyed"
     close(office.app)
 
@@ -497,6 +728,7 @@ def test_an_upgrade_begins_to_count(tmp_path):
 @sync
 async def test_what_administrators_see_and_do(tmp_path, monkeypatch):
     monkeypatch.setenv("WARDROOM_ENCRYPTION", "file")
+    monkeypatch.setattr(departures, "GAP_SECONDS", 1.6 * DAY)
     async with install(tmp_path) as it:
         bob, root = await it.sign_in(BOB), await it.sign_in(ROOT)
         him, boss = (await me(bob))["id"], (await me(root))["id"]
@@ -506,7 +738,7 @@ async def test_what_administrators_see_and_do(tmp_path, monkeypatch):
             assert (await bob.change(method, path + end, body))[0] == 403
         said = (await root.change("PATCH", path, {"status": "disabled"}))[1]
         assert when(said["data_until"]) == pytest.approx(time.time() + 90 * DAY, abs=60) and said["hold"] is None
-        assert (await root.change("PUT", path + "/hold", {}))[0] == 400
+        assert (await root.change("PUT", path + "/hold", {}))[0] == 400 and (await bob.get("/api/people/record"))[0] in (401, 403)
         assert (await root.change("PUT", "/api/people/usr_none/hold", {"reason": "x"}))[0] == 404
         status, said = await root.change("PUT", path + "/hold", {"reason": "case 7"})
         assert status == 200 and said["hold"]["by"] == {"id": boss, "name": "Root"} and said["hold"]["reason"] == "case 7" and when(said["hold"]["at"])
@@ -516,12 +748,12 @@ async def test_what_administrators_see_and_do(tmp_path, monkeypatch):
         # The days pass.
         t = [time.time()]
         people.clock, people.uptime = lambda: t[0], lambda: people.began + 1e6
-        for _ in range(85):
+        for _ in range(86):                                            # the first look begins the count
             t[0] += DAY
             await people.look()
         items = [i for i in (await root.get("/api/attention"))[1]["items"] if i["kind"] == "leaving"]
         assert len(items) == 1 and "Bob" in items[0]["detail"]
-        for _ in range(6):
+        for _ in range(7):
             t[0] += DAY
             await people.look()
         mine = next(p for p in (await root.get("/api/people"))[1] if p["id"] == him)
@@ -533,6 +765,11 @@ async def test_what_administrators_see_and_do(tmp_path, monkeypatch):
         assert (await browser.ask("GET", "/auth/callback?" + it.fake.authorize(head["location"])))[0] == 403
         assert (await root.change("PATCH", path, {"status": "active"}))[0] == 200
         assert [p["name"] for p in (await root.get("/api/people"))[1]] == ["Root"]
+        status, record = await root.get("/api/people/record")          # where they are still, and what was done
+        assert status == 200 and [(r["what"], (r["by"] or {}).get("name")) for r in reversed(record)] == [
+            ("disabled", "Root"), ("held", "Root"), ("released", "Root"), ("destroyed", None), ("let go of", "Root")]
+        assert {r["about"]["name"] for r in record} == {"Bob"} and record[-2]["reason"] == "case 7"
+        assert [m for m, p in it.api.state.routes.declared if p == "/api/people/record"] == ["GET"]
         again = await it.sign_in(BOB)                                  # with a new account, and everything works
         assert (await me(again))["id"] != him and (await again.change("POST", "/api/threads", {"title": "anew"}))[0] == 200
         assert [x["title"] for x in (await again.get("/api/threads"))[1]] == ["anew"]
@@ -549,8 +786,9 @@ def test_a_backup_brings_it_back_and_leaves_time_to_keep_it(office):
     shutil.rmtree(office.tmp / "home")
     shutil.copytree(office.tmp / "backup", office.tmp / "home")
     office.open()
-    office.people.uptime = lambda: office.people.began + 1800
     office.look()
+    assert office.there("ann")
+    office.days(6)
     assert office.there("ann")
     office.people.hold("ann", "bob", "that was a mistake")
     office.days(10)
@@ -572,5 +810,5 @@ def test_a_namespace_with_a_crew_at_rest(office, monkeypatch):
     office.days(100)
     assert office.people.store.user("ann")["state"] == "active"
     office.people.release("ann", "bob")
-    office.days(8)
+    office.days(9)
     assert office.people.store.user("ann")["state"] == "destroyed"

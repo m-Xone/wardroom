@@ -45,7 +45,7 @@ from .upgrade import DatabaseError
 log = logging.getLogger("wardroom")
 INSTALL = "@install"           # whose keys what belongs to no namespace is under: events for everybody or for administrators
 MARK = "encryption"            # the setting that says how much of the database is encrypted
-NEVER_LEFT_OUT = ("user_settings", "namespaces", "legal_holds")
+NEVER_LEFT_OUT = ("user_settings", "namespaces", "legal_holds", "people_log")
 ONE_ROW = ("memory", "memory_events", "memory_log")        # nothing else depends on one of these, so only the row is left out
 RETRY_SECONDS = 60             # before the engine looks again at what it left out
 EMPTY = ("", "{}", "[]")       # stored as they are: there is nothing in them to hide
@@ -76,6 +76,7 @@ COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "namespaces": (("name",), ID, "id"),
     "user_settings": (("value",), ("user_id", "key"), "user_id"),
     "legal_holds": (("reason",), ("user_id",), "user_id"),
+    "people_log": (("reason",), UID, "about_id"),          # under the install's own key: it stays when that person's is destroyed
 }
 
 
@@ -164,6 +165,8 @@ class Seal:
                     return found, THREAD, row["thread_id"]
             owner = row.get("owner_id")
             return owner if owner and owner[0] not in "*@" else INSTALL, PERSONAL, ""
+        if table == "people_log":
+            return INSTALL, PERSONAL, ""
         if table == "transcript":
             return self._of_thread(self._thread(row["agent_id"]))
         if table == "memory_events":
@@ -705,8 +708,11 @@ def _give_up(seal: Seal, path: Path, namespace_id: str, sure: bool, ask: Callabl
     if ask(f"What {namespace_id} has written cannot be read again after this. It may only be refused for now: see first whether Vault still has every version of its key.\n"
            f"Type {namespace_id} to give it up: ").strip() != namespace_id:
         raise DatabaseError("Nothing was changed.")
-    before = copy_beside(path, "give-up")
-    seal.ring.store.forget_users([namespace_id])
+    with seal.ring.store.moving_keys() as mine:
+        if not mine:
+            raise DatabaseError("Something else is moving or replacing keys just now. Nothing was changed. Try again when it is done.")
+        before = copy_beside(path, "give-up")
+        seal.ring.store.forget_users([namespace_id])
     log.info("The key store as it was is %s", before)
     log.info("The key of %s is forgotten. Start Wardroom: it says how to go on without it. What the namespace had written cannot be read again.", namespace_id)
 

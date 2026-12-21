@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS users (
 
 -- Whose private data is kept although they left (departures.py)
 CREATE TABLE IF NOT EXISTS legal_holds (user_id TEXT PRIMARY KEY, set_by TEXT, set_at TEXT NOT NULL, reason TEXT NOT NULL);
+-- What was done about people, and by whom (NULL: the service). Rows are only ever added. `reason` and `uid` can be written again,
+-- because encryption is turned on and off
+CREATE TABLE IF NOT EXISTS people_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, by_id TEXT, what TEXT NOT NULL, about_id TEXT NOT NULL, reason TEXT, uid TEXT);
+CREATE TRIGGER IF NOT EXISTS people_log_stays BEFORE DELETE ON people_log BEGIN SELECT RAISE(ABORT, 'the record of what was done about people is only added to'); END;
+CREATE TRIGGER IF NOT EXISTS people_log_is_not_changed BEFORE UPDATE OF id, at, by_id, what, about_id ON people_log
+  BEGIN SELECT RAISE(ABORT, 'the record of what was done about people is only added to'); END;
 
 -- Of a shared install (sessions.py). The hash of the id in the browser's cookie, never the id.
 CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL);
@@ -300,7 +307,7 @@ class DB:
             self._give_everyone_a_namespace()
         if found == 5:
             self._add_up_goals()
-        if found < 9:         # nobody was told of a date until now, so the days begin today
+        if found < upgrade.DEPARTURES:         # nobody was told of a date until now, so the days begin today
             self.conn.execute("UPDATE users SET disabled_at=?, data_until=? WHERE status='disabled' AND id != ?", (now(), now(90 * 86_400), LOCAL))
 
     def _fill_state_columns(self) -> None:
@@ -385,7 +392,8 @@ class DB:
             if "owner_id" in columns(table):
                 self.conn.execute(f"ALTER TABLE {table} RENAME COLUMN owner_id TO namespace_id")
         # Since when somebody is disabled, until when their private data is kept, and when it was destroyed (departures.py)
-        added["users"] = [("disabled_at", "TEXT"), ("data_until", "TEXT"), ("data_destroyed_at", "TEXT")]
+        added["users"] = [("disabled_at", "TEXT"), ("data_until", "TEXT"), ("data_destroyed_at", "TEXT"),
+                          ("data_due_at", "TEXT"), ("data_moved_at", "TEXT")]          # when the date was first seen to be past, and when it was last put off
         for table, names in OWNED.items():
             added[table] = added.get(table, []) + [(name, "TEXT") for name in names]
         added["missions"] = added.get("missions", []) + [("goal_id", "TEXT")]       # the goal it is a part of (goals.py), workstreams included

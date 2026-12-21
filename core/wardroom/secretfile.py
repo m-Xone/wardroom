@@ -6,9 +6,34 @@ step, so a reader sees the old content or the new and never a half-written file.
 """
 from __future__ import annotations
 
+import errno
 import os
 import secrets
+import sys
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
+
+
+@contextmanager
+def only_one(path: Path) -> Iterator[bool]:
+    """Whether nobody else is in here with the same `path`, in this process or another. The operating system lets go of it when a
+    process ends, however it does, so one that is left behind means nothing. Where files cannot be locked this is always yes."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mine = True
+        except OSError as e:
+            mine = e.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+        yield mine
+    finally:
+        os.close(fd)
 
 
 def settle(folder: Path) -> None:

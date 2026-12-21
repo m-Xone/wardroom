@@ -20,6 +20,7 @@ no longer so:
 * `unreadable`   something in a namespace cannot be decrypted, so its agents rest (sealing.py)
 * `practice`     administrators: the last practice with the recovery kit is more than a year old (key_care.py)
 * `leaving`      administrators: private data of people who left is destroyed within a week (departures.py)
+* `hold_released`  the other administrators: somebody released a hold in the last week
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
 * `daily_soon`   it is close to that, and agents are at work: a last chance to raise it before they pause
 
@@ -142,7 +143,7 @@ def _attention(core) -> dict:
         add("unreadable", "", "Agents are resting", UNREADABLE, None, key=namespace_id)
 
     for r in core.reminders():
-        add(r["kind"], "", r["title"], r["detail"], r["since"], key="")
+        add(r["kind"], "", r["title"], r["detail"], r["since"], key=r.get("key", ""))
 
     cap, _ = core.store.daily_cap(core.id)
     spent = core.store.spent_today(core.id)

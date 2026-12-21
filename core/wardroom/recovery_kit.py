@@ -320,8 +320,11 @@ def _restore(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: Ca
             typed = ask(f"\nThe other {len(found)} can be. If there is no better copy of the key store, type {len(lost)} to give up what the ones above had written: ")
             if typed.strip() != str(len(lost)):
                 raise DatabaseError("Nothing was changed.")
-        before = copy_beside(path, "restore")
-        count = recover(store, private, cfg.encryption.kms(cfg.home), len(lost))
+        with store.moving_keys() as mine:
+            if not mine:
+                raise DatabaseError("Something else is moving or replacing keys just now. Nothing was changed. Try again when it is done.")
+            before = copy_beside(path, "restore")
+            count = recover(store, private, cfg.encryption.kms(cfg.home), len(lost))
         conn.execute("ROLLBACK")
     say(f"The keys of {count} namespaces are under the organization key that is configured now, and Wardroom can be started. If it finds that keys are missing or something "
         f"cannot be read, it says so and what to do. The key store as it was is {before}: delete it once everything works.\nThree people have now seen that they can open "

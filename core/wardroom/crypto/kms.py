@@ -37,6 +37,8 @@ class KMS(Protocol):
         """Whether `wrapped` is under an earlier version of the organization key than `newest`, which was wrapped just now.
         False if that cannot be told."""
 
+    # One whose key can be replaced on this machine also has `still(wrapped)`, which does not wait: see `Keyring._still`.
+
 
 class LocalKeyFile:
     """The organization key in a file of this machine, made the first time something is wrapped.
@@ -77,6 +79,11 @@ class LocalKeyFile:
     def older(self, wrapped: str, newest: str) -> bool:
         return self.recognizes(wrapped) and wrapped.split(":")[2] != newest.split(":")[2]
 
+    def still(self, wrapped: str) -> bool:
+        """Whether this was wrapped with the version that is current now."""
+        found = self._read()
+        return found is not None and self.recognizes(wrapped) and wrapped.split(":")[2] == found["current"]
+
     def versions(self) -> int:
         return len((self._read() or {"keys": {}})["keys"])
 
@@ -89,16 +96,28 @@ class LocalKeyFile:
             return key_id
         return self._change(add)
 
-    def forget_older(self) -> Path:
+    def forget_older(self) -> list[Path]:
         """Keep the current version only. Nothing in use may be under another any more, which is for the caller to know. A copy
-        of the file as it was, for backups of the key store, stays beside it; its path is returned."""
-        before = self.path.with_name(f"{self.path.name}.before-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}")
+        with all of them, for backups of the key store, stays beside the file. Returns every file here that has an earlier one:
+        one that was killed while it wrote may have left more than that copy."""
+        def keys_in(path: Path) -> dict:
+            try:
+                return dict(json.loads(path.read_text(encoding="utf-8"))["keys"])
+            except (OSError, ValueError, KeyError, TypeError):
+                return {}
+        there: list[Path] = []
 
         def drop(found: dict) -> None:
-            write_private(before, json.dumps(found))
+            older = {k: v for k, v in found["keys"].items() if k != found["current"]}
+            beside = [*self.path.parent.glob(f"{self.path.name}.before-*"), *self.path.parent.glob(f".{self.path.name}.*")]
+            there.extend(p for p in beside if set(keys_in(p)) & set(older))
+            if not any(older.items() <= keys_in(p).items() for p in there if not p.name.startswith(".")):
+                before = self.path.with_name(f"{self.path.name}.before-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}")
+                write_private(before, json.dumps(found))
+                there.append(before)
             found["keys"] = {found["current"]: found["keys"][found["current"]]}
         self._change(drop)
-        return before
+        return sorted(there)
 
     def _change(self, change: Callable[[dict], Any]) -> Any:
         lock = self.path.with_name(f".{self.path.name}.lock")

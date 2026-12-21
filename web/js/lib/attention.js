@@ -47,6 +47,8 @@ export function attentionWords(item) {
       return { label: 'cannot be read', text: item.detail, href: links.home() };
     case 'practice':
       return { label: 'recovery kit', text: item.detail, href: links.settings('people') };
+    case 'hold_released':
+      return { label: 'hold released', text: item.detail, href: links.settings('people') };
     case 'leaving':
       return { label: 'private data', text: `${item.title}. ${item.detail}`, href: links.settings('people') };
     case 'daily_limit':

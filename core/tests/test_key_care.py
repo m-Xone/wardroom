@@ -3,10 +3,12 @@ that comes and goes, and while a recovery kit is being replaced. The keyring's o
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -182,6 +184,16 @@ def test_a_key_service_that_wraps_and_does_not_unwrap(rig):  # noqa: F811
     asyncio.run(go())
 
 
+def test_a_key_that_was_wrapped_again_meanwhile_is_not_replaced_from_what_was_read_before(rig):  # noqa: F811
+    async def go():
+        ring = rig.ring()
+        await fill(ring)
+        before = rig.store.user("u1")
+        await ring.rewrap_user("u1")
+        assert rig.store.replace_user_key(before, "0" * 16, "x", None, lambda r: "x") is False and rig.store.user("u1")["key_id"] == before["key_id"]
+    asyncio.run(go())
+
+
 def test_two_processes_wrap_again_at_once(rig):  # noqa: F811
     kms = Versions()
 
@@ -285,11 +297,15 @@ def test_the_earlier_organization_key_stays_until_everything_is_moved(tmp_path, 
     path, there = tmp_path / "home" / "keys" / "organization.json", cfg_at(tmp_path)
     good = KeyStore(path.parent / "keys.db")
     wrapped = good.user("ann")["wrapped"]
+    first = json.loads(path.read_text())
     good._conn.execute("UPDATE users SET wrapped=? WHERE user_id='ann'", (wrapped[:-6] + "AAAAA=",))
-    assert command(monkeypatch, there, "new-organization-key") == 1 and "still needed" in caplog.text
-    assert len(json.loads(path.read_text())["keys"]) == 2
+    assert command(monkeypatch, there, "new-organization-key") == 1 and json.loads(path.read_text()) == first
+    for said in ("No new organization key was made", "  ann", "recovery_kit restore", "sealing give-up"):
+        assert said in caplog.text                                     # and not one more key with every try
+    LocalKeyFile(path).rotate()
+    assert command(monkeypatch, there, "new-organization-key") == 1 and len(json.loads(path.read_text())["keys"]) == 2
     good._conn.execute("UPDATE users SET wrapped=? WHERE user_id='ann'", (wrapped,))
-    assert command(monkeypatch, there, "new-organization-key") == 0 and "going on with it" in caplog.text        # and no third one is made
+    assert command(monkeypatch, there, "new-organization-key") == 0 and "going on with that one" in caplog.text        # and no third one is made
     assert len(json.loads(path.read_text())["keys"]) == 1 and set(under(good)) == {"1"}
     good.close()
     close(App(cfg_at(tmp_path)))
@@ -332,6 +348,147 @@ def test_a_new_organization_key_killed_before_every_write(tmp_path):
         if done.returncode == 0:
             break
     assert codes[-1] == 0 and len(codes) > 3 and len(json.loads((tmp_path / "home" / "keys" / "organization.json").read_text())["keys"]) == 1
+
+
+def test_a_new_organization_key_and_a_new_namespace_key_at_once(tmp_path, monkeypatch, caplog):
+    """One of them waits for another time. And were there no lock, the namespace would still not get under a key that is taken away."""
+    caplog.set_level(logging.INFO)
+    app = App(cfg_at(tmp_path))
+    app.store.add_user("ann", "Ann")
+    close(app)
+    real, inner = KeyStore.replace_user_key, []
+
+    def slow(self, *args):
+        if len(inner) < 2:
+            inner.append(None)
+            inner[-1] = command(monkeypatch, cfg_at(tmp_path), "new-organization-key")
+        return real(self, *args)
+    monkeypatch.setattr(KeyStore, "replace_user_key", slow)
+    assert command(monkeypatch, cfg_at(tmp_path), "replace", "ann") == 0 and inner == [1] and "Try again in a minute" in caplog.text
+    inner[:] = [1]
+    monkeypatch.setattr(KeyStore, "moving_keys", lambda self: contextlib.nullcontext(True))
+    assert command(monkeypatch, cfg_at(tmp_path), "replace", "ann") == 0 and inner == [1, 0]
+    app = App(cfg_at(tmp_path))
+    app.db.seal.ring.open_now("ann", "personal", "ann")
+    assert len(json.loads((tmp_path / "home" / "keys" / "organization.json").read_text())["keys"]) == 1
+    close(app)
+
+
+def test_every_write_asks_whether_the_organization_key_is_still_the_one(tmp_path):
+    async def go():
+        store, kms = KeyStore(tmp_path / "keys.db"), LocalKeyFile(tmp_path / "org.key")
+        ring = Keyring(Mode.REQUIRED, store, kms)
+        kept = await fill(ring)
+        real, left = kms.wrap, [0]
+
+        async def then_another(key, context):
+            wrapped = await real(key, context)
+            if left[0]:
+                left[0] -= 1
+                if left[0] == 0:                                       # after it was wrapped and before it is stored
+                    kms.rotate()
+                    kms.forget_older()
+            return wrapped
+        kms.wrap = then_another
+        rows = lambda: {u: store.user(u)["wrapped"].split(":")[2] for u in store.users()}  # noqa: E731
+        for act in (lambda: ring.rewrap_user("u1"), lambda: ring.rotate_user_key("u1"), lambda: ring.open_personal("u2", create=True)):
+            kms.rotate()
+            await ring.wrap_again()                                    # so that nothing but the race can go wrong
+            unwrap, first = kms.unwrap, json.loads(kms.path.read_text())
+
+            async def lenient(wrapped, context):                       # what it reads is still in its hands
+                return await unwrap(wrapped, context) if wrapped.split(":")[2] in json.loads(kms.path.read_text())["keys"] else await old.unwrap(wrapped, context)
+            (tmp_path / "old.key").write_text(json.dumps(first))
+            os.chmod(tmp_path / "old.key", 0o600)
+            old, kms.unwrap, left[0] = LocalKeyFile(tmp_path / "old.key"), lenient, 1
+            await act()
+            kms.unwrap = unwrap
+            current = json.loads(kms.path.read_text())["current"]
+            changed = "u2" if "u2" in rows() else "u1"
+            assert rows()[changed] == current
+            for user in rows():                                        # the rest is put right as the command would have, before it took the key away
+                if rows()[user] != current:
+                    store._conn.execute("UPDATE users SET wrapped=? WHERE user_id=?", (await real(await old.unwrap(store.user(user)["wrapped"], f"user:{user}"), f"user:{user}"), user))
+            store._conn.execute("UPDATE facts SET value=? WHERE name='check'", (await real(b"x" * 32, "check:key-store"),))
+        await check(Keyring(Mode.REQUIRED, store, kms), kept)
+    asyncio.run(go())
+
+
+def test_nothing_is_written_between_the_last_look_and_the_end_of_the_earlier_key(tmp_path, monkeypatch):
+    app = App(cfg_at(tmp_path))
+    close(app)
+    tried, forget = [], LocalKeyFile.forget_older
+    other = KeyStore(tmp_path / "home" / "keys" / "keys.db")
+
+    def while_it_goes(self):
+        other._conn.execute("PRAGMA busy_timeout=10").fetchall()
+        with pytest.raises(sqlite3.OperationalError):
+            other.set_fact("x", "y", instead_of=None)
+        tried.append(1)
+        return forget(self)
+    monkeypatch.setattr(LocalKeyFile, "forget_older", while_it_goes)
+    assert command(monkeypatch, cfg_at(tmp_path), "new-organization-key") == 0 and tried
+    other.close()
+
+
+def test_the_service_and_the_commands_keep_out_of_each_others_way(tmp_path, monkeypatch, caplog):
+    kms = Versions()
+    monkeypatch.setattr(sealing.Encryption, "kms", lambda self, home: kms)
+    app = App(cfg_at(tmp_path))
+    store = app.db.seal.ring.store
+    kms.version = 2
+    with store.moving_keys() as mine:
+        assert mine
+        asyncio.run(app.care.round())
+        assert set(under(store)) == {"v1"}
+        for argv in (["rewrap"], ["replace", "local"]):
+            assert command(monkeypatch, cfg_at(tmp_path), *argv) == 1
+        assert caplog.text.count("Try again in a minute") == 2
+    asyncio.run(app.care.round())
+    assert set(under(store)) == {"v2"}
+    app.db.conn.close()
+
+
+def test_every_copy_of_an_earlier_organization_key_is_named(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    close(App(cfg_at(tmp_path)))
+    from wardroom.crypto import kms as module
+    keys, real, count = tmp_path / "home" / "keys", module.write_private, []
+    old = json.loads((keys / "organization.json").read_text())["current"]
+
+    def full(path, text):
+        count.append(1)
+        if len(count) == 3:                                            # the new key, the copy, and then the disk is full
+            raise OSError(28, "No space left on device")
+        return real(path, text)
+    monkeypatch.setattr(module, "write_private", full)
+    assert command(monkeypatch, cfg_at(tmp_path), "new-organization-key") == 1
+    monkeypatch.setattr(module, "write_private", real)
+    shutil.copy(keys / "organization.json", keys / ".organization.json.0123.tmp")       # of one that was killed while it wrote
+    caplog.clear()
+    assert command(monkeypatch, cfg_at(tmp_path), "new-organization-key") == 0
+    there = [p for p in keys.iterdir() if p.is_file() and old.encode() in p.read_bytes()]
+    assert len(there) == 2 and all(str(p) in caplog.text for p in there)
+
+
+def test_the_test_value_is_read_back_as_well(rig):  # noqa: F811
+    kms = Versions()
+
+    async def go():
+        ring = rig.ring(kms=kms)
+        await fill(ring)
+        kms.version, wrap = 2, kms.wrap
+        was = rig.store.fact("check")
+
+        async def rubbish(key, context):
+            return await wrap(b"x" * 32 if context == "check:key-store" else key, context)
+        kms.wrap = rubbish
+        with pytest.raises(KMSUnavailable):
+            await ring.wrap_again()
+        assert rig.store.fact("check") == was
+        kms.wrap = wrap
+        assert await ring.wrap_again() == (0, {}) and set(under(rig.store)) == {"v2"}
+    asyncio.run(go())
 
 
 def test_wrapping_again_killed_before_every_write(tmp_path):

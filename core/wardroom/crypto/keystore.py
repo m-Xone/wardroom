@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
+from ..secretfile import only_one
 from .errors import KeyStoreError
 
 VERSION = 1
@@ -117,18 +118,27 @@ class KeyStore:
         limit = float("inf") if wrapped_before is None else wrapped_before
         return [r["user_id"] for r in self._rows("SELECT user_id FROM users WHERE state='active' AND wrapped_at < ? ORDER BY user_id", limit)]
 
-    def add_user(self, user_id: str, key_id: str, wrapped: str, recovery: str | None) -> bool:
-        """False when somebody else was first; theirs stands."""
+    def add_user(self, user_id: str, key_id: str, wrapped: str, recovery: str | None, still: Callable[[str], bool] = lambda _: True) -> bool:
+        """False when somebody else was first; theirs stands. `still` as in `rewrap_user`."""
         now = time.time()
         with self._change():
-            return self._conn.execute(
+            return still(wrapped) and self._conn.execute(
                 "INSERT INTO users (user_id, state, key_id, wrapped, recovery, wrapped_at, created_at) VALUES (?, 'active', ?, ?, ?, ?, ?) "
                 "ON CONFLICT (user_id) DO NOTHING", (user_id, key_id, wrapped, recovery, now, now)).rowcount == 1
 
-    def rewrap_user(self, user_id: str, key_id: str, old: str, wrapped: str, recovery: str | None) -> bool:
-        """The same user key, wrapped anew. False when the row is no longer as it was read."""
+    def moving_keys(self):
+        """A context for whatever wraps or replaces keys that are there: whether nobody else is doing so just now."""
+        return only_one(self.path.with_name(f".{self.path.name}.lock"))
+
+    def unchanging(self):
+        """A context in which nobody else can write to the key store."""
+        return self._change()
+
+    def rewrap_user(self, user_id: str, key_id: str, old: str, wrapped: str, recovery: str | None, still: Callable[[str], bool] = lambda _: True) -> bool:
+        """The same user key, wrapped anew. False when the row is no longer as it was read, or `still` says that the organization key
+        is no longer the one that `wrapped` was made with. It is asked in here, because that key can be replaced as well."""
         with self._change():
-            return self._conn.execute(
+            return still(wrapped) and self._conn.execute(
                 "UPDATE users SET wrapped=?, recovery=coalesce(?, recovery), wrapped_at=? WHERE user_id=? AND key_id=? AND wrapped=?",
                 (wrapped, recovery, time.time(), user_id, key_id, old)).rowcount == 1
 
@@ -168,13 +178,15 @@ class KeyStore:
             for table, row in zip(("users", "data_keys"), made or ()):
                 self._conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
 
-    def replace_user_key(self, old: sqlite3.Row, new_id: str, wrapped: str, recovery: str | None, rewrap: Callable[[sqlite3.Row], str]) -> bool:
+    def replace_user_key(self, old: sqlite3.Row, new_id: str, wrapped: str, recovery: str | None, rewrap: Callable[[sqlite3.Row], str],
+                         still: Callable[[str], bool] = lambda _: True) -> bool:
         """A new user key, and each of the user's data keys passed through `rewrap`, all or nothing. False when the user's row,
-        what the kits have of it included, is no longer `old`."""
+        how it is wrapped and what the kits have of it included, is no longer `old`, or as in `rewrap_user`."""
         user_id = old["user_id"]
         with self._change():
-            if self._conn.execute("UPDATE users SET key_id=?, wrapped=?, recovery=?, wrapped_at=? WHERE user_id=? AND key_id=? AND recovery IS ?",
-                                  (new_id, wrapped, recovery, time.time(), user_id, old["key_id"], old["recovery"])).rowcount != 1:
+            if not still(wrapped) or self._conn.execute(
+                    "UPDATE users SET key_id=?, wrapped=?, recovery=?, wrapped_at=? WHERE user_id=? AND key_id=? AND wrapped=? AND recovery IS ?",
+                    (new_id, wrapped, recovery, time.time(), user_id, old["key_id"], old["wrapped"], old["recovery"])).rowcount != 1:
                 return False
             for row in self._conn.execute("SELECT * FROM data_keys WHERE user_id=?", (user_id,)).fetchall():
                 self._conn.execute("UPDATE data_keys SET user_key_id=?, wrapped=? WHERE seq=?", (new_id, rewrap(row), row["seq"]))

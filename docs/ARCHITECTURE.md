@@ -770,11 +770,15 @@ Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shar
 * The history of a workspace (`history.py`) is encrypted as well, under names that do not give away which files are in it.
 * **Rotating the organization key** (`Keyring.wrap_again`). Once an hour the service has something wrapped and compares its version with those of
   the namespace keys. Wardroom's token may not ask Vault about the key itself. Each key is moved in a transaction of its own, and read back first.
+* **Whatever moves or replaces keys** holds `KeyStore.moving_keys`, a lock of the operating system. That keeps commands and the service from getting in each other's way.
+  What keeps keys safe is that every write asks, inside its transaction, whether the row and the organization key are still what they were (`Keyring._still`).
 * **Another key for a thread** (`rekey.py`). Its id is noted in the database before it is made, so that a start can tell what was begun. Rows and files say which key
   they are under, and both are in the key store, so all of it can be read at any point. The earlier key stays, for older copies of the database. So does
   the note: an older key store has *a* key for the thread, and without the note what is under the newer one would look damaged.
 * **People who left** (`departures.py`). The date and the hold are in the database and in the key store, because either file may be an older copy. If the
-  dates differ, the days are counted anew; a hold in either one holds. All conditions are asked again inside the transaction in which the key is destroyed. The
+  dates differ, the days are counted anew; a hold in either one holds. Both may come from the same backup, so each hourly look is noted in the database and in the file
+  `last-look`: notes that do not go together, or a gap of three hours, leave everybody another week. `people_log` records each step, and triggers keep it from being
+  changed. All conditions are asked again inside the transaction in which the key is destroyed. The
   key goes first, then the rows, in one go; folders and sandboxes are noted and cleared after that, until they are gone. A key that is recorded
   as destroyed is never missing: what an older database still has under it is deleted at the start.
 * **What is committed while the key store or files change along with it** goes inside `sealing.on_disk`. Otherwise the database may lose its last moments when the

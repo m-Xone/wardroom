@@ -359,7 +359,7 @@ class App:
                                      # an account that was let go of is only the name on what they did
                                      "AND (data_destroyed_at IS NULL OR subject IS NOT NULL) ORDER BY status, name COLLATE NOCASE", LOCAL)]
 
-    def set_user_status(self, user_id: str, status: str) -> bool:
+    def set_user_status(self, user_id: str, status: str, by: str | None = None) -> bool:
         """A disabled user is out at once: no session, no live page, and their agents stop at the next safe point. False if somebody
         was to be enabled whose private data is destroyed already: they get a new account when they next sign in."""
         if status not in ("active", "disabled"):
@@ -367,12 +367,12 @@ class App:
         if not self.db.val("SELECT 1 FROM users WHERE id=? AND id != ?", user_id, LOCAL):
             raise NotFound(f"user {user_id} not found")
         with self.db.tx():
-            if status == "active" and not self.care.people.enabled(user_id):
+            if status == "active" and not self.care.people.enabled(user_id, by):
                 return False
             self.db.update("users", user_id, status=status)
             if status == "disabled":
                 self.db.run("DELETE FROM sessions WHERE user_id=?", user_id)
-                self.care.people.disabled(user_id)
+                self.care.people.disabled(user_id, by)
         if status == "disabled":
             self.namespaces.keep_managed(user_id)
             self.events.cut(user_id)

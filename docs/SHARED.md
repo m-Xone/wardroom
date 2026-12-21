@@ -92,8 +92,8 @@ of a thread is in the address of its page.
   says in the log when it is done. `rewrap` does it at once. Do not raise `min_decryption_version` in Vault before the log says that, and not
   before your backups of the key store from earlier are deleted: they need the earlier version.
 * **With `file`,** stop Wardroom and run `new-organization-key`. It makes a new key and moves everything under it. The earlier one is
-  kept until that is done, and then only in a copy beside the file, which you delete together with the last backup of the key store from before.
-  If it is cut off, run it again.
+  kept until that is done, and then only in copies beside the file. It names them; delete them together with the last backup of the key store from
+  before. If it is cut off, run it again. If a namespace's key cannot be opened, no new key is made, and it says what to do first.
 * **The key of a namespace:** `replace <namespace>`. Wardroom can be running. The threads in it keep their keys. If you have set up a new
   recovery kit, practise with it first: until then this is refused, because the old kit could not open the new key.
 * **The key of a thread,** if somebody may have got hold of it: stop Wardroom and run `replace-thread <thread>`. Everything in the thread is
@@ -134,16 +134,25 @@ five shares on paper, of which any three together make it. All commands are run 
 * **To remove somebody**, disable them in **Settings → People**. They are signed out at once, their agents pause and
   their sandboxes stop. A namespace they alone managed gets its longest-standing member as manager. Also remove them at
   the provider; that alone lets a session they already have go on for up to a day.
-* **90 days after that, their private data is destroyed:** the key of their private namespace, and with it their private threads, files, memory and
+* **90 days after that, or a little later, their private data is destroyed:** the key of their private namespace, and with it their private threads, files, memory and
   settings. What they did in shared namespaces stays, with their name on it, and so do the figures of what they used. **People** shows the
   date, and administrators are reminded in the last week. Enabling the person again cancels it. People who were disabled before this version
   of Wardroom are counted from its first start.
   * **To keep it longer,** for a legal case, choose **Keep data** and say why. Nothing is destroyed until somebody releases the hold, and then not
-    for another week.
-  * **Only days on which Wardroom was running count.** If it was off for more than two days, if its clock jumped, or if you put back a backup, the date
-    moves on. If anything is unclear, nothing is destroyed, and the log says why.
-  * **It is final once your backups of the key store from before are deleted,** so keep those for 30 days. To undo it until then, put back the database, the key store
-    and the data directory from one backup. Then put on a hold or enable the person within an hour of the start.
+    for another week. The other administrators are told of a release.
+  * **Every step is on record** under **People**: who disabled, enabled, held or released whom, when, and why, and what was destroyed. Nothing in Wardroom
+    changes that record. Whoever runs the machine can change the database, and with it the record. If that matters to you, keep copies of the
+    service's log somewhere else: it has the same steps, without the reasons.
+  * **Only time in which Wardroom was running counts.** If it was off for more than three hours, if its clock was changed, or if you put back a backup, the date
+    moves on, and at least a week is left. If anything is unclear, nothing is destroyed, and the log says why. So an install that is switched
+    off every night never gets there. Nor does one that is restarted more often than every 12 hours.
+  * **After you put back a backup, look at People.** Whoever was enabled again or held since it was made is not any more. You have a week, and administrators are
+    reminded of it. The exception is a backup of the whole data directory that is less than three hours old: that looks like an ordinary restart, and those give
+    a person another week only once in 30 days. Then there may be no more than 12 hours.
+  * **It is final once your backups of the key store from before are deleted,** so keep those for 30 days. Until then the data can be saved from a backup of the
+    database, the key store and the data directory, all from the same time. Put it back in a separate place, not over the install: it would undo
+    everything that everybody has done since. Start Wardroom there with its own `WARDROOM_HOME` and address, enable the person, and have them
+    take out what is needed.
   * **If they come back later,** enable them. They get a new, empty account when they next sign in.
 * **Agents of somebody away for 30 days** pause, and go on when that person signs in.
 * **Each person** can have 6 agents at work and spend $500 a day, unless an administrator changes that in **Settings → Limits**.

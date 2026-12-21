@@ -664,6 +664,11 @@ def create_app(cfg: Config) -> FastAPI:
         data_until, data_destroyed_at, hold: {by: {id, name}, at, reason}}]`: until when the private data of somebody who is disabled is kept, and whether it is held."""
         return core.people()
 
+    @routes.get("/people/record", ADMIN)
+    async def people_record(limit: int = 200):
+        """What was done about people, newest first: `[{id, at, by, what, about, reason}]`. No route changes it."""
+        return core.care.people.record(limit)
+
     @routes.patch("/people/{user_id}", ADMIN)
     async def set_person(user_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
         """`{status: active | disabled}`. Disabling ends the person's sessions, pauses their agents, and begins the 90 days after which their
@@ -672,7 +677,7 @@ def create_app(cfg: Config) -> FastAPI:
         if user_id == v.id:
             raise ValueError("you cannot disable yourself")
         before = next((p for p in core.people() if p["id"] == user_id), None)
-        if not core.set_user_status(user_id, str(need(body, "status"))):
+        if not core.set_user_status(user_id, str(need(body, "status")), v.id):
             return before or {}
         if body["status"] == "disabled":
             await core.stop_sandboxes_of(user_id)

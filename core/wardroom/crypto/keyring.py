@@ -619,11 +619,16 @@ class Keyring:
         await self._unwrap(kept, CHECK)
         self._checked = True
 
+    def _still(self, wrapped: str) -> bool:
+        """Whether the organization key is the one this was wrapped with a moment ago. With a file, whoever makes a new one also takes
+        the earlier one away. Vault keeps every version, and is asked by nobody here to delete one."""
+        return getattr(self._kms, "still", lambda _: True)(wrapped)
+
     async def _add_user(self, user_id: str) -> None:
         await self._check_kms()
         key_id, raw = secrets.token_hex(8), os.urandom(32)
         wrapped, recoverable = await self._wrap_user_key(user_id, key_id, raw)
-        self._store.add_user(user_id, key_id, wrapped, recoverable)
+        self._store.add_user(user_id, key_id, wrapped, recoverable, self._still)
 
     # -- thread and personal keys ------------------------------------------------------------------------------------
     def _read_data_keys(self, loaded: _Loaded, kind: str, scope_id: str) -> _DataKeys | None:
@@ -719,7 +724,7 @@ class Keyring:
 
             def again(r: sqlite3.Row) -> str:
                 return values.seal(new, self._open_data_key(old, r), data_key_aad(r, key_id))
-            if self._store.replace_user_key(row, key_id, wrapped, recoverable, again):
+            if self._store.replace_user_key(row, key_id, wrapped, recoverable, again, self._still):
                 for loaded in self._users.get(user_id, ()):      # their thread keys are still right, so scopes stay open
                     if not loaded.dead and loaded.key_id == row["key_id"]:
                         loaded.key_id, loaded.aead = key_id, new
@@ -735,7 +740,7 @@ class Keyring:
                 raise NoKeys(f"user {user_id} has no key to wrap again")
             raw = await self._unwrap_user_key(row)
             wrapped, _ = await self._wrap_user_key(user_id, row["key_id"], raw)
-            if self._store.rewrap_user(user_id, row["key_id"], row["wrapped"], wrapped, None):
+            if self._store.rewrap_user(user_id, row["key_id"], row["wrapped"], wrapped, None, self._still):
                 self._keep_covered(row, raw)
                 return
         raise self._unsettled(user_id)
@@ -784,7 +789,11 @@ class Keyring:
     async def _rewrap_check(self) -> None:
         kept = self._store.fact("check")
         if kept is not None:
-            self._store.set_fact("check", await self._kms.wrap(await self._unwrap(kept, CHECK), CHECK), instead_of=kept)
+            value = await self._unwrap(kept, CHECK)
+            wrapped = await self._kms.wrap(value, CHECK)
+            if await self._kms.unwrap(wrapped, CHECK) != value:        # nobody new gets a key without it
+                raise KMSUnavailable("the KMS did not give back the test value it had just wrapped")
+            self._store.set_fact("check", wrapped, instead_of=kept)
 
     async def rewrap_all(self, before: float | None = None) -> dict[str, str]:
         """After the organization key was rotated, or moved to another KMS: every user key under the newest one. Give the
