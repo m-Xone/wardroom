@@ -13,13 +13,13 @@ to start the service if a route was added some other way.
 """
 from __future__ import annotations
 
-import hmac
 import re
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .db import NotFound
+from .signing import in_time, signed
 from .viewer import Viewer, Viewers
 
 PUBLIC, USER, MEMBER, STEWARD, ADMIN, HOST = "public", "user", "member", "steward", "admin", "host"
@@ -30,15 +30,6 @@ RECORDS = {"thread_id": ("threads", "thread"), "message_id": ("messages", "messa
            "app_id": ("apps", "app")}
 # parameters that name no record of a table: the handler looks these up through the caller's view
 OTHER = {"post_id", "role", "verb", "user_id"}
-
-
-def sign(key: bytes, what: str, nonce: str, about: str, body: bytes) -> str:
-    """What the two services put beside what they say to each other (stoa/stoa/gate.py has the same)."""
-    return hmac.new(key, f"{what}\n{nonce}\n{about}\n".encode() + body, "sha256").hexdigest()
-
-
-def signed(key: bytes, what: str, nonce: str, about: str, body: bytes, signature: str) -> bool:
-    return bool(key) and hmac.compare_digest(sign(key, what, nonce, about, body).encode(), signature.encode())
 
 
 class Routes:
@@ -59,7 +50,8 @@ class Routes:
                 return
             if access == HOST:
                 sent = request.headers
-                if not signed(self.host_key(), "ask", sent.get("x-gate-nonce", ""), request.url.path, await request.body(), sent.get("x-gate-sign", "")):
+                at = sent.get("x-gate-time", "")
+                if not in_time(at) or not signed(self.host_key(), "ask", sent.get("x-gate-nonce", ""), f"{at} {request.url.path}", await request.body(), sent.get("x-gate-sign", "")):
                     raise HTTPException(401, "This is for the app host.")
                 return
             user = getattr(request.state, "user", None)

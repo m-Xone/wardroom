@@ -384,8 +384,8 @@ address; the name is then only its namespace's, and two of them can use the same
 | `POST /api/gate/redeem` `{app, code, state}` | Stoa only: `{visit, to}`, or `403`. A code works once, within 10 seconds, for this app and state |
 | `POST /api/gate/check` `{app, visit}` | Stoa only, `visit` being the hash of what the browser has: `{ok, visitor?: {name, email, email_verified}}`. `visitor` is there if the app is to be told |
 
-The two sign what they say with `$STOA_HOME/gate-key`, which is never sent: `X-Gate-Nonce` and `X-Gate-Sign`, an HMAC-SHA256 over the direction, the nonce, the path
-(with the status, in answers) and the body.
+The two sign what they say with `$STOA_HOME/gate-key`, which is never sent: `X-Gate-Nonce`, `X-Gate-Time` (seconds since 1970, in questions) and `X-Gate-Sign`, an HMAC-SHA256
+over the direction, the nonce, the time and the path (or the path and the status, in answers) and the body. A question is good for 30 seconds.
 
 ### 1.6 Settings & system
 
@@ -892,7 +892,9 @@ On a shared install (`WARDROOM_OIDC_ISSUER` is set) apps and previews are at `<n
 request to one needs a visit (§1.5), requests with the headers of a proxy do not reach the API, `GET /api/health` also has `apps_url` and `services`, `/.wardroom/` on their hosts is Stoa's own, and there is no index. An app deployed in one of the two ways is not
 served in the other. Core says which it expects with `X-Stoa-Guarded: 1`; if that is not how Stoa runs, it answers `503`.
 
-Every `/api/*` call except `GET /api/health` requires `Authorization: Bearer <token>`; the token is the contents of
+Every `/api/*` call except `GET /api/health` requires `Authorization: Bearer <token>`, or a signature made with the token, which is how core calls: `X-Stoa-Nonce`, `X-Stoa-Time`,
+`X-Stoa-Body` (the SHA-256 of the body, or empty) and `X-Stoa-Sign` over these, the method, the path and the headers `X-Stoa-Manifest` and `X-Stoa-Guarded`; good once, for 30 seconds. An
+answer to a call with a nonce is signed as well, and core believes no other (`signing.py`); the token is the contents of
 `$STOA_HOME/token` (`STOA_HOME` defaults to `~/.local/share/stoa` on Linux, `~/Library/Application Support/Stoa`
 on macOS and `%LOCALAPPDATA%\Stoa` on Windows), shared with wardroom-core.
 

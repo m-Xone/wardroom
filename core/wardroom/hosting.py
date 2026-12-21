@@ -295,8 +295,8 @@ class Hosting:
     def may_open(self, user_id: str, label: str) -> dict | None:
         """{'tell'}: whether the app is told who is there. None if there is no such app, or they may not open it."""
         if label.startswith("p-"):
-            namespace = self._namespace_of_preview(label[2:])
-            return {"tell": False} if namespace and self._member(namespace, user_id) else None
+            row = self._sandbox_of_preview(label[2:])
+            return {"tell": False} if row and self._member(row["namespace_id"], user_id) else None
         row = self.db.one("SELECT id, namespace_id, everyone, tell_visitor FROM main.apps WHERE id=? AND gone_at IS NULL", label)
         # What somebody has for themselves rests while they are disabled, also for those they let in.
         if not row or self.db.val("SELECT 1 FROM main.namespaces n LEFT JOIN users u ON u.id=n.id WHERE n.id=? AND n.kind='private' AND COALESCE(u.status, '') != 'active'", row["namespace_id"]):
@@ -307,11 +307,11 @@ class Hosting:
     def _member(self, namespace_id: str, user_id: str) -> bool:
         return bool(self.db.val("SELECT 1 FROM members WHERE namespace_id=? AND user_id=?", namespace_id, user_id))
 
-    def _namespace_of_preview(self, preview_id: str) -> str | None:
+    def _sandbox_of_preview(self, preview_id: str) -> dict | None:
 
-        for r in self.db.all("SELECT s.previews, t.namespace_id FROM sandboxes s JOIN main.threads t ON t.id=s.thread_id WHERE s.previews != '[]' AND s.status != 'destroyed'"):
+        for r in self.db.all("SELECT s.previews, t.namespace_id, t.owner_id FROM sandboxes s JOIN main.threads t ON t.id=s.thread_id WHERE s.previews != '[]' AND s.status != 'destroyed'"):
             if any(p.get("id") == preview_id for p in json.loads(r["previews"])):
-                return r["namespace_id"]
+                return r
         return None
 
     # ------------------------------------------------------------------ the hand-over
@@ -368,7 +368,14 @@ class Hosting:
         allowed = self.may_open(user.id, label) if user and row and user.id == row["user_id"] else None
         if user is None or allowed is None or (allowed["tell"] and not self._told(user.id, label)):          # then they come by here again, and are told
             return {"ok": False}
-        return {"ok": True, **({"visitor": {"name": user.name, "email": user.email, "email_verified": user.email_verified}} if allowed["tell"] else {})}
+        return {"ok": True, "who": digest(user.id)[:16], "owner": digest(self._owner_of(label) or "")[:16], **({"visitor": {"name": user.name, "email": user.email, "email_verified": user.email_verified}} if allowed["tell"] else {})}
+
+    def _owner_of(self, label: str) -> str | None:
+        """Whose thread made it: what is open in all of their apps together has a limit."""
+        if label.startswith("p-"):
+            row = self._sandbox_of_preview(label[2:])
+            return row["owner_id"] if row else None
+        return self.db.val("SELECT created_by FROM main.apps WHERE id=?", label)
 
     # ------------------------------------------------------------------ what happens around apps
     def _only_shared(self) -> None:

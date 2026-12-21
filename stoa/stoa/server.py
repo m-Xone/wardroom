@@ -211,7 +211,7 @@ def create_app(
     manager = AppManager(config, store, docker, resolver, prober)
     previews = Previews(config, store)
     monitor = Monitor(config, store, docker, manager, previews, resolver)
-    proxy = Proxy(resolver)
+    proxy = Proxy(resolver, keep=not config.guarded)
     gate = Gate(config, key, manager.used, ask)
     router = Router(config, store, AdminApi(config, token, manager, previews, store), manager, previews, proxy, gate)
 
@@ -225,7 +225,8 @@ def create_app(
         log.info(
             "stoa ready",
             extra={"home": str(config.home), "bind": config.bind, "port": config.port, "engine": config.docker_bin,
-                   "runtime": config.runtime, "publish": config.publish, "guarded": config.guarded},
+                   "runtime": config.runtime, "publish": config.publish, "guarded": config.guarded,
+                   **({"open": gate.most} if config.guarded else {})},
         )  # fmt: skip
         yield
         if task is not None:

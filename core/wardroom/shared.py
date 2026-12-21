@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import html
 import re
+import secrets
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -128,7 +129,16 @@ background:Canvas;color:CanvasText;color-scheme:light dark}}main{{max-width:30re
 <body><main><h1>{title}</h1><p>{text}</p><p><a href="{at}">{link}</a></p></main></body></html>"""
 
 
-ASK = PAGE.replace('<p><a href="{at}">{link}</a></p>', '<form method="post" action="/auth/app">{fields}<button>Open it</button></form><p><a href="/">Do not open it</a></p>')
+ASK = PAGE.replace('<p><a href="{at}">{link}</a></p>', '<form method="post" action="/auth/app">{fields}<button disabled>Open it</button></form>{script}<p><a href="/">Do not open it</a></p>')
+
+
+# The button works once somebody has had the page before them for a second: another page may have opened it under a double click, or
+# behind its own window.
+AFTER_A_LOOK = """const b = document.querySelector('button'); let t;
+const look = () => { clearTimeout(t); b.disabled = true;
+  if (document.visibilityState === 'visible' && document.hasFocus()) t = setTimeout(() => { b.disabled = false; }, 1000); };
+for (const e of ['focus', 'blur', 'pageshow']) addEventListener(e, look);
+document.addEventListener('visibilitychange', look); look();"""
 
 
 def page(title: str, text: str, link: str, status: int = 200, at: str = "/auth/sign-in") -> HTMLResponse:
@@ -175,11 +185,12 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
             return answer(RedirectResponse("/auth/sign-in?" + urlencode({"to": f"/auth/app?{request.url.query}"}), 303), ())
         about = core.hosting.to_be_told(user.id, app)
         if about:
+            mark = secrets.token_urlsafe(16)
             fields = "".join(f'<input type="hidden" name="{k}" value="{html.escape(v)}">' for k, v in (("app", app), ("state", state), ("to", to)))
             text = (f"“{about['name']}” by {about['by']} is told who visits it. When you open it, it gets your name, {user.name or 'which is not known'}, and your address, "
                     f"{user.email or 'which is not known'}. You are asked this once for each app.")
-            told = HTMLResponse(ASK.format(title="This app is told who you are", text=html.escape(text), fields=fields))
-            told.headers["Content-Security-Policy"] = f"default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {core.hosting.url('enter')}; frame-ancestors 'none'; base-uri 'none'"
+            told = HTMLResponse(ASK.format(title="This app is told who you are", text=html.escape(text), fields=fields, script=f'<script nonce="{mark}">{AFTER_A_LOOK}</script>'))
+            told.headers["Content-Security-Policy"] = f"default-src 'none'; script-src 'nonce-{mark}'; style-src 'unsafe-inline'; form-action 'self' {core.hosting.url('enter')}; frame-ancestors 'none'; base-uri 'none'"
             answer(told, ())
             told.headers["Referrer-Policy"] = "same-origin"           # with none at all a browser does not say either where its form comes from
             return told

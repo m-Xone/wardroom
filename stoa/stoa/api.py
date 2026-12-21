@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
 import re
 import secrets
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -18,6 +20,7 @@ from .apps import AppManager, choose_runtime, describe_isolation
 from .archive import extract_archive
 from .config import Config
 from .errors import ApiError
+from .gate import FRESH_SECONDS, in_time, sign, signed
 from .manifest import parse_manifest_header, validate_name
 from .previews import ID_RE, Previews
 from .state import Store
@@ -56,6 +59,7 @@ class AdminApi:
     def __init__(self, config: Config, token: str, manager: AppManager, previews: Previews, store: Store) -> None:
         self._config = config
         self._store = store
+        self._nonces: dict[str, float] = {}  # of signed calls, until those are too old anyway
         self._token = token.encode("utf-8")
         self._manager = manager
         self._previews = previews
@@ -77,6 +81,13 @@ class AdminApi:
         """Serve one ``/api/*`` request. Every failure becomes ``{"error": ...}`` with a non-2xx status."""
         if self._config.guarded and any(name in request.headers for name in _VIA_PROXY):
             return json_response({"error": "not found"}, 404)
+        response = await self._handle(request)
+        nonce = request.headers.get("X-Stoa-Nonce")
+        if nonce and isinstance(response.body, bytes):  # so that whoever asked knows it was this service that answered
+            response.headers["X-Stoa-Sign"] = sign(self._token, "answer", nonce, f"{request.raw_path} {response.status}", response.body)
+        return response
+
+    async def _handle(self, request: web.Request) -> web.Response:
         try:
             return await self._dispatch(request)
         except ApiError as exc:
@@ -109,9 +120,24 @@ class AdminApi:
         return json_response({"error": "not found"}, 404)
 
     def _authorized(self, request: web.Request) -> bool:
+        """The token, or something signed with it. Wardroom signs: if another program is on this port, it does not get the token."""
+        if "X-Stoa-Sign" in request.headers:
+            return self._signed(request)
         scheme, _, credentials = request.headers.get("Authorization", "").partition(" ")
         supplied = credentials.strip().encode("utf-8")
         return scheme.lower() == "bearer" and hmac.compare_digest(supplied, self._token)
+
+    def _signed(self, request: web.Request) -> bool:
+        nonce, at, body, manifest, guarded, signature = (request.headers.get(f"X-Stoa-{name}", "") for name in ("Nonce", "Time", "Body", "Manifest", "Guarded", "Sign"))
+        about = f"{at} {request.method} {request.raw_path} {body} {manifest} {guarded}"
+        if not nonce or not in_time(at) or not signed(self._token, "call", nonce, about, b"", signature):
+            return False
+        now = time.monotonic()
+        self._nonces = {n: until for n, until in self._nonces.items() if until > now}
+        if nonce in self._nonces:  # once is all it is good for
+            return False
+        self._nonces[nonce] = now + 3 * FRESH_SECONDS
+        return True
 
     # -- handlers ----------------------------------------------------------------------------------
 
@@ -210,16 +236,23 @@ class AdminApi:
             await asyncio.to_thread(_cleanup, upload, staged)
 
 
+def _as_signed(request: web.Request, digest: str) -> None:
+    if "X-Stoa-Sign" in request.headers and request.headers.get("X-Stoa-Body") != digest:
+        raise ApiError(400, "the request body is not the one that was signed")
+
+
 async def _receive(request: web.Request, destination: Path, limit: int) -> None:
     """Stream the request body to `destination`, refusing to read more than `limit` bytes."""
     loop = asyncio.get_running_loop()
-    received = 0
+    received, digest = 0, hashlib.sha256()
     with open(destination, "wb") as handle:
         async for chunk in request.content.iter_chunked(_UPLOAD_CHUNK):
             received += len(chunk)
+            digest.update(chunk)
             if received > limit:
                 raise ApiError(413, f"upload is larger than the {limit // (1024 * 1024)} MB limit")
             await loop.run_in_executor(None, handle.write, chunk)
+    _as_signed(request, digest.hexdigest())
     if received == 0:
         raise ApiError(400, "request body is empty; expected a gzip tarball of the app directory")
 
@@ -232,6 +265,7 @@ def _cleanup(upload: Path, staged: Path) -> None:
 async def _json_object(request: web.Request) -> dict[str, Any]:
     """The request body as a JSON object; an empty body counts as ``{}``."""
     raw = await request.read()
+    _as_signed(request, hashlib.sha256(raw).hexdigest())
     if not raw.strip():
         return {}
     try:

@@ -172,7 +172,7 @@ To see that the proxy works, open `https://anything.apps.example.net`: “Nothin
   for what is open at the time. It ends with the Wardroom session, too: whoever only uses an app is sent to sign in again after 8 hours, which most
   providers do without asking.
 * **An app learns who its visitors are only if that is turned on for it.** Everybody is told so by Wardroom before they open it for the first time, also if they
-  come by a link, and can turn back. The app then gets `X-Wardroom-Name` and `X-Wardroom-Email`, both
+  come by a link, and can turn back. (The button on that page works after a second.) The app then gets `X-Wardroom-Name` and `X-Wardroom-Email`, both
   percent-encoded, and `X-Wardroom-Email-Verified` (`yes` or `no`) with every request.
 * **When a thread is deleted**, its apps stay with the namespace, where a manager can delete them. **When somebody leaves**, so do theirs. **When somebody is
   disabled**, the apps in their private namespace stop and are closed to everybody, and come back with them. When their private data
@@ -186,8 +186,12 @@ To see that the proxy works, open `https://anything.apps.example.net`: “Nothin
   cannot get in anywhere with that or read another's, but others may trip over them: they can take the place of an app's own cookie of the same name, unless that begins with
   `__Host-`, and very many or large ones make requests fail until the browser's cookies for the apps' domain are cleared. Apps have no service workers here.
 * **WebSockets** carry messages of up to 1 MB, without compression, and 12 can be open for each visitor of an app.
+* **At most 150 requests can be open at a time in one app,** live connections included, 120 for one visitor in all apps, and 300 in all apps of one owner. Whoever comes after
+  that is told so (`503`). If the system allows Stoa fewer than about 1,800 open files, it is less: with 1,024, which some service managers set, it is 102 for an app. Stoa's log says
+  at its start how much it is. `LimitNOFILE=65536` in the unit, or the like, gives it room.
 * **If the app host has apps that the database does not know,** as after an older copy of the database was put back, they are stopped, administrators are told, and they
-  are deleted with their data after 30 days in which that stayed so.
+  are deleted with their data after 30 days in which that stayed so. Once the newest database is back they are known again, and stay stopped until somebody starts them
+  on the Apps page. **A Wardroom that is started by mistake with an empty data folder,** beside the right Stoa, knows none of its apps, and has stopped all of them within about a minute.
 
 ### Trying a service app and a preview for the first time
 

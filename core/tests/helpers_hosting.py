@@ -4,9 +4,11 @@ was sent, and says the word that belongs to the host it was asked by."""
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import re
 import sys
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from http.cookies import SimpleCookie
@@ -55,11 +57,12 @@ class AppHost:
         status, _, text = await self.signed_ask(path, body)
         return status, json.loads(text)
 
-    async def signed_ask(self, path: str, body: dict, key: bytes | None = None, **changes):
+    async def signed_ask(self, path: str, body: dict, key: bytes | None = None, at: float = 0, **changes):
         """As the gate asks, and what Browser.ask answers."""
         from test_shared import Browser
         key = self.stoa.config.gate_key_path.read_text().encode() if key is None else key
-        headers = {"host": "127.0.0.1:7700", "x-gate-nonce": "n1", "x-gate-sign": sign(key, "ask", "n1", path, json.dumps(body).encode())}
+        headers = {"host": "127.0.0.1:7700", "x-gate-nonce": "n1", "x-gate-time": str(int(at or time.time()))}
+        headers["x-gate-sign"] = sign(key, "ask", "n1", f"{headers['x-gate-time']} {path}", json.dumps(body).encode())
         return await Browser(self.api).ask("POST", path, body, {**headers, **changes})
 
     async def upstream(self, request: web.Request) -> web.StreamResponse:
@@ -112,6 +115,12 @@ def with_apps(cfg, host: AppHost):
     return replace(cfg, apps_url=APPS, stoa_url=str(host.stoa.client.make_url("/")).rstrip("/"), stoa_token_path=host.stoa.config.token_path)
 
 
+def goes_on_to(text: str) -> str:
+    """Where the page after the hand-over leads."""
+    assert "location.replace(document.links[0].href)" in text and "code" not in text, text
+    return html.unescape(re.search(r'<a href="([^"]*)">Go on</a>', text)[1])
+
+
 class Visitor:
     """Somebody's browser, for Wardroom and for apps: cookies are kept by host, as browsers keep these."""
 
@@ -158,6 +167,9 @@ class Visitor:
                 label = urlsplit(url).hostname.partition(".")[0]
                 status, head, text = await self.post_code(label, dict(re.findall(r'name="(\w+)" value="([^"]*)"', form[2])))
                 parts = urlsplit(url)
+                if status == 200:                                              # and this one goes on by itself
+                    url = f"https://{parts.netloc}{goes_on_to(text)}"
+                    continue
             if status != 303:
                 return status, head, text
             location = head.get("Location") or head.get("location")

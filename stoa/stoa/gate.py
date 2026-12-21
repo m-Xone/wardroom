@@ -63,8 +63,39 @@ MAX_ANSWERS = 10_000
 _RANDOM = re.compile(r"[A-Za-z0-9_-]{43}")
 _LABEL = re.compile(r"app-[a-z0-9]{10}|p-[a-z0-9]{6,8}")
 ENTER = "enter"  # the host name that the code goes through
-#: What can be open at a time. Each WebSocket may hold a message in memory on both sides (`proxy.WS_MESSAGE`).
-MAX_OPEN = {"visit": (120, 12), "app": (600, 120), "all": (4000, 800)}  # whose: (requests, WebSockets among them)
+FRESH_SECONDS = 30  # how long something signed is good for
+#: What can be open at a time: whose, then (requests, WebSockets among them). A visitor and an owner are counted over all apps. Each
+#: WebSocket may hold a message in memory on both sides (`proxy.WS_MESSAGE`).
+MAX_OPEN = {"visit": (100, 12), "visitor": (120, 40), "app": (150, 120), "owner": (300, 240), "all": (4000, 800)}
+RESERVE = 256  # open files kept for asking Wardroom, running the engine's program, logs and connections that are between two requests
+
+
+def open_files() -> int:
+    """How many files and connections this process may have open, after raising that as far as the system lets it. 0: no limit known."""
+    try:
+        import resource
+    except ImportError:  # Windows
+        return 0
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    for wanted in (65_536, 10_240):  # some systems refuse more than they can do, though they name no limit
+        wanted = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+        if soft == resource.RLIM_INFINITY or wanted <= soft:
+            break
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+            break
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    return 0 if soft == resource.RLIM_INFINITY else soft
+
+
+def most_open(files: int) -> dict[str, tuple[int, int]]:
+    """`MAX_OPEN`, as far as there are files for it. Each request takes two, and its connection may stay a while when it is done. No app has more
+    than a third of what there is, and no owner more than half, however little it is."""
+    everything = MAX_OPEN["all"][0]
+    if files:
+        everything = max(6, min(everything, (files - RESERVE) * 2 // 5))
+    shares = {"all": everything, "owner": everything // 2, "app": everything // 3}
+    return {kind: (min(most, shares.get(kind, everything // 3)), sockets) for kind, (most, sockets) in MAX_OPEN.items()}
 
 
 def _key(name: str, kind: type) -> Any:
@@ -86,6 +117,8 @@ class Visit:
     """Somebody who may open the app. The name and address are there only if the app is to be told them."""
 
     token: str
+    who: str = ""  # a name for the visitor and one for the app's owner that say nothing, to count what each has open
+    owner: str = ""
     name: str | None = None
     email: str | None = None
     verified: bool = False
@@ -103,6 +136,7 @@ class Gate:
         self._key = key
         self._used = used
         self._open: Counter[tuple[str, str, bool]] = Counter()
+        self.most = most_open(open_files())
         self._ask = ask or self._over_http
         self._client: aiohttp.ClientSession | None = None
         self._answers: OrderedDict[tuple[str, str], _Answer] = OrderedDict()
@@ -117,8 +151,8 @@ class Gate:
     async def _over_http(self, path: str, body: dict[str, str]) -> tuple[int, dict[str, Any]]:
         if self._client is None:
             self._client = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5), cookie_jar=aiohttp.DummyCookieJar())
-        raw, nonce = json.dumps(body).encode(), secrets.token_hex(16)
-        headers = {"X-Gate-Nonce": nonce, "X-Gate-Sign": sign(self._key, "ask", nonce, path, raw), "Content-Type": "application/json"}
+        raw, nonce, at = json.dumps(body).encode(), secrets.token_hex(16), str(int(time.time()))
+        headers = {"X-Gate-Nonce": nonce, "X-Gate-Time": at, "X-Gate-Sign": sign(self._key, "ask", nonce, f"{at} {path}", raw), "Content-Type": "application/json"}
         async with self._client.post(self._config.core_url + path, data=raw, headers=headers, allow_redirects=False) as response:
             said = await _read(response.content, 16_384)
             if not signed(self._key, "answer", nonce, f"{path} {response.status}", said, response.headers.get("X-Gate-Sign", "")):
@@ -161,7 +195,7 @@ class Gate:
         visit = None
         if answer.get("ok") is True:
             told = answer.get("visitor") or {}
-            visit = Visit(token, told.get("name"), told.get("email"), told.get("email_verified") is True)
+            visit = Visit(token, str(answer.get("who") or ""), str(answer.get("owner") or ""), told.get("name"), told.get("email"), told.get("email_verified") is True)
         self._answers[key] = _Answer(at, visit)
         self._answers.move_to_end(key)
         while len(self._answers) > MAX_ANSWERS:
@@ -242,7 +276,11 @@ class Gate:
             said = "Wardroom is not answering." if status >= 500 else "The way in was used already, or it took too long."
             response: web.Response = html_response(pages.try_again_page(said), 503 if status >= 500 else 403)
         else:
-            response = _redirect(here(str(answer.get("to") or "/")))
+            # Not a redirect: to a browser that would still be the form being sent, which may only lead to this app. The app's first
+            # page may well send somebody elsewhere, to sign in for one.
+            mark = secrets.token_urlsafe(16)
+            policy = f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{mark}'; form-action 'none'; base-uri 'none'"
+            response = html_response(pages.go_on_page(here(str(answer.get("to") or "/")), mark), 200, {"Content-Security-Policy": policy, "Referrer-Policy": "no-referrer"})
             _set(response, VISIT_COOKIE, token, VISIT_SECONDS)
         _set(response, name, "", 0)
         return response
@@ -252,12 +290,15 @@ class Gate:
     async def attend(self, request: web.Request, label: str, visit: Visit, serving: Awaitable[web.StreamResponse]) -> web.StreamResponse:
         """Wait for `serving` to be done with the request, and cut the connection if the visit ends first."""
         socket = request.headers.get("Upgrade", "").lower() == "websocket"
-        whose = [("visit", visit.token), ("app", label), ("all", "")]
+        whose = [("visit", visit.token), ("visitor", visit.who), ("app", label), ("owner", visit.owner), ("all", "all")]
+        whose = [(kind, who) for kind, who in whose if who]
         for kind, who in whose:
-            most, sockets = MAX_OPEN[kind]
+            most, sockets = self.most[kind]
             if self._open[kind, who, False] + self._open[kind, who, True] >= most or (socket and self._open[kind, who, True] >= sockets):
                 if asyncio.iscoroutine(serving):
                     serving.close()
+                log.warning("too much is open", extra={"app": label, "whose": kind})
+                request[OURS] = True
                 return _plain(503, "Too much is open at the same time. Close other pages of this app, or try again in a moment.")
         for kind, who in whose:
             self._open[kind, who, socket] += 1
@@ -373,6 +414,12 @@ def sign(key: bytes, what: str, nonce: str, about: str, body: bytes) -> str:
 
 def signed(key: bytes, what: str, nonce: str, about: str, body: bytes, signature: str) -> bool:
     return bool(key) and hmac.compare_digest(sign(key, what, nonce, about, body).encode(), signature.encode("utf-8", "surrogateescape"))
+
+
+def in_time(at: str) -> bool:
+    """Whether something signed is from just now. Both services read the clock of the same machine. If that jumps while something is on its
+    way, it is refused once, and what comes next has the new time; a yes about a visitor lasts longer than that (`gate_stale`)."""
+    return at.isascii() and at.isdigit() and len(at) < 12 and abs(time.time() - int(at)) <= FRESH_SECONDS
 
 
 def _redirect(location: str) -> web.Response:

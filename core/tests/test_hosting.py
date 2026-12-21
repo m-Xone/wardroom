@@ -22,9 +22,10 @@ from wardroom.db import LOCAL, now  # noqa: E402
 from wardroom.oidc import ConfigError  # noqa: E402
 from wardroom.signin import SESSION_COOKIE, read_cookies  # noqa: E402
 
-from helpers_hosting import APPS, FRESH, PAGE, VISIT, Visitor, app_host, deploy, label_of, with_apps  # noqa: E402
+from helpers_hosting import APPS, FRESH, PAGE, VISIT, Visitor, app_host, deploy, goes_on_to, label_of, with_apps  # noqa: E402
 from helpers_oidc import provider, sync  # noqa: E402
 from stoa.gate import sign, signed  # noqa: E402
+from stoa.server import GATE  # noqa: E402
 from test_shared import BOB, PUBLIC, ROOT, Browser, Install, me  # noqa: E402
 
 ANN = {"sub": "ann-1", "email": "ann@example.com", "name": "Ann", "groups": []}
@@ -82,8 +83,9 @@ async def place(tmp_path, **config_of_stoa):
 async def agree(visitor, label) -> str:
     """Open an app that is told who visits, read that, and go on. Returns what was said."""
     status, head, text = await visitor.open(label)
-    assert status == 200 and "is told who visits it" in text and "script" not in text, text
+    assert status == 200 and "is told who visits it" in text and "<button disabled>" in text and "}, 1000)" in text, text
     assert "form-action 'self' https://enter.apps.example.net/;" in head["content-security-policy"] and "frame-ancestors 'none'" in head["content-security-policy"]
+    assert f"<script nonce=\"{re.search(r"'nonce-([^']+)'", head['content-security-policy'])[1]}\">" in text
     assert head["referrer-policy"] == "same-origin"                # with `no-referrer` a browser sends `Origin: null`, which is refused
     fields = dict(re.findall(r'name="(\w+)" value="([^"]*)"', text))
     status, head, _ = await visitor.wardroom.ask("POST", "/auth/app", raw=urlencode(fields))
@@ -291,8 +293,9 @@ async def test_a_code_is_for_one_use_one_app_one_browser_and_ten_seconds(tmp_pat
             assert (await ann.post_code(a, fields, Origin=origin))[0] == 403
         assert (await ann.ask(a, "/.wardroom/enter?" + urlencode(fields), headers=PAGE))[0] == 404 and VISIT not in ann.cookies(a)
         kept = dict(ann.cookies(a))
-        status, head, _ = await ann.post_code(a, fields)
-        assert (status, head["Location"]) == (303, "/") and VISIT in ann.cookies(a)
+        status, head, text = await ann.post_code(a, fields)
+        assert (status, goes_on_to(text)) == (200, "/") and VISIT in ann.cookies(a) and head["Cross-Origin-Opener-Policy"] == "same-origin"
+        assert "script-src 'nonce-" in head["Content-Security-Policy"] and "form-action 'none'" in head["Content-Security-Policy"] and head["Cache-Control"] == "no-store"
         again = await it.come(ANN)
         again.jar[f"{a}.apps.example.net"] = dict(kept)                                       # everything the first one had, once more
         assert (await again.post_code(a, fields))[0] == 403 and VISIT not in again.cookies(a)
@@ -363,8 +366,8 @@ async def test_signing_in_comes_in_between_and_leads_back(tmp_path):
         assert status == 303 and head["location"].startswith("/auth/app?")
         status, head, _ = await late.wardroom.ask("GET", head["location"])
         q = {k: v[0] for k, v in parse_qs(urlsplit(head["location"]).query).items()}
-        status, head, _ = await late.post_code(label, {"code": q["code"], "state": q["state"]})
-        assert (status, head["Location"]) == (303, "/page?a=b") and (await late.ask(label, "/data"))[0] == 200
+        status, _, text = await late.post_code(label, {"code": q["code"], "state": q["state"]})
+        assert (status, goes_on_to(text)) == (200, "/page?a=b") and (await late.ask(label, "/data"))[0] == 200
 
 
 # ------------------------------------------------------------------ apps among each other, and what stays in the browser
@@ -501,12 +504,18 @@ async def test_the_gate_answers_the_app_host_alone(tmp_path):
         body = {"app": label, "visit": hosting_module.digest(ann.cookies(label)[VISIT])}
         status, head, text = await it.host.signed_ask("/api/gate/check", body)
         key = it.host.stoa.config.gate_key_path.read_text().encode()
-        assert json.loads(text) == {"ok": True} and signed(key, "answer", "n1", "/api/gate/check 200", text.encode(), head["x-gate-sign"])
-        good = sign(key, "ask", "n1", "/api/gate/check", json.dumps(body).encode())
-        for changes, status in (({"x-gate-sign": None}, 401), ({"x-gate-sign": ""}, 401), ({"x-gate-sign": "x"}, 401), ({"x-gate-nonce": "n2", "x-gate-sign": good}, 401),
+        said = json.loads(text)
+        assert said["ok"] is True and set(said) == {"ok", "who", "owner"} and not [v for v in said.values() if v in (ann.id, "Ann")] and signed(key, "answer", "n1", "/api/gate/check 200", text.encode(), head["x-gate-sign"])
+        at = str(int(time.time()))
+        good = sign(key, "ask", "n1", f"{at} /api/gate/check", json.dumps(body).encode())
+        assert (await it.host.signed_ask("/api/gate/check", body, **{"x-gate-time": at, "x-gate-sign": good}))[0] == 200
+        for late in (31, -31, 86_400):                                                      # caught, and asked again later
+            assert (await it.host.signed_ask("/api/gate/check", body, at=time.time() - late))[0] == 401
+        assert (await it.host.signed_ask("/api/gate/check", body, at=time.time() - 25))[0] == 200
+        for changes, status in (({"x-gate-sign": None}, 401), ({"x-gate-sign": ""}, 401), ({"x-gate-sign": "x"}, 401), ({"x-gate-nonce": "n2", "x-gate-time": at, "x-gate-sign": good}, 401), ({"x-gate-time": str(int(at) + 5), "x-gate-sign": good}, 401), ({"x-gate-time": "x"}, 401), ({"x-gate-time": None}, 401),
                                 ({"authorization": f"Bearer {it.host.stoa.token}", "x-gate-sign": None}, 401), ({"host": "wardroom.example"}, 403)):         # what comes through the public address is not from Stoa, signed or not
             assert (await it.host.signed_ask("/api/gate/check", body, **changes))[0] == status, changes
-        assert (await it.host.signed_ask("/api/gate/redeem", body, **{"x-gate-sign": good}))[0] == 401          # for another question
+        assert (await it.host.signed_ask("/api/gate/redeem", body, **{"x-gate-time": at, "x-gate-sign": good}))[0] == 401          # for another question
         assert (await it.host.signed_ask("/api/gate/check", body, key=b"wrong"))[0] == 401
         it.host.stoa.config.gate_key_path.write_text("")                                  # no key: that is nobody's signature
         assert (await it.host.signed_ask("/api/gate/check", body, key=b""))[0] == 401
@@ -611,6 +620,92 @@ async def test_a_visitor_is_told_before_an_app_learns_who_they_are(tmp_path):
         hidden = await it.app(ann, "hidden")
         await ann.wardroom.change("PATCH", f"/api/apps/{hidden}", {"tell_visitor": True})
         assert "planner" not in (await other.open(hidden))[2] and "hidden" not in (await other.open(hidden))[2]
+
+
+@sync
+async def test_wardroom_sends_no_token_and_believes_nobody_but_stoa(tmp_path):
+    """Another program is at Stoa's address: it learns nothing it could use, gets no files, and is not believed. Then what was sent to Stoa is tried again."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    async with place(tmp_path) as it:
+        ann = await it.come(ANN)
+        label, token, cfg = await it.app(ann), it.host.stoa.token, it.core.cfg
+        heard = []
+
+        async def impostor(request):
+            heard.append((request.method, request.raw_path, dict(request.headers), await request.read()))
+            return web.json_response([] if request.path == "/api/apps" else {"ok": True, "apps_url": APPS}, headers={"X-Stoa-Sign": "0" * 64})
+        other = web.Application()
+        other.router.add_route("*", "/{tail:.*}", impostor)
+        server = TestServer(other)
+        await server.start_server()
+        it.core.stoa.cfg = replace(cfg, stoa_url=f"http://127.0.0.1:{server.port}")
+        with pytest.raises(hosting_module.StoaError, match="is not this install's Stoa"):
+            await it.core.stoa.apps()
+        assert (await ann.wardroom.get("/api/apps"))[1]["available"] is False
+        folder = it.core.cfg.workspace(await it.thread(ann)) / "x"
+        folder.mkdir(parents=True)
+        (folder / "f").write_text("zebrafinch")
+        with pytest.raises(hosting_module.StoaError):
+            await it.core.stoa.deploy(label, folder, {"kind": "static"})
+        with pytest.raises(hosting_module.StoaError):
+            await it.core.stoa.action(label, "stop")
+        assert len(heard) > 3 and token not in str(heard) and "PUT" not in [h[0] for h in heard]
+        method, path, headers, body = heard[-1]
+        assert (method, path) == ("POST", f"/api/apps/{label}/stop")
+
+        async def again(**changes):
+            sent = {**headers, "Host": "127.0.0.1:7800", **changes}
+            sent.pop("Content-Length", None)
+            async with it.host.stoa.client.session.request(method, it.host.stoa.url(changes.pop("path", path)), data=body, headers=sent) as r:
+                return r.status
+        assert await again(**{"X-Stoa-Time": str(int(time.time()) - 40)}) == 401 and await again(**{"X-Stoa-Body": "0" * 64}) == 401 and await again(**{"X-Stoa-Nonce": "x"}) == 401
+        assert await again(**{"X-Stoa-Guarded": ""}) == 401
+        assert await again() == 200 and await again() == 401                                    # within half a minute, and once
+        it.core.stoa.cfg = cfg
+        assert (await ann.wardroom.get("/api/apps"))[1]["apps"][0]["status"] == "stopped"
+        limits = {"memory_mb": 512, "disk_mb": 2048, "idle_minutes": 240, "max_running": 40}
+        real = it.core.stoa._http
+
+        async def other_body():                                                        # what was signed and what is sent
+            session = await real()
+
+            class Session:
+                def request(self, method, url, data=None, **kw):
+                    return session.request(method, url, data=data.replace(b"512", b"999") if data else data, **kw)
+            return Session()
+        it.core.stoa._http = other_body
+        with pytest.raises(hosting_module.StoaError, match="not the one that was signed"):
+            await it.core.stoa.set_limits(limits)
+        it.core.stoa._http = real
+        await it.core.stoa.set_limits(limits)
+        await server.close()
+
+
+@sync
+async def test_what_is_open_is_counted_by_visitor_and_by_owner(tmp_path):
+    async with place(tmp_path) as it:
+        ann, bob = await it.come(ANN), await it.come(BOB)
+        ns = await it.team(ann, bob)
+        apps = {name: await it.app(who, name, namespace=ns) for name, who in (("one", ann), ("two", ann), ("his", bob))}
+        gate = it.host.stoa.app[GATE]
+        gate.most = {**gate.most, "visitor": (3, 3), "owner": (4, 4), "app": (3, 3)}
+        for v in (ann, bob):
+            for label in apps.values():
+                await v.open(label)
+        second = await it.come(ANN)                                                        # the same person in another browser
+        await second.open(apps["one"])
+        held = [await ann.socket(apps["one"]), await ann.socket(apps["two"]), await second.socket(apps["one"])]
+        for v, label in ((ann, apps["his"]), (second, apps["one"])):
+            with pytest.raises(aiohttp.WSServerHandshakeError) as full:
+                await v.socket(label)
+            assert full.value.status == 503
+        held.append(await bob.socket(apps["two"]))                                          # the fourth in Ann's apps together
+        status, _, text = await bob.ask(apps["two"], "/data")
+        assert status == 503 and "Too much is open" in text
+        assert (await bob.ask(apps["his"], "/data"))[0] == 200
+        for ws in held:
+            await ws.close()
 
 
 # ------------------------------------------------------------------ previews

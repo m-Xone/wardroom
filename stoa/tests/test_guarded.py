@@ -435,7 +435,7 @@ async def test_headers_without_end_are_not_kept(tmp_path: Path) -> None:
 
 
 async def test_only_so_much_is_open_for_a_visitor_and_an_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gate, "MAX_OPEN", {"visit": (6, 2), "app": (9, 3), "all": (100, 50)})
+    monkeypatch.setattr(gate, "MAX_OPEN", {**gate.MAX_OPEN, "visit": (6, 2), "app": (9, 3), "all": (100, 50)})
 
     async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if b"/ws" in (await reader.readuntil(b"\r\n\r\n"))[:20]:
@@ -461,6 +461,89 @@ async def test_only_so_much_is_open_for_a_visitor_and_an_app(tmp_path: Path, mon
                 break
             await asyncio.sleep(0.02)
         assert not stoa.app[GATE]._open  # nothing is counted for ever
+
+
+def test_the_limits_go_by_the_files_there_are() -> None:
+    assert gate.most_open(0) == gate.MAX_OPEN == gate.most_open(65_536) and gate.MAX_OPEN["app"][0] == 150
+    for files in (300, 1024, 4096, 10_240):
+        most = {kind: n for kind, (n, _) in gate.most_open(files).items()}
+        assert 2 * most["all"] <= max(12, files - gate.RESERVE) and most["app"] * 3 <= most["all"] and most["owner"] * 2 <= most["all"] and max(most["visit"], most["visitor"]) * 3 <= most["all"]
+    assert gate.most_open(1024)["app"][0] == 102
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such limit")
+def test_as_many_files_as_the_system_allows() -> None:
+    code = ("import resource, sys; hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]; top = 2000 if hard == resource.RLIM_INFINITY else min(hard, 2000);"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (300, top)); from stoa.gate import open_files; print(open_files() == top, resource.getrlimit(resource.RLIMIT_NOFILE)[0] == top)")
+    done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30, check=True)
+    assert done.stdout.split() == ["True", "True"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such limit")
+async def test_one_app_does_not_use_up_the_files_of_all(tmp_path: Path) -> None:
+    """Six hundred answers of one app stay open. Another app answers, and the engine's program can still be run."""
+    flood = f"""
+import asyncio, aiohttp, sys
+async def main():
+    said = {{}}
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0)) as c:
+        async def one(i):
+            try:
+                r = await asyncio.wait_for(c.get(sys.argv[1], headers={{"Host": "{HOST}", "Cookie": "__Host-wardroom-app=" + chr(97 + i // 60) * 43}}), 20)
+                said[r.status] = said.get(r.status, 0) + 1
+            except Exception as e:
+                said[type(e).__name__] = said.get(type(e).__name__, 0) + 1
+        await asyncio.gather(*(one(i) for i in range(600)))
+        print(said, flush=True)
+        await asyncio.sleep(60)
+asyncio.run(main())
+"""
+    server = """
+import asyncio
+async def serve(r, w):
+    head = await r.readuntil(b"\\r\\n\\r\\n")
+    w.write(b"HTTP/1.1 200 OK\\r\\nContent-Length: 9\\r\\n\\r\\n" + (b"all of it" if b"/short" in head[:20] else b"x"))
+    await r.read()
+async def main():
+    s = await asyncio.start_server(serve, "127.0.0.1", 0, backlog=1000)
+    print(s.sockets[0].getsockname()[1], flush=True)
+    await s.serve_forever()
+import resource
+hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 4096) if hard != resource.RLIM_INFINITY else 4096, hard))
+asyncio.run(main())
+"""
+    resource = __import__("resource")
+    before = resource.getrlimit(resource.RLIMIT_NOFILE)
+    app = await asyncio.create_subprocess_exec(sys.executable, "-c", server, stdout=subprocess.PIPE)
+    visitors = None
+    try:
+        port = int(await app.stdout.readline())
+        other = "app-bbbbbbbbbb"
+        resolver = FakeResolver({f"stoa-app-{name}": Upstream("127.0.0.1", port) for name in (APP, other)})
+        async with guarded(tmp_path, resolver=resolver) as stoa:
+            for name in (APP, other):
+                await stoa.deploy(name, SERVICE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1024, before[1]))  # as on most systems, and here it cannot be raised
+            stoa.app[GATE].most = gate.most_open(1024)
+            visitors = await asyncio.create_subprocess_exec(sys.executable, "-c", flood.replace("import asyncio,", "import resource; resource.setrlimit(resource.RLIMIT_NOFILE, (2000, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))\nimport asyncio,"),
+                                                            str(stoa.url("/")), stdout=subprocess.PIPE)
+            try:
+                assert json.loads((await asyncio.wait_for(visitors.stdout.readline(), 40)).decode().replace("200", '"200"').replace("503", '"503"')) == {"200": 102, "503": 498}
+                status, _, body = await asyncio.wait_for(stoa.get(f"{other}.apps.example.net", "/short", headers=COOKIE), 10)
+                assert (status, body) == (200, b"all of it")
+                child = await asyncio.create_subprocess_exec(sys.executable, "-c", "print(1)", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                assert (await child.communicate())[0].strip() == b"1"
+            finally:  # before Stoa is stopped, which waits for what is open
+                app.kill()
+                visitors.kill()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, before)
+        for process in (app, visitors):
+            if process is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
 
 
 async def test_a_visitor_can_send_bytes_that_are_no_text(tmp_path: Path) -> None:

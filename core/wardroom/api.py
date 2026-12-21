@@ -32,8 +32,9 @@ from .orchestrator import OrchestrationError
 from .own_keys import ORGANIZATION
 from .sandbox import SandboxError, confine
 from .secretfile import write_private
-from .routes import ADMIN, HOST, MEMBER, PUBLIC, RECORDS, STEWARD, USER, Routes, known, sign
+from .routes import ADMIN, HOST, MEMBER, PUBLIC, RECORDS, STEWARD, USER, Routes, known
 from .safefs import Tree
+from .signing import sign
 from .stoa_client import StoaError
 from .store import Conflict, NotFound, transcript_item
 from .timeline import mission_timeline

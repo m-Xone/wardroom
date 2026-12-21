@@ -680,7 +680,7 @@ missions, threads, and restarts of the core.
     without access is answered the same whether or not there is such an app.
   * *The way in.* Stoa sends the browser to `/auth/app` with a `state`, whose origin stays behind in a cookie. Wardroom looks at its own session and at who
     may open the app, and sends the browser on with a code, to `enter.<apps>`. No app is there. The page there posts the code to the app's host, whose scripts therefore never find it in an
-    address, whatever they do to the request. Stoa has the code redeemed by Wardroom directly, and the browser gets a *visit*: a random value in
+    address, whatever they do to the request. A second small page then goes on to the app: a redirect would still belong to the form, which may lead nowhere else. Stoa has the code redeemed by Wardroom directly, and the browser gets a *visit*: a random value in
     a `__Host-` cookie, HttpOnly, for that one host. A code works once, for ten seconds, for that app and that browser. Neither Wardroom's session nor the visit is in any address.
     All of `/auth/` is answered with `Cross-Origin-Opener-Policy: same-origin`, so whoever opened the window loses hold of it.
   * *Every request is asked about.* Stoa has no copy of who may do what. It asks Wardroom and uses the answer for two seconds; for a WebSocket or a stream it
@@ -694,6 +694,8 @@ missions, threads, and restarts of the core.
     `walls.py` has a container try, before one starts and every ten minutes, whether the host, the private networks and the metadata address are out of reach. `ops/firewall.sh`
     refuses one address at the end of its rules, by which the container sees that they are in force. Each app has an address of its own for as long as it exists.
   * *What is kept in memory* for an app or a visitor has a limit: messages of WebSockets, headers, the number of open connections. Bodies are passed on as they come.
+    How much can be open goes by the open files that the system allows Stoa, which raises that as far as it may and keeps some for Docker and Wardroom. An app gets a third at most, and
+    all apps of one owner together half.
   * *Shares of the machine.* Apps have limits for number, memory and disk, and stop when nobody uses them; the next visit starts them again (`Settings → Limits`).
   * An app deployed where people sign in is not served by a Stoa that runs without, nor the other way round. Core and Stoa compare how they are set up on every call.
   * An app is deleted here first, which closes it, and then by Stoa. A deploy looks again when it is done whether its app was deleted meanwhile. Apps that Stoa has and the database does not
@@ -711,7 +713,7 @@ missions, threads, and restarts of the core.
   one or disabling the other works at once. Who is an administrator is what the provider said at the last sign-in. Only the
   public address is answered, and changes need its `Origin`.
 * Hosted apps on a shared install are another site than Wardroom, get no session of its, and are asked about on every request (§8). The two services sign what
-  they say to each other about visitors with a key that is never sent, so that a program on the other's port learns nothing and lets nobody in; what comes to `/api/gate/` through the public address is refused even with it.
+  they say to each other with secrets that are never sent (`signing.py`), so that a program on the other's port learns nothing and is not believed, on local installs too; what comes to `/api/gate/` through the public address is refused even with it.
 * Pages run only the app's own script files, on every install: `script-src 'self'`, and no page may be framed.
 * Every record belongs to a user, and the API reads only through the caller's own view of the database (§10, Namespaces and owners).
   An install without sign-in has one user, `local`, who is its administrator.
@@ -798,6 +800,7 @@ core/wardroom/          the control plane
   sandbox_probe.py      `python -m wardroom.sandbox_probe`: the tier in force, as JSON
   egress.py             the egress policy: validation, the proxy's policy file and container, its decision log
   stoa_client.py        client for Stoa
+  signing.py            what core and Stoa sign their calls to each other with
   hosting.py            hosted apps: whose they are, who may open them, the way in from Wardroom to an app's host
   api.py                REST + SSE + static web app
   routes.py             who may call each route: public, any user, members of the record's namespace, its stewards, administrators

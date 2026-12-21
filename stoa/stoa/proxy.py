@@ -150,8 +150,10 @@ class DockerResolver:
 
 
 class Proxy:
-    def __init__(self, resolver: Resolver) -> None:
+    def __init__(self, resolver: Resolver, *, keep: bool = True) -> None:
+        """`keep`: connections to apps stay open for the next request. Where open files are counted (gate.py) they do not."""
         self._resolver = resolver
+        self._keep = keep
         self._client: aiohttp.ClientSession | None = None
 
     async def start(self) -> None:
@@ -159,7 +161,7 @@ class Proxy:
         self._client = aiohttp.ClientSession(
             auto_decompress=False,
             cookie_jar=aiohttp.DummyCookieJar(),
-            connector=aiohttp.TCPConnector(limit=0),
+            connector=aiohttp.TCPConnector(limit=0, force_close=not self._keep),
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=5.0, sock_read=300.0),
             skip_auto_headers=("User-Agent", "Accept", "Accept-Encoding", "Content-Type"),
         )
