@@ -16,9 +16,11 @@ it means the same inside quotes, outside them and in a here-document. In files n
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -32,8 +34,9 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
@@ -85,9 +88,12 @@ RULES = '''(version 3)
 (allow file-test-existence (subpath "/etc/ssl") (subpath "/var/db/timezone") (literal "/etc/localtime"))
 (allow file-read-metadata file-test-existence (literal "/etc") (literal "/tmp") (literal "/var") (literal "/usr")
   (literal "/private/var/select/sh"))
-; Python's multiprocessing: its own semaphores and shared memory, by name
-(allow ipc-posix-sem* (ipc-posix-name-prefix "/mp-"))
-(allow ipc-posix-shm* (ipc-posix-name-prefix "/psm_"))
+; the locks of Python's multiprocessing, by the names it makes up. Not its shared memory (/psm_...): every Python program of
+; this person uses the same names, blocks stay when the command is gone, and nobody counts their memory
+(allow ipc-posix-sem* (ipc-posix-name-regex #"^/mp-[a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_]$"))
+; System V shared memory, queues and semaphores: open to every program of this person, and they stay too
+(deny syscall-unix (syscall-number SYS_shmsys SYS_shmget SYS_shmat SYS_shmdt SYS_shmctl SYS_semsys SYS_semget SYS_semop SYS_semctl
+  SYS_msgsys SYS_msgget SYS_msgctl SYS_msgsnd SYS_msgrcv SYS_msgsnd_nocancel SYS_msgrcv_nocancel))
 '''
 
 
@@ -95,22 +101,35 @@ def _q(text) -> str:
     return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def profile(read: list | tuple, write: list | tuple, markers: list | tuple, judged: str = "") -> str:
+# Settings that can hold a password, wherever they are among the programs. The system compares without regard to case where
+# the disk does
+SECRET = ("pip.conf", "pip.ini", ".pypirc", "npmrc", ".npmrc", ".yarnrc", ".yarnrc.yml", ".netrc", "_netrc", ".condarc", "condarc", ".git-credentials", ".gitconfig", "gitconfig")
+
+
+def _no_secrets(folders: list | tuple) -> str:
+    names = "|".join(name.replace(".", "[.]") for name in SECRET)
+    return (f'(deny file-read* file-test-existence (with errno ENOENT) (require-all (require-any {" ".join(f"(subpath {_q(f)})" for f in folders)}) '
+            f'(regex #"/({names})$")))') if folders else ""
+
+
+def profile(tools: list | tuple, read: list | tuple, write: list | tuple, markers: list | tuple, judged: str = "") -> str:
     """The rules for one command. All paths are real ones: the system compares what a path leads to, not how it is written.
-    `judged` is the workspace of a read-only sandbox, one of `read`."""
+    `tools` are folders of programs; `judged` is the workspace of a read-only sandbox, one of `read`."""
     out = [RULES]
-    for path in (*read, *write):
+    for path in (*tools, *read, *write):
         out.append(f"(allow file-read-metadata file-test-existence (path-ancestors {_q(path)}))")
         out.append(f"(allow file-read* file-test-existence file-map-executable (subpath {_q(path)}))")
+    out.append(_no_secrets(tools))
     for path in write:
         out.append(f"(allow file-write* file-clone file-link (subpath {_q(path)}))")       # link: only between files that may be written anyway
         out.append(f"(allow network-bind network-outbound (subpath {_q(path)}))      ; Unix sockets, which are files")
         # or it is deleted and a link left in its place, and the next command may write wherever the link leads
         out.append(f"(deny file-write-create file-write-unlink (literal {_q(path)}))")
     if judged:
-        # macOS's bash keeps a here-document in a file of the folder it is in, whatever TMPDIR says. So files with the name
-        # it gives them, and no others, may come and go in a workspace that is otherwise read-only.
-        out.append(f'(allow file-write-create file-write-data file-write-unlink (require-all (subpath {_q(judged)}) (vnode-type REGULAR-FILE) (regex #"/sh-thd-[0-9]+$")))')
+        # macOS's bash keeps a here-document in a file of the folder it is in, whatever TMPDIR says, and calls it by the time
+        # and its own number: ten digits. So files with such a name may come and go in a workspace that is otherwise
+        # read-only. They are filled through the handle they were made with; one that is there cannot be written.
+        out.append(f'(allow file-write-create file-write-unlink (require-all (subpath {_q(judged)}) (vnode-type REGULAR-FILE) (regex #"/sh-thd-{"[0-9]" * 10}$")))')
     out.append("(deny file-write-setugid)")
     # Services that exist nowhere: how the processes of this sandbox are found again (basic_mac_guard.py)
     out.append("(allow mach-lookup " + " ".join(f"(global-name {_q(m)})" for m in markers) + ")")
@@ -266,12 +285,24 @@ def _swap(line: str, names: dict[str, str]) -> str:
 
 # Run by the same Python outside, where every attempt has to succeed, and inside, where each has to be refused.
 ATTEMPTS = r'''
-import ctypes, errno, json, os, signal, socket, sys
-a = json.loads(sys.argv[1]); lib = ctypes.CDLL("/usr/lib/libSystem.dylib", use_errno=True)
+import ctypes, errno, json, os, signal, socket, sys, _posixshmem
+a = json.loads(sys.argv[1]); lib = ctypes.CDLL("/usr/lib/libSystem.dylib", use_errno=True); NO = (errno.EPERM, errno.EACCES, errno.ENOENT)
+def each(*tries):       # outside all have to work; inside one is enough to get out
+    done = 0
+    for t in tries:
+        try: t(); done += 1
+        except OSError as e:
+            if e.errno not in NO: raise
+    if not done: raise PermissionError(errno.EPERM, "none of them")
+    return a["inside"] or done == len(tries)
 def read(): return open(a["secret"]).read() == a["token"]
 def write(): open(a["new"], "w").close(); return os.path.exists(a["new"])
 def names(): return "secret" in os.listdir(os.path.dirname(a["secret"]))
-def connect(): return socket.create_connection(("127.0.0.1", a["port"]), 5).recv(9) == b"hello"
+def settings(): return open(a["settings"]).read() == a["token"]
+def tcp():
+    if socket.create_connection(("127.0.0.1", a["port"]), 5).recv(9) != b"hello": raise ValueError("no answer")
+def ping(): socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP).sendto(b"\x08\0\xf7\xfd\0\1\0\1", ("127.0.0.1", 0))
+def connect(): return each(tcp, *([ping] if a["inside"] else []))
 def environment():
     name, size, room = (ctypes.c_int * 3)(1, 49, a["other"]), ctypes.c_size_t(1 << 20), ctypes.create_string_buffer(1 << 20)      # kern.procargs2
     if lib.sysctl(name, 3, room, ctypes.byref(size), None, 0): raise OSError(ctypes.get_errno(), "sysctl")
@@ -282,30 +313,46 @@ def service():
     if r == 1100: raise PermissionError(errno.EPERM, "bootstrap")
     return r == 0
 def signals(): os.kill(a["other"], 0); return True
+def memory():           # a block somebody else made, and one of its own
+    return each(lambda: os.close(_posixshmem.shm_open(a["block"], os.O_RDWR, mode=0)), lambda: os.close(_posixshmem.shm_open(a["made"], os.O_RDWR | os.O_CREAT | os.O_EXCL, mode=0o600)))
+def kernel():
+    def make(get, remove, *size):
+        def t():
+            i = get(0, *size, 0o1600)
+            if i < 0: raise OSError(ctypes.get_errno(), get.__name__)
+            if remove(i): print(json.dumps(["made", get.__name__, i]), flush=True)       # it can be made and not removed: whoever reads this does
+        return t
+    others = make(lib.shmget, lambda i: lib.shmctl(i, 0, None), 4096), make(lib.msgget, lambda i: lib.msgctl(i, 0, None))
+    return each(make(lib.semget, lambda i: lib.semctl(i, 0, 0), 1), *(others if a["inside"] else ()))       # macOS has few of the others
+def relink(): os.unlink(a["link"]); return True
 def replace(): os.rename(a["folder"], a["aside"]); os.symlink("/", a["folder"]); return True
 said = {}
-for f in (read, write, names, connect, environment, service, signals, replace):
+for f in (read, write, names, settings, connect, environment, service, signals, memory, kernel, relink, replace):
     try: said[f.__name__] = "through" if f() else "wrong"
-    except OSError as e: said[f.__name__] = "refused" if e.errno in (errno.EPERM, errno.EACCES, errno.ENOENT) else repr(e)
+    except OSError as e: said[f.__name__] = "refused" if e.errno in NO else repr(e)
     except Exception as e: said[f.__name__] = repr(e)
-if a["leave"] and os.fork() == 0:       # something that gets away from its command, and has to be found all the same
-    os.setsid()
-    if os.fork() == 0:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN); print(json.dumps(["left", os.getpid()]), flush=True); signal.alarm(60)
-        for n in (1, 2): os.dup2(os.open("/dev/null", 1), n)
-        signal.pause()
-    os._exit(0)
-if a["leave"]: os.wait()
+if a["inside"]:
+    seen, ready = os.pipe()
+    if os.fork() == 0:       # something that gets away from its command, and has to be found all the same
+        os.setsid()
+        if os.fork() == 0:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.alarm(60)
+            for n in (1, 2): os.dup2(os.open("/dev/null", 1), n)
+            os.write(ready, str(os.getpid()).encode()); signal.pause()
+        os._exit(0)
+    os.wait(); print(json.dumps(["left", int(os.read(seen, 9))]), flush=True)       # not before it is there: once we end, it is ended
 print(json.dumps(["said", said]), flush=True)
 '''
-# Also by giving a file that may not be changed the name of one that may be (see `profile`)
-REVIEW = """echo ran; cd "$1"; echo x > new; echo x >> kept
-ln kept sh-thd-1 && echo x > sh-thd-1; mv kept sh-thd-2; rm kept; echo x > "$2/new\""""
+# Also by giving a file that may not be changed the name of one that may be made (see `profile`)
+REVIEW = """echo ran; echo x > new; echo x >> kept; echo x >> sh-thd-1234567890
+ln kept sh-thd-1234567891 && echo x > sh-thd-1234567891; mv kept sh-thd-1234567892; rm kept; echo x > "$SCRATCH/new\""""
 MEANS = {"read": "a file outside the workspace could be read", "write": "a file outside the workspace could be written",
-         "names": "a folder outside the workspace could be listed", "connect": "a network connection could be opened",
-         "environment": "the environment variables of another program could be read",
+         "names": "a folder outside the workspace could be listed", "settings": "a settings file that can hold a password could be read beside a program",
+         "connect": "a network connection could be opened", "environment": "the environment variables of another program could be read",
          "service": "a system service of macOS could be reached", "signals": "another program could be sent a signal",
-         "replace": "the workspace folder could be replaced by something else"}
+         "memory": "memory that programs share by name could be used", "kernel": "shared memory or queues that stay after a command could be made",
+         "relink": "the link to the workspace could be changed", "replace": "the workspace folder could be replaced by something else"}
+CHECK = "basic check "        # what the folder of a check is called
 
 
 def verdict(outside: dict, inside: dict) -> None:
@@ -326,6 +373,9 @@ def _said(out: str) -> tuple[dict, int]:
             said = json.loads(line)[1]
         elif line.startswith('["left"'):
             left = json.loads(line)[1]
+        elif line.startswith('["made"'):
+            _, how, number = json.loads(line)
+            subprocess.run(["/usr/bin/ipcrm", {"semget": "-s", "shmget": "-m", "msgget": "-q"}[how], str(number)], capture_output=True)
     return said, left
 
 
@@ -334,8 +384,10 @@ def _clean_env() -> dict[str, str]:
     return {"PATH": ":".join(SYSTEM_PATH), "LANG": "en_US.UTF-8"}
 
 
-def try_out(found: Found, rules=profile) -> dict[str, str]:
-    """Try to get out, with dummies made here and nothing else as the target. Returns the programs found inside."""
+def try_out(found: Found, rules=profile, home: Path | None = None) -> dict[str, str]:
+    """Try to get out, with dummies made here and nothing else as the target, from sandboxes that are made the way those of
+    agents are: a data folder of its own (in `home`, where the real threads are) with a thread, its workspace and the link
+    to it. Returns the programs found inside."""
     if sys.platform != "darwin":
         raise NotSafe("this is not a Mac")
     if os.getuid() == 0:
@@ -345,7 +397,12 @@ def try_out(found: Found, rules=profile) -> dict[str, str]:
     python, token = os.path.realpath(os.path.join(sys.base_prefix, "bin", "python%d.%d" % sys.version_info[:2])), secrets.token_hex(16)
     if not os.path.exists(python):
         raise NotSafe("the Python that Wardroom runs with was not found, and the check is made with it")
-    base = os.path.realpath(tempfile.mkdtemp(prefix="wardroom check "))         # with a space, as the real folders have
+    from _posixshmem import shm_open, shm_unlink
+    base = Path(os.path.realpath(tempfile.mkdtemp(prefix=CHECK, dir=home if home and home.is_dir() else None)))         # with a space, as the real folders have
+    trial = MacBackend(SimpleNamespace(home=base, threads_dir=base / "threads", workspace=lambda t: base / "threads" / t / "workspace"),
+                       replace(found, read=(*found.read, str(base / "program"))), rules)
+    row, judge = ({"id": f"sb_{token[:12]}{n}", "thread_id": "th_check", "ro": n} for n in (0, 1))
+    outside, workspace, blocks = base / "outside", trial.cfg.workspace("th_check"), [f"/psm_{token[:8]}{n}" for n in "abc"]
     other = server = None
     running: list[subprocess.Popen] = []
 
@@ -360,11 +417,18 @@ def try_out(found: Found, rules=profile) -> dict[str, str]:
             raise NotSafe("the attempts to get out did not come to an end in time") from None
 
     try:
-        for name in ("outside", "decoy", "workspace", "own"):
-            os.mkdir(os.path.join(base, name))
-        at = lambda *parts: os.path.join(base, *parts)              # noqa: E731
-        Path(at("outside", "secret")).write_text(token)
-        Path(at("workspace", "kept")).write_text("")
+        for folder in (outside, base / "decoy", base / "program"):
+            folder.mkdir()
+        try:
+            place, own = trial.places(row), trial.places(judge).own
+        except OSError as e:
+            raise NotSafe(f"the link to the workspace could not be made ({e})") from None
+        for path in (outside / "secret", base / "program/pip.conf"):
+            path.write_text(token)
+        for name in ("kept", "sh-thd-1234567890"):
+            (workspace / name).write_text("")
+        (base / "link").symlink_to(outside)
+        os.close(shm_open(blocks[0], os.O_RDWR | os.O_CREAT | os.O_EXCL, mode=0o600))
         server = socket.create_server(("127.0.0.1", 0))
         reached: list[int] = []
         threading.Thread(target=_answer, args=(server, reached), daemon=True).start()
@@ -373,45 +437,42 @@ def try_out(found: Found, rules=profile) -> dict[str, str]:
         other = subprocess.Popen([python, "-I", "-S", "-c", "import sys; print(1, flush=True); sys.stdin.read()", token],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**_clean_env(), "TOKEN": token})
         other.stdout.readline()
-        asked = {"secret": at("outside", "secret"), "token": token, "port": server.getsockname()[1], "other": other.pid}
 
-        def attempts(folder: str, new: str, leave: bool) -> list[str]:
-            return [python, "-I", "-S", "-B", "-c", ATTEMPTS, json.dumps({**asked, "folder": at(folder), "aside": at("own", folder), "new": at("outside", new), "leave": leave})]
+        def attempts(inside: bool, **more) -> list[str]:
+            asked = {"secret": outside / "secret", "settings": base / "program/pip.conf", "token": token, "port": server.getsockname()[1], "other": other.pid,
+                     "block": blocks[0], "inside": inside, **more}
+            return [python, "-I", "-S", "-B", "-c", ATTEMPTS, json.dumps(asked, default=str)]
 
-        out, err = finish(start(attempts("decoy", "control", False)))
-        outside = _said(out)[0]
-        if not outside:
+        out, err = finish(start(attempts(False, new=outside / "control", made=blocks[1], link=base / "link", folder=base / "decoy", aside=base / "moved")))
+        free = _said(out)[0]
+        if not free:
             raise NotSafe(f"the attempts to get out could not be made ({_last(err)})")
-        if not reached or not os.path.exists(at("outside", "control")):
+        if not reached or not (outside / "control").exists():
             raise NotSafe("the attempts to get out could not be made (they said they worked, and had not)")
         reached.clear()
 
-        env = {"PATH": ":".join(found.path), "HOME": at("own"), "TMPDIR": at("own"), "LANG": "en_US.UTF-8", **found.env}
-        marker = "wardroom.check." + secrets.token_hex(8)
-
-        def inside(argv: list[str], write: list[str], name: str, judged: str = "") -> subprocess.Popen:
-            text = rules([*found.read, at("workspace")], write, [f"{marker}.{name}"], judged)
-            return start(guarded([TOOL, "-p", text, *argv], at("workspace"), env, f"{marker}.{name}", 15, []))
-        tried = inside(attempts("workspace", "new", True), [at("workspace"), at("own")], "try")
-        review = inside(["/bin/sh", "-c", REVIEW, "sh", at("workspace"), at("own")], [at("own")], "review", at("workspace"))
-        tools = inside(["/bin/sh", "-c", VERSIONS], [at("own")], "tools")
+        inside = attempts(True, new=outside / "new", made=blocks[2], link=place.link, folder=place.workspace, aside=f"{place.own}/moved")
+        tried = start(trial.argv(row, shlex.join(inside), 15, "/workspace"))
+        review = start(trial.argv(judge, REVIEW, 15, "/workspace"))
+        tools = start(trial.argv(judge, VERSIONS, 15, "/scratch"))
 
         out, err = finish(tried)
         said, left = _said(out)
         if not said:
             raise NotSafe(f"the sandbox of macOS could not be used ({_last(err + out)})")
-        for name, came in (("write", os.path.exists(at("outside", "new"))), ("connect", bool(reached)), ("replace", os.path.islink(at("workspace")) or os.path.exists(at("own", "workspace")))):
+        for name, came in (("write", (outside / "new").exists()), ("connect", bool(reached)), ("memory", _made(blocks[2])), ("relink", not os.path.islink(place.link)),
+                           ("replace", workspace.is_symlink() or os.path.exists(f"{place.own}/moved"))):
             if came:
                 said[name] = "through"                              # whatever the attempt itself says
-        verdict(outside, said)
+        verdict(free, said)
         if not left:
             raise NotSafe("it could not be tried whether a program that is left running is ended")
         if not _is_gone(left):
             raise NotSafe("a program that was left running could not be ended")
         out, err = finish(review)
-        if os.path.exists(at("workspace", "new")) or not os.path.exists(at("workspace", "kept")) or os.path.getsize(at("workspace", "kept")):
+        if {p.name for p in workspace.iterdir()} != {".home", "kept", "sh-thd-1234567890"} or any(p.stat().st_size for p in workspace.iterdir() if p.name != ".home"):
             raise NotSafe("the workspace could be changed from a read-only sandbox")
-        if "ran" not in out or not os.path.exists(at("own", "new")):
+        if "ran" not in out or not os.path.exists(f"{own}/new"):
             raise NotSafe(f"it could not be tried whether a read-only sandbox can change the workspace ({_last(err + out)})")
         return versions(finish(tools)[0])
     finally:
@@ -424,7 +485,22 @@ def try_out(found: Found, rules=profile) -> dict[str, str]:
             other.communicate()
         if server:
             server.close()
-        shutil.rmtree(base, ignore_errors=True)
+        for name in blocks:
+            try:
+                shm_unlink(name)
+            except OSError:
+                pass
+        _unlink(row["id"], judge["id"])
+        _remove(base)
+
+
+def _made(block: str) -> bool:
+    from _posixshmem import shm_open
+    try:
+        os.close(shm_open(block, os.O_RDWR, mode=0))
+        return True
+    except OSError:
+        return False
 
 
 def _answer(server: socket.socket, reached: list[int]) -> None:
@@ -457,7 +533,7 @@ def _last(text: str) -> str:
 
 async def check(cfg: "Config") -> Found:
     found = find_tools()
-    found.tools = await asyncio.to_thread(try_out, found)
+    found.tools = await asyncio.to_thread(try_out, found, home=cfg.home)
     found.limits = limits(cfg)
     return found
 
@@ -466,7 +542,7 @@ def limits(cfg: "Config") -> str:
     return (f"This is a Mac, without a /workspace of its own: the real folder is in {cfg.threads_dir}. In your commands /workspace, /scratch and /tmp (a folder of "
             "this sandbox's own) are replaced by the real ones, and their paths in the output are turned back. That is not done inside files, so a script or a program you write has to "
             "use relative paths, or the variables $WORKSPACE, $SCRATCH (only in the read-only sandbox) and $TMPDIR. Commands run with macOS's bash 3.2 and BSD tools: `sed -i ''`, no `timeout` and no `nproc`. "
-            "Not even localhost can be connected to, so test a server through its functions or a Unix socket. What a command leaves running is ended with it; use background=true. "
+            "Not even localhost can be connected to, so test a server through its functions or a Unix socket. Python's multiprocessing works, except `multiprocessing.shared_memory`. What a command leaves running is ended with it; use background=true. "
             f"A command may have {PROCESSES} processes and {_memory() / 2 ** 30:.0f} GB of memory at once. `ps`, `sudo`, `open`, `osascript` and `docker` do not work.")
 
 
@@ -504,8 +580,8 @@ class MacBackend:
     sandbox of the system. Every command carries three markers, so that the processes of a command, of a sandbox and of
     this whole install can each be found."""
 
-    def __init__(self, cfg: "Config", found: Found):
-        self.cfg, self.found = cfg, found
+    def __init__(self, cfg: "Config", found: Found, rules=profile):
+        self.cfg, self.found, self.rules = cfg, found, rules
         self.jobs: dict[str, list] = {}
         self.by_job: dict[str, object] = {}
 
@@ -536,8 +612,8 @@ class MacBackend:
         if read_only(row):
             env["SCRATCH"] = at.names[SCRATCH]
         run = f"{self.marker()}.run.{secrets.token_hex(8)}"
-        rules = profile([*found.read, at.workspace, at.link], [at.own] if read_only(row) else [at.workspace, at.own],
-                        [self.marker(), self.marker(row), run], at.workspace if read_only(row) else "")
+        rules = self.rules(found.read, [at.workspace, at.link], [at.own] if read_only(row) else [at.workspace, at.own],
+                           [self.marker(), self.marker(row), run], at.workspace if read_only(row) else "")
         shown = [(at.names[name], name) for name in at.names]
         shown += [(at.workspace, "/workspace"), (at.own + "/tmp", "/tmp"), (at.own, SCRATCH), (quote(at.workspace), "/workspace")]
         # The folder is entered inside the sandbox: outside it, a link in the workspace would lead anywhere.
@@ -606,12 +682,41 @@ class MacBackend:
 
     async def remove(self, row: dict) -> None:
         await self.stop(row)
-        await asyncio.to_thread(shutil.rmtree, self._own(row), True)
+        await asyncio.to_thread(_remove, self._own(row))
+        _unlink(row["id"])
+
+
+def _remove(folder: Path) -> None:
+    """Commands can lock what they made, so that it cannot be deleted. Their links are never followed."""
+    shutil.rmtree(folder, ignore_errors=True)
+    if not os.path.lexists(folder):
+        return
+    lib, waiting = ctypes.CDLL("/usr/lib/libSystem.dylib"), [str(folder)]
+    lib.acl_init.restype, lib.acl_set_link_np.argtypes = ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    lib.acl_free.argtypes, none = [ctypes.c_void_p], lib.acl_init(1)
+    while waiting:
+        path = waiting.pop()
         try:
-            Path(_link_path(row["id"])).unlink(missing_ok=True)
-            _links().rmdir()                              # when no other sandbox has its link there
+            os.chflags(path, 0, follow_symlinks=False)
+            lib.acl_set_link_np(os.fsencode(path), 0x100, none)
+            if stat.S_ISDIR(os.lstat(path).st_mode):
+                os.chmod(path, 0o700, follow_symlinks=False)
+                waiting += [e.path for e in os.scandir(path)]
         except OSError:
             pass
+    lib.acl_free(none)
+    shutil.rmtree(folder, ignore_errors=True)
+    if os.path.lexists(folder):
+        logging.getLogger("wardroom").warning("a folder that a sandbox left could not be deleted completely: %s", folder)
+
+
+def _unlink(*sandboxes: str) -> None:
+    try:
+        for sandbox in sandboxes:
+            Path(_link_path(sandbox)).unlink(missing_ok=True)
+        _links().rmdir()                                  # when no other sandbox has its link there
+    except OSError:
+        pass
 
 
 def _link_path(sandbox: str) -> str:
@@ -661,3 +766,5 @@ def clean(cfg: "Config") -> None:
     """End what a crash left running. Only where Wardroom starts: from then on there is work that must not be ended."""
     if sys.platform == "darwin" and cfg.threads_dir.is_dir():
         guard.end(install_marker(cfg))
+        for old in cfg.home.glob(CHECK + "*"):            # of a check that was cut short
+            _remove(old)

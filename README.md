@@ -63,8 +63,9 @@ Docker Desktop, OrbStack, Colima and Podman all give the `container` tier. Witho
 you turn on **basic protection** in **Settings → Sandbox**: agents then run code inside the sandbox built into macOS, with
 the Python, Node, Git and compiler you have installed. The code can change only its thread's workspace, and cannot read
 your other files or use the network. It is weaker than a container: a flaw in macOS could let code out, there is no limit
-on processor time or disk space, and Apple does not support the tool it uses (`sandbox-exec`), so an update of macOS may
-end it. Wardroom tries to get out of it before relying on it, and runs nothing if that works
+on processor time or disk space, the one on memory can be got around, and Apple does not support the tool it uses
+(`sandbox-exec`), so an update of macOS may end it. Wardroom tries to get out of it before relying on it, and runs
+nothing if that works
 ([details](docs/ARCHITECTURE.md#71-isolation-tiers)).
 `./wardroom doctor` reports what it found.
 

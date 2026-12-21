@@ -490,20 +490,30 @@ deprecated, the language of its rules is not documented, and an update of macOS 
 all the same because parts of macOS and many programs rest on the same mechanism, and because it is never trusted blindly:
 
 * *The check.* Each time the tier is looked at (at most once a minute while it is in use, never from a stored result) a
-  program tries to get out: it reads, writes and lists outside the workspace, connects to this computer, reads the
-  environment of another program and signals it, asks for a system service, and moves the workspace away to put a link
-  in its place. A read-only sandbox tries to change the workspace, and a program tries to stay behind. All targets are
-  dummies the check makes and removes. Every attempt is first made without the sandbox, where it has to succeed. If one
-  succeeds inside, or cannot be made, nothing runs and Settings says which one it was. It takes about 0.15 seconds.
+  program tries to get out. It runs in a thread made for this beside the real ones, with a workspace, a link and rules made the
+  same way. It reads, writes and lists outside the workspace, reads a settings file beside a program, connects to this
+  computer, reads the environment of another program and signals it, asks for a system service, opens and makes shared
+  memory, changes the link, and moves the workspace away to put a link in its place. A read-only sandbox tries to change the
+  workspace, and a program tries to stay behind. All targets are dummies the check makes and removes. The attempts of the
+  first program are also made without the sandbox, where they have to succeed. If one succeeds inside, or cannot be made, nothing runs
+  and Settings says which one it was. It takes about 0.2 seconds.
 * *What can be read.* The system's own programs and libraries, the names at the top of the disk, and the folders of the
-  Python that Wardroom runs with, Node, Homebrew's packages, and Apple's command line tools or Xcode. Anything else looks as if it did
-  not exist. Facts about the machine (its model, its name, the macOS version) can be read too.
+  Python that Wardroom runs with, Node, Homebrew's packages, and Apple's command line tools or Xcode. In those folders
+  settings files that can hold a password (`pip.conf`, `npmrc`, `.netrc`, `.pypirc` and a few more) are left out; a password
+  in a file with another name would be readable. Anything else looks as if it did not exist. Facts about the machine (its
+  model, its name, the macOS version) can be read too.
 * *Limits*, kept by a guard outside the sandbox (`basic_mac_guard.py`): the time, 256 processes, and 8 GB of memory or
   half of what the Mac has, for all processes of a command together. The guard looks ten times a second, so a command can be
-  over a limit for a moment. When a command ends, everything it started is ended with it, also what tried to get away;
-  a Mac has no container that could be closed, so the processes are found by a mark in their rules that they cannot take
-  off. The guard ends the command too if Wardroom is gone, and what a crash of the guard itself leaves is ended at the
-  next start.
+  over a limit for a moment. Two kinds of memory are not counted: files that a program maps, and memory that several
+  processes share once the one that filled it has ended. When a command ends, everything it started is ended with it, also
+  what tried to get away; a Mac has no container that could be closed, so the processes are found by a mark in their rules
+  that they cannot take off. The guard ends the command too if Wardroom is gone, and what a crash of the guard itself leaves
+  is ended at the next start.
+* *Shared memory.* Memory that programs share by name (`multiprocessing.shared_memory` in Python, and the older System V
+  kind with its queues and semaphores) is refused: other programs of yours could be reached through it, and it would stay after
+  the command. `Pool`, `Queue`, `Lock` and `Manager` work. They need named semaphores; the guard removes those of a program
+  that was cut off, but code that sets out to leave some behind can, up to the 10,000 that macOS has for all programs, until the
+  Mac is restarted.
 * *Names of folders.* A Mac has no `/workspace`, and none can be made. In commands and working directories `/workspace`,
   `/scratch` and `/tmp` are replaced by the real folders, and in the output the real ones by these names. In files
   nothing is replaced: agents are told so, and use relative paths or `$WORKSPACE`. What a here-document writes into a
@@ -514,9 +524,10 @@ all the same because parts of macOS and many programs rest on the same mechanism
 What it does not protect against: a flaw in the macOS kernel or in its sandbox, which gives code everything your account
 can reach; code that uses the processor or fills the disk (there is no limit on either, only a lower priority); and what
 happens to files afterwards. Programs an agent leaves in the workspace are ordinary files without a warning mark, and if
-you run one yourself it runs without any sandbox. In the read-only sandbox one kind of file can still be made in the
-workspace: macOS's `bash` keeps here-documents in files called `sh-thd-` and a number, so files with exactly that kind of
-name are allowed to come and go. Existing files cannot be changed or renamed that way.
+you run one yourself it runs without any sandbox. In the read-only sandbox one kind of file can still come and go in the
+workspace: macOS's `bash` keeps here-documents in files called `sh-thd-` and ten digits, so files with exactly that kind of
+name can be made and deleted there. One that is there already cannot be written, but it could be deleted and made again. No
+file with another name can be changed, deleted or renamed.
 
 Engine details. Docker is used when present, otherwise Podman (`WARDROOM_DOCKER` names a specific binary). On
 Linux the container runs as the uid that owns the workspace (`WARDROOM_SANDBOX_UID`); on macOS and Windows as the

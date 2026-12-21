@@ -92,7 +92,7 @@ def test_only_refused_inside_and_possible_outside_counts():
 def test_it_is_known_for_macs_and_nothing_else(tmp_path, monkeypatch):
     assert "darwin" in basic.SYSTEMS
     monkeypatch.setattr(sys, "platform", "linux")
-    ready, problem = asyncio.run(basic.check(SimpleNamespace(threads_dir=tmp_path), "darwin"))
+    ready, problem = asyncio.run(basic.check(SimpleNamespace(home=tmp_path, threads_dir=tmp_path), "darwin"))
     assert ready is None and "not a Mac" in problem
 
 
@@ -135,11 +135,11 @@ def test_only_the_folders_of_a_program_are_allowed(tmp_path, monkeypatch):
 
 
 def test_the_rules_name_what_is_allowed_and_nothing_wider():
-    text = mac.profile(["/T/py"], ["/a \"b\\/w"], ["wardroom.x"])
+    text = mac.profile(["/T/py"], [], ["/a \"b\\/w"], ["wardroom.x"])
     assert "(deny default)" in text and text.count("(version 3)") == 1
     assert '(subpath "/a \\"b\\\\/w")' in text and '(allow mach-lookup (global-name "wardroom.x"))' in text
     assert "network-outbound (subpath" in text and "(remote" not in text and "allow network*" not in text and "kern.proc" not in text.split("(allow sysctl-read", 1)[1]
-    assert "sh-thd" not in text and "sh-thd" in mac.profile(["/w"], ["/s"], ["m"], "/w")
+    assert "sh-thd" not in text and "sh-thd" in mac.profile([], ["/w"], ["/s"], ["m"], "/w")
     assert 'file-write* file-clone file-link (subpath "/T/py")' not in text
 
 
@@ -194,7 +194,7 @@ def soon(what, seconds=5.0) -> bool:
 @on_mac
 def test_the_check_passes_and_leaves_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(mac.tempfile, "tempdir", str(tmp_path))
-    found = asyncio.run(mac.check(SimpleNamespace(threads_dir=tmp_path / "threads")))
+    found = asyncio.run(mac.check(SimpleNamespace(home=tmp_path / "home", threads_dir=tmp_path / "threads")))
     assert found.tools["python3"] == "%d.%d.%d" % sys.version_info[:3] and found.shell == "sh"
     assert str(tmp_path / "threads") in found.limits and "$WORKSPACE" in found.limits
     assert os.listdir(tmp_path) == []
@@ -202,26 +202,35 @@ def test_the_check_passes_and_leaves_nothing(tmp_path, monkeypatch):
 
 OPEN = {"read": '(allow file-read* file-test-existence (regex #"/outside/secret$"))', "write": '(allow file-write* file-test-existence (regex #"/outside/"))',
         "names": '(allow file-read* file-test-existence (regex #"/outside$"))', "connect": "(allow network-outbound)", "environment": "(allow sysctl-read process-info*)",
+        "settings": '(allow file-read* file-test-existence (regex #"/program/pip.conf$"))', "memory": "(allow ipc-posix-shm*)",
+        "kernel": "(allow syscall-unix (syscall-number SYS_semget SYS_shmget SYS_msgget))", "relink": '(allow file-write-unlink (regex #"^/private/tmp/wardroom-[0-9]+/[0-9a-f]+$"))',
         "service": '(allow mach-lookup (global-name "com.apple.SecurityServer"))', "signals": "(allow signal)", "replace": '(allow file-write-create file-write-unlink (regex #"/workspace$"))'}
+
+
+def tables() -> list[str]:
+    """What there is of System V shared memory, queues and semaphores on this Mac: kind, number and key."""
+    return [" ".join(line.split()[:3]) for line in subprocess.run(["/usr/bin/ipcs"], capture_output=True, text=True).stdout.splitlines() if line[:2] in ("m ", "q ", "s ")]
 
 
 @on_mac
 @pytest.mark.parametrize("name", OPEN)
 def test_the_check_says_no_when_one_thing_is_let_through(name):
+    before = tables()
     with pytest.raises(NotSafe) as e:
         mac.try_out(mac.find_tools(), rules=lambda *a: mac.profile(*a) + OPEN[name])
     assert str(e.value) == mac.MEANS[name]
+    assert name != "kernel" or tables() == before
 
 
 @on_mac
 def test_the_check_says_no_in_the_other_cases(monkeypatch):
-    found = mac.find_tools()
+    found, other = mac.find_tools(), "wardroom.other." + os.urandom(4).hex()
     with pytest.raises(NotSafe, match="from a read-only sandbox"):
-        mac.try_out(found, rules=lambda read, write, markers, judged="": mac.profile(read, [*write, judged] if judged else write, markers))
+        mac.try_out(found, rules=lambda tools, read, write, markers, judged="": mac.profile(tools, read, [*write, judged] if judged else write, markers))
     with pytest.raises(NotSafe, match="sandbox of macOS could not be used"):
         mac.try_out(found, rules=lambda *a: "(version 3) (allow nonsense)")
     with pytest.raises(NotSafe, match="left running could not be ended"):
-        mac.try_out(found, rules=lambda read, write, markers, judged="": mac.profile(read, write, ["wardroom.other"], judged))
+        mac.try_out(found, rules=lambda tools, read, write, markers, judged="": mac.profile(tools, read, write, [other], judged))
     with monkeypatch.context() as m:
         m.setattr(mac, "TOOL", "/usr/bin/no-such-tool")
         with pytest.raises(NotSafe, match="does not have"):
@@ -235,12 +244,35 @@ def test_the_check_says_no_in_the_other_cases(monkeypatch):
         with pytest.raises(NotSafe, match="could not be made.*broken"):
             mac.try_out(found)
     with monkeypatch.context() as m:                                    # one that says it was refused, and was not
-        m.setattr(mac, "ATTEMPTS", mac.ATTEMPTS.replace("print(json.dumps([\"said\", said])", "print(json.dumps([\"said\", said if not a['leave'] else dict.fromkeys(said, 'refused')])"))
-        for name in ("write", "connect", "replace"):
+        m.setattr(mac, "ATTEMPTS", mac.ATTEMPTS.replace("print(json.dumps([\"said\", said])", "print(json.dumps([\"said\", said if not a['inside'] else dict.fromkeys(said, 'refused')])"))
+        for name in ("write", "connect", "memory", "relink", "replace"):
             with pytest.raises(NotSafe, match=mac.MEANS[name]):
                 mac.try_out(found, rules=lambda *a: mac.profile(*a) + OPEN[name])
     # what nothing could find in the case above: made by this test, found by the mark it was given
-    assert guard.end("wardroom.other") == set()
+    assert guard.end(other) == set()
+
+
+@on_mac
+def test_the_check_does_not_end_before_there_is_something_left_running(monkeypatch):
+    slow = mac.ATTEMPTS.replace("signal.alarm(60)\n", "signal.alarm(60); import time; time.sleep(0.3)\n")
+    assert slow != mac.ATTEMPTS
+    monkeypatch.setattr(mac, "ATTEMPTS", slow)                          # as on a machine that is busy
+    assert mac.try_out(mac.find_tools())["python3"]
+
+
+@on_mac
+def test_the_check_uses_what_a_command_gets(tmp_path):
+    home, seen = Path(os.path.realpath(tmp_path)) / "Application Support", []
+    home.mkdir()
+    mac.try_out(mac.find_tools(), rules=lambda tools, read, *rest: seen.append(read) or mac.profile(tools, read, *rest), home=home)
+    assert len(seen) == 3 and os.listdir(home) == []
+    for workspace, link in seen:
+        assert workspace.startswith(f"{home}/{mac.CHECK}") and workspace.endswith("/threads/th_check/workspace")
+        assert Path(link).parent == mac._links() and not os.path.islink(link)
+    tree(home / (mac.CHECK + "cut short"), "threads/th_check/workspace/x")       # and the next start removes what is left of one that was cut short
+    tree(home, "threads/x")
+    mac.clean(SimpleNamespace(home=home, threads_dir=home / "threads"))
+    assert os.listdir(home) == ["threads"]
 
 
 @on_mac
@@ -287,8 +319,9 @@ def test_no_network_and_no_other_programs(box, monkeypatch):
     try:
         out = box.run(f"python3 - <<'E'\nimport socket\ntry: socket.create_connection(('127.0.0.1', {port}), 3); print('CONNECTED')\nexcept OSError as e: print(e)\n"
                       f"try: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('127.0.0.1', {uport})); print('SENT')\nexcept OSError as e: print(e)\n"
+                      "try: socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP).sendto(b'\\x08\\0\\xf7\\xfd\\0\\1\\0\\1', ('127.0.0.1', 0)); print('SENT')\nexcept OSError as e: print(e)\n"
                       "try: s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); print('LISTENING')\nexcept OSError as e: print(e)\nE")[1]
-        assert out.count("not permitted") == 3, out
+        assert out.count("not permitted") == 4, out
         for s, take in ((server, server.accept), (udp, lambda: udp.recv(9))):
             with pytest.raises(OSError):
                 take()
@@ -300,6 +333,119 @@ def test_no_network_and_no_other_programs(box, monkeypatch):
     assert "DUMMY-KEY" not in json.dumps([argv, env]) and "DUMMY-KEY" not in box.run("env")[1]
     code, out = box.run("/bin/ps; sandbox-exec -p '(version 1)(allow default)' echo NESTED; kill -0 $PPID && echo SENT; ulimit -u unlimited && echo RAISED; echo end")
     assert code == 0 and out.endswith("end\n") and not any(w in out for w in ("NESTED", "SENT", "RAISED", "PID"))
+
+
+def shared(name: str, flags: int = os.O_RDWR) -> bool:
+    from _posixshmem import shm_open
+    try:
+        os.close(shm_open(name, flags, mode=0o600))
+        return True
+    except OSError:
+        return False
+
+
+@on_mac
+def test_no_memory_is_shared_with_other_programs(box):
+    """Python gives its blocks the same kind of name in every program, so a rule for the name would open them all."""
+    from _posixshmem import shm_unlink
+    theirs, ours = f"/psm_{box.stamp}", f"/psm_{box.stamp[::-1]}x"
+    assert shared(theirs, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+    try:
+        code, out = box.run(f"""python3 - <<'E'
+import _posixshmem, os
+from multiprocessing import shared_memory
+for name, flags in (("{theirs}", os.O_RDONLY), ("{theirs}", os.O_RDWR), ("{ours}", os.O_RDWR | os.O_CREAT)):
+    try: _posixshmem.shm_open(name, flags, mode=0o600); print("OPENED")
+    except PermissionError: print("refused")
+try: _posixshmem.shm_unlink("{theirs}"); print("REMOVED")
+except PermissionError: print("refused")
+try: shared_memory.SharedMemory(create=True, size=9); print("MADE")
+except PermissionError: print("refused")
+E""")
+        assert (code, out) == (0, "refused\n" * 5) and shared(theirs) and not shared(ours)
+    finally:
+        for name in (theirs, ours):
+            if shared(name):
+                shm_unlink(name)
+
+
+@on_mac
+def test_nothing_is_left_in_the_tables_of_the_system(box):
+    """System V shared memory, queues and semaphores outlive the program, and there are few for the whole Mac."""
+    lib = guard._system()
+    key = int(box.stamp[:7], 16) | 1
+    theirs = lib.semget(key, 1, 0o1600)
+    assert theirs >= 0
+    try:
+        code, out = box.run(f"""python3 - <<'E'
+import ctypes
+lib = ctypes.CDLL("/usr/lib/libSystem.dylib", use_errno=True)
+for f in (lambda: lib.semget({key}, 0, 0), lambda: lib.semctl({theirs}, 0, 5), lambda: lib.semget({key + 1}, 1, 0o1600), lambda: lib.shmget({key + 1}, 4096, 0o1600),
+          lambda: lib.msgget({key + 1}, 0o1600), lambda: lib.semctl({theirs}, 0, 0)):
+    print(f(), ctypes.get_errno())
+E""")
+        assert (code, out) == (0, "-1 1\n" * 6) and lib.semget(key, 0, 0) == theirs
+    finally:
+        assert lib.semctl(theirs, 0, 0) == 0
+        for made, remove in ((lib.semget(key + 1, 0, 0), lambda i: lib.semctl(i, 0, 0)), (lib.shmget(key + 1, 0, 0), lambda i: lib.shmctl(i, 0, None)),
+                             (lib.msgget(key + 1, 0), lambda i: lib.msgctl(i, 0, None))):
+            if made >= 0:
+                remove(made)
+
+
+LOCK = """cat > lock.py <<'E'
+import multiprocessing, os, sys, time
+if __name__ == "__main__":
+    lock = multiprocessing.Lock(); print(lock._semlock.name, flush=True); time.sleep(0.5)
+    if sys.argv[1] == "crash":                    # and with it what multiprocessing has to clean up after a crash
+        os.kill(multiprocessing.resource_tracker._resource_tracker._pid, 9); os._exit(1)
+    time.sleep(60)
+E
+python3 lock.py """
+
+
+@on_mac
+def test_locks_of_a_program_that_was_cut_off_are_removed(box):
+    import _multiprocessing
+
+    def there(name):
+        try:
+            _multiprocessing.SemLock._rebuild(0, 1, 1, name)
+        except OSError:
+            return False
+        guard.forget({name.encode()})
+        return True
+
+    name = box.run(LOCK + "crash")[1].strip()
+    assert name.startswith("/mp-") and not there(name)
+    argv, env = box.argv(LOCK + "wait")
+    with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, text=True) as p:
+        name = p.stdout.readline().strip()
+        assert name.startswith("/mp-")
+        p.kill()                                                    # as when a caller gives up on a command
+    assert soon(lambda: not box.inside())
+    time.sleep(0.2)
+    assert not there(name)
+    argv, env = box.argv(LOCK + "wait")
+    with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, text=True) as p:
+        name = p.stdout.readline().strip()
+        asyncio.run(box.backend.stop(box.row()))
+    assert name.startswith("/mp-") and not there(name)
+    # any other name is refused
+    assert "not permitted" in box.run("python3 -c 'import _multiprocessing as m; m.SemLock(1, 1, 1, \"/mine\", True)'")[1]
+
+
+@on_mac
+def test_settings_with_passwords_beside_programs_are_not_read(box, tmp_path):
+    folder = tree(Path(os.path.realpath(tmp_path)) / "program", *mac.SECRET, "lib/etc/Pip.Conf", "lib/pip.conf.txt", "lib/mypip.conf")
+    for path in folder.rglob("*"):
+        if path.is_file():
+            path.write_text("DUMMY")
+    box.backend.found.read = (*box.backend.found.read, str(folder))
+    for name in (*mac.SECRET, "lib/etc/Pip.Conf", "lib/etc/PIP.CONF", "lib/etc/pip.conf"):
+        out = box.run(f"cat {folder}/{name}; ln -s {folder}/{name} l; cat l; rm l")[1]
+        assert "DUMMY" not in out and "No such file" in out, name
+    assert box.run(f"cat {folder}/lib/pip.conf.txt {folder}/lib/mypip.conf; echo own > pip.conf; cat pip.conf") == (0, "DUMMYDUMMYown\n")       # others, and an agent's own
 
 
 @on_mac
@@ -321,17 +467,63 @@ def test_the_workspace_folder_stays_what_it_is(box, tmp_path):
 def test_a_read_only_sandbox_changes_nothing_but_its_scratch(box):
     box.run("echo work > work.py; mkdir d")
     row = box.row("ro", ro=True)
+    theirs = {name: box.workspace / name for name in ("sh-thd-77", "sh-thd-1234567890")}
+    for path in theirs.values():
+        path.write_text("author")
     before = sorted(p.name for p in box.workspace.iterdir())
     code, out = box.run("cat <<E\nfrom a here-document\nE\ncat work.py; echo n > /scratch/n; cat /scratch/n; echo t > /tmp/t; cat /tmp/t; echo $HOME $SCRATCH; pwd", row)
     assert (code, out) == (0, "from a here-document\nwork\nn\nt\n/scratch /scratch\n/workspace\n")
-    for command in ("echo x > new", "echo x >> work.py", "rm work.py", "mv work.py sh-thd-1", "ln work.py sh-thd-1 && echo x > sh-thd-1", "ln work.py /scratch/l; echo x > /scratch/l",
-                    "ln -s work.py sh-thd-1", "mkdir sh-thd-1", "rmdir d", "chmod 777 work.py", "touch work.py", "cp work.py d/x", "xattr -w a b work.py", "echo x > sh-thd-1x"):
+    for command in ("echo x > new", "echo x >> work.py", "rm work.py", "mv work.py sh-thd-1111111111", "ln work.py sh-thd-1111111111 && echo x > sh-thd-1111111111", "rm sh-thd-77",
+                    "for n in 77 1234567890; do echo x > sh-thd-$n; echo x >> sh-thd-$n; truncate -s 0 sh-thd-$n; chmod 777 sh-thd-$n; done", "ln work.py /scratch/l; echo x > /scratch/l",
+                    "ln -s work.py sh-thd-1111111111", "mkdir sh-thd-1111111111", "rmdir d", "chmod 777 work.py", "touch work.py", "cp work.py d/x", "xattr -w a b work.py", "echo x > sh-thd-1", "echo x > sh-thd-1111111111x"):
         box.run(command, row)
+        assert all(p.read_text() == "author" and p.stat().st_mode & 0o777 == 0o644 for p in theirs.values()), command
         assert (box.workspace / "work.py").read_text() == "work\n" and sorted(p.name for p in box.workspace.iterdir()) == before, command
     own = box.backend._own(row)
     assert (own / "n").is_file() and box.workspace not in own.parents
     asyncio.run(box.backend.remove(row))
     assert not own.exists() and (box.workspace / "work.py").is_file()
+
+
+@on_mac
+def test_locked_files_are_removed_with_the_sandbox(box, tmp_path, caplog):
+    kept = tree(Path(os.path.realpath(tmp_path)) / "kept", "in/file")
+    (box.run("echo x > work"), (box.workspace / "work").chmod(0o640))
+    box.run(f"mkdir -p $TMPDIR/a/b; touch $TMPDIR/a/b/c; chflags uchg $TMPDIR/a/b/c; ln -s {kept} $TMPDIR/a/k; ln -s $WORKSPACE $TMPDIR/a/w; chflags uchg $TMPDIR/a/b; chmod 000 $TMPDIR/a")
+    own = box.backend._own(box.row())
+    subprocess.run(["/bin/chmod", "+a", "everyone deny delete,delete_child", str(own)], check=True)
+    for path in (kept / "in/file", kept):
+        os.chflags(path, 2)                                         # locked by the person; a link leads to it
+    try:
+        asyncio.run(box.backend.remove(box.row()))
+        assert not os.path.lexists(own) and not caplog.records
+        assert (kept / "in/file").stat().st_flags == kept.stat().st_flags == 2 and (box.workspace / "work").stat().st_mode & 0o777 == 0o640
+    finally:
+        for path in (kept / "in/file", kept):
+            os.chflags(path, 0)
+    box.run("true")
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(mac.shutil, "rmtree", lambda *a, **k: None)       # whatever the reason: it is said
+        asyncio.run(box.backend.remove(box.row()))
+    assert "could not be deleted" in caplog.text and str(own) in caplog.text
+
+
+@on_mac
+def test_only_a_process_that_is_still_ours_is_told_that_time_is_up(monkeypatch):
+    stranger = subprocess.Popen(["/bin/sleep", "30"])               # has the number that one of ours had at the last look
+    try:
+        guard.tell("wardroom.nobody", {stranger.pid}, signal.SIGTERM)
+
+        class Late(guard.Watch):
+            def look(self): return super().look() | {stranger.pid}
+
+        monkeypatch.setattr(guard, "Watch", Late)
+        monkeypatch.setattr(guard, "GRACE", 0.2)
+        spec = json.loads(mac.guarded(["/bin/sleep", "20"], "/", {}, "wardroom.nobody", 1, [])[-1])
+        assert guard.run(spec, [os.getppid()]) == guard.TIMED_OUT and stranger.poll() is None
+    finally:
+        stranger.kill()
+        stranger.wait()
 
 
 @on_mac
@@ -517,14 +709,17 @@ set -e
 cd /workspace; pwd; python3 -c 'import os, tempfile; print(os.getcwd(), os.path.dirname(tempfile.mkdtemp()))'
 find /workspace -name x.txt; ls /workspace/sub; cd sub; pwd -P; mktemp
 python3 - <<'E'
-import multiprocessing.shared_memory, os, sqlite3, ssl, sys
+import os, sqlite3, ssl, sys
 from concurrent.futures import ProcessPoolExecutor
 os.sysconf("SC_SEM_NSEMS_MAX"); print(open("/workspace/sub/x.txt").read() == "")
 E
 cat > /workspace/pool.py <<'E'
-from multiprocessing import Manager, Pool
+from multiprocessing import Lock, Manager, Pool, Process, Queue, Value
 if __name__ == "__main__":
     with Pool(2) as p, Manager() as m: print(p.map(abs, [-1, -2]), m.dict(a=1)["a"])
+    q, lock = Queue(), Lock()
+    with lock: Process(target=q.put, args=(Value("i", 5).value,)).start()
+    print(q.get())
 E
 python3 /workspace/pool.py
 python3 -m venv v && v/bin/python -c 'import sys; print(sys.prefix)'
@@ -534,7 +729,7 @@ echo linked > l; ln l l2; cat l2
     code, out = box.run(script)
     said = out.splitlines()
     assert said.pop(5).startswith("/tmp/tmp.")
-    assert (code, said) == (0, ["/workspace", "/workspace /tmp", "/workspace/sub/x.txt", "x.txt", "/workspace/sub", "True", "[1, 2] 1",
+    assert (code, said) == (0, ["/workspace", "/workspace /tmp", "/workspace/sub/x.txt", "x.txt", "/workspace/sub", "True", "[1, 2] 1", "5",
                                             "/workspace/sub/v", "1", "linked"])
 
 
@@ -553,7 +748,7 @@ def test_from_turning_it_on_to_a_command_a_check_and_a_copy(tmp_path, monkeypatc
         assert (await app.sandboxes.detection()).mode == "off"
         app.sandboxes.turn_basic(True)
         d = await app.sandboxes.detection()
-        assert d.mode == "basic" and "Python" not in d.basic.limits and d.basic.tools["python3"], d.detail
+        assert d.mode == "basic" and "shared_memory" in d.basic.limits and d.basic.tools["python3"], d.detail
         line = app.sandboxes.context_line(thread)
         assert "macOS sandbox" in line and "$WORKSPACE" in line and "Write commands for sh" in line
         row = await app.sandboxes.ensure(thread)
