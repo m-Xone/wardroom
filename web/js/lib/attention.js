@@ -53,6 +53,12 @@ export function attentionWords(item) {
       return { label: 'hold released', text: item.detail, href: links.settings('people') };
     case 'leaving':
       return { label: 'private data', text: `${item.title}. ${item.detail}`, href: links.settings('people') };
+    case 'access_open':
+      return { label: 'an administrator can read', text: `${item.title}: ${item.detail}`, href: links.settings('supervised') };
+    case 'access_read':
+      return { label: 'an administrator read', text: `${item.title}. ${item.detail}`, href: links.settings('supervised') };
+    case 'emergency_review':
+      return { label: 'emergency unlock', text: `${item.title}. ${item.detail}`, href: '/unlock/' };
     case 'daily_limit':
       return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };

@@ -71,7 +71,7 @@ class Unlock:
                  public_url: str, clock: Callable[[], float] = time.time):
         self.db_path, self.store, self.ring, self.sink, self.place, self.mailer = db_path, store, ring, sink, place, mailer
         self.public_url, self.clock = public_url, clock
-        self.main = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, isolation_level=None, check_same_thread=False)
+        self.main = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, check_same_thread=False)
         self.main.row_factory = sqlite3.Row
         self.main.execute("PRAGMA busy_timeout=5000")
         self.main.execute("PRAGMA query_only=ON")

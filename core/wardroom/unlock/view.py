@@ -61,7 +61,7 @@ def rules(namespace_id: str, thread_id: str | None) -> dict[str, str]:
 class ScopedView:
     def __init__(self, db_path: Path, ring: Keyring, namespace_id: str, thread_id: str | None = None):
         self.ring, self.namespace_id, self.thread_id = ring, namespace_id, thread_id
-        self.conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, isolation_level=None, check_same_thread=False)
+        self.conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.execute("PRAGMA temp_store=MEMORY")

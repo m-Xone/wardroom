@@ -104,6 +104,21 @@ def test_a_new_database_is_at_the_present_version_and_needs_no_copy(tmp_path):
     db.conn.close()
 
 
+def test_a_database_of_version_12_gets_the_notices_of_supervised_access_directly(tmp_path):
+    """Versions 13 and 14 are other branches' (upgrade.py). Whichever comes first, a database from before them all goes straight to this one."""
+    path = tmp_path / "wardroom.db"
+    DB(path).conn.close()
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE access_notices")
+    conn.execute("PRAGMA user_version=12")
+    conn.commit()
+    conn.close()
+    db = DB(path)
+    assert upgrade.version_of(db.conn) == upgrade.VERSION >= upgrade.ADMIN_UNLOCK and db.val("SELECT COUNT(*) FROM access_notices") == 0
+    assert [c.name.split("-")[1] for c in (tmp_path / "backups").glob("*.db")] == ["v12"]
+    db.conn.close()
+
+
 def test_a_failed_upgrade_leaves_everything_as_it_was(tmp_path, monkeypatch):
     app, _ = busy(tmp_path)
     path = app.cfg.db_path

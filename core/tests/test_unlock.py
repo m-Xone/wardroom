@@ -73,6 +73,14 @@ class Setup:
         return (await self.b[name].get("/api/access"))[1]
 
 
+def beside(cfg, folder: Path, log_url: str, sender, clock):
+    """The unlock service for this install, in this process but with its own data, its own keyring and its own connections: (unlock, app, keyring)."""
+    ring = Keyring(Mode.REQUIRED, KeyStore(cfg.encryption.store_path(cfg.home), create=False), cfg.encryption.kms(cfg.home))
+    unlock = service.Unlock(cfg.db_path, Store(folder / "unlock.db"), ring, outlog.from_setting(log_url), service.Place(PUBLIC, "wardroom.example"),
+                            sender, PUBLIC, clock)
+    return unlock, web.create(unlock, PUBLIC, cfg.web_dir, ticking=False), ring
+
+
 @asynccontextmanager
 async def setup(tmp_path, *, mailer: bool = True):
     s = Setup()
@@ -97,10 +105,7 @@ async def setup(tmp_path, *, mailer: bool = True):
         stack.callback(s.smtp.server_close)
         stack.callback(s.smtp.shutdown)
         sender = mail.Mailer("127.0.0.1", "wardroom@example.org", s.smtp.server_address[1], "none") if mailer else None
-        ring = Keyring(Mode.REQUIRED, KeyStore(FILE.store_path(cfg.home), create=False), FILE.kms(cfg.home))
-        s.unlock = service.Unlock(cfg.db_path, Store(tmp_path / "unlock" / "unlock.db"), ring, outlog.from_setting(s.sink.url),
-                                  service.Place(PUBLIC, "wardroom.example"), sender, PUBLIC, s.clock)
-        s.app = web.create(s.unlock, PUBLIC, cfg.web_dir, ticking=False)
+        s.unlock, s.app, ring = beside(cfg, tmp_path / "unlock", s.sink.url, sender, s.clock)
         s.u = {n: Browser(s.app, b.cookies) for n, b in s.b.items()}
         try:
             yield s
@@ -126,6 +131,9 @@ async def opened(s: Setup, what: dict) -> tuple[str, str]:
 @sync
 async def test_two_signatures_then_exactly_the_thread_then_nothing_and_everybody_told(tmp_path):
     async with setup(tmp_path) as s:
+        status, _, page = await Browser(s.app).ask("GET", "/unlock/")
+        assert status == 200 and "/unlock/page.js" in page and (await Browser(s.app).ask("GET", "/unlock/page.js"))[0] == 200
+        assert (await Browser(s.app, s.b["root"].cookies).ask("POST", "/unlock/api/keys/begin", headers={"origin": "https://evil.example"}))[0] == 403
         assert (await s.u["ann"].get("/unlock/api/me"))[0] == 403                     # members have nothing to do here
         assert (await Browser(s.app).get("/unlock/api/me"))[0] == 403                  # nor has anybody without a session
         for name in ("root", "rita"):
@@ -304,3 +312,29 @@ async def test_mail_that_could_not_be_sent_is_said_in_wardroom(tmp_path):
         await opened(s, {"namespace_id": s.ids["bob"], "reason": "Looking into a leak report"})
         item = [i for i in (await s.b["bob"].get("/api/attention"))[1]["items"] if i["kind"] == "access_open"][0]
         assert item["detail"].endswith("No email was sent: this install has no mail settings.")
+
+
+@sync
+async def test_a_key_outside_the_scope_is_never_used_whatever_the_query(tmp_path):
+    """The views keep a query to the scope; this is the layer under them. Asked for a value of another thread, or of the namespace's own
+    memory when one thread was approved, the view refuses before any key is unwrapped for it."""
+    from wardroom.unlock.view import OutOfScope, ScopedView
+    async with setup(tmp_path) as s:
+        ring = s.unlock.ring
+        await ring.open_personal(s.ids["bob"])
+        view = ScopedView(s.core.cfg.db_path, ring, s.ids["bob"], s.t1)
+        try:
+            ask = "SELECT ul_open('{t}', '{c}', {c}, id) FROM main.{t} WHERE {w}"
+            assert view.conn.execute(ask.format(t="messages", c="content", w="thread_id=?"), (s.t1,)).fetchall()
+            for table, column, where, value in (("messages", "content", "thread_id=?", s.t2), ("threads", "title", "id=?", s.t2),
+                                                ("memory", "title", "namespace_id=?", s.ids["bob"]), ("threads", "title", "namespace_id=?", s.team)):
+                with pytest.raises(Exception):
+                    view.conn.execute(ask.format(t=table, c=column, w=where), (value,)).fetchall()
+                assert isinstance(view._failure, OutOfScope), (table, value)
+                view._failure = None
+            assert view.conn.execute("SELECT COUNT(*) FROM own_keys").fetchone()[0] == 0 and view.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+            assert view.conn.execute("SELECT COUNT(*) FROM user_settings").fetchone()[0] == 0 and view.conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 0
+            with pytest.raises(Exception, match="readonly|read-only|query_only|attempt to write"):
+                view.conn.execute("DELETE FROM main.messages")
+        finally:
+            view.close()
