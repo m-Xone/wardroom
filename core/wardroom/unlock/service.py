@@ -261,7 +261,7 @@ class Unlock:
             self._may(me, kind, req)
         elif kind == "renew":
             req = self._request(str(what.get("request")))
-            if req["kind"] != "access" or req["held_until"] is None:
+            if req["kind"] != "access" or req["held_until"] is None or req["told_at"]:
                 raise Refused("Only a notice that is being delayed can have its delay renewed.")
             act = {"act": "renew", "request": req["id"], "digest": req["digest"], "by": me["id"], "draft": draft, **self._hold(what)}
             self._may(me, "renew", req)
@@ -556,8 +556,11 @@ class Unlock:
         for req in self.store.all("SELECT * FROM requests WHERE kind='access' AND status='open' AND ends_at<=?", self.clock()):
             await self._close(req, None)
         for req in self.store.all("SELECT * FROM requests WHERE kind='access' AND status IN ('open','ended') AND held_until IS NOT NULL AND held_until<=? "
-                                  "AND (told_at IS NULL OR (status='ended' AND ended_told_at IS NULL))", self.clock()):
+                                  "AND told_at IS NULL", self.clock()):
             await self._release(req)
+        for req in self.store.all("SELECT * FROM requests WHERE kind='access' AND status='ended' AND told_at IS NOT NULL AND ended_told_at IS NULL"):
+            await self._tell(req, "ended")               # also again, if the key service or the database was away when it ended
+            self.store.run("UPDATE requests SET ended_told_at=? WHERE id=?", self.clock(), req["id"])
         await self.catch_up()
 
     async def _close(self, req: dict, by: dict | None) -> None:
@@ -577,8 +580,11 @@ class Unlock:
             pass                                 # it is in the chain, and goes out before anything new can open
         req = self._request(req["id"])
         if req["told_at"]:
-            await self._tell(req, "ended")
-            self.store.run("UPDATE requests SET ended_told_at=? WHERE id=?", self.clock(), req["id"])
+            try:
+                await self._tell(req, "ended")
+                self.store.run("UPDATE requests SET ended_told_at=? WHERE id=?", self.clock(), req["id"])
+            except Exception as e:                   # the next tick tries again; access is closed whatever happens here
+                log.warning("unlock %s ended, and telling the people concerned failed for now: %s", req["id"], e)
 
     async def _release(self, req: dict) -> None:
         """A delayed notice is due: everything that would have been said, said now, and the delay with it."""
@@ -587,7 +593,7 @@ class Unlock:
         except NotRecorded:
             pass
         await self._tell(req, "open" if req["status"] == "open" else "ended")
-        self.store.run("UPDATE requests SET told_at=COALESCE(told_at, ?), ended_told_at=CASE WHEN status='ended' THEN ? ELSE ended_told_at END WHERE id=?",
+        self.store.run("UPDATE requests SET told_at=?, ended_told_at=CASE WHEN status='ended' THEN ? ELSE ended_told_at END WHERE id=?",
                        self.clock(), self.clock(), req["id"])
 
     # ------------------------------------------------------------------ telling people

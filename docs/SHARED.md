@@ -9,6 +9,8 @@ and is not changed by it.
 * **No app hosting or previews.** Apps have no owners yet.
 * **Little tried.** Signing in was tried by hand with Keycloak 26.8 and encryption with Vault 2.2, each on one machine; no other provider, and no
   organization's own setup.
+* **Supervised access was tried with security keys in software only**, not with a real key in a real browser, and its log outside Wardroom only
+  with a stand-in on this machine.
 * Sign-in and encryption have been reviewed by other AI agents, and not by a person. What they found is fixed, or listed here as a step or a limit.
 
 ## Set it up
@@ -127,6 +129,45 @@ five shares on paper, of which any three together make it. All commands are run 
   everything from before the setting was changed. From then on its shares open nothing that is in use. With an old
   copy of the key store they still would, so delete those copies.
 * An install with `WARDROOM_ENCRYPTION=file` can have a kit as well, and need not.
+
+## Supervised access
+
+An administrator reads somebody's content only through the unlock service, a second process with its own data. Nothing in Wardroom
+itself shows an administrator anybody's threads, whatever happens here.
+
+* **Two people.** One administrator asks for one namespace or one thread, for 15 minutes to 8 hours (an hour unless said), with a reason. Another
+  approves within 24 hours, or the request lapses. The approver cannot be the one who asked, nor a member of that namespace. Both sign the exact
+  request with a security key that has a PIN (WebAuthn: keys that offer ES256 or EdDSA; a key is registered with attestation "none").
+* **The log outside comes first.** Nothing opens, and no record is shown, until the log has confirmed the entry about it. Each entry says who
+  asked, who approved, why, what scope, every record shown, and when access ended. Entries are chained by hash.
+* **Read-only.** The administrator who asked signs once more to read, and sees threads, messages, agents' transcripts, missions, tasks, decisions,
+  messages between agents and, for a namespace, its memory, goals and requests; and can search in them. Not people's settings, API keys,
+  sessions, environment secrets, files of workspaces or events. An export has to be named in the request.
+* **Everybody concerned is told**, in Wardroom (Settings, Who read what, and the list of what needs them) and by email: when access opens, with the
+  names of both administrators and the reason, and when it ends, with every record that was opened. If a mail could not be sent, Wardroom says so.
+* **A legal hold** can delay that, with its own second signature and a case reference, for up to 90 days, renewed the same way. The log shows it.
+* **An emergency**: one administrator alone, for up to an hour. Every administrator is alerted at once and the people concerned are told as usual.
+  Another administrator reviews it, with a security key, within three days; until then no further emergency unlock is possible.
+
+To run it, start `python -m wardroom.unlock serve` in `core/` with the same settings as Wardroom and the ones below, and have the proxy send
+`/unlock/` to `127.0.0.1:7701`. Administrators find the way there under Settings, Who read what.
+
+| Variable | |
+|---|---|
+| `WARDROOM_UNLOCK_LOG` | Where the log is: an `https://` address that takes `POST {seq, prev, hash, entry}` and answers `{"recorded": "<that hash>", "receipt": "…"}`; anything else does not count. `file:/path` writes a file on this machine, **for trying it out only**: whoever runs the machine can change it. syslog is not offered, because it never says whether it kept a message; put a relay in front of it that answers as above. |
+| `WARDROOM_UNLOCK_LOG_TOKEN_FILE`, `WARDROOM_UNLOCK_LOG_CA_FILE` | A bearer token for the log, and its certificate authority, if it needs them. |
+| `WARDROOM_UNLOCK_VAULT_TOKEN_FILE` | The unlock service's own Vault token, with `update` on `transit/decrypt/<key>` and `transit/encrypt/<key>`. Without it, it uses Wardroom's, and Vault's log cannot tell the two apart. |
+| `WARDROOM_UNLOCK_HOME`, `WARDROOM_UNLOCK_PORT` | Its data (default `unlock` in Wardroom's data folder) and port (7701). |
+| `WARDROOM_SMTP_HOST`, `_PORT`, `_SECURITY`, `_FROM`, `_USER`, `_PASSWORD_FILE`, `_CA_FILE` | Mail. `_SECURITY` is `starttls` (default), `tls`, or `none` for a server on this machine. Without a host nobody gets mail, and Wardroom says so to each of them. |
+
+* **What it protects against:** an administrator, or two of them who do not act together, reading without being on record; an approval made
+  up in the database; access wider or longer than approved; a notice left out by Wardroom. **What not:** somebody who has taken over the
+  Wardroom server, the unlock service or the machine: Wardroom can open every namespace's key to run agents, and so can whoever controls it. Run
+  the unlock service as another system user with its own data folder and Vault token, so that a mistake in one is not a way into the other. Vault
+  cannot limit it to one namespace; that is the service's own code. And somebody who runs Vault and is an administrator can read everything anyway.
+* **A lost security key**: whoever runs the unlock service runs `python -m wardroom.unlock forget-keys <user id> <reason>`, which the log records.
+  The person registers a new one. A further key of somebody who has one is vouched for with that one.
+* `python -m wardroom.unlock check` says whether its own chain holds and sends the log what it has not confirmed yet.
 
 ## What to expect
 

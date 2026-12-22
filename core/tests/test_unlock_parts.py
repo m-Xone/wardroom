@@ -213,3 +213,19 @@ def test_mail_goes_out_and_a_failure_is_a_sentence(smtp):
     assert mail.from_environment({}) is None
     with pytest.raises(ValueError, match="only for a mail server on this machine"):
         mail.from_environment({"WARDROOM_SMTP_HOST": "mail.example.org", "WARDROOM_SMTP_SECURITY": "none", "WARDROOM_SMTP_FROM": "w@example.org"})
+
+
+def test_the_service_does_not_start_without_a_log_outside_or_on_a_local_install(tmp_path, monkeypatch, caplog):
+    from wardroom.unlock.__main__ import main
+    for name in ("WARDROOM_OIDC_ISSUER", "WARDROOM_UNLOCK_LOG"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("WARDROOM_HOME", str(tmp_path / "home"))
+    assert main(["serve"]) == 5 and "for a shared install" in caplog.text
+    monkeypatch.setenv("WARDROOM_OIDC_ISSUER", "https://id.example")
+    monkeypatch.setenv("WARDROOM_PUBLIC_URL", "https://wardroom.example")
+    monkeypatch.setenv("WARDROOM_ENCRYPTION", "file")
+    monkeypatch.setenv("WARDROOM_OIDC_CLIENT_ID", "wardroom")
+    assert main(["serve"]) == 5 and "WARDROOM_UNLOCK_LOG is not set" in caplog.text
+    monkeypatch.setenv("WARDROOM_UNLOCK_LOG", "syslog://logs.example:514")
+    assert main(["serve"]) == 5 and "never says whether it kept" in caplog.text
+    assert main([]) == 2

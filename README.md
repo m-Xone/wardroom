@@ -186,8 +186,9 @@ folder under the system temp directory, on port 7711.
 ## Sharing one install
 
 An organization can run one Wardroom for everybody, with its own sign-in: `./wardroom install --for others` asks for what it needs and
-tries each part, and [docs/SHARED.md](docs/SHARED.md) explains it. It is not ready
-for real use yet; that page says what is missing.
+tries each part, and [docs/SHARED.md](docs/SHARED.md) explains it. Administrators cannot read anybody's work, except through
+[supervised access](docs/SHARED.md#supervised-access): a second process, two people's security keys, a log outside Wardroom, and
+everybody concerned told. It is not ready for real use yet; that page says what is missing.
 
 ## Configuration
 
