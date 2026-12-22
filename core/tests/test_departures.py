@@ -136,6 +136,29 @@ def test_ninety_days_after_they_left(office, caplog):
     assert office.there("bob") and office.people.about("ann")["data_destroyed_at"] and office.people.about("ann")["data_until"] is None
 
 
+@pytest.mark.parametrize("told_by", ["the keys", "the one who clears up"])
+def test_what_was_opened_for_searching_goes_with_it(office, told_by):
+    app, db = office.app, office.app.db
+    agents = {u: db.val("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.namespace_id=?", u) for u in ("ann", "bob")}
+    app.store.append_transcript(agents["ann"], "compaction", [{"type": "compaction", "content": f"{MARK['ann']} summary", "signature": "s"}], {"through": 0})
+
+    def opened() -> None:
+        for a in agents.values():
+            asyncio.run(app.history.search([a], "summary", 3))
+    opened()
+    assert set(app.history._open) == set(agents.values())
+    if told_by == "the keys":
+        db.seal.ring.destroy_user("ann")
+    else:
+        app.set_user_status("ann", "disabled")
+        office.days(89)
+        opened()
+        db.seal.ring.on_forget = None
+        office.days(4)
+        assert not db.val("SELECT 1 FROM main.transcript WHERE agent_id=?", agents["ann"])          # its summaries too
+    assert set(app.history._open) <= {agents["bob"]} and office.people.store.user("ann")["state"] == "destroyed"
+
+
 def test_enabling_somebody_cancels_it(office):
     office.app.set_user_status("ann", "disabled")
     office.days(89)

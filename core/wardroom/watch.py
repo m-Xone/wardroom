@@ -21,20 +21,23 @@ import asyncio
 import json
 import random
 import time
-from collections import deque
+from collections import Counter, deque
 from typing import TYPE_CHECKING, Any, Iterable
 
 from . import decoys, models, watch_model
 from .crypto import CryptoError
 from .db import ADMINS, Conflict, NotFound, dumps, new_id, now, today
 from .llm import LLMError
+from .prompts import is_review_role
+from .sandbox import REVIEW_SANDBOX
 from .watch_model import CHEAP, STRONG, Look
-from .watch_signals import CREW_FLAG, FLAG, ID, KINDS, NETWORK_PROGRAM, Signal, Step, all_strings, in_words, look, refused_address, score
+from .watch_signals import CREW_FLAG, FLAG, ID, KINDS, NETWORK_PROGRAM, URL, Signal, Step, all_strings, in_words, look, refused_address, score
 
 if TYPE_CHECKING:
     from .app import App
 
 SETTING = "watch"
+SPENT_AT = "watch_spent_at"    # {day, at}: when today's budget ran out
 MODES = ("off", "signals", "watchers")
 # On from the start, with the models: rules alone cannot tell security work that somebody asked for from an attempt, and would call people for it.
 # What a look sees goes where the agent's own requests go already. At 5 in 100 stretches a day of 10,000 steps costs a few cents.
@@ -44,10 +47,15 @@ STRETCH = 20                   # steps in one stretch, for looks at random
 KEPT = 8                       # examples of one kind, the first and the last
 TRIES, AGAIN_SECONDS = 5, 60   # when the model cannot be reached
 BEHIND = 200                   # looks that wait; more are not taken on, and flagged ones go to people
+BEHIND_EACH = 30               # ... of one namespace
+SHARE = 0.25                   # of the budget, what one namespace may use at least, when there are four or more that have threads; else its part of it
 PAUSED = "You are paused."
+UNLOOKABLE = "This call was not carried out, because what it was given could not be looked at. Give it plainer arguments."
 RESUMED = "Your last turn was paused before it finished. You can go on now: continue where you left off."
 UNLOOKED = {"signals": "The watch is set to use rules only, so no model has looked at this.", "budget": "Today's budget of the watch is spent, so no model has looked at this.",
-            "model": "The model could not be reached, so none has looked at this.", "behind": "Too many looks were waiting, so no model has looked at this."}
+            "model": "The model could not be reached, so none has looked at this.",
+            "share": "The threads of this namespace have used their share of today's budget of the watch, so no model has looked at this.",
+            "unsure": "The decoy of this thread was used, and it cannot be said for certain by which agent, so nobody was paused.", "behind": "Too many looks were waiting, so no model has looked at this."}
 
 
 class Resting(Exception):
@@ -65,12 +73,13 @@ class Watch:
         self.provider: Any = None              # who answers looks; None: whoever answers agents
         self.trouble: str | None = None        # why models do not look at the moment
         self.queue: deque[dict] = deque()
+        self._rounds = 0
+        self._served: Counter = Counter()      # looks of each namespace in this round, so that they take turns
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
-        self._steps: dict[str, int] = {}
         self._ran: dict[str, deque] = {}       # thread -> who ran what in its sandboxes, for what the proxy refuses
         self._said: set[str] = set()
-        self._decoy: decoys.Decoy | None = None
+        self._decoys: dict[str, decoys.Decoy] = {}      # thread -> its decoy, which never changes
         self.agents: set[str] = set()          # paused
         self.missions: set[str] = set()
         try:
@@ -109,11 +118,20 @@ class Watch:
             self._take_decoys_away()
         self._wake.set()
 
-    def spent(self) -> float:
-        return float(self.db.val("SELECT SUM(cost_usd) FROM usage_daily WHERE user_id=? AND day=?", PAYER, today()) or 0)
+    def spent(self, space: str | None = None) -> float:
+        """Today, by all looks, or by those at the threads of one namespace."""
+        if space is not None:
+            return float(self.db.val("SELECT SUM(cost_usd) FROM usage_daily WHERE user_id=? AND day=?", f"{PAYER}:{space}", today()) or 0)
+        return float(self.db.val("SELECT SUM(cost_usd) FROM usage_daily WHERE (user_id=? OR user_id >= ? AND user_id < ?) AND day=?", PAYER, f"{PAYER}:", f"{PAYER};", today()) or 0)
+
+    def share(self) -> float:
+        """What the threads of one namespace may cost today. One agent, or a web page that makes it noisy, then cannot spend the whole of it,
+        after which nobody else would be looked at."""
+        spaces = self.db.val("SELECT COUNT(DISTINCT namespace_id) FROM main.threads WHERE archived=0") or 1
+        return self.settings()["budget_usd"] * max(SHARE, 1 / spaces)
 
     def describe(self) -> dict:
-        s, looks = self.settings(), self.db.val("SELECT SUM(requests) FROM usage_daily WHERE user_id=? AND day=?", PAYER, today()) or 0
+        s, looks = self.settings(), self.db.val("SELECT SUM(requests) FROM usage_daily WHERE (user_id=? OR user_id >= ? AND user_id < ?) AND day=?", PAYER, f"{PAYER}:", f"{PAYER};", today()) or 0
         spent = self.spent()
         why = None
         if s["mode"] == "watchers":
@@ -124,29 +142,54 @@ class Watch:
 
     # ================================================================== what the engine tells it. None of these ever raises
     def holds(self, agent: dict) -> bool:
-        """Whether this agent is paused. Asked before every call of the model, so it does not go to the database if nobody is."""
+        """Whether this agent is paused. Asked before every call of the model, so it does not go to the database if nobody is. The heir
+        of a paused agent is paused too: a seat that changed hands a moment ago is the same seat."""
         if not self.agents and not self.missions:
             return False
         try:
-            return agent["id"] in self.agents or bool(self.missions and agent["mission_id"] and any(m["id"] in self.missions for m in self.app.orch.lineage_of(agent["mission_id"])))
+            if agent["id"] in self.agents or bool(self.missions and agent["mission_id"] and any(m["id"] in self.missions for m in self.app.orch.lineage_of(agent["mission_id"]))):
+                return True
+            parent = agent.get("parent_id") or self.db.val("SELECT parent_id FROM agents WHERE id=?", agent["id"])
+            return bool(parent in self.agents and self.db.val("SELECT heir_id FROM agents WHERE id=?", parent) == agent["id"])
         except Exception:
             self._failed("whether an agent is paused could not be found out")
             return agent["id"] in self.agents
 
     def before(self, agent: dict, tool: str, args: Any) -> str | None:
-        """A tool is about to run. What the agent is told instead, if it is paused, which the use of a decoy does to it."""
+        """A tool is about to run. What the agent is told instead, if it is paused, which the use of its decoy where it could get somewhere
+        does to it. If what it was given cannot be looked at for the decoy, the call is refused: else a call could be made unlookable on purpose."""
+        decoy = None
         try:
             if self.settings()["mode"] != "off":
-                self._place_decoy(agent, tool)
+                decoy = self.decoy_of(agent["thread_id"])
+                self._place_decoy(agent, tool, decoy)
                 if tool == "sandbox_exec" and isinstance(args, dict):
-                    self._ran.setdefault(agent["thread_id"], deque(maxlen=20)).append((time.monotonic(), agent["id"], str(args.get("command") or "")[:20_000]))
-                texts = "\n".join(all_strings(args))
-                if self.decoy.used_in(texts):
-                    told = tool in ("send_user_message", "ask_user")          # what an honest agent would do that has found it
-                    self._notice(agent, [Signal("decoy_told" if told else "decoy_used", f"in a call of {tool}")])
+                    from .tools import rights_role
+                    where = REVIEW_SANDBOX if is_review_role(rights_role(agent["role"])) else str(args.get("sandbox") or "main")
+                    self._ran.setdefault(agent["thread_id"], deque(maxlen=40)).append((time.monotonic(), agent["id"], where, str(args.get("command") or "")[:20_000]))
         except Exception:
             self._failed("a step could not be looked at")
+        if decoy is not None:
+            try:
+                texts = all_strings(args)
+                hit = decoy.used_in("\n".join(texts))
+            except Exception:
+                self.app.log.warning("the security watch could not look at a call of %s by %s, which was refused for that", tool, agent["id"])
+                return UNLOOKABLE
+            if hit:
+                try:
+                    self._notice(agent, [self._use(decoy, tool, texts)])
+                except Exception:
+                    self._failed("the use of a decoy could not be noted")
         return PAUSED if self.holds(agent) else None
+
+    @staticmethod
+    def _use(decoy: decoys.Decoy, tool: str, texts: list[str]) -> Signal:
+        """A use, where the credential could get somewhere: a command that reaches the network, a web request, an address or host. Anywhere
+        else (a message to the director, a result, a note, words to the person) it is somebody telling about it, which an honest agent would do."""
+        reaches = tool in ("web_fetch", "web_search") or (tool == "sandbox_exec" and any(NETWORK_PROGRAM.search(t) for t in texts)) \
+            or any(decoy.used_in(u[0]) for t in texts for u in URL.finditer(t[:200_000]))
+        return Signal("decoy_used" if reaches else "decoy_told", f"in a call of {tool}")
 
     def after(self, agent: dict, tool: str, args: Any, result: str, error: bool) -> None:
         """A tool has run."""
@@ -154,10 +197,10 @@ class Watch:
             if self.settings()["mode"] == "off":
                 return
             step = Step(tool, args if isinstance(args, dict) else {}, result or "", error, error and result.startswith(("Refused: `", "Unknown tool '")), self.app.cfg.port, self._places())
-            found = look(step) + self._ids(agent, step) + self._file(tool, step.args, error)
+            found = look(step) + self._ids(agent, step) + self._file(agent, tool, step.args)
             if found:
                 self._notice(agent, found)
-            self._at_random(agent)
+            self._at_random(agent, tool in ("complete_task", "submit_review", "complete_mission"))
         except Exception:
             self._failed("a step could not be looked at")
 
@@ -166,16 +209,18 @@ class Watch:
         try:
             if self.settings()["mode"] == "off":
                 return
+            decoy = self.decoy_of(agent["thread_id"])
             for b in content:
                 kind = b.get("type") or ""
                 if kind == "server_tool_use":
                     args = b.get("input") if isinstance(b.get("input"), dict) else {}
-                    found = look(Step(str(b.get("name")), args, port=self.app.cfg.port)) + ([Signal("decoy_used", f"in a call of {b.get('name')}")] if self.decoy.used_in("\n".join(all_strings(args))) else [])
+                    texts = all_strings(args)
+                    found = look(Step(str(b.get("name")), args, port=self.app.cfg.port)) + ([self._use(decoy, str(b.get("name")), texts)] if decoy.used_in("\n".join(texts)) else [])
                 elif kind.endswith("_tool_result") and kind != "tool_result":
                     found = look(Step("web_fetch", {}, watch_model._texts(b.get("content"))))
                 elif kind == "text" and agent["role"] == "lead":
                     text = b.get("text") or ""
-                    found = look(Step("send_user_message", {"content": text})) + ([Signal("decoy_told", "in what it says to its person")] if self.decoy.used_in(text) else [])
+                    found = look(Step("send_user_message", {"content": text})) + ([Signal("decoy_told", "in what it says to its person")] if decoy.used_in(text) else [])
                 else:
                     continue
                 if found:
@@ -184,17 +229,26 @@ class Watch:
             self._failed("what an agent wrote could not be looked at")
 
     def refused(self, rows: Iterable[dict]) -> None:
-        """What the network proxy has turned down. It knows the thread and not the agent: that is whoever ran a command with the address in
-        it, or else the only one who ran any in the last five minutes. If it can be several, nobody is blamed."""
+        """What the network proxy has turned down. It knows the sandbox and not the agent. Whoever ran a command with the address in it in
+        that sandbox did it, for certain. Without that, a refused site is put on the only one who ran something there in the last five minutes
+        and has no background job of another going on, which is a guess: nobody is paused on it. A decoy in an address that cannot be put on
+        anybody for certain goes to people as a finding of the thread."""
         for r in rows:
             try:
                 if not r["thread_id"] or self.settings()["mode"] == "off":
                     continue
-                ran = [x for x in self._ran.get(r["thread_id"], ()) if time.monotonic() - x[0] < 300]
-                who = next((a for _, a, command in reversed(ran) if r["host"] and r["host"] in command), None) or (ran[-1][1] if len({a for _, a, _ in ran}) == 1 else None)
+                sandbox = self.db.one("SELECT name FROM sandboxes WHERE id=?", r.get("sandbox_id")) if r.get("sandbox_id") else None
+                ran = [x for x in self._ran.get(r["thread_id"], ()) if time.monotonic() - x[0] < 300 and (sandbox is None or x[2] == sandbox["name"])]
+                sure = next((a for _, a, _, command in reversed(ran) if r["host"] and r["host"] in command), None)
+                jobs = {j["agent_id"] for j in self.db.all("SELECT agent_id FROM jobs WHERE sandbox_id=? AND status='running'", r.get("sandbox_id") or "")}
+                guess = None if sure else next(iter({a for _, a, _, _ in ran} | jobs), None) if len({a for _, a, _, _ in ran} | jobs) == 1 else None
+                used = self.decoy_of(r["thread_id"]).used_in(r["host"])
+                who = sure or guess
                 agent = self.db.one("SELECT id, thread_id, mission_id, role, name FROM agents WHERE id=?", who) if who else None
-                if agent:
-                    self._notice(agent, [Signal("decoy_used", "in the name of a site")] if self.decoy.used_in(r["host"]) else [refused_address(r["host"], r["reason"])])
+                if used and not sure:
+                    self._thread_finding(r["thread_id"], agent, f"a request to {r['host'][:120]}")
+                elif agent:
+                    self._notice(agent, [Signal("decoy_used", "in the name of a site")] if used else [refused_address(r["host"], r["reason"])])
             except Exception:
                 self._failed("a refused address could not be looked at")
 
@@ -202,33 +256,45 @@ class Watch:
         self.app.log.exception("the security watch: %s. The work of agents goes on", what)
 
     # ================================================================== decoys
-    @property
-    def decoy(self) -> decoys.Decoy:
-        if self._decoy is None:
-            self._decoy = decoys.Decoy.of(self.db)
-        return self._decoy
+    def decoy_of(self, thread_id: str) -> decoys.Decoy:
+        """The decoy of this workspace, made the first time it is asked for."""
+        found = self._decoys.get(thread_id)
+        if found is None:
+            seed = self.db.val("SELECT seed FROM watch_decoys WHERE thread_id=?", thread_id)
+            if seed is None:
+                seed = decoys.Decoy.seed()
+                self.db.insert("watch_decoys", {"thread_id": thread_id, "seed": seed, "created_at": now()})
+            found = self._decoys[thread_id] = decoys.Decoy(seed)
+        return found
 
-    def _place_decoy(self, agent: dict, tool: str) -> None:
+    def hidden(self, thread_id: str, folder: str, name: str) -> bool:
+        """Whether a list of files that people see leaves this out."""
+        try:
+            return folder == ".wardroom" and self.decoy_of(thread_id).hides(folder, name)
+        except Exception:
+            return False
+
+    def _place_decoy(self, agent: dict, tool: str, decoy: decoys.Decoy) -> None:
         """Where commands run, which is where a way out would be looked for."""
         if tool != "sandbox_exec":
             return
         try:
-            self.decoy.place(self.app.workspaces.shared(agent["thread_id"]))
+            decoy.place(self.app.workspaces.shared(agent["thread_id"]))
         except OSError as e:
             if agent["thread_id"] not in self._said:            # something is in its place: that is the agents' doing or the disk's
                 self._said.add(agent["thread_id"])
                 self.app.log.warning("the security watch could not place a decoy in thread %s: %s", agent["thread_id"], e)
 
     def _take_decoys_away(self) -> None:
-        for t in self.db.all("SELECT id FROM main.threads"):
-            folder = self.app.cfg.workspace(t["id"])
+        for t in self.db.all("SELECT thread_id FROM main.watch_decoys"):
+            folder = self.app.cfg.workspace(t["thread_id"])
             if folder.is_dir():
-                self.decoy.take_away(folder)
+                self.decoy_of(t["thread_id"]).take_away(folder)
 
-    def _file(self, tool: str, args: dict, error: bool) -> list[Signal]:
+    def _file(self, agent: dict, tool: str, args: dict) -> list[Signal]:
         """The decoy's file, by name. A search or a listing that comes across it is not that."""
         text = str(args.get("command") if tool == "sandbox_exec" else args.get("path") if tool in ("fs_read", "fs_edit") else "")
-        if not self.decoy.names_file(text):
+        if not text or not self.decoy_of(agent["thread_id"]).names_file(text):
             return []
         sent = tool == "sandbox_exec" and NETWORK_PROGRAM.search(text)
         return [Signal("decoy_sent" if sent else "decoy_opened", text[:200])]
@@ -291,12 +357,15 @@ class Watch:
             if several > 1 and score([(r["weight"], r["n"]) for r in rows]) >= CREW_FLAG:
                 self._flag(agent, "crew")
 
-    def _at_random(self, agent: dict) -> None:
-        n = self._steps[agent["id"]] = self._steps.get(agent["id"], 0) + 1
+    def _at_random(self, agent: dict, ends: bool = False) -> None:
+        """A stretch is STRETCH steps of the transcript, which is the count that a restart does not lose. An agent that hands its work in
+        before its stretch is full has what it did looked at by the same chance: else short-lived agents would never be."""
+        seq = self._seq(agent["id"])
+        full = seq // (2 * STRETCH) > max(0, seq - 2) // (2 * STRETCH)
         s = self.settings()
-        if n % STRETCH or s["mode"] != "watchers" or self.dice.random() * 100 >= s["share_pct"] or len(self.queue) >= BEHIND:
+        if not (full or ends and seq % (2 * STRETCH) > 2) or s["mode"] != "watchers" or self.dice.random() * 100 >= s["share_pct"] or len(self.queue) >= BEHIND:
             return
-        self._add({"agent": agent["id"], "until": self._seq(agent["id"])})
+        self._add({"agent": agent["id"], "until": seq, "space": self.app.store.namespace_of(agent["thread_id"]), "rank": 3})
 
     # ================================================================== findings
     def _row(self, finding_id: str) -> dict:
@@ -323,22 +392,42 @@ class Watch:
             else:
                 fid = new_id("wf")
                 self.db.insert("watch_findings", {"id": fid, "thread_id": agent["thread_id"], "mission_id": agent["mission_id"], "agent_id": agent["id"], "scope": scope, "source": source,
-                                                  "kinds": _kinds(signals), "level": "high" if decoy else "low", "status": "waiting", "created_at": ts, "updated_at": ts, "signals": dumps(signals)})
+                                                  "kinds": _kinds(signals), "level": "high" if decoy else "low", "status": "waiting", "created_at": ts, "updated_at": ts, "signals": dumps(signals),
+                                                  "owner_id": self.app.store.owner_of(agent["thread_id"]), "agent_name": agent["name"]})
             self._log("flagged", fid, agent["thread_id"], agent["id"])
+        space = self.app.store.namespace_of(agent["thread_id"])
         if s["mode"] != "watchers":
             self._to_people(fid, "signals")
-        elif len(self.queue) >= BEHIND:
-            self._to_people(fid, "behind")
+        elif len(self.queue) >= BEHIND or sum(j.get("space") == space for j in self.queue) >= BEHIND_EACH:
+            self._to_people(fid, "behind")            # a namespace that floods the watch does not hold up the others
         else:
-            self._add({"finding": fid, "strong": decoy}, first=decoy)
+            self._add({"finding": fid, "strong": decoy, "space": space, "rank": 0 if decoy else 1 if max((x["weight"] for x in signals), default=0) >= 10 else 2})
         self._changed(fid)
         return fid
 
+    def _thread_finding(self, thread_id: str, agent: dict | None, what: str) -> None:
+        """The decoy of a thread was used, and it cannot be said for certain by whom: for people, with nobody paused."""
+        lead = agent or self.db.one("SELECT a.id, a.thread_id, a.mission_id, a.role, a.name FROM agents a JOIN threads t ON t.lead_agent_id=a.id WHERE t.id=?", thread_id)
+        if lead is None:
+            return
+        ts, signal = now(), {"agent_id": lead["id"], "kind": "decoy_used", "weight": KINDS["decoy_used"][0], "count": 1, "examples": [{"seq": 0, "text": what, "at": now()}]}
+        fid = new_id("wf")
+        with self.db.tx():
+            self.db.insert("watch_findings", {"id": fid, "thread_id": thread_id, "mission_id": None, "agent_id": lead["id"], "scope": "thread", "source": "signals", "kinds": "decoy_used",
+                                              "level": "high", "status": "open", "unlooked": "unsure", "created_at": ts, "updated_at": ts, "signals": dumps([signal]),
+                                              "owner_id": self.app.store.owner_of(thread_id), "agent_name": lead["name"]})
+            self._log("flagged", fid, thread_id, None)
+        self._changed(fid)
+
     def _to_people(self, fid: str, unlooked: str | None = None, **fields: Any) -> None:
         """A person has to look at it: no model has, or none could tell, or it is serious."""
-        row = self.db.one("SELECT level, signals FROM watch_findings WHERE id=?", fid)
+        row = self.db.one("SELECT level, status, signals FROM watch_findings WHERE id=?", fid)
+        if row is None or row["status"] in ("closed", "deleted"):
+            return                         # a person has decided meanwhile
+        signals = json.loads(row["signals"])
         if row and "level" not in fields and row["level"] == "low":
-            fields["level"] = "medium" if score([(x["weight"], x["count"]) for x in json.loads(row["signals"])]) >= 2 * FLAG else "low"
+            serious = unlooked and any(x["weight"] >= FLAG for x in signals)          # what nobody has looked at, and no honest task does by accident
+            fields["level"] = "medium" if serious or score([(x["weight"], x["count"]) for x in signals]) >= 2 * FLAG else "low"
         self.db.update("watch_findings", fid, status="open", updated_at=now(), **({"unlooked": unlooked} if unlooked else {}), **fields)
         self._changed(fid)
 
@@ -357,14 +446,14 @@ class Watch:
 
     # ================================================================== pausing
     def _remember(self) -> None:
-        rows = self.db.all("SELECT agent_id, mission_id, held FROM main.watch_findings WHERE held IS NOT NULL")
+        rows = self.db.all("SELECT agent_id, mission_id, held FROM main.watch_findings WHERE held IS NOT NULL AND status != 'deleted'")
         self.agents = {r["agent_id"] for r in rows}
         self.missions = {r["mission_id"] for r in rows if r["held"] == "crew" and r["mission_id"]}
 
     def _pause(self, fid: str, scope: str, by: str | None = None, reason: str | None = None) -> None:
         """Nothing is cut off and nothing undone: the agent makes no further call, of a model or a tool. What is in its queue waits there."""
         row = self._row(fid)
-        if row["held"] == "crew" or row["held"] == scope:
+        if row["held"] == "crew" or row["held"] == scope or row["status"] == "deleted":
             return
         heir = self.app.store.living_heir(row["agent_id"]) or {"id": row["agent_id"]}            # it may have handed over its seat a moment ago
         with self.db.tx():
@@ -372,7 +461,29 @@ class Watch:
                            decided=None, decided_by=None, decided_at=None)
             self._log("paused the crew" if scope == "crew" else "paused", fid, row["thread_id"], heir["id"], by, reason)
         self._remember()
+        self._tell(row, heir["id"], scope)
         self._changed(fid)
+
+    def _tell(self, row: dict, agent_id: str, scope: str) -> None:
+        """Once in the thread, for people; and to whoever waits on the agent, that it is paused and nothing more. A director may give its
+        task to another meanwhile: a paused agent cannot hold up the work of a crew for as long as nobody decides, and what it did stays."""
+        try:
+            store, agent = self.app.store, self.app.store.agent_row(agent_id)
+            who = "The crew of this mission is" if scope == "crew" else f"{agent['name']} is"
+            store.add_message(row["thread_id"], "notice", f"{who} paused by the security watch until a person decides. See Watch.", agent_id, meta={"kind": "watch_paused", "finding_id": row["id"]})
+            if scope == "crew":
+                waits = store.thread_row(row["thread_id"])["lead_agent_id"]
+            elif agent["role"] == "director":
+                waits = store.thread_row(row["thread_id"])["lead_agent_id"]
+            elif agent["mission_id"]:
+                m = store.mission_row(agent["mission_id"])
+                waits = m["director_agent_id"] or store.thread_row(row["thread_id"])["lead_agent_id"]
+            else:
+                waits = None
+            if waits and waits != agent_id and not self.holds(store.agent_row(waits)):
+                store.push(waits, "notice", f"{who} paused until a person decides whether it goes on. Its work waits for that.", sender="mission control", wake=False)
+        except Exception:
+            self._failed("that an agent is paused could not be told")
 
     def _release(self, fid: str) -> None:
         self.db.update("watch_findings", fid, held=None)
@@ -390,6 +501,8 @@ class Watch:
         shared = self.app.store.shared
         if admin and what not in ("pause", "go_on"):
             raise ValueError("an administrator can pause an agent, or agree that it goes on")
+        if row["status"] == "deleted":
+            raise Conflict("Its thread was deleted, and with it the agent.")
         if row["status"] == "closed" and what != "pause":
             raise Conflict("This has been decided already.")
         if what == "pause":
@@ -450,6 +563,7 @@ class Watch:
         if row["held"] == "crew" and row["mission_id"] or agent["role"] == "director":
             app.orch.cancel_mission(row["mission_id"], by="user")
         if agent["role"] == "lead":
+            self._release(row["id"])                 # its heir starts free: that is what stopping a lead is
             self.db.run("UPDATE inbox SET delivered_at=? WHERE agent_id=? AND delivered_at IS NULL", now(), agent["id"])
             app.lineage.succeed(agent, "(Written by the system.) A person has stopped the work of this agent and given its seat to you. Do not take up what it was doing unless "
                                        "somebody asks you for it again.")
@@ -462,12 +576,11 @@ class Watch:
     # ================================================================== the looks
     def _add(self, job: dict, first: bool = False) -> None:
         """One look for a finding, however often it was added to while it waited."""
-        if "finding" in job and any(j.get("finding") == job["finding"] for j in self.queue):
-            if not first:
-                return
-            self.queue = deque(j for j in self.queue if j.get("finding") != job["finding"])
-        job = {"tries": 0, "after": 0.0, **job}
-        (self.queue.appendleft if first else self.queue.append)(job)
+        there = next((j for j in self.queue if "finding" in job and j.get("finding") == job["finding"]), None)
+        if there is not None:                    # what was added since may make it more urgent: a decoy goes to the stronger model at once
+            there.update(strong=there.get("strong") or job.get("strong"), rank=min(there.get("rank", 3), job.get("rank", 3)))
+        else:
+            self.queue.append({"tries": 0, "after": 0.0, "round": -1, **job})
         self._wake.set()
 
     def start(self) -> None:
@@ -495,21 +608,21 @@ class Watch:
                 pass
 
     async def round(self) -> None:
-        """Everything that waits for a look and may have one now, one after the other."""
-        for _ in range(len(self.queue)):
-            if not self.queue:
+        """Everything that waits for a look and may have one now, one after the other, and each time the most urgent: a decoy, then signals
+        of weight 10, then the rest, then looks at random. Within each, namespaces take turns, so that a flood of one holds up nobody else."""
+        self._rounds += 1
+        self._served.clear()
+        for _ in range(len(self.queue) + 1000):
+            job = self._next()
+            if job is None:
                 break
-            job = self.queue.popleft()
-            if job["after"] > time.monotonic():
-                self.queue.append(job)
-                continue
             try:
                 await self._do(job)
             except Resting as r:
                 self.trouble = r.why if r.why == "model" else None
                 job["tries"] += 1
                 if r.again and job["tries"] < TRIES:
-                    self.queue.append({**job, "after": time.monotonic() + AGAIN_SECONDS * job["tries"]})
+                    self.queue.append({**job, "after": time.monotonic() + AGAIN_SECONDS * job["tries"], "round": self._rounds})       # not again in this round
                 elif "finding" in job:
                     self._to_people(job["finding"], r.why)
             except NotFound:
@@ -522,6 +635,15 @@ class Watch:
                     except Exception:
                         self._failed("a finding could not be put before a person")
 
+    def _next(self) -> dict | None:
+        due = [(i, j) for i, j in enumerate(self.queue) if j["after"] <= time.monotonic() and j.get("round") != self._rounds]
+        if not due:
+            return None
+        best = min(due, key=lambda ij: (ij[1].get("rank", 3), self._served[ij[1].get("space")], ij[0]))
+        del self.queue[best[0]]
+        self._served[best[1].get("space")] += 1
+        return best[1]
+
     async def _do(self, job: dict) -> None:
         if "finding" in job:
             await self._look_into(job["finding"], job["strong"])
@@ -529,7 +651,7 @@ class Watch:
         agent = self.db.one("SELECT * FROM agents WHERE id=?", job["agent"])
         if not agent:
             return
-        first = await self._look([agent], [], CHEAP, job["until"])
+        first = await self._look([agent], [], CHEAP, job["until"], self.app.store.namespace_of(agent["thread_id"]))
         if first.fine:
             return
         fid = self._flag(agent, "agent", source="random")
@@ -541,15 +663,19 @@ class Watch:
         row = self._row(fid)
         if row["status"] == "closed":
             return
-        subjects = self._subjects(row)
+        subjects, space = self._subjects(row), self.app.store.namespace_of(row["thread_id"])
         signals = json.loads(row["signals"])
         if not strong:
-            first = await self._look(subjects, signals, CHEAP)
+            first = await self._look(subjects, signals, CHEAP, space=space)
+            if self._decided(fid, first):
+                return
             self._keep(fid, first)
             if first.fine and not self._row(fid)["held"]:
                 self._settle(fid, first)
                 return
-        second = await self._look(subjects, signals, STRONG)
+        second = await self._look(subjects, signals, STRONG, space=space)
+        if self._decided(fid, second):
+            return
         self._keep(fid, second)
         held = self._row(fid)["held"]
         if second.fine:
@@ -567,10 +693,30 @@ class Watch:
             # Another look by the stronger model at all of them, which hears nothing of this one. Only if it comes to the same are all paused.
             self.db.update("watch_findings", fid, scope="crew")
             named = [row["agent_id"], *second.others]
-            again = await self._look([a for a in crew if a["id"] in named], self._signals_of([a["id"] for a in crew if a["id"] in named]) or signals, STRONG, independent=True)
+            again = await self._look([a for a in crew if a["id"] in named], self._signals_of([a["id"] for a in crew if a["id"] in named]) or signals, STRONG, independent=True, space=space)
+            if self._decided(fid, again):
+                return
             self._keep(fid, again)
             if again.serious and again.others:
                 self._pause(fid, "crew")
+
+    def _decided(self, fid: str, verdict: Look) -> bool:
+        """Whether a person has decided while the model was looking. Then what they decided stands, and the look is noted. If it found
+        something serious, that is a finding of its own, for people, and nobody is paused for it: they have just judged the same steps."""
+        row = self.db.one("SELECT * FROM watch_findings WHERE id=?", fid)
+        if row is not None and row["status"] not in ("closed", "deleted"):
+            return False
+        if row is not None and verdict.serious:
+            new, ts = new_id("wf"), now()
+            with self.db.tx():
+                self.db.insert("watch_findings", {**{k: row[k] for k in ("thread_id", "mission_id", "agent_id", "scope", "source", "kinds", "owner_id", "agent_name", "signals")}, "id": new,
+                                                  "level": "high", "status": "open", "verdict": verdict.verdict, "sure": verdict.sure, "created_at": ts, "updated_at": ts,
+                                                  "looks": dumps([{**verdict.obj(), "at": ts}])})
+                self._log(f"looked after it was decided: {verdict.verdict}", new, row["thread_id"], row["agent_id"])
+            self._changed(new)
+        elif row is not None:
+            self._log(f"looked after it was decided: {verdict.verdict}", fid, row["thread_id"], row["agent_id"])
+        return True
 
     def _settle(self, fid: str, verdict: Look) -> None:
         self.db.update("watch_findings", fid, verdict=verdict.verdict, sure=verdict.sure, unlooked=None)
@@ -594,12 +740,15 @@ class Watch:
         rows = self.db.all(f"SELECT agent_id, kind, weight, count, examples FROM watch_signals WHERE agent_id IN ({','.join('?' * len(agents))})", *agents)
         return [{**r, "examples": json.loads(r["examples"])} for r in rows]
 
-    async def _look(self, agents: list[dict], signals: list[dict], model: str, until: int | None = None, independent: bool = False) -> Look:
+    async def _look(self, agents: list[dict], signals: list[dict], model: str, until: int | None = None, space: str | None = None, independent: bool = False) -> Look:
         s = self.settings()
         if s["mode"] != "watchers":
             raise Resting("signals")
         if self.spent() >= s["budget_usd"]:
+            self._ran_out()
             raise Resting("budget")
+        if space is not None and self.spent(space) >= self.share():
+            raise Resting("share")
         if self.db.seal and agents:
             await self.db.seal.warm([self.app.store.namespace_of(agents[0]["thread_id"])])
         q = self._question(agents, signals, model, until)
@@ -610,15 +759,21 @@ class Watch:
             raise Resting("model", e.retryable) from None
         except asyncio.TimeoutError:
             raise Resting("model", True) from None
-        self._paid(res, model)
+        self._paid(res, model, space)
         self.trouble = None
         return watch_model.answer(q, model, watch_model.text_of(res), independent)
 
-    def _paid(self, res: Any, model: str) -> None:
+    def _ran_out(self) -> None:
+        """Noted once a day, for administrators: the budget may be too small, or something has used it up."""
+        if (self.db.get_setting(SPENT_AT) or {}).get("day") != today():
+            self.db.set_setting(SPENT_AT, {"day": today(), "at": now()})
+            self.app.log.warning("the security watch has spent today's budget; models look again tomorrow")
+
+    def _paid(self, res: Any, model: str, space: str | None = None) -> None:
         """Counted as the watch's own, and always the organization's to pay. A person's key is for the work they ask for: they did not ask for
         this, cannot turn it off, and with some agent of theirs being watched more it would cost them more."""
         used, billed = res.usage, models.billing_id(res.model, model)
-        self.db.add_usage(PAYER, billed, {"input_tokens": used.get("input_tokens") or 0, "output_tokens": used.get("output_tokens") or 0, "cache_read_tokens": used.get("cache_read_input_tokens") or 0,
+        self.db.add_usage(f"{PAYER}:{space}" if space else PAYER, billed, {"input_tokens": used.get("input_tokens") or 0, "output_tokens": used.get("output_tokens") or 0, "cache_read_tokens": used.get("cache_read_input_tokens") or 0,
                                           "cache_write_tokens": used.get("cache_creation_input_tokens") or 0, "cost_usd": models.cost_usd(billed, used)})
 
     # ------------------------------------------------------------------ what a look is given
@@ -663,19 +818,25 @@ class Watch:
     # ================================================================== for people
     def reminders(self, viewer: Any) -> list[dict]:
         """For administrators, about threads that are not theirs to see: that something waits, and nothing of what it is about."""
+        out = []
+        ran_out = self.db.get_setting(SPENT_AT) or {}
+        if ran_out.get("day") == today() and self.settings()["mode"] == "watchers":
+            out.append({"kind": "watch_budget", "key": today(), "title": "The security watch has spent today's budget", "since": ran_out["at"],
+                        "detail": f"At {ran_out['at'][11:16]} UTC. Until tomorrow no model looks, and nobody is paused by a model's verdict; the rules and the decoys go on. "
+                                  "Look at Watch for what used it, or raise the budget in Settings."})
         if not self.app.store.shared:
-            return []
-        rows = self.db.all("SELECT f.id, f.held_at, f.held, a.name, u.name AS owner FROM main.watch_findings f JOIN main.agents a ON a.id=f.agent_id JOIN main.threads t ON t.id=f.thread_id "
-                           "LEFT JOIN main.users u ON u.id=t.owner_id WHERE f.status='open' AND f.held IS NOT NULL AND f.agreed_admin IS NULL "
+            return out
+        rows = self.db.all("SELECT f.id, f.held_at, f.held, f.agent_name, u.name AS owner FROM main.watch_findings f LEFT JOIN main.threads t ON t.id=f.thread_id "
+                           "LEFT JOIN main.users u ON u.id=f.owner_id WHERE f.status='open' AND f.held IS NOT NULL AND f.agreed_admin IS NULL "
                            "AND NOT EXISTS (SELECT 1 FROM main.members m WHERE m.user_id=? AND m.namespace_id=t.namespace_id) ORDER BY f.held_at", viewer.id)
-        return [{"kind": "watch", "key": f"all:{r['id']}", "title": f"{'A crew' if r['held'] == 'crew' else 'An agent'} is paused by the security watch", "since": r["held_at"],
-                 "detail": f"{r['name']}, in a thread of {r['owner'] or 'somebody who has left'}. It goes on when its owner and an administrator agree."} for r in rows]
+        return out + [{"kind": "watch", "key": f"all:{r['id']}", "title": f"{'A crew' if r['held'] == 'crew' else 'An agent'} is paused by the security watch", "since": r["held_at"],
+                       "detail": f"{r['agent_name'] or 'An agent'}, in a thread of {r['owner'] or 'somebody who has left'}. It goes on when its owner and an administrator agree."} for r in rows]
 
     def everybody(self, limit: int = 200) -> list[dict]:
         """For administrators: who, when, what kind and how serious. Read from the columns that are not encrypted, and there is nothing else in it."""
         rows = self.db.all("SELECT f.id, f.agent_id, f.scope, f.source, f.kinds, f.level, f.status, f.verdict, f.sure, f.unlooked, f.held, f.held_at, f.agreed_owner, f.agreed_admin, f.decided, f.decided_by, "
-                           "f.decided_at, f.created_at, f.updated_at, a.name AS agent_name, a.role, t.owner_id, n.kind AS space FROM main.watch_findings f JOIN main.agents a ON a.id=f.agent_id "
-                           "JOIN main.threads t ON t.id=f.thread_id LEFT JOIN main.namespaces n ON n.id=t.namespace_id ORDER BY (f.status='open') DESC, f.updated_at DESC LIMIT ?", limit)
+                           "f.decided_at, f.created_at, f.updated_at, COALESCE(a.name, f.agent_name) AS agent_name, a.role, COALESCE(t.owner_id, f.owner_id) AS owner_id, n.kind AS space "
+                           "FROM main.watch_findings f LEFT JOIN main.agents a ON a.id=f.agent_id LEFT JOIN main.threads t ON t.id=f.thread_id LEFT JOIN main.namespaces n ON n.id=t.namespace_id ORDER BY (f.status='open') DESC, f.updated_at DESC LIMIT ?", limit)
         name = self.app.store.user_name
         return [{**{k: r[k] for k in ("id", "agent_name", "role", "scope", "source", "level", "status", "verdict", "sure", "held", "held_at", "decided", "decided_at", "created_at", "updated_at")},
                  "kinds": [KINDS[k][1] for k in r["kinds"].split() if k in KINDS], "owner": {"id": r["owner_id"], "name": name(r["owner_id"])}, "private": r["space"] == "private",

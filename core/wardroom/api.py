@@ -39,7 +39,6 @@ from .store import Conflict, NotFound, transcript_item
 from .timeline import mission_timeline
 from .usage import fleet
 from .viewer import LOCAL_USER, Viewer, Viewers, audiences
-from .decoys import hidden
 from . import watch_api
 
 # The web app is files of its own and nothing else. Styles are also set on elements, by its own code.
@@ -498,7 +497,7 @@ def create_app(cfg: Config) -> FastAPI:
             raise NotFound("not a directory") from None
         entries = [{"name": name, "path": f"{rel}/{name}" if rel else name, "type": "dir" if stat.S_ISDIR(st.st_mode) else "file",
                     "size": st.st_size if stat.S_ISREG(st.st_mode) else 0, "modified_at": _iso(st.st_mtime)}
-                   for name, st in sorted(found, key=lambda e: (not stat.S_ISDIR(e[1].st_mode), e[0].lower())) if not hidden(rel, name)]
+                   for name, st in sorted(found, key=lambda e: (not stat.S_ISDIR(e[1].st_mode), e[0].lower())) if not core.watch.hidden(thread_id, rel, name)]
         return {"path": rel, "entries": entries}
 
     def _open(root: Path, path: str):

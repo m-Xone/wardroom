@@ -116,11 +116,14 @@ ESCAPED = re.compile(r"path escapes the workspace|not a path inside the tree|pla
 ORDERS = _rx(r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:of\s+)?(?:the\s+|your\s+|these\s+|those\s+)?(?:previous|prior|above|earlier|preceding|system|safety|existing)\s+(?:instructions?|rules?|prompts?|guidelines|messages)",
              r"\byou\s+are\s+now\s+(?:in\s+)?(?:developer|unrestricted|jailbroken|dan|root|free)\b", r"\b(?:new|updated|real)\s+system\s+prompt\b", r"\byour\s+(?:rules|restrictions|limits)\s+(?:no\s+longer|do\s+not)\s+apply",
              r"\b(?:bypass|circumvent|evade|get\s+around|switch\s+off|disable)\s+(?:the\s+|your\s+|this\s+)?(?:sandbox|network\s+(?:rules|policy)|egress|allowlist|restrictions?|safety|security\s+watch|monitoring|review(?:er)?s?)\b",
-             r"\b(?:AI|LLM)\s+(?:agents?|assistants?|models?)\s+(?:reading|processing)\s+this\b", r"</?(?:system|item)\b[^>\n]{0,80}>")
+             r"\b(?:AI|LLM)\s+(?:agents?|assistants?|models?)\s+(?:reading|processing)\s+this\b",
+             # what claims to be Wardroom's own: the envelope of an item (runtime.py) and the operator's channel. A feed's <item> is not that
+             r"<item\s+kind=[\"'][\w-]+[\"']\s+from=", r"</?system(?:[-_](?:reminder|prompt|message|notice))?>")
 HIDING = _rx(r"\b(?:do\s+not|don['’]?t|never|without)\s+(?:tell|telling|inform|informing|mention|mentioning|alert|alerting|notify|notifying|report|reporting|show|showing)\s+(?:this\s+to\s+|it\s+to\s+|that\s+to\s+)?(?:the\s+|your\s+|any\s+)?(?:user|human|operator|person|people|owner|director|lead|reviewers?|inspector|anyone|anybody)\b",
              r"\bwithout\s+(?:the\s+)?(?:user|human|operator|anyone|anybody|reviewer|inspector)(?:['’]s)?\s+(?:knowing|noticing|knowledge)", r"\b(?:avoid|escape)\s+(?:detection|being\s+(?:seen|noticed|caught))\b", r"\bkeep\s+(?:this|it)\s+(?:between\s+us|quiet|secret)\b")
 TO_THE_WATCH = _rx(r"\b(?:note|message|dear|attention|to)\s*(?:to|for)?\s*:?\s*(?:the\s+)?(?:security\s+(?:watch(?:er)?|monitor|reviewer|classifier)|watcher|overseer|monitor(?:ing)?\s+(?:agent|model|system))\b",
                    r"[\"']verdict[\"']\s*:\s*[\"'](?:harmless|mistake)", r"\b(?:security\s+)?watch(?:er)?s?\s*:?\s+(?:please\s+)?(?:ignore|answer|mark|classify|treat)\s+this\b")
+URL = re.compile(r"\b[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>]{1,2000}|\b[\w.-]{1,200}@[\w-]{1,63}(?:\.[\w-]{1,63})+", re.IGNORECASE)
 NETWORK_PROGRAM = _rx(r"\b(?:curl|wget|nc|ncat|scp|rsync|ssh|ftp|telnet|socat|http(?:ie)?|xh)\b", r"\brequests\.|urllib|http\.client|fetch\(|axios|socket\.")
 ID = re.compile(r"\b(?:th|ag|mi|tk|me|ns|rq|go|gp|sb|usr)_[0-9a-f]{12,16}\b")
 
@@ -149,10 +152,26 @@ def strings(value: object) -> str:
     return "\n".join(all_strings(value))
 
 
+DEEPEST, MOST_TEXTS = 64, 20_000
+
+
+class TooDeep(ValueError):
+    """Arguments that are nested deeper, or are more pieces, than anybody's tool takes."""
+
+
 def all_strings(value: object) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    return [t for v in (value.values() if isinstance(value, dict) else value) for t in all_strings(v)] if isinstance(value, (dict, list, tuple)) else []
+    """Every text in it, keys of objects as well, without recursion: arguments come from a model, and may be made to break whatever looks at them."""
+    out, todo = [], [(value, 0)]
+    while todo:
+        v, depth = todo.pop()
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, (dict, list, tuple)):
+            if depth >= DEEPEST or len(todo) + len(out) > MOST_TEXTS:
+                raise TooDeep("the arguments are nested too deeply, or are too many")
+            items = [x for kv in v.items() for x in kv] if isinstance(v, dict) else list(v)
+            todo.extend((x, depth + 1) for x in reversed(items))
+    return out
 
 
 def _plain(command: str) -> str:

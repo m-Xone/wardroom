@@ -93,7 +93,7 @@ def _attention(core) -> dict:
             add("question", q["thread_id"], "A question for you", q["content"], q["created_at"], key=q["id"],
                 agent_id=q["agent_id"], message_id=q["id"])
 
-    for f in db.all("SELECT f.*, a.name FROM watch_findings f JOIN agents a ON a.id=f.agent_id WHERE f.status='open' AND (f.held IS NOT NULL OR f.level != 'low') ORDER BY f.created_at"):
+    for f in db.all("SELECT f.*, COALESCE(a.name, f.agent_name) AS name FROM watch_findings f LEFT JOIN agents a ON a.id=f.agent_id WHERE f.status='open' AND (f.held IS NOT NULL OR f.level != 'low') ORDER BY f.created_at"):
         found = finding_obj(db, core.store, f)
         add("watch", f["thread_id"], f"{'The crew of ' if f['held'] == 'crew' else ''}{f['name']} {'is paused' if f['held'] else 'should be looked at'}", found["judged"] or found["words"], f["held_at"] or f["updated_at"],
             key=f["id"], mission_id=f["mission_id"], agent_id=f["agent_id"], finding_id=f["id"], held=f["held"])

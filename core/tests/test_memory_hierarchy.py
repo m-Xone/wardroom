@@ -135,7 +135,7 @@ def test_a_database_from_the_previous_schema_is_migrated(tmp_path):
         assert m["stats"] == {"kept": 0, "revised": 0, "dropped": 0} and m["author"] is None and m["retired_reason"] is None
         a = store.agent_obj("ag_old")
         assert (a["generation"], a["parent_id"], a["heir_id"], a["retired_at"], a["elder"]) == (1, None, None, None, False)
-        assert a["age"] == {"tokens": 0, "lifespan": 120000, "pct": 0.0}
+        assert a["age"] == {"tokens": 0, "lifespan": 0, "pct": 0.0}
         assert store.memory_list(LOCAL) == [m] and store.memory_history("me_old") == []
         db.conn.close()
 

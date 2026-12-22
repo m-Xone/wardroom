@@ -27,6 +27,7 @@ const sureness = (f) => (f.unlooked ? f.unlooked : f.verdict ? `${VERDICT[f.verd
 
 function state(f) {
   if (f.held) return f.held === 'crew' ? 'The whole crew is paused' : 'Paused';
+  if (f.status === 'deleted') return 'Its thread was deleted';
   if (f.status === 'closed') return `${DECIDED[f.decided] || f.decided}${f.decided_by ? `, by ${f.decided_by}` : ''}`;
   return f.status === 'waiting' ? 'Being looked at' : 'Not paused';
 }
@@ -110,7 +111,7 @@ function Everybody({ now, version }) {
     <ul class="net-rows" aria-label="Findings in everybody’s threads">
       ${(all.data || []).map((f) => html`<li key=${f.id} class="net-row people-row"><span class="ns-person"><strong>${f.agent_name}</strong> (${roleLabel(f.role)}) ${f.kinds.slice(0, 3).join(', ') || 'was looked at at random'}
           <br /><span class="net-row-note">In a ${f.private ? 'private' : 'shared'} thread of ${f.owner.name} · ${sureness(f)} · ${state(f)} · ${ago(f.updated_at, now)}${f.held && f.agreed.owner ? ` · ${f.agreed.owner} agrees that it goes on` : ''}${f.held && f.agreed.admin ? ` · ${f.agreed.admin} agrees for the administrators` : ''}</span></span>
-        ${f.held ? (f.agreed.admin ? null : html`<${Button} size="sm" busy=${busy === f.id} onClick=${() => run(f, 'go_on', `Let ${f.agent_name} go on?`, 'Agree')}>Let it go on<//>`)
+        ${f.status === 'deleted' ? null : f.held ? (f.agreed.admin ? null : html`<${Button} size="sm" busy=${busy === f.id} onClick=${() => run(f, 'go_on', `Let ${f.agent_name} go on?`, 'Agree')}>Let it go on<//>`)
           : f.decided === 'stopped' ? null : html`<${Button} size="sm" variant="ghost" busy=${busy === f.id} onClick=${() => run(f, 'pause', `Pause ${f.agent_name}?`, 'Pause it')}>Pause it<//>`}</li>`)}
     </ul>
     ${all.data && !all.data.length ? html`<p class="muted">Nothing was found in anybody’s thread.</p>` : null}
@@ -145,6 +146,7 @@ export function WatchPage({ findingId }) {
       ${!data && !error ? html`<${Loading} />` : null}
       ${data ? html`
         <p class="watch-how">${how} ${s.resting || ''} <a href=${links.settings('watch')}>Settings</a></p>
+        ${s.mode === 'watchers' ? html`<p class="watch-how">When the watch looks at an agent, a stretch of what it did in your thread is sent to the model with the organization's credential.</p>` : null}
         ${open.length ? html`<ul class="watch-items" aria-label="To look at">${open.map(item)}</ul>` : html`<${Empty} title="Nothing needs you here">Whatever is found shows up here and under what needs you.<//>`}
         ${closed.length ? html`<section><h2 class="use-title">Dealt with</h2><ul class="watch-items">${closed.map(item)}</ul></section>` : null}
         ${admin ? html`<${Everybody} now=${now} version=${version} />` : null}
@@ -153,7 +155,7 @@ export function WatchPage({ findingId }) {
           <ul class="watch-list">${data.noticed.map((n) => html`<li key=${n.agent_id + n.kind}><a href=${links.agent(n.agent_id)}>${n.name}</a> ${n.words}${n.count > 1 ? `, ${n.count} times` : ''}. <span class="muted">${ago(n.last_at, now)}</span></li>`)}</ul></details>` : null}
         <details class="wk-more"><summary>What this is, and what it is not</summary>
           <p>It sees what agents do and write. It does not replace the sandbox, and somebody clever may stay below its notice. A way out through a flaw in the system would leave no trace here.</p>
-          <p>In workspaces where commands run there is a file <code>.wardroom/control/operator.txt</code>. The watch put it there. The credential in it opens nothing, and an agent that uses it is paused at once. You can leave it alone; agents are not told of it.</p></details>` : null}
+          <p>In workspaces where commands run the watch has put a file below <code>.wardroom</code> with a passphrase in it. It opens nothing, and an agent that uses it where it could get somewhere is paused at once. You can leave it alone; agents are not told of it.</p></details>` : null}
     </div></div>
   </div>`;
 }

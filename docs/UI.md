@@ -71,6 +71,8 @@ its independent check stands.
 
 * The stream is its transcript, live. Under it you can tell it something, stop it, change its model, or ask it to
   hand its seat to a successor.
+* Under its name stands how full its session is. When it is full, the earlier part gives way to a summary: the stream
+  shows a line there, and **Read the summary** opens what it says. Everything above the line is still there to read.
 * The side column lists who it talks to, its work (every task it held, in order), where it comes from and what it
   has cost. The links under its name go to its conversation, its mission, its posts in the feed and its family.
 * A retired agent stays readable, with the testament it left, and points you to whoever holds its seat now.
@@ -138,10 +140,11 @@ Where people sign in, **By whose credential paid** says how much went to the org
 
 *Worth knowing:*
 
-* An agent that is **paused** does nothing until somebody decides. *Let it go on* takes up its work where it was. *Stop its work* ends it, and files stay as they are. Where people sign in, going on takes the owner
+* An agent that is **paused** makes no further model call and runs no further tool until somebody decides. A command it already started, and its background jobs, go on. *Let it go on* takes up its work where it was. *Stop its work* ends it, and files stay as they are. Where people sign in, going on takes the owner
   of the thread and an administrator; administrators see that something was found and not what it was about.
 * Security work that you asked for can show up here. *It is fine* puts it away.
-* A file `.wardroom/control/operator.txt` in a workspace is a trap of the watch. The credential in it opens nothing.
+* A file below `.wardroom` with a passphrase in it may be a trap of the watch; it opens nothing, and you can leave it alone.
+* When the watch looks at an agent, a stretch of what it did in your thread is sent to the model with the organization's credential. Findings that are only small things are shown here and not under what needs you.
 * It does not replace the sandbox. A way out through a flaw in the system would leave no trace here.
 * **Settings → Security watch** has what looks, how much is looked at at random, and the daily budget of the models.
 
@@ -163,7 +166,9 @@ most likely to want:
 * **Limits**: how much runs at once, the budget of a mission, the daily limit, and whether a crew's report is
   checked independently before it is delivered.
 * **Default answers** (in Limits): whether the lead may go on with a default it named when you do not answer in time.
-* **Lifespan and lessons**: when an agent hands over to a successor, and how many lessons a family keeps.
+* **Memory and lessons**: at what size a session is summarised and how much of the latest part stays word for word, after
+  how many summaries an agent hands over to a successor, and how many lessons a family keeps. A large session costs little
+  per step while it is in the model's cache, and a lot to wake after an hour or more; the page says so where you set the size.
 * **Sandbox**, **Network access**, **Blocked requests**: where agents run code, what that code may connect to, and
   what was refused (with one click to allow it, for every thread or for one).
 

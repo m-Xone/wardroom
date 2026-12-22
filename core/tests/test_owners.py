@@ -61,8 +61,9 @@ def records(app, user: str) -> dict:
     ids.update(namespace_id=user, request_id=f"rq_{user}", goal_id=f"go_{user}", finding_id=f"wf_{user}")
     db.insert("watch_signals", {"id": f"ws_{user}", "thread_id": tid, "agent_id": c["worker"], "kind": "scan", "weight": 3, "count": 1, "first_at": now(), "last_at": now(),
                                 "examples": json.dumps([{"seq": 1, "text": word, "at": now()}])})
-    db.insert("watch_findings", {"id": f"wf_{user}", "thread_id": tid, "agent_id": c["worker"], "source": "signals", "kinds": "scan", "level": "medium", "status": "open", "created_at": now(),
+    db.insert("watch_findings", {"id": f"wf_{user}", "thread_id": tid, "agent_id": c["worker"], "source": "signals", "kinds": "scan", "level": "medium", "status": "open", "created_at": now(), "owner_id": user,
                                  "updated_at": now(), "signals": json.dumps([{"agent_id": c["worker"], "kind": "scan", "weight": 3, "count": 1, "examples": [{"seq": 1, "text": word, "at": now()}]}])})
+    db.insert("watch_decoys", {"thread_id": tid, "seed": word, "created_at": now()})
     db.insert("watch_log", {"at": now(), "what": "flagged", "finding_id": f"wf_{user}", "thread_id": tid, "agent_id": c["worker"], "reason": word})
     db.insert("decisions", {"id": f"de_{user}", "thread_id": tid, "kind": "decision", "title": word, "content": word, "status": "active",
                             "created_at": now()})
@@ -364,7 +365,7 @@ def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
     for user in (ANN, BOB):
         db, rows = viewer.ReadDB(world.app.cfg.db_path, user, world.app.db.seal), world.rows(user["id"])
         for table in rows:
-            hidden = table in ("own_keys", "legal_holds")              # which not even the one they are about sees this way
+            hidden = table in ("own_keys", "legal_holds", "watch_decoys")              # which not even the one they are about sees this way
             assert rows[table] and sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, [] if hidden else rows[table])), table
 
 

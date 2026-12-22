@@ -21,7 +21,7 @@ from test_succession import hand_over  # noqa: E402
 ITEM_KEYS = {"id", "ts", "direction", "kind", "peer", "body", "truncated", "delivered_at", "via"}
 AGENT_KEYS = {"id", "thread_id", "mission_id", "task_id", "role", "name", "model", "effort", "status", "activity",
               "pending_inbox", "turns", "created_at", "last_active_at", "usage", "error",
-              "parent_id", "heir_id", "generation", "retired_at", "elder", "age"}
+              "parent_id", "heir_id", "generation", "retired_at", "elder", "age", "session"}
 YOU = {"agent_id": None, "name": "You", "kind": "user"}
 
 

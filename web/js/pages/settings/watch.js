@@ -25,7 +25,8 @@ export function WatchSection({ settings }) {
   const valid = ok(s.form.share_pct, 100) && ok(s.form.budget_usd, 10000);
   const today = html`<p class="muted">Today: ${plural(w.looks_today, 'look')} by a model, ${fmtCost(w.spent_today_usd)}. ${w.resting || ''} <a href=${links.watch()}>What was found</a></p>`;
   const desc = 'Looks for agents that behave as if they were trying to get out of what they are allowed to do.';
-  if (!admin) return html`<${Section} id="set-watch" title="Security watch" desc=${desc}><p>${ABOUT[w.mode]}</p><p class="muted">Only an administrator can change this. <a href=${links.watch()}>What was found</a></p><//>`;
+  const sent = w.mode === 'watchers' ? html`<p>When the watch looks at an agent, a stretch of what it did in your thread is sent to the model with the organization's credential.</p>` : null;
+  if (!admin) return html`<${Section} id="set-watch" title="Security watch" desc=${desc}><p>${ABOUT[w.mode]}</p>${sent}<p class="muted">Only an administrator can change this. <a href=${links.watch()}>What was found</a></p><//>`;
   return html`<${Section} id="set-watch" title="Security watch" desc=${desc}>
     <form class="set-form" onSubmit=${(e) => { e.preventDefault(); if (valid) s.save(); }}>
       <${Field} label="What looks" hint=${ABOUT[s.form.mode]}><${Select} value=${s.form.mode} options=${MODES} onChange=${(mode) => s.patch({ mode })} /><//>
@@ -38,6 +39,6 @@ export function WatchSection({ settings }) {
       ${valid ? null : html`<${ErrorBox} error="The share is a number from 0 to 100, and the budget one from 0 to 10,000." compact />`}
       <${SaveRow} s=${{ ...s, dirty: s.dirty && valid }} />
     </form>
-    ${today}
+    ${sent}${today}
   <//>`;
 }

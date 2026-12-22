@@ -28,7 +28,7 @@ def agent_spans(app: "App", agent: dict) -> list[dict]:
     cursor: str | None = None        # when the stretch now in progress began
     pending = ""                     # the tools the agent asked for and whose results are awaited
     for row in rows:
-        if row["role"] == "system":
+        if row["role"] in ("system", "compaction"):
             continue
         content = json.loads(row["content"])
         blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []

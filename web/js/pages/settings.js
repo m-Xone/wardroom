@@ -29,7 +29,7 @@ export const SETTINGS_SECTIONS = [
   ['namespaces', 'Namespaces', 'team share members people project private collaborate'],
   ['models', 'Models', 'default model effort per role override'],
   ['limits', 'Limits', 'budget daily limit concurrent agents review rounds independent check acceptance reminder'],
-  ['lineage', 'Lifespan and lessons', 'lifespan tokens successor heir lessons estate'],
+  ['lineage', 'Memory and lessons', 'lifespan tokens successor heir lessons estate summary summarise context session compaction handover history'],
   ['watch', 'Security watch', 'escape monitor decoy watcher suspicious budget'],
   ['sandbox', 'Sandbox', 'code execution isolation gvisor docker'],
   ['network', 'Network access', 'allowlist egress sites ports proxy'],

@@ -51,7 +51,8 @@ READABLE = {
     "workspace_versions": "id thread_id task_id manifest created_at",
     "jobs": "id thread_id agent_id sandbox_id pid log_path status started_at finished_at keep_until expect_until",
     "watch_signals": "id thread_id mission_id agent_id kind first_at last_at", "watch_log": "at what finding_id thread_id agent_id by_id uid",
-    "watch_findings": "id thread_id mission_id agent_id scope source kinds level status verdict sure unlooked held held_at agreed_owner agreed_admin decided decided_by decided_at created_at updated_at",
+    "watch_findings": "id thread_id mission_id agent_id scope source kinds level status verdict sure unlooked held held_at agreed_owner agreed_admin decided decided_by decided_at created_at updated_at owner_id agent_name",
+    "watch_decoys": "thread_id created_at",
     "events": "ts thread_id agent_id type owner_id uid", "usage_log": "ts thread_id agent_id model paid_by"}
 
 
@@ -478,7 +479,7 @@ def test_nothing_of_others_is_decrypted_on_the_way_to_ones_own(tmp_path, monkeyp
         mine = {(table, tuple(r[b] for b in bound)) for r in db.all(f"SELECT * FROM {table}")}
         for sql in (f"SELECT * FROM {table} t WHERE {' OR '.join(f't.{c} LIKE ?' for c in columns)}", f"SELECT COUNT(*) FROM {table} WHERE {' OR '.join(f'{c} LIKE ?' for c in columns)}"):
             db.all(sql, *["%a%"] * len(columns))
-        assert (mine or table in ("own_keys", "legal_holds", "people_log")) and {s for s in seen if s[0] == table} <= mine, table         # a hold is for administrators, and a person's API key is not opened for them either
+        assert (mine or table in ("own_keys", "legal_holds", "people_log", "watch_decoys")) and {s for s in seen if s[0] == table} <= mine, table         # a hold is for administrators, and a person's API key is not opened for them either
     close(app)
 
 

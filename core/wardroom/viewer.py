@@ -50,6 +50,7 @@ RULES: dict[str, str] = {
              "WHERE n.user_id='{me}' AND k.user_id={table}.id))",
     "user_settings": "user_id='{me}'", "thread_reads": "user_id='{me}'", "sessions": "user_id='{me}'", "usage_daily": "user_id='{me}'",
     "own_keys": "0",               # not even one's own: whether there is one is all that anybody is told (own_keys.py)
+    "watch_decoys": "0",           # what the decoy of a workspace is, nobody is told (decoys.py)
     "legal_holds": "0", "people_log": "0",         # for administrators, whom the engine tells (departures.py)
     # The install's settings, which reading code needs (limits, for one). What of them a user is shown is up to the route.
     "settings": "1"}

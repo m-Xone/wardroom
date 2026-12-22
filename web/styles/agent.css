@@ -103,6 +103,9 @@ button.st-thought-head:hover { color: var(--text); }
 .st-tool-io.st-tool-result.is-error .pre { color: var(--err); }
 .st-rule { display: flex; align-items: center; gap: 10px; color: var(--text-3); font-size: var(--fs-xs); font-weight: 600; }
 .st-rule::before, .st-rule::after { content: ""; flex: 1; border-top: 1px dashed var(--border-strong); }
+.st-summary { display: grid; gap: 6px; min-width: 0; }
+.st-summary .st-rule span { text-align: center; }
+.st-summary > .link-btn { justify-self: center; }
 .st-term { min-width: 0; padding: 8px 12px; border-radius: var(--r-sm); background: var(--term-bg); color: var(--term-fg); font-family: var(--mono); font-size: 12px; line-height: 1.5; }
 .st-term-cmd { font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
 .st-term-out { margin: 2px 0 0; max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; color: inherit; }

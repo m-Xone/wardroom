@@ -180,6 +180,17 @@ function ToolCall({ block, result, server, pending }) {
   </div>`;
 }
 
+/** Where the earlier part of the session gave way to a summary: one line, and what the summary says on request. */
+function Summary({ block }) {
+  const [open, setOpen] = useState(false);
+  return html`<div class="st-summary">
+    <div class="st-rule"><span>${block.text || 'Earlier work was summarised.'}</span></div>
+    ${block.summary ? html`<button type="button" class="link-btn" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}>
+      ${open ? 'Hide the summary' : 'Read the summary'}</button>` : null}
+    ${open ? html`<${Clamp} height=${420}><${Markdown} text=${block.summary} class="md-compact" /><//>` : null}
+  </div>`;
+}
+
 function Block({ block, id, results, who, toggles, onToggle, thoughtsOpen, pending }) {
   switch (block.type) {
     case 'text':
@@ -204,7 +215,7 @@ function Block({ block, id, results, who, toggles, onToggle, thoughtsOpen, pendi
         <div class="st-operator-text">${block.text}</div>
       </div>`;
     case 'compaction':
-      return html`<div class="st-rule" role="separator"><span>${block.text || 'Earlier context was compacted into a summary.'}</span></div>`;
+      return html`<${Summary} block=${block} />`;
     default:
       return html`<${ToolCall} block=${{ name: block.type || 'unknown block' }}
         result=${{ text: block.text != null ? String(block.text) : prettyJson(block) }} />`;

@@ -49,7 +49,8 @@ def fleet(core: "App", days: int = 30) -> dict:
         for r in rows(by, first, last):
             found.setdefault(r["by_what"], []).append(r)
         return found
-    by_day, by_user, by_model = split("day"), split("user_id"), split("model")
+    # The looks of the security watch are counted by namespace, so that each has its share (watch.py); here they are one line.
+    by_day, by_user, by_model = split("day"), split(f"CASE WHEN substr(user_id, 1, {len(PAYER)})='{PAYER}' THEN '{PAYER}' ELSE user_id END"), split("model")
     names = {u["id"]: u for u in db.all("SELECT id, name, email FROM users")}
     people = [{"id": u, "name": "Security watch" if u == PAYER else names.get(u, {}).get("name") or ("You" if u == LOCAL else None), **({"watch": True} if u == PAYER else {}), "email": names.get(u, {}).get("email"), **figures(r)}
               for u, r in by_user.items()]
