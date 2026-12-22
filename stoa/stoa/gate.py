@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -88,6 +89,14 @@ def open_files() -> int:
     return 0 if soft == resource.RLIM_INFINITY else soft
 
 
+def files_open() -> int | None:
+    """How many files and connections this process has open now; None where the system does not say."""
+    for folder in ("/proc/self/fd", "/dev/fd"):
+        with contextlib.suppress(OSError):
+            return len(os.listdir(folder))
+    return None
+
+
 def most_open(files: int) -> dict[str, tuple[int, int]]:
     """`MAX_OPEN`, as far as there are files for it. Each request takes two, and its connection may stay a while when it is done. No app has more
     than a third of what there is, and no owner more than half, however little it is."""
@@ -136,7 +145,9 @@ class Gate:
         self._key = key
         self._used = used
         self._open: Counter[tuple[str, str, bool]] = Counter()
-        self.most = most_open(open_files())
+        self._files = open_files()
+        # what is open already, such as the store and logs, is not there for visitors (the reserve is then kept on top of it)
+        self.most = most_open(self._files and max(1, self._files - (files_open() or 0)))
         self._ask = ask or self._over_http
         self._client: aiohttp.ClientSession | None = None
         self._answers: OrderedDict[tuple[str, str], _Answer] = OrderedDict()
@@ -292,16 +303,14 @@ class Gate:
         socket = request.headers.get("Upgrade", "").lower() == "websocket"
         whose = [("visit", visit.token), ("visitor", visit.who), ("app", label), ("owner", visit.owner), ("all", "all")]
         whose = [(kind, who) for kind, who in whose if who]
+        if self._files and (files_open() or 0) + RESERVE // 2 > self._files:  # however it came to be: refused here rather than failing on the way
+            log.warning("too many files are open", extra={"app": label})
+            return self._too_much(request, serving)
         for kind, who in whose:
             most, sockets = self.most[kind]
             if self._open[kind, who, False] + self._open[kind, who, True] >= most or (socket and self._open[kind, who, True] >= sockets):
-                if asyncio.iscoroutine(serving):
-                    serving.close()
                 log.warning("too much is open", extra={"app": label, "whose": kind})
-                request[OURS] = True
-                refused = _plain(503, "Too much is open at the same time. Close other pages of this app, or try again in a moment.")
-                refused.force_close()  # or each refused visitor would still hold a file for a while
-                return refused
+                return self._too_much(request, serving)
         for kind, who in whose:
             self._open[kind, who, socket] += 1
         work = asyncio.ensure_future(serving)
@@ -322,6 +331,14 @@ class Gate:
                 self._open[kind, who, socket] -= 1
                 if not self._open[kind, who, socket]:
                     del self._open[kind, who, socket]
+
+    def _too_much(self, request: web.Request, serving: Awaitable[web.StreamResponse]) -> web.Response:
+        if asyncio.iscoroutine(serving):
+            serving.close()
+        request[OURS] = True
+        refused = _plain(503, "Too much is open at the same time. Close other pages of this app, or try again in a moment.")
+        refused.force_close()  # or each refused visitor would still hold a file for a while
+        return refused
 
     async def _over(self, request: web.Request, label: str, visit: Visit) -> None:
         """Returns once the visit has ended, or the browser has gone."""
