@@ -299,7 +299,9 @@ class Gate:
                     serving.close()
                 log.warning("too much is open", extra={"app": label, "whose": kind})
                 request[OURS] = True
-                return _plain(503, "Too much is open at the same time. Close other pages of this app, or try again in a moment.")
+                refused = _plain(503, "Too much is open at the same time. Close other pages of this app, or try again in a moment.")
+                refused.force_close()  # or each refused visitor would still hold a file for a while
+                return refused
         for kind, who in whose:
             self._open[kind, who, socket] += 1
         work = asyncio.ensure_future(serving)

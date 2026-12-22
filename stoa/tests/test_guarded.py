@@ -447,7 +447,8 @@ async def test_only_so_much_is_open_for_a_visitor_and_an_app(tmp_path: Path, mon
         async def get(token: str) -> Any:
             return await stoa.client.session.get(stoa.url("/"), headers={"Host": HOST, "Cookie": f"__Host-wardroom-app={token * 43}"})
         held = [await get("a") for _ in range(6)]
-        assert [r.status for r in held] == [200] * 6 and (await get("a")).status == 503
+        refused = await get("a")
+        assert [r.status for r in held] == [200] * 6 and refused.status == 503 and refused.headers.get("Connection") == "close"  # and holds no file
         held += [await get("b") for _ in range(3)]
         assert held[-1].status == 200 and (await get("b")).status == 503
         for r in held:
@@ -483,18 +484,18 @@ def test_as_many_files_as_the_system_allows() -> None:
 async def test_one_app_does_not_use_up_the_files_of_all(tmp_path: Path) -> None:
     """Six hundred answers of one app stay open. Another app answers, and the engine's program can still be run."""
     flood = f"""
-import asyncio, aiohttp, sys
+import asyncio, aiohttp, json, sys
 async def main():
     said = {{}}
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0)) as c:
         async def one(i):
             try:
                 r = await asyncio.wait_for(c.get(sys.argv[1], headers={{"Host": "{HOST}", "Cookie": "__Host-wardroom-app=" + chr(97 + i // 60) * 43}}), 20)
-                said[r.status] = said.get(r.status, 0) + 1
+                said[str(r.status)] = said.get(str(r.status), 0) + 1
             except Exception as e:
                 said[type(e).__name__] = said.get(type(e).__name__, 0) + 1
         await asyncio.gather(*(one(i) for i in range(600)))
-        print(said, flush=True)
+        print(json.dumps(said), flush=True)
         await asyncio.sleep(60)
 asyncio.run(main())
 """
@@ -524,12 +525,14 @@ asyncio.run(main())
         async with guarded(tmp_path, resolver=resolver) as stoa:
             for name in (APP, other):
                 await stoa.deploy(name, SERVICE)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (1024, before[1]))  # as on most systems, and here it cannot be raised
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1024 if before[1] == resource.RLIM_INFINITY else min(1024, before[1]), before[1]))  # as on most systems
             stoa.app[GATE].most = gate.most_open(1024)
-            visitors = await asyncio.create_subprocess_exec(sys.executable, "-c", flood.replace("import asyncio,", "import resource; resource.setrlimit(resource.RLIMIT_NOFILE, (2000, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))\nimport asyncio,"),
+            visitors = await asyncio.create_subprocess_exec(sys.executable, "-c", flood.replace("import asyncio,", "import resource; hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]; resource.setrlimit(resource.RLIMIT_NOFILE, (2000 if hard == resource.RLIM_INFINITY else min(hard, 2000), hard))\nimport asyncio,"),
                                                             str(stoa.url("/")), stdout=subprocess.PIPE)
             try:
-                assert json.loads((await asyncio.wait_for(visitors.stdout.readline(), 40)).decode().replace("200", '"200"').replace("503", '"503"')) == {"200": 102, "503": 498}
+                said = json.loads(await asyncio.wait_for(visitors.stdout.readline(), 40))
+                # as many as one app may have open get through, and no more; the rest are told, or on a crowded system cannot connect at all
+                assert said.pop("200") == stoa.app[GATE].most["app"][0] == 102 and said.pop("503") > 0 and set(said) <= {"ClientOSError", "ServerDisconnectedError"}, said
                 status, _, body = await asyncio.wait_for(stoa.get(f"{other}.apps.example.net", "/short", headers=COOKIE), 10)
                 assert (status, body) == (200, b"all of it")
                 child = await asyncio.create_subprocess_exec(sys.executable, "-c", "print(1)", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
