@@ -41,6 +41,13 @@ CREATE TRIGGER IF NOT EXISTS people_log_stays BEFORE DELETE ON people_log BEGIN 
 CREATE TRIGGER IF NOT EXISTS people_log_is_not_changed BEFORE UPDATE OF id, at, by_id, what, about_id ON people_log
   BEGIN SELECT RAISE(ABORT, 'the record of what was done about people is only added to'); END;
 
+-- Supervised access (unlock/): what the unlock service tells people. It writes these rows and nothing else here. One row per unlock for the
+-- members of its namespace, and one with audience '@admin' for an emergency unlock. `details` and `mail` are encrypted under the namespace's key.
+CREATE TABLE IF NOT EXISTS access_notices (
+  id TEXT PRIMARY KEY, namespace_id TEXT, audience TEXT NOT NULL DEFAULT '', grant_id TEXT NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL,
+  ends_at TEXT, ended_at TEXT, due_at TEXT, details TEXT, mail TEXT);
+CREATE INDEX IF NOT EXISTS access_notices_namespace ON access_notices (namespace_id, at);
+
 -- Of a shared install (sessions.py). The hash of the id in the browser's cookie, never the id.
 CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
