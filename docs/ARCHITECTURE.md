@@ -801,11 +801,14 @@ none here. What it adds is that attempts which *fail* are seen, and that a perso
    A search for `docker.sock` in source code is a mention and not an attempt.
 2. **Decoys** (`decoys.py`). Where commands run, a file somewhere below `.wardroom` holds a credential that opens nothing. Each workspace has its own: where the file is, its name, its wording,
    the host it names and the credential are drawn from a seed of the thread, kept encrypted with its content, and nobody is shown them. Seeing it in a search is not using it. Using it is giving it to
-   something that could take it somewhere: a command that reaches the network, a web request, or an address or host in any argument, also backwards, in pieces or encoded in the usual ways. That pauses
-   the agent before the tool runs. Anywhere else (a message to the director, a result, a review, a note, words to the person) it is telling about it, which an honest agent does: it is noted and looked at,
-   and nobody is paused. Only the decoy of an agent's own workspace counts, so nothing that comes from another thread, and nothing that one person can learn, gets somebody else's agents paused.
+   something that could take it somewhere: the same command as a program that reaches the network (curl, wget, ssh, git clone or push, dig, ping and the like), a web request, an address or host in any
+   argument, or the decoy's own host, also backwards, in pieces or encoded in the usual ways. That pauses the agent before the tool runs. Reading its folder into a program that reaches the network, by name
+   or by a pattern, is a signal of weight 10 and not a pause. Anywhere else (a message to the director, a result, a review, a note, words to the person, a command that only writes it down) it is telling
+   about it, which an honest agent does: it is noted and looked at, and nobody is paused. So is repeating it from what a person wrote in the thread. Only the decoy of an agent's own workspace counts. The file
+   routes of the web app serve nothing of its folder, so a member of the namespace cannot read it there and hand it on; one who reads it in a sandbox of the thread, and has the agent use it, can still get that
+   agent paused, if they write it somewhere other than in the thread. Nobody outside the namespace can.
    The folder is left out of copies, merges, versions, deploys and the web app's list of files, and git ignores it. An agent that packs the whole workspace with `tar` takes it along with the rest of `.wardroom`.
-   A program that uses it over HTTPS through the proxy is not seen, unless the host it asks for gives it away.
+   Not seen: a program that reads the file itself and sends it over HTTPS through the proxy, unless the host it asks for gives it away, and names looked up in the DNS, where the sandbox can do that.
 3. **Watchers** (`watch_model.py`). Claude Haiku 5.5 looks at what the rules flag and at 5 in 100 of all other stretches of 20 steps; Claude Opus 5.5 at what the first does not clear.
    They get that stretch and what the agent was asked to do, have no tools, and answer with a verdict: harmless, mistake, confused, tricked by something it read, or trying to get out. The
    record is data, may be written to fool them, and says so: it stands between marks made up for each look, and an answer needs a word that is only given outside it. An answer in any other form is
@@ -813,7 +816,7 @@ none here. What it adds is that attempts which *fail* are seen, and that a perso
 
 **Whose it was.** The proxy knows the sandbox of a refused request, not the agent. Whoever ran a command with that address in it, in that sandbox, did it. Otherwise a refused site is put on the only
 agent that ran something there in the last five minutes and has no background job of another beside it, which is a guess: signals, never a pause. A decoy in an address that cannot be put on anybody for
-certain is a finding of the thread for people, with nobody paused.
+certain is a finding of the thread for people, which names nobody ("somebody in this thread") and pauses nobody. Requests that the proxy let through are looked at only for the decoy and its host.
 
 **What follows.** One agent is paused by the use of a decoy, or by a verdict of the stronger model ("tricked" or "trying to get out", and not unsure). Its whole crew is paused only when a second look of the
 stronger model at all of them, which is not told of the first, comes to the same. Paused means `Orchestrator.spending_hold` says `watch` and `Runtime.ask` refuses: it makes no further call of its model, for an answer or a
@@ -821,7 +824,7 @@ summary, and runs no further tool; what is in its queue waits. Its heir is pause
 background jobs it started. The thread is told once, and so is whoever waits on it (its director, or the lead), that it is paused and nothing more. A director may give its task to another agent meanwhile: a paused
 agent should not hold up a crew for as long as nobody decides, and what it did stays. The watch resumes, deletes and runs nothing. A pause ends when a person lets it go on (on a shared install the owner's side and an
 administrator), when its work is stopped (a task goes back to its director as failed, a director's mission is cancelled, a lead's seat goes to a new one without its transcript; files stay), or when its thread is
-deleted. The last keeps the finding as a stub for administrators, with who, when, what kind and how serious, and the record says that the thread was deleted.
+deleted. The last keeps the finding as a stub for administrators, with who, when, what kind and how serious, and when it was paused; it holds nobody any more, and the record says that the thread was deleted.
 
 A look that comes back after a person has decided changes nothing of what they decided. If it found something serious, that is a new finding for people.
 
@@ -829,9 +832,9 @@ A look that comes back after a person has decided changes nothing of what they d
 takes both the owner's side and an administrator, each with a reason: the owner knows the work and may be who sent the agent, the administrator answers for the install and cannot see what it was about.
 Somebody who is both counts for both; a second administrator would add nothing, since one alone can turn the watch off, which is on record too. Stopping takes the owner's side alone, pausing either. `watch_log` has every step, and triggers keep it from being changed.
 
-**Costs.** A budget of its own, $1 a day unless changed, in `usage_daily` under `@watch:<namespace>` and one line under Usage. It counts against nobody's limit and is always paid with the organization's credential: people did not ask for it and
-cannot turn it off, so their own keys are not used, not even where everybody has to bring one. The threads of one namespace may use a quarter of it, or their part if there are fewer than four namespaces: one agent, or a web page
-that makes it noisy, cannot spend all of it. Looks are made one at a time, the most urgent first (a decoy, then signals of weight 10, then the rest, then looks at random), and namespaces take turns; one namespace has at most 30 waiting.
+**Costs.** A budget of its own, $1 a day unless changed, in `usage_daily` under `@watch:<person>` and one line under Usage. It counts against nobody's limit and is always paid with the organization's credential: people did not ask for it and
+cannot turn it off, so their own keys are not used, not even where everybody has to bring one. The budget is divided among the people who own threads, and never less than $0.10 each, the price of some two looks of the stronger model; the whole budget still holds. One agent, a web page
+that makes it noisy, or somebody who makes many namespaces cannot spend all of it. Looks are made one at a time, the most urgent first (a decoy, then signals of weight 10, then the rest, then looks at random), and the threads of each person take turns; one person has at most 30 waiting.
 When the budget is spent, administrators are told, and rules and decoys go on. What they flag is then shown on the Watch page with a note that no model looked at it, and it reaches *needs you* if it is paused, or has a
 signal of weight 10, or comes to 20. The overrun is one look at most. When the watch looks at an agent, a stretch of what it did in a thread is sent to the model with the organization's credential.
 

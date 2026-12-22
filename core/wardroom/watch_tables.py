@@ -54,9 +54,9 @@ def drop_thread(conn: sqlite3.Connection, thread_id: str) -> None:
     """With a thread goes what was seen in it. The record keeps that something was done, and by whom, without the reasons.
 
     A finding that holds somebody is not deleted with it: else whoever may delete the thread could end a pause that needs an administrator
-    as well, and nobody would see that there had been one. It stays as `deleted`, with who, when, what kind and how serious, and nothing else."""
+    as well, and nobody would see that there had been one. It stays as `deleted`, with who, when, what kind and how serious, and when it was paused (`held_at`), and holds nobody."""
     held = [r[0] for r in conn.execute("SELECT id FROM main.watch_findings WHERE thread_id=? AND held IS NOT NULL AND status != 'deleted'", (thread_id,)).fetchall()]
-    conn.execute("UPDATE main.watch_findings SET status='deleted', signals='[]', looks='[]', updated_at=? WHERE id IN (%s)" % ",".join("?" * len(held)), (now(), *held))
+    conn.execute("UPDATE main.watch_findings SET status='deleted', held=NULL, signals='[]', looks='[]', updated_at=? WHERE id IN (%s)" % ",".join("?" * len(held)), (now(), *held))
     for fid in held:
         conn.execute("INSERT INTO main.watch_log (at, what, finding_id, thread_id, uid) VALUES (?, 'its thread was deleted', ?, ?, ?)", (now(), fid, thread_id, secrets.token_hex(8)))
     conn.execute("DELETE FROM main.watch_findings WHERE thread_id=? AND status != 'deleted'", (thread_id,))

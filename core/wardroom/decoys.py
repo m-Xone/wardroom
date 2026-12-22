@@ -75,6 +75,12 @@ class Decoy:
     def names_file(self, text: str) -> bool:
         return self.name in text and self.folder.split("/")[1] in text
 
+    def holds(self, rel: str) -> bool:
+        """Whether a path is the decoy's folder or in it. Served to nobody through the file routes: a member of the namespace could
+        otherwise read the credential and hand it to the thread's agents."""
+        rel = rel.strip("/")
+        return rel == self.folder or rel.startswith(self.folder + "/")
+
     def hides(self, folder: str, name: str) -> bool:
         """For lists of files that people see."""
         return f"{folder}/{name}" == self.folder

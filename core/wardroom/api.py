@@ -491,6 +491,8 @@ def create_app(cfg: Config) -> FastAPI:
         # Agents' code can change the tree at any moment: what is checked here is reached without following links.
         target = confine(root, path)
         rel = target.relative_to(root).as_posix() if target != root else ""
+        if core.watch.kept_back(thread_id, rel):
+            raise NotFound("not a directory")
         try:
             found = Tree(root).entries(rel)
         except OSError:
@@ -500,8 +502,10 @@ def create_app(cfg: Config) -> FastAPI:
                    for name, st in sorted(found, key=lambda e: (not stat.S_ISDIR(e[1].st_mode), e[0].lower())) if not core.watch.hidden(thread_id, rel, name)]
         return {"path": rel, "entries": entries}
 
-    def _open(root: Path, path: str):
+    def _open(root: Path, path: str, thread_id: str):
         target = confine(root, path)
+        if core.watch.kept_back(thread_id, target.relative_to(root).as_posix()):        # the security watch's decoy (decoys.py)
+            raise NotFound("not a file")
         try:
             return target, Tree(root).open(target.relative_to(root).as_posix())
         except OSError:
@@ -510,7 +514,7 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.get("/threads/{thread_id}/files/content", MEMBER)
     async def file_content(thread_id: str, path: str):
         root = _workspace(thread_id)
-        target, fh = _open(root, path)
+        target, fh = _open(root, path, thread_id)
         with fh:
             size = os.fstat(fh.fileno()).st_size
             data = fh.read(MAX_TEXT + 1)
@@ -521,7 +525,7 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.get("/threads/{thread_id}/files/raw", MEMBER)
     async def file_raw(thread_id: str, path: str):
         root = _workspace(thread_id)
-        target, fh = _open(root, path)
+        target, fh = _open(root, path, thread_id)
         size = os.fstat(fh.fileno()).st_size
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         inline = mime.startswith("image/") and mime != "image/svg+xml"
