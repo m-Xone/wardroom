@@ -40,7 +40,7 @@ def make_old(path: Path) -> None:
     conn.execute("ALTER TABLE bus DROP COLUMN other_thread_id")
     conn.execute("ALTER TABLE missions DROP COLUMN goal_id")
     conn.execute("ALTER TABLE usage_log DROP COLUMN paid_by")
-    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions", "thread_reads", "own_keys", "legal_holds", "people_log"):
+    for table in ("users", "user_settings", "usage_daily", "namespaces", "members", "requests", "goals", "goal_parts", "sessions", "thread_reads", "own_keys", "legal_holds", "people_log", "watch_signals", "watch_findings", "watch_log"):
         conn.execute(f"DROP TABLE {table}")
     conn.execute("ALTER TABLE threads ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")
     conn.execute("UPDATE threads SET unread=(SELECT COUNT(*) FROM messages WHERE thread_id=threads.id AND role='agent')")
@@ -123,7 +123,7 @@ def test_a_database_from_before_hosted_apps_gets_room_for_them(tmp_path, encrypt
     conn.execute("PRAGMA user_version=8")
     conn.close()
     app = App(cfg)
-    assert upgrade.version_of(app.db.conn) == upgrade.VERSION == 13 and len(list((tmp_path / "home" / "backups").glob("wardroom-v8-*.db"))) == 1
+    assert upgrade.version_of(app.db.conn) == upgrade.VERSION >= 13 and len(list((tmp_path / "home" / "backups").glob("wardroom-v8-*.db"))) == 1
     app.hosting._adopt([{"name": "trip-planner", "created_at": "2026-01-01T00:00:00.000Z", "manifest": {"thread_id": "th_none"}}])
     row = app.db.one("SELECT * FROM apps")
     assert (row["id"], row["name"], row["namespace_id"], row["thread_id"]) == ("trip-planner", "trip-planner", "local", None) and app.db.val("SELECT title FROM threads") == "kept"

@@ -66,7 +66,9 @@ class WatchdogMixin:
         return bool(cap) and self.store.spent_today(owner) >= cap
 
     def spending_hold(self, agent: dict) -> str | None:
-        """Why this agent may not call the model right now: 'unreadable', 'ownerless', 'away', 'daily', 'own_key', 'budget', or None."""
+        """Why this agent may not call the model right now: 'watch', 'unreadable', 'ownerless', 'away', 'daily', 'own_key', 'budget', or None."""
+        if self.app.watch.holds(agent):
+            return "watch"                # the security watch or a person has paused it, and people decide when it goes on (watch.py)
         if self.store.owner_rests(agent["thread_id"]):
             return "unreadable"           # what they allow to be spent cannot be read
         if self.store.ownerless(agent["thread_id"]):

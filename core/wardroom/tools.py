@@ -28,6 +28,7 @@ from .sandbox import REVIEW_SANDBOX, SandboxError, clip, confine
 from .safefs import Tree
 from .search import LIMIT, search
 from .stoa_client import SKIP_DIRS, StoaError
+from .watch_signals import TooDeep, all_strings
 from .merge import OURS, THEIRS
 from .workspaces import Conflict
 
@@ -180,6 +181,10 @@ def validate(t: Tool, args: Any) -> str | None:
     """Minimal schema check. Inputs are streamed eagerly, so a truncated or malformed call must be caught here."""
     if not isinstance(args, dict):
         return "input must be a JSON object"
+    try:
+        all_strings(args)
+    except TooDeep:
+        return "input is nested too deeply, or has too many parts"
     for key in t.required:
         if key not in args or args[key] is None:
             return f"missing required parameter '{key}'"
@@ -199,7 +204,16 @@ IN_WORKSPACE = {"fs_import", "fs_read", "fs_write", "fs_edit", "fs_list", "fs_se
 
 
 async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, bool]:
-    """Run one tool call. Returns (result text, is_error)."""
+    """Run one tool call. Returns (result text, is_error). The security watch looks on (watch.py)."""
+    paused = app.watch.before(agent, name, args)
+    if paused:
+        return paused, True
+    text, is_error = await _execute(app, agent, name, args)
+    app.watch.after(agent, name, args, text, is_error)
+    return text, is_error
+
+
+async def _execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, bool]:
     t = REGISTRY.get(name)
     kind = "lead" if agent["role"] == "lead" else "crew"
     if t is None or t.who not in (kind, "both"):

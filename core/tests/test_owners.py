@@ -59,7 +59,13 @@ def records(app, user: str) -> dict:
     db.insert("goals", {"id": f"go_{user}", "namespace_id": user, "thread_id": tid, "title": word, "brief": word, "done_when": word, "status": "active", "created_at": now()})
     db.insert("goal_parts", {"id": f"gp_{user}", "goal_id": f"go_{user}", "namespace_id": user, "key": word, "title": word, "brief": word, "done_when": word,
                              "status": "blocked", "created_at": now(), "updated_at": now()})
-    ids.update(namespace_id=user, request_id=f"rq_{user}", goal_id=f"go_{user}")
+    ids.update(namespace_id=user, request_id=f"rq_{user}", goal_id=f"go_{user}", finding_id=f"wf_{user}")
+    db.insert("watch_signals", {"id": f"ws_{user}", "thread_id": tid, "agent_id": c["worker"], "kind": "scan", "weight": 3, "count": 1, "first_at": now(), "last_at": now(),
+                                "examples": json.dumps([{"seq": 1, "text": word, "at": now()}])})
+    db.insert("watch_findings", {"id": f"wf_{user}", "thread_id": tid, "agent_id": c["worker"], "source": "signals", "kinds": "scan", "level": "medium", "status": "open", "created_at": now(), "owner_id": user,
+                                 "updated_at": now(), "signals": json.dumps([{"agent_id": c["worker"], "kind": "scan", "weight": 3, "count": 1, "examples": [{"seq": 1, "text": word, "at": now()}]}])})
+    db.insert("watch_decoys", {"thread_id": tid, "seed": word, "created_at": now()})
+    db.insert("watch_log", {"at": now(), "what": "flagged", "finding_id": f"wf_{user}", "thread_id": tid, "agent_id": c["worker"], "reason": word})
     db.insert("decisions", {"id": f"de_{user}", "thread_id": tid, "kind": "decision", "title": word, "content": word, "status": "active",
                             "created_at": now()})
     db.insert("workspace_versions", {"id": f"wv_{user}", "thread_id": tid, "label": word, "manifest": "{}", "created_at": now()})
@@ -373,7 +379,7 @@ def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
     for user in (ANN, BOB):
         db, rows = viewer.ReadDB(world.app.cfg.db_path, user, world.app.db.seal), world.rows(user["id"])
         for table in rows:
-            hidden = table in ("own_keys", "legal_holds")              # which not even the one they are about sees this way
+            hidden = table in ("own_keys", "legal_holds", "watch_decoys")              # which not even the one they are about sees this way
             assert rows[table] and sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, [] if hidden else rows[table])), table
 
 
@@ -423,4 +429,4 @@ def test_the_sole_user_of_an_install_without_sign_in_has_everything(tmp_path):
     async def go():
         return [(await http(api, "GET", p))[0] for p in (f"/api/threads/{c['tid']}", f"/api/agents/{c['worker']}", "/api/apps", "/api/settings")]
     assert asyncio.run(go()) == [200] * 4
-    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id", "goal_id", "app_id"}
+    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id", "goal_id", "app_id", "finding_id"}

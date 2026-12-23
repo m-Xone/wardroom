@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-VERSION = 13                   # 1: engine state in columns; 2: owners; 3: settings and spending of each user; 4: namespaces; 5: goals; 6: budgets of goals; 7: sessions; 8: room for encryption; 9: what each person has read; 10: people's own API keys; 11: people who left; 12: summaries of long sessions; 13: hosted apps
+VERSION = 14                   # 1: engine state in columns; 2: owners; 3: settings and spending of each user; 4: namespaces; 5: goals; 6: budgets of goals; 7: sessions; 8: room for encryption; 9: what each person has read; 10: people's own API keys; 11: people who left; 12: summaries in transcripts, which an older version would send to the model as they are; 13: hosted apps; 14: the security watch, which only adds its own tables (watch_tables.py)
 DEPARTURES = 11                # the version that brought people who left (db.py)
 KEEP_DAYS = 30
 PREFIX = "wardroom-v"           # wardroom-v<version>-<UTC time>.db; ops/wardroomctl.py lists them by this name

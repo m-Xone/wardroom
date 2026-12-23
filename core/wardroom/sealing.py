@@ -78,6 +78,10 @@ COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "user_settings": (("value",), ("user_id", "key"), "user_id"),
     "own_keys": (("secret", "goes_to"), ("user_id",), "user_id"),
     "legal_holds": (("reason",), ("user_id",), "user_id"),
+    "watch_signals": (("examples",), ID, "thread_id"),
+    "watch_findings": (("signals", "looks"), ID, "thread_id"),
+    "watch_log": (("reason",), UID, "thread_id"),
+    "watch_decoys": (("seed",), ("thread_id",), "thread_id"),
     "people_log": (("reason",), UID, "about_id"),          # under the install's own key: it stays when that person's is destroyed
 }
 
@@ -528,7 +532,10 @@ def _clear_events(conn: sqlite3.Connection, seal: Seal) -> None:
     gone = [(i,) for i, data in rows if isinstance(data, str) and data.startswith(values.ENC_1) and seal.ring.store.data_key(data[len(values.ENC_1):].split(":")[0]) is None]
     if gone:
         conn.executemany("DELETE FROM main.events WHERE rowid=?", gone)
-    # What was done about people stays on record; only the reasons were under that key.
+    # What was done about people stays on record; only the reasons were under that key. So does what the security watch did.
+    rows = conn.execute("SELECT rowid, reason FROM main.watch_log WHERE reason IS NOT NULL").fetchall()
+    conn.executemany("UPDATE main.watch_log SET reason=NULL WHERE rowid=?", [(i,) for i, text in rows if isinstance(text, str) and text.startswith(values.ENC_1)
+                                                                              and seal.ring.store.data_key(text[len(values.ENC_1):].split(":")[0]) is None])
     rows = conn.execute("SELECT rowid, reason FROM main.people_log WHERE reason IS NOT NULL").fetchall()
     gone = [(i,) for i, text in rows if isinstance(text, str) and text.startswith(values.ENC_1) and seal.ring.store.data_key(text[len(values.ENC_1):].split(":")[0]) is None]
     if gone:
@@ -646,7 +653,7 @@ def damaged(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, d
 
 
 GONE = "[could not be read any more]"
-JSON_COLUMNS = {"settings": "{}", "meta": "{}", "state": "{}", "data": "{}", "value": "{}", "tags": "[]", "depends_on": "[]"}
+JSON_COLUMNS = {"settings": "{}", "meta": "{}", "state": "{}", "data": "{}", "value": "{}", "tags": "[]", "depends_on": "[]", "examples": "[]", "signals": "[]", "looks": "[]"}
 
 
 def repair(conn: sqlite3.Connection, seal: Seal, home: Path, encrypted: dict, done: dict) -> int:

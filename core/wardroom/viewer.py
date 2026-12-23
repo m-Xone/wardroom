@@ -38,7 +38,7 @@ IN_NAMESPACE = "EXISTS (SELECT 1 FROM main.members n WHERE n.user_id='{me}' AND 
 RULES: dict[str, str] = {
     "threads": IN_NAMESPACE,
     **{t: OF_THREAD for t in ("messages", "agents", "inbox", "missions", "tasks", "sandboxes", "egress_log", "schedules",
-                              "decisions", "workspace_versions", "jobs", "usage_log")},
+                              "decisions", "workspace_versions", "jobs", "usage_log", "watch_signals", "watch_findings", "watch_log")},
     "bus": f"EXISTS (SELECT 1 FROM {THREAD} WHERE o.id IN ({{table}}.thread_id, {{table}}.other_thread_id))",
     "transcript": f"EXISTS (SELECT 1 FROM main.agents a JOIN {THREAD} WHERE o.id=a.thread_id AND a.id={{table}}.agent_id)",
     "memory": IN_NAMESPACE, "memory_log": IN_NAMESPACE, "requests": IN_NAMESPACE, "goals": IN_NAMESPACE, "goal_parts": IN_NAMESPACE, "members": IN_NAMESPACE,
@@ -52,6 +52,7 @@ RULES: dict[str, str] = {
              "WHERE n.user_id='{me}' AND k.user_id={table}.id))",
     "user_settings": "user_id='{me}'", "thread_reads": "user_id='{me}'", "sessions": "user_id='{me}'", "visits": "user_id='{me}'", "app_told": "user_id='{me}'", "usage_daily": "user_id='{me}'",
     "own_keys": "0",               # not even one's own: whether there is one is all that anybody is told (own_keys.py)
+    "watch_decoys": "0",           # what the decoy of a workspace is, nobody is told (decoys.py)
     "legal_holds": "0", "people_log": "0",         # for administrators, whom the engine tells (departures.py)
     # The install's settings, which reading code needs (limits, for one). What of them a user is shown is up to the route.
     "settings": "1"}
@@ -136,7 +137,7 @@ class Viewer:
         self.own_key = lambda: (core.keys.trouble(self.id), core.keys.words(self.id))
         self.resting = lambda: core.db.seal.resting_of(self.db) if core.db.seal else []
         self.unknown_apps = lambda: [u for u in [core.hosting.unknown() if user["role"] == "admin" else None] if u]
-        self.reminders = lambda: core.care.reminders(user["id"]) if user["role"] == "admin" else []
+        self.reminders = lambda: [*core.watch.reminders(self), *core.care.reminders(user["id"])] if user["role"] == "admin" else []
         self.lineage = Lineage(self)
         self.feed = Feed(self)
 
