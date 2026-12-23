@@ -140,8 +140,11 @@ its own. Nothing in Wardroom itself shows an administrator anybody's threads, wh
   request with a hardware security key that has a PIN (WebAuthn, ES256 or EdDSA, registered with attestation "none"). Passkeys that sync to other
   devices are refused, as far as they say so of themselves.
 * **Keys.** The first two administrators' keys are taken as they come, while the install is set up. After that a new key signs nothing until
-  another administrator's key vouches for it, over that very key (a further key of one's own can be vouched for with one's own). Every
-  registration, vouching and forgetting is told to every administrator, in Wardroom and by mail. One key cannot be registered to two accounts.
+  another administrator's key vouches for it, over that very key (a further key of one's own can be vouched for with one's own), and then
+  nothing for another 72 hours, in which everybody has heard of it. Every registration, vouching and forgetting is told to every administrator,
+  in Wardroom and by mail. One key cannot be registered to two accounts.
+* **Two people, not two accounts.** An approval does not count when the approver's key was vouched for by the one who asked, or the asker's by
+  the approver: one person with two administrator accounts, or holding a colleague's session, could otherwise sign twice.
 * **The log outside comes first.** Nothing opens, no search runs and no record is shown until the log has confirmed the entry about it. Each
   entry says who asked, who approved, why, what scope, every search and every record shown, who was told and how, and when access ended.
   Entries are chained by hash. **The people who run that log see the search terms**, which can say a lot on their own.
@@ -151,8 +154,9 @@ its own. Nothing in Wardroom itself shows an administrator anybody's threads, wh
 * **Everybody concerned is told**, whatever their status: in Wardroom (Settings, Who read what, and the list of what needs them) and by email,
   when access opens, with the names and addresses of both administrators as they were when they signed and the reason, and when it ends, with
   every record that was opened and how many searches were made. If a mail could not be sent, Wardroom says so.
-* **Somebody disabled lately.** If a member of the namespace or an administrator was disabled in the last 14 days, an emergency unlock is refused,
-  and the approval of any other names them, so that the approver signs for that too.
+* **Somebody disabled lately.** If a member of the namespace was disabled in the last 14 days, or an administrator whom the one asking disabled,
+  an emergency unlock is refused, unless another administrator lets it go ahead with a signature, for that namespace and those people, for a
+  day. The approval of any other request names them, so that the approver signs for that too.
 * **A legal hold** can delay that, with its own second signature and a case reference, for up to 90 days, renewed the same way: the approval of a
   renewal is of that renewal, its case and its days. The log shows the delay. The case reference is not put in mail.
 * **An emergency**: one administrator alone, for up to an hour. Every administrator is alerted at once and the people concerned are told as usual.
@@ -160,8 +164,10 @@ its own. Nothing in Wardroom itself shows an administrator anybody's threads, wh
 
 To run it, give it an address of its own, such as `https://unlock.wardroom.example.org`, start `python -m wardroom.unlock serve` in `core/` with
 the same settings as Wardroom and the ones below, and have the proxy send that address to `127.0.0.1:7701`. Set `WARDROOM_UNLOCK_URL` for Wardroom as
-well: administrators go there from Settings, Who read what, through `/auth/unlock`, which hands them over with a ticket good for a minute and once.
-The unlock service then has a cookie of its own. Being another origin is what keeps the main web app out of it: a script on a Wardroom page, or a
+well: administrators go there from Settings, Who read what. The hand-over begins on the unlock service (`/unlock/sign-in`), which puts a value in a
+cookie of that browser; Wardroom's `/auth/unlock` keeps its hash with a ticket good for a minute and once, and the ticket works only where that
+cookie is, so a hand-over link sent to somebody else signs nobody in. The unlock service then has a cookie of its own, which ends when its holder
+signs out of Wardroom or that session runs out. Being another origin is what keeps the main web app out of it: a script on a Wardroom page, or a
 Wardroom server that was taken over, cannot read its pages, call it with its cookie, or ask a security key for its signatures.
 
 | Variable | |
@@ -182,6 +188,9 @@ Wardroom server that was taken over, cannot read its pages, call it with its coo
   code. And somebody who runs Vault and is an administrator can read everything anyway.
 * **A lost security key**: whoever runs the unlock service runs `python -m wardroom.unlock forget-keys <user id> <reason>`, which the log records and
   every administrator hears of. The person registers a new one, which another administrator vouches for.
+* **No key left that signs**, so that nobody can vouch: whoever runs the unlock service runs
+  `python -m wardroom.unlock set-up-again <administrator id> <administrator id> <reason>`. For a day, those two and nobody else can each register
+  one key that signs at once, as at set-up. It is refused while any key still signs, and it is on record and told to every administrator.
 * `python -m wardroom.unlock check` says whether its own chain holds and sends the log what it has not confirmed yet.
 
 ## What to expect
