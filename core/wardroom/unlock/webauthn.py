@@ -5,6 +5,8 @@ Only what can be checked properly is accepted:
   registration   attestation "none", which is what browsers send when the page asks for none. A key's make cannot be
                  proven that way; that it is the same key each time can, and that is what the signatures rest on
   algorithms     ES256 (ECDSA on P-256 with SHA-256) and EdDSA (Ed25519): what security keys use. Others are refused
+  synced passkeys refused: authenticator data that says the key may be backed up elsewhere (BE) is not accepted, so
+                 "security key" in the documents is true as far as the key says so of itself
   each signature the page's origin, the host as relying party, the user present and verified (a PIN or a touch of a
                  fingerprint), the challenge, and a signature counter that never goes back
 
@@ -26,7 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 ES256, EDDSA = -7, -8
 ALGORITHMS = (ES256, EDDSA)
-UP, UV, AT, ED = 0x01, 0x04, 0x40, 0x80          # flags of authenticator data
+UP, UV, BE, AT, ED = 0x01, 0x04, 0x08, 0x40, 0x80          # flags of authenticator data; BE: the key may be copied to other devices
 
 
 class Refused(ValueError):
@@ -178,6 +180,8 @@ def auth_data(raw: bytes, rp_id: str, *, registering: bool) -> AuthData:
         raise Refused("The security key did not see anybody touch it.")
     if not flags & UV:
         raise Refused("The security key did not check who holds it. Set a PIN on it (or a fingerprint), then try again.")
+    if flags & BE:
+        raise Refused("This is a passkey that can be copied to other devices (synced), not a security key that keeps its key to itself. Use a hardware security key.")
     credential_id, key, at = None, None, 37
     if registering:
         if not flags & AT or len(raw) < 55:

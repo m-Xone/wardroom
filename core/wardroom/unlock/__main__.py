@@ -16,7 +16,7 @@ def main(argv: list[str]) -> int:
         return 2
     from . import from_environment
     try:
-        unlock, public, web_dir = from_environment(os.environ)
+        unlock, unlock_url, web_dir = from_environment(os.environ)
     except (ValueError, RuntimeError) as e:
         logging.getLogger("wardroom").error("%s", e)
         return 5
@@ -32,7 +32,7 @@ def main(argv: list[str]) -> int:
     import uvicorn
 
     from .web import create
-    uvicorn.run(create(unlock, public, web_dir), host="127.0.0.1", port=int(os.environ.get("WARDROOM_UNLOCK_PORT", "7701")), log_level="info", access_log=False)
+    uvicorn.run(create(unlock, unlock_url, web_dir), host="127.0.0.1", port=int(os.environ.get("WARDROOM_UNLOCK_PORT", "7701")), log_level="info", access_log=False)
     return 0
 
 

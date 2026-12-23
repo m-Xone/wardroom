@@ -31,7 +31,7 @@ from test_pipeline import until  # noqa: E402
 from test_recovery_kit import People, run  # noqa: E402
 from test_sealing import FILE, holds, told  # noqa: E402
 from test_shared import PUBLIC, Browser, Install  # noqa: E402
-from test_unlock import Clock, Setup, beside  # noqa: E402
+from test_unlock import UNLOCK, Clock, Setup, beside, handed_over  # noqa: E402
 from test_unlock_parts import Collector  # noqa: E402
 
 PEOPLE = max(6, int(os.environ.get("WARDROOM_TEST_PEOPLE", "12")))
@@ -64,7 +64,7 @@ class Organization:
         async with provider(self.tmp, time.time) as (fake, oidc):
             fake_issuer = "http://127.0.0.1"                       # the provider has another port each time, and people are its subjects
             cfg = replace(config.load(), home=self.tmp / "home", llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off",
-                          public_url=PUBLIC, oidc=oidc, encryption=self.settings)
+                          public_url=PUBLIC, oidc=oidc, encryption=self.settings, unlock_url=UNLOCK)
             self.cfg = cfg
             api = api_module.create_app(cfg)
             it, self.core = Install(api, fake), api.state.core
@@ -436,7 +436,7 @@ def test_supervised_access_opens_exactly_what_was_approved_and_then_nothing(orga
                 s, clock = Setup(), Clock()
                 s.unlock, s.app, ring = beside(org.cfg, org.tmp / "unlock", sink.url, None, clock)
                 s.sink, s.keys = sink, {}
-                s.u = {"root": Browser(s.app, org.browsers[first].cookies), "rita": Browser(s.app, org.browsers[second].cookies)}
+                s.u = {"root": await handed_over(org.browsers[first], s.app), "rita": await handed_over(org.browsers[second], s.app)}
                 try:
                     for name in s.u:
                         assert (await s.register(name))[0] == 200
@@ -476,11 +476,12 @@ def test_supervised_access_opens_exactly_what_was_approved_and_then_nothing(orga
                     assert records == {tuple(r["record"]) for r in shown}
                     assert {tuple(r) for r in s.log()[-1]["records"]} == records and s.log()[-1]["what"] == "access ended"
                     told = (await org.browsers[target].get("/api/access"))[1]
+                    told = [n for n in told if not n["for_admins"]]
                     assert len(told) == 1 and {(o["table"], o["id"]) for o in told[0]["opened"]} == records
                     assert told[0]["by"]["name"] == first and told[0]["approved_by"]["name"] == second
                     for name in org.names:
                         if name != target and space not in {m["namespace_id"] for m in org.core.db.all("SELECT namespace_id FROM members WHERE user_id=?", org.ids[name])}:
-                            assert (await org.browsers[name].get("/api/access"))[1] == [], name
+                            assert [n for n in (await org.browsers[name].get("/api/access"))[1] if not n["for_admins"]] == [], name
                     assert s.unlock.store.broken_link() is None and not s.unlock.store.unrecorded()
                 finally:
                     s.unlock.close()

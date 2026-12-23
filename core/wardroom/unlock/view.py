@@ -22,7 +22,7 @@ from typing import Any
 from ..crypto import CryptoError, DecryptError, Keyring, values
 from ..crypto.keyring import THREAD
 
-MAX_ROWS = 2000
+PAGE = 500                      # rows in one answer; `more` says that there are others, which `offset` reaches
 # kind -> (table, columns shown, order, what names the record). Only these, and only these columns.
 KINDS: dict[str, tuple[str, str, str, str]] = {
     "threads": ("threads", "id, title, created_at, updated_at, archived", "created_at", "id"),
@@ -107,8 +107,8 @@ class ScopedView:
     def kinds(self) -> list[str]:
         return [k for k in KINDS if not (self.thread_id and k in OF_NAMESPACE)]
 
-    def rows(self, kind: str, thread_id: str | None = None, agent_id: str | None = None, limit: int = MAX_ROWS) -> list[dict]:
-        """Records of one kind, each with `record`: [table, id], which is what the log is told was opened."""
+    def rows(self, kind: str, thread_id: str | None = None, agent_id: str | None = None, offset: int = 0, limit: int | None = PAGE) -> list[dict]:
+        """Records of one kind, each with `record`: [table, id], which is what the log is told was opened. `limit` None: all of them."""
         if kind not in self.kinds():
             raise ValueError(f"there is nothing of the kind '{kind}' to see here")
         table, columns, order, name = KINDS[kind]
@@ -119,23 +119,23 @@ class ScopedView:
         if agent_id and kind == "transcript":
             where.append("agent_id=?")
             params.append(agent_id)
-        sql = f"SELECT {name} AS record_id, {columns} FROM {table}{' WHERE ' + ' AND '.join(where) if where else ''} ORDER BY {order} LIMIT ?"
-        found = self._ask(sql, *params, min(max(int(limit), 1), MAX_ROWS))
+        sql = f"SELECT {name} AS record_id, {columns} FROM {table}{' WHERE ' + ' AND '.join(where) if where else ''} ORDER BY {order} LIMIT ? OFFSET ?"
+        found = self._ask(sql, *params, -1 if limit is None else max(int(limit), 1), max(int(offset), 0))
         for r in found:
             r["record"] = [table, str(r.pop("record_id"))]
         return found
 
-    def search(self, query: str, limit: int = 200) -> list[dict]:
-        """Decrypts, then filters in memory (as the rest of Wardroom does)."""
+    def search(self, query: str, limit: int = 200) -> tuple[list[dict], bool]:
+        """Decrypts, then filters in memory (as the rest of Wardroom does). (rows, whether there were more than `limit`)"""
         words = query.casefold().split()
         if not words:
-            return []
+            return [], False
         out = []
         for kind in self.kinds():
-            for r in self.rows(kind):
+            for r in self.rows(kind, limit=None):
                 text = " ".join(str(v) for k, v in r.items() if isinstance(v, str) and k != "record").casefold()
                 if all(w in text for w in words):
-                    out.append({"kind": kind, **r})
                     if len(out) >= limit:
-                        return out
-        return out
+                        return out, True
+                    out.append({"kind": kind, **r})
+        return out, False

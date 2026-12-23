@@ -53,6 +53,7 @@ RULES: dict[str, str] = {
     "legal_holds": "0", "people_log": "0",         # for administrators, whom the engine tells (departures.py)
     # what the unlock service told the members of a namespace, and administrators of an emergency unlock (unlock/)
     "access_notices": f"({IN_NAMESPACE} OR audience IN ({{audiences}}))",
+    "unlock_tickets": "0",          # for the unlock service, which reads them from the file
     # The install's settings, which reading code needs (limits, for one). What of them a user is shown is up to the route.
     "settings": "1"}
 

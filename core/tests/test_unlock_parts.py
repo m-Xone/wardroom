@@ -55,6 +55,9 @@ def test_what_cannot_be_checked_properly_is_refused_with_a_sentence():
     key.flags = UP                                                      # a key without a PIN
     with pytest.raises(Refused, match="PIN"):
         registered(key)
+    key.flags = UP | UV | webauthn.BE                                   # a passkey that syncs to other devices
+    with pytest.raises(Refused, match="synced"):
+        registered(key)
 
 
 def test_a_changed_signature_or_a_counter_that_goes_back_is_refused():
@@ -141,7 +144,9 @@ def test_an_entry_counts_only_once_the_log_names_it_and_the_chain_shows_a_change
 
 
 def test_the_log_settings_say_what_is_wrong(tmp_path):
-    assert outlog.from_setting(f"file:{tmp_path}/u.log").trial
+    assert outlog.from_setting(f"file:{tmp_path}/u.log", trial=True).trial
+    with pytest.raises(ValueError, match="WARDROOM_UNLOCK_LOG_TRIAL=1"):
+        outlog.from_setting(f"file:{tmp_path}/u.log")
     for bad, said in (("", "not set"), ("syslog://logs:514", "never says"), ("http://logs.example.org/x", "https")):
         with pytest.raises(ValueError, match=said):
             outlog.from_setting(bad)
@@ -225,6 +230,14 @@ def test_the_service_does_not_start_without_a_log_outside_or_on_a_local_install(
     monkeypatch.setenv("WARDROOM_PUBLIC_URL", "https://wardroom.example")
     monkeypatch.setenv("WARDROOM_ENCRYPTION", "file")
     monkeypatch.setenv("WARDROOM_OIDC_CLIENT_ID", "wardroom")
+    for url, said in (("", "WARDROOM_UNLOCK_URL is not set"), ("https://wardroom.example", "a host of its own"), ("https://example", "a host of its own"),
+                      ("http://unlock.example.org", "https address")):
+        monkeypatch.setenv("WARDROOM_UNLOCK_URL", url)
+        assert main(["serve"]) == 5 and said in caplog.text, url
+    monkeypatch.setenv("STOA_PUBLIC_URL", "https://apps.unlock.example")
+    monkeypatch.setenv("WARDROOM_UNLOCK_URL", "https://unlock.example")
+    assert main(["serve"]) == 5 and "hosted apps" in caplog.text
+    monkeypatch.setenv("STOA_PUBLIC_URL", "https://apps.example")
     assert main(["serve"]) == 5 and "WARDROOM_UNLOCK_LOG is not set" in caplog.text
     monkeypatch.setenv("WARDROOM_UNLOCK_LOG", "syslog://logs.example:514")
     assert main(["serve"]) == 5 and "never says whether it kept" in caplog.text

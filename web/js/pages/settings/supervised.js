@@ -18,8 +18,15 @@ function mailSaid(mail) {
 }
 
 function Notice({ n }) {
-  const who = n.by ? n.by.name : 'An administrator';
-  const how = n.approved_by ? `approved by ${n.approved_by.name}` : 'alone, in an emergency';
+  const named = (p) => (p.email ? `${p.name} (${p.email})` : p.name);
+  const who = n.by ? named(n.by) : 'An administrator';
+  const how = n.approved_by ? `approved by ${named(n.approved_by)}` : 'alone, in an emergency';
+  if (n.kind === 'not opened') return html`<div class="net-block"><h3 class="net-title">${who} asked for access, and it did not open</h3><p>${n.reason}</p></div>`;
+  if (n.kind === 'key' || n.kind === 'keys forgotten') {
+    return html`<div class="net-block"><h3 class="net-title">${n.what === 'security keys forgotten' ? `The security keys of ${who} were forgotten`
+      : n.what === 'security key vouched for' ? `${who} vouched for a key of ${n.for ? named(n.for) : 'another administrator'}` : `${who} registered a security key`}
+      <span class="net-count">${fullTime(n.at)}</span></h3>${n.reason ? html`<p>${n.reason}</p>` : null}</div>`;
+  }
   const what = n.scope && n.scope.thread ? 'one thread' : 'a namespace';
   const state = n.for_admins ? (n.kind === 'reviewed' ? `reviewed by ${n.reviewed ? n.reviewed.by.name : 'another administrator'}` : `to be reviewed by ${fullTime(n.review_due)}`)
     : n.kind === 'open' ? `open until ${fullTime(n.ends_at)}` : `ended ${fullTime(n.ended_at)}`;
@@ -28,6 +35,7 @@ function Notice({ n }) {
     <p>${n.reason}</p>
     ${n.held ? html`<p class="set-note">Telling you was delayed for a legal case (${n.held.case}) until ${fullTime(n.held.until)}.</p>` : null}
     ${mailSaid(n.mail)}
+    ${n.searches ? html`<p class="set-note">${n.searches} searches were made, whatever they found.</p>` : null}
     ${n.opened.length ? html`<ul class="net-rows" aria-label="What was read">
       ${n.opened.map((o) => html`<li key=${o.table + o.id} class="net-row">
         <span>${TABLES[o.table] || o.table}${o.title ? html` in ${o.thread_id ? html`<a href=${links.thread(o.thread_id)}>${o.title}</a>` : o.title}` : ''}</span>
@@ -40,7 +48,7 @@ export function SupervisedSection({ admin }) {
   const { data, error, loading, reload } = useAsync(() => api.accessNotices(), []);
   return html`<${Section} id="set-supervised" title="Who read what"
     desc="An administrator can read your content only through the unlock service, with a second administrator's approval, for a limited time. You are told here and by email, with their names, and once it ends, with every record that was opened.">
-    ${admin ? html`<p><a href="/unlock/">Open the unlock service</a> to register a security key, ask for access, approve or review.</p>` : null}
+    ${admin ? html`<p><a href="/auth/unlock">Open the unlock service</a> to register a security key, ask for access, approve or review.</p>` : null}
     ${error ? html`<${ErrorBox} error=${error} onRetry=${reload} compact />` : null}
     ${loading && !data ? html`<${Loading} label="Loading…" />` : null}
     ${data && !data.length ? html`<p class="set-note">Nobody has read your content this way.</p>` : null}

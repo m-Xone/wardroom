@@ -48,6 +48,10 @@ CREATE TABLE IF NOT EXISTS access_notices (
   ends_at TEXT, ended_at TEXT, due_at TEXT, details TEXT, mail TEXT);
 CREATE INDEX IF NOT EXISTS access_notices_namespace ON access_notices (namespace_id, at);
 
+-- A hand-over to the unlock service (unlock/web.py): an administrator signed in here, for a minute. The hash only; the unlock service reads it and
+-- keeps for itself that it was used
+CREATE TABLE IF NOT EXISTS unlock_tickets (hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires REAL NOT NULL);
+
 -- Of a shared install (sessions.py). The hash of the id in the browser's cookie, never the id.
 CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);

@@ -58,7 +58,9 @@ export function attentionWords(item) {
     case 'access_read':
       return { label: 'an administrator read', text: `${item.title}. ${item.detail}`, href: links.settings('supervised') };
     case 'emergency_review':
-      return { label: 'emergency unlock', text: `${item.title}. ${item.detail}`, href: '/unlock/' };
+      return { label: 'emergency unlock', text: `${item.title}. ${item.detail}`, href: '/auth/unlock' };
+    case 'security_key':
+      return { label: 'security key', text: `${item.title}. ${item.detail}`, href: links.settings('supervised') };
     case 'daily_limit':
       return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };

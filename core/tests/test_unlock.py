@@ -28,6 +28,29 @@ from test_shared import BOB, PUBLIC, ROOT, Browser, Install  # noqa: E402
 from test_unlock_parts import Collector, FakeSMTP  # noqa: E402
 
 RITA = {"sub": "rita-1", "email": "rita@example.com", "name": "Rita", "groups": ["wardroom-admins"]}
+SAM = {"sub": "sam-1", "email": "sam@example.com", "name": "Sam", "groups": ["wardroom-admins"]}
+UNLOCK = "https://unlock.example"            # the unlock service's own origin: not Wardroom's (PUBLIC)
+
+
+def key() -> SoftKey:
+    return SoftKey(rp_id="unlock.example", origin=UNLOCK)
+
+
+class UnlockBrowser(Browser):
+    """A browser on the unlock service's origin, with that origin's cookies only."""
+
+    def scope(self, method, target, headers):
+        return super().scope(method, target, {"host": "unlock.example", **({"origin": UNLOCK} if method not in ("GET", "HEAD") else {}), **(headers or {})})
+
+
+async def handed_over(main: Browser, app) -> UnlockBrowser:
+    """Signed in to the unlock service the way a browser is: Wardroom's /auth/unlock, then the hand-over on the unlock service's origin."""
+    u = UnlockBrowser(app)
+    status, head, _ = await main.ask("GET", "/auth/unlock")
+    if status == 303:
+        assert head["location"].startswith(UNLOCK + "/unlock/hand-over?ticket=")
+        assert (await u.ask("GET", head["location"][len(UNLOCK):]))[0] == 303
+    return u
 ANN = {"sub": "ann-1", "email": "ann@example.com", "name": "Ann", "groups": ["others"]}
 
 
@@ -49,13 +72,11 @@ class Setup:
         signature = (key or self.keys[name]).get(draft["sign"], **tamper)
         return await self.u[name].change("POST", "/unlock/api/sign", {"draft": draft["draft"], "signature": signature})
 
-    async def register(self, name: str, key: SoftKey | None = None, vouch: SoftKey | None = None) -> tuple[int, dict]:
-        key = key or self.keys.setdefault(name, SoftKey())
+    async def register(self, name: str, key: SoftKey | None = None) -> tuple[int, dict]:
+        key = key or self.keys.setdefault(name, globals()["key"]())
         status, begun = await self.u[name].change("POST", "/unlock/api/keys/begin", {"label": f"{name}'s key"})
         assert status == 200, begun
         body = {"draft": begun["draft"], "credential": key.create(begun["create"])}
-        if vouch:
-            body["vouch"] = vouch.get(begun["vouch"])
         return await self.u[name].change("POST", "/unlock/api/keys/finish", body)
 
     async def read(self, name: str, token: str, what: str, **query) -> tuple[int, dict]:
@@ -63,11 +84,12 @@ class Setup:
         status, _, text = await self.u[name].ask("GET", f"/unlock/api/view/{what}{'?' + q if q else ''}", headers={"x-unlock-view": token})
         return status, json.loads(text)
 
-    def log(self) -> list[dict]:
-        return [g["entry"] for g in self.sink.got]
+    def log(self, everything: bool = False) -> list[dict]:
+        """What the log outside got; without the entries that say who was told, unless asked for."""
+        return [g["entry"] for g in self.sink.got if everything or g["entry"]["what"] != "people told"]
 
-    def mails_to(self, address: str) -> list[str]:
-        return [m["data"] for m in self.smtp.mails if any(address in r for r in m["to"])]
+    def mails_to(self, address: str, subject: str = "") -> list[str]:
+        return [m["data"] for m in self.smtp.mails if any(address in r for r in m["to"]) and f"Subject: {subject}" in m["data"]]
 
     async def notices(self, name: str) -> list[dict]:
         return (await self.b[name].get("/api/access"))[1]
@@ -76,9 +98,9 @@ class Setup:
 def beside(cfg, folder: Path, log_url: str, sender, clock):
     """The unlock service for this install, in this process but with its own data, its own keyring and its own connections: (unlock, app, keyring)."""
     ring = Keyring(Mode.REQUIRED, KeyStore(cfg.encryption.store_path(cfg.home), create=False), cfg.encryption.kms(cfg.home))
-    unlock = service.Unlock(cfg.db_path, Store(folder / "unlock.db"), ring, outlog.from_setting(log_url), service.Place(PUBLIC, "wardroom.example"),
+    unlock = service.Unlock(cfg.db_path, Store(folder / "unlock.db"), ring, outlog.from_setting(log_url), service.Place(UNLOCK, "unlock.example"),
                             sender, PUBLIC, clock)
-    return unlock, web.create(unlock, PUBLIC, cfg.web_dir, ticking=False), ring
+    return unlock, web.create(unlock, UNLOCK, cfg.web_dir, ticking=False), ring
 
 
 @asynccontextmanager
@@ -87,10 +109,10 @@ async def setup(tmp_path, *, mailer: bool = True):
     s.clock, s.keys = Clock(), {}
     async with AsyncExitStack() as stack, provider(tmp_path, time.time) as (fake, oidc):
         cfg = replace(config.load(), home=tmp_path / "home", llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off",
-                      public_url=PUBLIC, oidc=oidc, encryption=FILE)
+                      public_url=PUBLIC, oidc=oidc, encryption=FILE, unlock_url=UNLOCK)
         api = api_module.create_app(cfg)
-        s.core, it = api.state.core, Install(api, fake)
-        s.b = {n: await it.sign_in(p) for n, p in (("root", ROOT), ("rita", RITA), ("bob", BOB), ("ann", ANN))}
+        s.cfg, s.core, it = cfg, api.state.core, Install(api, fake)
+        s.b = {n: await it.sign_in(p) for n, p in (("root", ROOT), ("rita", RITA), ("bob", BOB), ("ann", ANN), ("sam", SAM))}
         s.ids = {n: (await b.get("/api/settings"))[1]["user"]["id"] for n, b in s.b.items()}
         s.word = {k: f"zq{secrets.token_hex(5)}" for k in ("one", "two", "team", "memory")}
         s.t1 = (await s.b["bob"].change("POST", "/api/threads", {"title": f"Plans {s.word['one']}", "message": f"the {s.word['one']} figures"}))[1]["id"]
@@ -106,7 +128,7 @@ async def setup(tmp_path, *, mailer: bool = True):
         stack.callback(s.smtp.shutdown)
         sender = mail.Mailer("127.0.0.1", "wardroom@example.org", s.smtp.server_address[1], "none") if mailer else None
         s.unlock, s.app, ring = beside(cfg, tmp_path / "unlock", s.sink.url, sender, s.clock)
-        s.u = {n: Browser(s.app, b.cookies) for n, b in s.b.items()}
+        s.u = {n: await handed_over(b, s.app) for n, b in s.b.items()}
         try:
             yield s
         finally:
@@ -131,11 +153,11 @@ async def opened(s: Setup, what: dict) -> tuple[str, str]:
 @sync
 async def test_two_signatures_then_exactly_the_thread_then_nothing_and_everybody_told(tmp_path):
     async with setup(tmp_path) as s:
-        status, _, page = await Browser(s.app).ask("GET", "/unlock/")
-        assert status == 200 and "/unlock/page.js" in page and (await Browser(s.app).ask("GET", "/unlock/page.js"))[0] == 200
-        assert (await Browser(s.app, s.b["root"].cookies).ask("POST", "/unlock/api/keys/begin", headers={"origin": "https://evil.example"}))[0] == 403
+        status, _, page = await UnlockBrowser(s.app).ask("GET", "/unlock/")
+        assert status == 200 and "/unlock/page.js" in page and (await UnlockBrowser(s.app).ask("GET", "/unlock/page.js"))[0] == 200
+        assert (await UnlockBrowser(s.app, s.u["root"].cookies).ask("POST", "/unlock/api/keys/begin", headers={"origin": "https://evil.example"}))[0] == 403
         assert (await s.u["ann"].get("/unlock/api/me"))[0] == 403                     # members have nothing to do here
-        assert (await Browser(s.app).get("/unlock/api/me"))[0] == 403                  # nor has anybody without a session
+        assert (await UnlockBrowser(s.app).get("/unlock/api/me"))[0] == 403            # nor has anybody without a session
         for name in ("root", "rita"):
             assert (await s.register(name))[0] == 200
         assert (await s.act("root", {"act": "request", "thread_id": s.t1, "minutes": 10, "reason": "A complaint about this thread"}))[1]["error"].startswith("Access lasts")
@@ -143,7 +165,7 @@ async def test_two_signatures_then_exactly_the_thread_then_nothing_and_everybody
         assert status == 200 and asked["status"] == "waiting"
         status, said = await s.act("root", {"act": "approve", "request": asked["id"]})
         assert status == 400 and "another administrator" in said["error"]
-        assert await s.notices("bob") == [] and s.smtp.mails == []                    # nothing is open, and nothing said yet
+        assert await s.notices("bob") == [] and s.mails_to("bob@example.com") == []    # nothing is open, and nothing said yet
         status, done = await s.act("rita", {"act": "approve", "request": asked["id"]})
         assert status == 200 and done["status"] == "open" and done["approved_by"]["name"] == "Rita"
         assert [e["what"] for e in s.log()] == ["security key added", "security key added", "unlock asked", "access opened"]
@@ -151,7 +173,7 @@ async def test_two_signatures_then_exactly_the_thread_then_nothing_and_everybody
         told = await s.notices("bob")
         assert len(told) == 1 and told[0]["kind"] == "open" and told[0]["by"]["name"] == "Root" and told[0]["approved_by"]["name"] == "Rita"
         assert told[0]["mail"] == {"open": "sent"} and told[0]["scope"] == {"namespace": s.ids["bob"], "thread": s.t1}
-        assert any(i["kind"] == "access_open" and "Root, approved by Rita" in i["detail"] for i in (await s.b["bob"].get("/api/attention"))[1]["items"])
+        assert any(i["kind"] == "access_open" and "Root (root@example.com), approved by Rita (rita@example.com)" in i["detail"] for i in (await s.b["bob"].get("/api/attention"))[1]["items"])
         assert await s.notices("ann") == [] and len(s.mails_to("bob@example.com")) == 1 and not s.mails_to("ann@example.com")
         # Only root, and only with one more signature, reads; and only that thread.
         assert (await s.act("rita", {"act": "view", "request": asked["id"]}))[0] == 400
@@ -191,7 +213,7 @@ async def test_nothing_opens_or_is_shown_unless_the_log_confirms_it(tmp_path):
             await s.register(name)
         s.sink.mode = "down"
         status, said = await s.act("root", {"act": "request", "namespace_id": s.ids["bob"], "reason": "Looking into a leak report"})
-        assert status == 503 and "did not confirm" in said["error"] and s.unlock.store.val("SELECT COUNT(*) FROM requests") == 0
+        assert status == 503 and "did not confirm" in said["error"] and s.unlock.store.val("SELECT COUNT(*) FROM requests WHERE status != 'failed'") == 0
         s.sink.mode = "ok"
         status, asked = await s.act("root", {"act": "request", "namespace_id": s.ids["bob"], "reason": "Looking into a leak report"})
         assert status == 200
@@ -199,7 +221,7 @@ async def test_nothing_opens_or_is_shown_unless_the_log_confirms_it(tmp_path):
         assert [g["seq"] for g in s.sink.got] == sorted(g["seq"] for g in s.sink.got)
         s.sink.mode = "anything"                                                           # a proxy that says yes to all is not the log
         status, said = await s.act("rita", {"act": "approve", "request": asked["id"]})
-        assert status == 503 and s.unlock.store.val("SELECT status FROM requests") == "waiting" and await s.notices("bob") == []
+        assert status == 503 and s.unlock.store.val("SELECT status FROM requests WHERE status != 'failed'") == "waiting" and await s.notices("bob") == []
         s.sink.mode = "ok"
         status, done = await s.act("rita", {"act": "approve", "request": asked["id"]})
         assert status == 200 and done["status"] == "open"
@@ -236,12 +258,9 @@ async def test_who_may_approve_how_long_and_what_a_signature_stands_for(tmp_path
         assert "something else" in (await s.u["rita"].change("POST", "/unlock/api/sign", {"draft": draft["draft"], "signature": wrong}))[1]["error"]
         roots = s.keys["root"].get(draft["sign"])
         assert "not registered to you" in (await s.u["rita"].change("POST", "/unlock/api/sign", {"draft": draft["draft"], "signature": roots}))[1]["error"]
-        assert (await s.act("rita", {"act": "approve", "request": asked["id"]}, key=SoftKey()))[1]["error"] == "That security key is not registered to you here."
-        # A second key needs the first to vouch for it; a key without one is refused.
-        assert "vouch" in (await s.register("rita", SoftKey()))[1]["error"]
-        assert (await s.register("rita", SoftKey(), vouch=s.keys["rita"]))[0] == 200
+        assert (await s.act("rita", {"act": "approve", "request": asked["id"]}, key=key()))[1]["error"] == "That security key is not registered to you here."
         # An approval not given within 24 hours lapses.
-        rita = s.unlock.who(s.b["rita"].cookies["__Host-wardroom"])
+        rita = s.unlock.who(s.u["rita"].cookies["__Host-wardroom-unlock"])
         s.clock.t += 24 * 3600 + 1
         with pytest.raises(LookupError):
             s.unlock._request("un_none")
@@ -262,10 +281,12 @@ async def test_an_emergency_alerts_every_administrator_and_waits_for_review(tmp_
         status, done = await s.act("root", {"act": "request", "namespace_id": s.ids["bob"], "emergency": True, "minutes": 20, "reason": "Account taken over, acting now"})
         assert status == 200 and done["status"] == "open" and done["approved_by"] is None
         assert [e["what"] for e in s.log()][-2:] == ["emergency unlock asked", "emergency access opened"]
-        assert len(s.mails_to("root@example.com")) == len(s.mails_to("rita@example.com")) == 1 and len(s.mails_to("bob@example.com")) == 1
+        alarm = "An emergency unlock"
+        assert len(s.mails_to("root@example.com", alarm)) == len(s.mails_to("rita@example.com", alarm)) == len(s.mails_to("sam@example.com", alarm)) == 1
+        assert len(s.mails_to("bob@example.com")) == 1
         alert = [i for i in (await s.b["rita"].get("/api/attention"))[1]["items"] if i["kind"] == "emergency_review"]
-        assert len(alert) == 1 and "Root opened content alone" in alert[0]["detail"]
-        assert [i for i in (await s.b["bob"].get("/api/attention"))[1]["items"] if i["kind"] == "access_open"][0]["detail"].startswith("Root, alone, in an emergency")
+        assert len(alert) == 1 and "Root (root@example.com) opened content alone" in alert[0]["detail"]
+        assert [i for i in (await s.b["bob"].get("/api/attention"))[1]["items"] if i["kind"] == "access_open"][0]["detail"].startswith("Root (root@example.com), alone, in an emergency")
         assert not [i for i in (await s.b["bob"].get("/api/attention"))[1]["items"] if i["kind"] == "emergency_review"]       # for administrators
         again = await s.act("root", {"act": "request", "namespace_id": s.team, "emergency": True, "reason": "Another one, right away"})
         assert again[0] == 400 and "has not been reviewed" in again[1]["error"]

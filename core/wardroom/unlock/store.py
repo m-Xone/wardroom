@@ -17,25 +17,36 @@ from .outlog import START, chain_hash
 
 VERSION = 1
 SCHEMA = """
+-- state: pending until another administrator's key (or, for a further key, one's own) vouches for it; active. key_hash: of the public key,
+-- so that one key cannot be registered to two accounts
 CREATE TABLE IF NOT EXISTS keys (
-  credential_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, label TEXT NOT NULL, alg INTEGER NOT NULL, public_key BLOB NOT NULL,
-  count INTEGER NOT NULL, added_at REAL NOT NULL, vouched_by TEXT);
+  credential_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, label TEXT NOT NULL, alg INTEGER NOT NULL, public_key BLOB NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+  count INTEGER NOT NULL, added_at REAL NOT NULL, state TEXT NOT NULL, vouched_by TEXT);
 CREATE TABLE IF NOT EXISTS challenges (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, challenge BLOB NOT NULL, expires REAL NOT NULL, data TEXT NOT NULL);
--- kind: access | renewal (of a legal hold). status: waiting, lapsed, withdrawn, open, ended; a renewal: waiting, lapsed, done
+-- kind: access | renewal (of a legal hold). status: logging (until the log has the request), failed, waiting, lapsed, withdrawn, open, ended;
+-- a renewal: waiting, lapsed, done. people: name and email of everybody named, as they were when they signed
 CREATE TABLE IF NOT EXISTS requests (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, act TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, by_id TEXT NOT NULL, namespace_id TEXT NOT NULL,
   thread_id TEXT, minutes INTEGER NOT NULL, emergency INTEGER NOT NULL, export INTEGER NOT NULL, hold_case TEXT, hold_days INTEGER,
   made_at REAL NOT NULL, status TEXT NOT NULL, approved_by TEXT, approved_at REAL, hold_by TEXT, opened_at REAL, ends_at REAL,
-  ended_at REAL, held_until REAL, told_at REAL, ended_told_at REAL, reviewed_by TEXT, reviewed_at REAL, review_note TEXT, of_request TEXT);
+  ended_at REAL, held_until REAL, told_at REAL, mailed_at REAL, ended_told_at REAL, reviewed_by TEXT, reviewed_at REAL, review_note TEXT, of_request TEXT,
+  people TEXT NOT NULL DEFAULT '{}', disabled_ack TEXT);
+-- At most one emergency unlock that is not reviewed, whatever arrives at the same moment
+CREATE UNIQUE INDEX IF NOT EXISTS one_emergency ON requests (emergency) WHERE emergency=1 AND reviewed_at IS NULL AND status IN ('logging','waiting','open','ended');
 CREATE TABLE IF NOT EXISTS signatures (
   id INTEGER PRIMARY KEY AUTOINCREMENT, digest TEXT NOT NULL, act TEXT NOT NULL, user_id TEXT NOT NULL, credential_id TEXT NOT NULL,
   answer TEXT NOT NULL, at REAL NOT NULL, UNIQUE (digest, credential_id));
 CREATE TABLE IF NOT EXISTS views (token_hash TEXT PRIMARY KEY, request_id TEXT NOT NULL, user_id TEXT NOT NULL, expires REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS reads (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, at REAL NOT NULL, what TEXT NOT NULL, records TEXT NOT NULL);
+-- what: rows | search | export. A search is here before it runs, whatever it finds
+CREATE TABLE IF NOT EXISTS reads (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, at REAL NOT NULL, what TEXT NOT NULL, records TEXT NOT NULL, query TEXT);
 CREATE TABLE IF NOT EXISTS chain (
   seq INTEGER PRIMARY KEY, at REAL NOT NULL, body TEXT NOT NULL, prev TEXT NOT NULL, hash TEXT NOT NULL, receipt TEXT, recorded_at REAL);
 CREATE TABLE IF NOT EXISTS mail (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, user_id TEXT NOT NULL, what TEXT NOT NULL,
   address TEXT, outcome TEXT NOT NULL, at REAL NOT NULL);
+-- This service's own sign-in: a hand-over from Wardroom (web.py), then a cookie of its own origin. Hashes only, as in sessions.py
+CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS tickets_used (hash TEXT PRIMARY KEY, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS chain_stays BEFORE DELETE ON chain BEGIN SELECT RAISE(ABORT, 'the chain is only added to'); END;
 CREATE TRIGGER IF NOT EXISTS chain_unchanged BEFORE UPDATE OF seq, at, body, prev, hash ON chain BEGIN SELECT RAISE(ABORT, 'the chain is only added to'); END;
 CREATE TRIGGER IF NOT EXISTS signatures_stay BEFORE DELETE ON signatures BEGIN SELECT RAISE(ABORT, 'signatures are only added to'); END;

@@ -70,6 +70,7 @@ def records(app, user: str) -> dict:
     db.insert("sessions", {"id_hash": f"{word}hash", "user_id": user, "created_at": 1.0, "last_used_at": 1.0})
     store.mark_read(tid, user)
     db.insert("legal_holds", {"user_id": user, "set_by": user, "set_at": now(), "reason": word})
+    db.insert("unlock_tickets", {"hash": f"{word}ticket", "user_id": user, "expires": 1.0})
     db.insert("access_notices", {"id": f"an_{user}", "namespace_id": user, "grant_id": f"un_{user}", "kind": "ended", "at": now(), "ended_at": now(),         # as the unlock service writes it
                                  "details": json.dumps({"by": {"id": "root", "name": "Root"}, "reason": word, "scope": {"namespace": user, "thread": tid},
                                                         "opened": [["threads", tid, now()], ["messages", question["id"], now()]]}), "mail": json.dumps({"ended": {user: f"{word} sent"}})})

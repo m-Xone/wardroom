@@ -1,7 +1,7 @@
 """The log outside Wardroom that every step of an unlock goes to before it takes effect.
 
     WARDROOM_UNLOCK_LOG              https://logs.example.org/wardroom   the organization's security log, or a relay in front of it
-                                     file:/path/unlock.log               for trying it out only: whoever runs Wardroom can change it
+                                     file:/path/unlock.log               for trying it out only, with WARDROOM_UNLOCK_LOG_TRIAL=1: whoever runs Wardroom can change it
     WARDROOM_UNLOCK_LOG_TOKEN_FILE   a file with a bearer token for it, if it wants one; read for every entry
     WARDROOM_UNLOCK_LOG_CA_FILE      if its certificate is not from a public authority
 
@@ -123,11 +123,14 @@ class FileLog:
         return f"file:{seq}"
 
 
-def from_setting(value: str, token_file: str = "", ca_file: str = "") -> Sink:
+def from_setting(value: str, token_file: str = "", ca_file: str = "", trial: bool = False) -> Sink:
+    """`trial` is WARDROOM_UNLOCK_LOG_TRIAL=1: without it a file is refused, so that a trial setting does not end up in use by mistake."""
     value = value.strip()
     if not value:
         raise ValueError("WARDROOM_UNLOCK_LOG is not set. Nothing can be opened without a log outside Wardroom (docs/SHARED.md).")
     if value.startswith("file:"):
+        if not trial:
+            raise ValueError("A file as the unlock log is for trying it out only: whoever runs the machine can change it. Set WARDROOM_UNLOCK_LOG_TRIAL=1 to say that this is a trial.")
         return FileLog(Path(value[len("file:"):]).expanduser())
     if value.startswith(("syslog:", "tcp:", "udp:")):
         raise ValueError("syslog never says whether it kept a message, so nothing could wait for it. Put a relay in front of it that "

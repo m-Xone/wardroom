@@ -1,9 +1,14 @@
-"""The unlock service's own pages and API, under /unlock/ at the same public address as Wardroom (the proxy sends that path
-here). Content read through an unlock never passes through the main server, and the main server has no route to it.
+"""The unlock service's own pages and API, under /unlock/ at an origin of its own (WARDROOM_UNLOCK_URL), never Wardroom's. Content
+read through an unlock never passes through the main server, and the main server has no route to it.
 
-Who is asking comes from the Wardroom session cookie, read from the main database and never renewed here. That alone
-does nothing: every act is signed with a security key, and the view is opened with one more signature, which gives a
-token that this page keeps in memory and sends with each read.
+Being another origin is what keeps the main web app out: a script there (or a main server that was taken over) cannot read
+these pages, call this API with this service's cookie, or ask a security key for a signature for this service's relying
+party, which is its own host name.
+
+Signing in is a hand-over: Wardroom's /auth/unlock makes a ticket for an administrator who is signed in there, good for a
+minute and once (`Unlock.hand_over`), and this service gives its own session cookie for it. That alone does nothing: every
+act is signed with a security key, and the view is opened with one more signature, which gives a token that the page keeps in
+memory and sends with each read.
 """
 from __future__ import annotations
 
@@ -14,10 +19,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 from ..crypto import CryptoError, KMSUnavailable
-from ..signin import SESSION_COOKIE
+import html
+
+from ..sessions import ABSOLUTE_SECONDS
 from .outlog import NotRecorded
 from .service import Unlock
 
@@ -25,13 +32,14 @@ log = logging.getLogger("wardroom")
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 TICK_SECONDS = 15
+COOKIE = "__Host-wardroom-unlock"       # of this origin only; Wardroom's own cookie is never sent here
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Supervised access · Wardroom</title><link rel="icon" href="data:,"></head><body><main id="unlock"><p>Loading…</p></main>
+<title>Supervised access · Wardroom</title><link rel="icon" href="data:,"></head><body><main id="unlock" data-wardroom="{wardroom}"><p>Loading…</p></main>
 <script type="module" src="/unlock/page.js"></script></body></html>"""
 
 
-def create(unlock: Unlock, public_url: str, web_dir: Path, *, ticking: bool = True) -> FastAPI:
-    host, origin = urlsplit(public_url).netloc.lower(), public_url.lower()
+def create(unlock: Unlock, unlock_url: str, web_dir: Path, *, ticking: bool = True) -> FastAPI:
+    host, origin = urlsplit(unlock_url).netloc.lower(), unlock_url.lower()
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -79,14 +87,32 @@ def create(unlock: Unlock, public_url: str, web_dir: Path, *, ticking: bool = Tr
         return response
 
     def me(request: Request) -> dict | None:
-        return unlock.who(request.cookies.get(SESSION_COOKIE, ""))
+        return unlock.who(request.cookies.get(COOKIE, ""))
 
     def admin(request: Request) -> dict:
         return unlock._admin(me(request))
 
     @app.get("/unlock/")
     async def page():
-        return HTMLResponse(PAGE)
+        return HTMLResponse(PAGE.replace("{wardroom}", html.escape(unlock.public_url + "/auth/unlock")))
+
+    @app.get("/unlock/hand-over")
+    async def hand_over(ticket: str = ""):
+        response = RedirectResponse("/unlock/", 303)
+        response.set_cookie(COOKIE, unlock.hand_over(ticket), max_age=ABSOLUTE_SECONDS, path="/", secure=True, httponly=True, samesite="strict")
+        return response
+
+    @app.post("/unlock/api/sign-out")
+    async def sign_out(request: Request):
+        unlock.sign_out(request.cookies.get(COOKIE, ""))
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="strict")
+        return response
+
+    @app.get("/unlock/api/keys/waiting")
+    async def keys_waiting(request: Request):
+        admin(request)
+        return unlock.waiting_keys()
 
     @app.get("/unlock/page.js")
     async def script():
@@ -108,7 +134,7 @@ def create(unlock: Unlock, public_url: str, web_dir: Path, *, ticking: bool = Tr
 
     @app.post("/unlock/api/keys/finish")
     async def key_finish(request: Request, body: dict = Body(...)):
-        return await unlock.finish_key(admin(request), str(body.get("draft")), body.get("credential") or {}, body.get("vouch"))
+        return await unlock.finish_key(admin(request), str(body.get("draft")), body.get("credential") or {})
 
     @app.post("/unlock/api/drafts")
     async def draft(request: Request, body: dict = Body(...)):
@@ -133,6 +159,6 @@ def create(unlock: Unlock, public_url: str, web_dir: Path, *, ticking: bool = Tr
             raise LookupError("There is no such view.")
         q = request.query_params
         return await unlock.read(admin(request), request.headers.get("x-unlock-view", ""), what, kind=q.get("kind"), thread_id=q.get("thread_id"),
-                                 agent_id=q.get("agent_id"), q=q.get("q"))
+                                 agent_id=q.get("agent_id"), q=q.get("q"), offset=q.get("offset"))
 
     return app

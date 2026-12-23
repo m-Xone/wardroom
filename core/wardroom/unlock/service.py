@@ -1,22 +1,28 @@
 """What the unlock service does: requests, signatures, the log outside, opening and closing access, and telling people.
 
 Every act that matters is signed with a security key over the act itself (webauthn.py), and is in the log outside
-(outlog.py) before it takes effect. The order is always: check, log, tell, then open. If the log does not confirm an
-entry, or the notice cannot be written, nothing opens and nothing is stored as if it had.
+(outlog.py) before it takes effect. The order is always: check, log, write the notices, open, then mail. If the log does not
+confirm an entry, or a notice cannot be written, nothing opens; a notice already written then says that it did not.
 
     request         an administrator asks for one namespace or one thread, 15 minutes to 8 hours (1 hour unless said),
                     with a reason; optionally an export, which has to be named here; optionally a delay of the notice for
                     a legal hold, with a case reference, up to 90 days
-    approve         another administrator, who is not the requester and not a member of the namespace, within 24 hours
+    approve         another administrator, who is not the requester and not a member of the namespace, within 24 hours. If
+                    somebody concerned (a member, or an administrator) was disabled in the last DISABLED_DAYS, the approval
+                    names them and covers that too
     approve-hold    the delay's own approval, by such an administrator, as a second signature
-    emergency       one administrator alone, for up to an hour, never with a delay. All administrators are alerted at once.
-                    Another reviews it within three days; until then there is no further emergency unlock
-    renew           a delay goes on for up to another 90 days, with the same two signatures as at first
+    emergency       one administrator alone, for up to an hour, never with a delay, and not while anybody concerned was
+                    disabled lately. Every administrator is alerted at once, whatever their status. Another reviews it within
+                    three days; until then there is no further emergency unlock (an index of the database makes that hold)
+    renew           a delay goes on for up to another 90 days, asked by one and approved by another, over that very renewal
     view            the requester signs once more to see what was approved, for as long as it is open
+    vouch-key       a new security key signs nothing until another administrator's key vouches for it, or for a further key
+                    of one's own, one's own key; the first two administrators at set-up excepted. Every registration is
+                    announced to every administrator
 
-Members of the namespace are told in Wardroom (a row of `access_notices` in the main database, which is the only thing this
-service writes there) and by email, when access opens and, with what was read, when it ends. The names of the
-administrators are in both.
+Members of the namespace are told in Wardroom (a row of `access_notices` in the main database, the only table this service
+writes there) and by email, whatever their status, when access opens and, with what was read and how many searches, when it
+ends. Names and addresses are those of the moment each person signed. The log says who was told and how.
 """
 from __future__ import annotations
 
@@ -35,12 +41,12 @@ from typing import Any, Callable
 from .. import mail as mail_module
 from ..crypto import CryptoError, Keyring
 from ..crypto.keyring import PERSONAL
+from ..sessions import ABSOLUTE_SECONDS, IDLE_SECONDS, SKEW_SECONDS
 from ..upgrade import ADMIN_UNLOCK
-from ..sessions import ABSOLUTE_SECONDS, IDLE_SECONDS, SKEW_SECONDS, hash_of
 from . import webauthn
 from .outlog import NotRecorded, Sink
 from .store import Store
-from .view import ScopedView
+from .view import PAGE, ScopedView
 
 log = logging.getLogger("wardroom")
 MIN_MINUTES, DEFAULT_MINUTES, MAX_MINUTES, EMERGENCY_MINUTES = 15, 60, 480, 60
@@ -48,7 +54,10 @@ LAPSE_SECONDS = 24 * 3600
 HOLD_DAYS = 90
 REVIEW_SECONDS = 3 * 86_400
 DRAFT_SECONDS = 600
+DISABLED_DAYS = 14              # somebody concerned disabled within this long: an emergency is refused, an approval has to name them
+TICKET_SECONDS = 60
 INSTALL, ADMINS = "@install", "@admin"
+SET_UP = "set-up-done"          # a fact: two administrators had keys once. From then on every new key has to be vouched for
 
 
 class Refused(ValueError):
@@ -59,11 +68,26 @@ def stamp(t: float) -> str:
     return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def hashed(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 @dataclass
 class Place:
-    """Where the page is, which every signature is checked against."""
+    """Where the page is, which every signature is checked against: the unlock service's own origin, not Wardroom's."""
     origin: str
     rp_id: str
+
+
+# What the connection that writes notices may do in the main database: read, and write access_notices. SQLite cannot give one
+# table to one process, so this narrows what this code can do there, not what a process holding the file could.
+_READING = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION}
+
+
+def _only_notices(action: int, arg1: Any, arg2: Any, dbname: Any, source: Any) -> int:
+    if action in _READING or (action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE) and arg1 == "access_notices"):
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
 
 
 class Unlock:
@@ -80,11 +104,24 @@ class Unlock:
             raise RuntimeError("The main database is older than this unlock service. Start Wardroom of the same version once, then this.")
         self._sending = asyncio.Lock()
         self._views: dict[str, ScopedView] = {}
+        self.recover()
 
     def close(self) -> None:
         for v in self._views.values():
             v.close()
         self.main.close()
+
+    def recover(self) -> None:
+        """After a stop in the middle of opening: a request that never reached the log failed, and a notice written for access
+        that never opened says so. Only `kind` changes, which needs no key."""
+        self.store.run("UPDATE requests SET status='failed' WHERE status='logging'")
+        shut = [r["id"] for r in self.store.all("SELECT id FROM requests WHERE status NOT IN ('open','ended')")]
+        if shut:
+            conn = self._notices_conn()
+            try:
+                conn.execute(f"UPDATE access_notices SET kind='not opened' WHERE kind IN ('open','emergency') AND grant_id IN ({','.join('?' * len(shut))})", shut)
+            finally:
+                conn.close()
 
     # ------------------------------------------------------------------ the main database, read-only
     def _main_all(self, sql: str, *params: Any) -> list[dict]:
@@ -94,23 +131,32 @@ class Unlock:
         row = self.main.execute(sql, params).fetchone()
         return dict(row) if row else None
 
-    def who(self, session_id: str) -> dict | None:
-        """The person whose session this is, if it is good now. Read, never touched: using this service does not keep a session alive."""
-        row = self._main_one("SELECT u.id, u.name, u.email, u.role, s.created_at, s.last_used_at FROM sessions s JOIN users u ON u.id=s.user_id "
-                             "WHERE s.id_hash=? AND u.status='active'", hash_of(session_id or ""))
-        now = self.clock()
-        if not row or now - row["created_at"] >= ABSOLUTE_SECONDS or now - row["last_used_at"] >= IDLE_SECONDS or \
-                max(row["created_at"], row["last_used_at"]) - now > SKEW_SECONDS:
-            return None
-        return {"id": row["id"], "name": row["name"] or "", "email": row["email"] or "", "role": row["role"]}
+    def _notices_conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=10)
+        conn.set_authorizer(_only_notices)
+        return conn
 
     def person(self, user_id: str) -> dict:
-        row = self._main_one("SELECT id, name, email, role, status FROM users WHERE id=?", user_id)
-        return {"id": user_id, "name": (row or {}).get("name") or user_id}
+        """As the person is now: for what is about to be signed, and kept from then on (`_keep_people`)."""
+        row = self._main_one("SELECT name, email FROM users WHERE id=?", user_id) or {}
+        return {"id": user_id, "name": row.get("name") or user_id, "email": row.get("email") or ""}
+
+    def _keep_people(self, request_id: str, *user_ids: str) -> None:
+        req = self._request(request_id)
+        people = json.loads(req["people"])
+        for u in user_ids:
+            people.setdefault(u, self.person(u))
+        self.store.run("UPDATE requests SET people=? WHERE id=?", json.dumps(people, sort_keys=True), request_id)
+
+    def named(self, req: dict, user_id: str | None) -> dict | None:
+        """A person as they were when they signed this request (names change, and are read later)."""
+        if not user_id:
+            return None
+        return json.loads(req["people"]).get(user_id) or self.person(user_id)
 
     def people(self) -> dict:
         """Whom there is to choose from. Names of namespaces are encrypted and not shown: people are, and who is in what."""
-        users = self._main_all("SELECT id, name, email, role, status FROM users WHERE status='active' ORDER BY name")
+        users = self._main_all("SELECT id, name, email, role, status FROM users ORDER BY name")
         spaces = self._main_all("SELECT n.id, n.kind, n.created_at, group_concat(m.user_id) AS members FROM namespaces n "
                                 "LEFT JOIN members m ON m.namespace_id=n.id GROUP BY n.id ORDER BY n.kind, n.created_at")
         for s in spaces:
@@ -118,11 +164,62 @@ class Unlock:
         return {"people": users, "namespaces": spaces}
 
     def members(self, namespace_id: str) -> list[dict]:
-        return self._main_all("SELECT u.id, u.name, u.email FROM members m JOIN users u ON u.id=m.user_id WHERE m.namespace_id=? AND u.status='active'",
-                              namespace_id)
+        """Every member, disabled or not: somebody who was disabled to keep them from hearing of it is told all the same."""
+        return self._main_all("SELECT u.id, u.name, u.email, u.status FROM members m JOIN users u ON u.id=m.user_id WHERE m.namespace_id=?", namespace_id)
 
     def admins(self) -> list[dict]:
-        return self._main_all("SELECT id, name, email FROM users WHERE role='admin' AND status='active'")
+        return self._main_all("SELECT id, name, email, status FROM users WHERE role='admin'")
+
+    def disabled_lately(self, namespace_id: str) -> list[dict]:
+        """Members of the namespace and administrators disabled within DISABLED_DAYS: who might have been put out of the way."""
+        since = self.clock() - DISABLED_DAYS * 86_400
+        out = {}
+        for p in self._main_all("SELECT u.id, u.name, u.email, u.disabled_at FROM users u WHERE u.status='disabled' AND u.disabled_at IS NOT NULL AND "
+                                "(u.role='admin' OR EXISTS (SELECT 1 FROM members m WHERE m.user_id=u.id AND m.namespace_id=?))", namespace_id):
+            try:
+                at = datetime.fromisoformat(p["disabled_at"].replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                at = self.clock()
+            if at >= since:
+                out[p["id"]] = {"id": p["id"], "name": p["name"] or p["id"], "email": p["email"] or ""}
+        return [out[k] for k in sorted(out)]
+
+    # ------------------------------------------------------------------ this service's own sign-in
+    def hand_over(self, ticket: str) -> str:
+        """A ticket that Wardroom made for a signed-in administrator (shared.py, /auth/unlock), for a session of this origin. Once only."""
+        h = hashed(str(ticket or ""))
+        found = self._main_one("SELECT user_id, expires FROM unlock_tickets WHERE hash=?", h)
+        if not found or found["expires"] < self.clock():
+            raise PermissionError("That hand-over from Wardroom is not valid, or more than a minute old. Open the unlock service from Wardroom again.")
+        try:
+            self.store.run("INSERT INTO tickets_used (hash, at) VALUES (?, ?)", h, self.clock())
+        except sqlite3.IntegrityError:
+            raise PermissionError("That hand-over from Wardroom was used already. Open the unlock service from Wardroom again.") from None
+        user = self._main_one("SELECT id, role FROM users WHERE id=? AND status='active'", found["user_id"])
+        if not user or user["role"] != "admin":
+            raise PermissionError("Only an administrator can use the unlock service.")
+        session = secrets.token_urlsafe(32)
+        now = self.clock()
+        self.store.run("DELETE FROM sessions WHERE created_at<=? OR last_used_at<=?", now - ABSOLUTE_SECONDS, now - IDLE_SECONDS)
+        self.store.run("INSERT INTO sessions (id_hash, user_id, created_at, last_used_at) VALUES (?, ?, ?, ?)", hashed(session), user["id"], now, now)
+        return session
+
+    def who(self, session_id: str) -> dict | None:
+        """The person whose session of this service this is, if it is good now and they are still active in Wardroom."""
+        row = self.store.one("SELECT * FROM sessions WHERE id_hash=?", hashed(session_id or "x"))
+        now = self.clock()
+        if not row or now - row["created_at"] >= ABSOLUTE_SECONDS or now - row["last_used_at"] >= IDLE_SECONDS or \
+                max(row["created_at"], row["last_used_at"]) - now > SKEW_SECONDS:
+            return None
+        user = self._main_one("SELECT id, name, email, role FROM users WHERE id=? AND status='active'", row["user_id"])
+        if not user:
+            return None
+        if now - row["last_used_at"] >= 60:
+            self.store.run("UPDATE sessions SET last_used_at=? WHERE id_hash=?", now, row["id_hash"])
+        return {"id": user["id"], "name": user["name"] or "", "email": user["email"] or "", "role": user["role"]}
+
+    def sign_out(self, session_id: str) -> None:
+        self.store.run("DELETE FROM sessions WHERE id_hash=?", hashed(session_id or "x"))
 
     # ------------------------------------------------------------------ the log outside
     async def record(self, entry: dict) -> str:
@@ -136,6 +233,13 @@ class Unlock:
         if receipt is None:
             raise NotRecorded("the log outside Wardroom did not confirm it")
         return receipt
+
+    async def record_later(self, entry: dict) -> None:
+        """For what has happened already and only has to be on record: it goes out now if it can, and before anything new if not."""
+        try:
+            await self.record(entry)
+        except NotRecorded:
+            pass
 
     async def _send_pending(self) -> None:
         for e in self.store.unrecorded():
@@ -151,8 +255,9 @@ class Unlock:
             await self._send_pending()
 
     # ------------------------------------------------------------------ security keys
-    def keys_of(self, user_id: str) -> list[dict]:
-        return self.store.all("SELECT credential_id, label, alg, added_at FROM keys WHERE user_id=? ORDER BY added_at", user_id)
+    def keys_of(self, user_id: str, state: str | None = None) -> list[dict]:
+        return self.store.all("SELECT credential_id, label, alg, added_at, state, key_hash FROM keys WHERE user_id=? AND state=COALESCE(?, state) ORDER BY added_at",
+                              user_id, state)
 
     def _admin(self, me: dict | None) -> dict:
         if not me:
@@ -162,109 +267,137 @@ class Unlock:
         return me
 
     def begin_key(self, me: dict, label: str) -> dict:
-        """What the page passes to navigator.credentials.create(). A further key has to be vouched for with one there already."""
+        """What the page passes to navigator.credentials.create()."""
         self._admin(me)
         label = " ".join(str(label or "").split())[:60] or "Security key"
         cid, challenge = "ch_" + secrets.token_hex(12), secrets.token_bytes(32)
-        have = self.keys_of(me["id"])
-        vouch = {"act": "add-key", "by": me["id"], "draft": cid} if have else None
         self.store.run("INSERT INTO challenges (id, user_id, challenge, expires, data) VALUES (?, ?, ?, ?, ?)", cid, me["id"], challenge,
-                       self.clock() + DRAFT_SECONDS, json.dumps({"label": label, "vouch": vouch}))
-        out = {"draft": cid, "create": {
+                       self.clock() + DRAFT_SECONDS, json.dumps({"label": label, "register": True}))
+        return {"draft": cid, "create": {
             "challenge": webauthn.b64u(challenge), "rp": {"id": self.place.rp_id, "name": "Wardroom unlock"},
             "user": {"id": webauthn.b64u(me["id"].encode()), "name": me["email"] or me["id"], "displayName": me["name"] or me["id"]},
             "pubKeyCredParams": [{"type": "public-key", "alg": a} for a in webauthn.ALGORITHMS], "attestation": "none", "timeout": 120_000,
-            "authenticatorSelection": {"userVerification": "required", "residentKey": "discouraged"},
-            "excludeCredentials": [{"type": "public-key", "id": k["credential_id"]} for k in have]}}
-        if vouch:
-            out["vouch"] = self._get_options(me["id"], webauthn.digest(vouch))
-        return out
+            "authenticatorSelection": {"authenticatorAttachment": "cross-platform", "userVerification": "required", "residentKey": "discouraged"},
+            "excludeCredentials": [{"type": "public-key", "id": k["credential_id"]} for k in self.keys_of(me["id"])]}}
 
     def _get_options(self, user_id: str, challenge: bytes) -> dict:
         return {"challenge": webauthn.b64u(challenge), "rpId": self.place.rp_id, "userVerification": "required", "timeout": 120_000,
-                "allowCredentials": [{"type": "public-key", "id": k["credential_id"]} for k in self.keys_of(user_id)]}
+                "allowCredentials": [{"type": "public-key", "id": k["credential_id"]} for k in self.keys_of(user_id, "active")]}
 
-    async def finish_key(self, me: dict, draft: str, answer: dict, vouch: dict | None = None) -> dict:
+    async def finish_key(self, me: dict, draft: str, answer: dict) -> dict:
+        """The key is registered, and every administrator told. It signs nothing until it is vouched for, except while the install is
+        being set up: until two administrators have a key, theirs are taken as they come."""
         self._admin(me)
         found = self._draft(me, draft)
-        data = json.loads(found["data"])
-        if data["vouch"]:
-            if not vouch:
-                raise Refused("You have a security key already. Use it to vouch for the new one.")
-            self._verify(me, data["vouch"], vouch)
+        if not json.loads(found["data"]).get("register"):
+            raise Refused("That is not a registration. Start again.")
         made = webauthn.register(answer, found["challenge"], self.place.rp_id, self.place.origin)
-        cid = webauthn.b64u(made.credential_id)
-        if self.store.val("SELECT 1 FROM keys WHERE credential_id=?", cid):
-            raise Refused("This security key is registered already.")
-        await self.record({"what": "security key added", "by": self.person(me["id"]), "credential": cid, "label": data["label"],
-                           "vouched": bool(data["vouch"])})
-        self.store.run("INSERT INTO keys (credential_id, user_id, label, alg, public_key, count, added_at, vouched_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                       cid, me["id"], data["label"], made.key.alg, made.key.der, made.count, self.clock(), (vouch or {}).get("id"))
+        cid, key_hash = webauthn.b64u(made.credential_id), hashlib.sha256(made.key.der).hexdigest()
+        if self.store.val("SELECT 1 FROM keys WHERE credential_id=? OR key_hash=?", cid, key_hash):
+            raise Refused("This security key is registered already, to you or to somebody else.")
+        label = json.loads(found["data"])["label"]
+        setting_up = not self.store.val("SELECT value FROM facts WHERE name=?", SET_UP) and \
+            self.store.val("SELECT COUNT(DISTINCT user_id) FROM keys WHERE state='active'") < 2 and not self.keys_of(me["id"], "active")
+        state = "active" if setting_up else "pending"
+        await self.record({"what": "security key added", "by": self.person(me["id"]), "credential": cid, "key": key_hash, "label": label, "state": state})
         self.store.run("DELETE FROM challenges WHERE id=?", draft)
-        return {"credential_id": cid, "label": data["label"]}
+        self.store.run("INSERT INTO keys (credential_id, user_id, label, alg, public_key, key_hash, count, added_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       cid, me["id"], label, made.key.alg, made.key.der, key_hash, made.count, self.clock(), state)
+        if self.store.val("SELECT COUNT(DISTINCT user_id) FROM keys WHERE state='active'") >= 2:
+            self.store.run("INSERT OR IGNORE INTO facts (name, value) VALUES (?, ?)", SET_UP, stamp(self.clock()))
+        who = self.person(me["id"])
+        await self._alert("key:" + cid, "key", {"what": "security key added", "by": who, "label": label, "state": state},
+                          "A security key was registered in Wardroom's unlock service",
+                          f"{who['name']} ({who['email']}) registered a security key named “{label}” in the unlock service, at {stamp(self.clock())} (UTC).\n\n"
+                          + ("It was taken as it came, because the install is being set up.\n" if setting_up else
+                             "It can sign nothing until another administrator's key vouches for it (or, for a further key, one of their own).\n")
+                          + "If this was not them, tell the people who run Wardroom at once.\n")
+        return {"credential_id": cid, "label": label, "state": state}
 
     async def forget_keys(self, user_id: str, reason: str) -> int:
-        """For whoever runs this service, when somebody lost their keys: from the command line, never from a page."""
-        await self.record({"what": "security keys forgotten", "about": self.person(user_id), "reason": reason})
-        return self.store.run("DELETE FROM keys WHERE user_id=?", user_id).rowcount
+        """For whoever runs this service, when somebody lost their keys: from the command line, never from a page. Their next key has
+        to be vouched for by another administrator."""
+        who = self.person(user_id)
+        await self.record({"what": "security keys forgotten", "about": who, "reason": reason})
+        gone = self.store.run("DELETE FROM keys WHERE user_id=?", user_id).rowcount
+        await self._alert(f"forgot:{user_id}:{int(self.clock())}", "keys forgotten", {"what": "security keys forgotten", "by": who, "reason": reason},
+                          "Security keys were forgotten in Wardroom's unlock service",
+                          f"The {gone} security keys of {who['name']} ({who['email']}) were forgotten by whoever runs the unlock service, at {stamp(self.clock())} (UTC).\n\n"
+                          f"The reason given: {reason}\n\nA new key of theirs signs nothing until another administrator vouches for it.\n")
+        return gone
 
     # ------------------------------------------------------------------ signing
     def _draft(self, me: dict, draft: str) -> dict:
         found = self.store.one("SELECT * FROM challenges WHERE id=?", str(draft))
         if not found or found["user_id"] != me["id"]:
-            raise Refused("That is not something you were asked to sign. Start again.")
+            raise Refused("That is not something you were asked to sign, or it was carried out already. Start again.")
         if found["expires"] < self.clock():
             self.store.run("DELETE FROM challenges WHERE id=?", draft)
             raise Refused("More than ten minutes passed since this was prepared. Start again.")
         return found
 
-    def _verify(self, me: dict, act: dict, answer: dict) -> dict:
-        """Whether `me` signed exactly `act` with one of their keys. Returns the key's row; Refused says what is wrong."""
+    def _verify(self, me: dict, act: dict, answer: dict, draft: str) -> dict:
+        """Whether `me` signed exactly `act` with one of their active keys. The signature is kept and the draft used up before
+        anything waits, so that the same signature sent twice at once is carried out once. Returns the key's row."""
         if not isinstance(answer, dict):
             raise Refused("There is no signature.")
         key = self.store.one("SELECT * FROM keys WHERE credential_id=?", str(answer.get("id")))
         if not key or key["user_id"] != me["id"]:
             raise Refused("That security key is not registered to you here.")
+        if key["state"] != "active":
+            raise Refused("That security key waits for another administrator to vouch for it, and signs nothing until then.")
         challenge = webauthn.digest(act)
         try:
             count = webauthn.check(answer, challenge, self.place.rp_id, self.place.origin, webauthn.PublicKey(key["alg"], key["public_key"]), key["count"])
         except webauthn.Refused as e:
             raise Refused(str(e)) from None
-        if self.store.val("SELECT 1 FROM signatures WHERE digest=? AND credential_id=?", challenge.hex(), key["credential_id"]):
-            raise Refused("This was signed and used once already.")
-        self.store.run("UPDATE keys SET count=? WHERE credential_id=?", count, key["credential_id"])
-        key["signed"] = (challenge.hex(), webauthn.canonical(act), json.dumps(answer, sort_keys=True))
+        with self.store.lock:
+            if self.store.run("DELETE FROM challenges WHERE id=? AND user_id=?", draft, me["id"]).rowcount == 0:
+                raise Refused("This was signed and carried out once already.")
+            try:
+                self.store.run("INSERT INTO signatures (digest, act, user_id, credential_id, answer, at) VALUES (?, ?, ?, ?, ?, ?)", challenge.hex(),
+                               webauthn.canonical(act), me["id"], key["credential_id"], json.dumps(answer, sort_keys=True), self.clock())
+            except sqlite3.IntegrityError:
+                raise Refused("This was signed and carried out once already.") from None
+            self.store.run("UPDATE keys SET count=? WHERE credential_id=?", count, key["credential_id"])
+        key["digest"] = challenge.hex()
         return key
-
-    def _keep_signature(self, me: dict, key: dict) -> None:
-        digest, act, answer = key["signed"]
-        self.store.run("INSERT INTO signatures (digest, act, user_id, credential_id, answer, at) VALUES (?, ?, ?, ?, ?, ?)",
-                       digest, act, me["id"], key["credential_id"], answer, self.clock())
 
     def prepare(self, me: dict, what: dict) -> dict:
         """An act for `me` to sign, kept for ten minutes: {draft, act, sign}, where `sign` is for navigator.credentials.get()."""
         self._admin(me)
-        if not self.keys_of(me["id"]):
-            raise Refused("Register a security key first.")
+        if not self.keys_of(me["id"], "active"):
+            raise Refused("Register a security key first, and have it vouched for.")
         self.tick_now()
         kind = what.get("act")
         draft = "dr_" + secrets.token_hex(12)
         if kind == "request":
             act = self._request_act(me, what, draft)
-        elif kind in ("approve", "approve-hold", "review", "view", "approve-renewal"):
+        elif kind == "vouch-key":
+            key = self.store.one("SELECT * FROM keys WHERE credential_id=?", str(what.get("credential")))
+            if not key or key["state"] != "pending":
+                raise Refused("There is no security key waiting to be vouched for by that id.")
+            if key["user_id"] == me["id"] and not self.keys_of(me["id"], "active"):
+                raise Refused("Your first key has to be vouched for by another administrator.")
+            act = {"act": "vouch-key", "credential": key["credential_id"], "key": key["key_hash"], "for": self.person(key["user_id"]), "label": key["label"],
+                   "by": me["id"], "draft": draft}
+        elif kind in ("approve", "approve-hold", "review", "view", "approve-renewal", "renew"):
             req = self._request(str(what.get("request")))
             act = {"act": kind, "request": req["id"], "digest": req["digest"], "by": me["id"], "draft": draft}
             if kind == "review":
                 act["note"] = " ".join(str(what.get("note") or "").split())[:2000]
                 if not act["note"]:
                     raise Refused("Say what the review found.")
+            if kind == "approve":
+                act["disabled_lately"] = self.disabled_lately(req["namespace_id"])         # what the approver sees and signs for, too
+            if kind == "approve-renewal":
+                r = self._renewal(req)
+                act["renewal"] = {"id": r["row"]["id"], "digest": r["row"]["digest"], "case": r["case"], "days": r["days"]}
+            if kind == "renew":
+                if req["kind"] != "access" or req["held_until"] is None or req["told_at"]:
+                    raise Refused("Only a notice that is being delayed can have its delay renewed.")
+                act.update(self._hold(what))
             self._may(me, kind, req)
-        elif kind == "renew":
-            req = self._request(str(what.get("request")))
-            if req["kind"] != "access" or req["held_until"] is None or req["told_at"]:
-                raise Refused("Only a notice that is being delayed can have its delay renewed.")
-            act = {"act": "renew", "request": req["id"], "digest": req["digest"], "by": me["id"], "draft": draft, **self._hold(what)}
-            self._may(me, "renew", req)
         else:
             raise Refused("There is no such act.")
         self.store.run("INSERT INTO challenges (id, user_id, challenge, expires, data) VALUES (?, ?, ?, ?, ?)", draft, me["id"],
@@ -309,14 +442,21 @@ class Unlock:
             raise Refused("An emergency unlock is always told to the people concerned; it cannot be delayed.")
         if emergency:
             self._no_open_emergency()
-        return {"act": "request", "id": "un_" + draft[3:], "by": me["id"], "by_name": me["name"], "namespace": namespace, "thread": thread,
-                "minutes": minutes, "reason": reason, "export": bool(what.get("export")), "emergency": emergency, "hold": hold,
+            self._nobody_put_away(namespace)
+        return {"act": "request", "id": "un_" + draft[3:], "by": me["id"], "by_name": me["name"], "by_email": me["email"], "namespace": namespace,
+                "thread": thread, "minutes": minutes, "reason": reason, "export": bool(what.get("export")), "emergency": emergency, "hold": hold,
                 "made_at": stamp(self.clock()), "draft": draft}
 
+    def _nobody_put_away(self, namespace: str) -> None:
+        gone = self.disabled_lately(namespace)
+        if gone:
+            raise Refused(f"{', '.join(p['name'] for p in gone)} {'was' if len(gone) == 1 else 'were'} disabled in the last {DISABLED_DAYS} days. An emergency "
+                          "unlock is not possible now; ask for one that another administrator approves, which names them.")
+
     def _no_open_emergency(self) -> None:
-        pending = self.store.one("SELECT * FROM requests WHERE emergency=1 AND status IN ('open','ended') AND reviewed_at IS NULL")
+        pending = self.store.one("SELECT * FROM requests WHERE emergency=1 AND status IN ('logging','waiting','open','ended') AND reviewed_at IS NULL")
         if pending:
-            raise Refused(f"The emergency unlock by {self.person(pending['by_id'])['name']} on {stamp(pending['opened_at'])[:16].replace('T', ' ')} UTC "
+            raise Refused(f"The emergency unlock by {self.named(pending, pending['by_id'])['name']} of {stamp(pending['made_at'])[:16].replace('T', ' ')} UTC "
                           "has not been reviewed by another administrator yet. Until it is, there is no further emergency unlock.")
 
     def _request(self, request_id: str) -> dict:
@@ -340,7 +480,7 @@ class Unlock:
             if kind == "approve-hold" and (not req["hold_case"] or req["hold_by"] or req["status"] != "waiting"):
                 raise Refused("There is no delay of the notice waiting for approval here.")
         elif kind == "review":
-            if not req["emergency"] or req["reviewed_at"]:
+            if not req["emergency"] or req["reviewed_at"] or req["status"] not in ("open", "ended"):
                 raise Refused("There is no emergency unlock to review here.")
             if me["id"] == req["by_id"]:
                 raise Refused("The review has to be done by another administrator.")
@@ -363,121 +503,160 @@ class Unlock:
         """Carry out a prepared act, once the signature on it holds. Returns what changed."""
         self._admin(me)
         self.tick_now()
-        found = self._draft(me, draft)
-        act = json.loads(found["data"])
-        key = self._verify(me, act, answer)
+        act = json.loads(self._draft(me, draft)["data"])
         kind = act["act"]
         if kind == "request":
-            out = await self._requested(me, act, key)
-        elif kind == "view":
-            req = self._request(act["request"])
-            self._may(me, "view", req)
-            await self.record({"what": "view opened", "request": req["id"], "by": self.person(me["id"]), "signature": key["signed"][0]})
-            self._keep_signature(me, key)
+            return await self._requested(me, act, self._verify(me, act, answer, draft))
+        if kind == "vouch-key":
+            return await self._vouch_key(me, act, self._verify(me, act, answer, draft))
+        req = self._request(act["request"])
+        if act["digest"] != req["digest"]:
+            raise Refused("The request changed since this was prepared. Start again.")
+        self._may(me, kind, req)
+        if kind == "approve" and act["disabled_lately"] != self.disabled_lately(req["namespace_id"]):
+            raise Refused("Somebody concerned was disabled or enabled since this was prepared. Start again, and look at who.")
+        if kind == "approve-renewal":
+            r = self._renewal(req)
+            if act["renewal"] != {"id": r["row"]["id"], "digest": r["row"]["digest"], "case": r["case"], "days": r["days"]}:
+                raise Refused("The renewal was replaced since this was prepared. Look at it again, and start again.")
+        key = self._verify(me, act, answer, draft)
+        if kind == "view":
+            await self.record({"what": "view opened", "request": req["id"], "by": self.named(req, me["id"]), "signature": key["digest"]})
             token = secrets.token_urlsafe(32)
-            self.store.run("INSERT INTO views (token_hash, request_id, user_id, expires) VALUES (?, ?, ?, ?)",
-                           hashlib.sha256(token.encode()).hexdigest(), req["id"], me["id"], req["ends_at"])
-            out = {"view": token, "request": self.describe(req)}
-        else:
-            req = self._request(act["request"])
-            if act["digest"] != req["digest"]:
-                raise Refused("The request changed since this was prepared. Start again.")
-            self._may(me, kind, req)
-            out = await getattr(self, "_" + kind.replace("-", "_"))(me, act, req, key)
-        self.store.run("DELETE FROM challenges WHERE id=?", draft)
-        return out
+            self.store.run("INSERT INTO views (token_hash, request_id, user_id, expires) VALUES (?, ?, ?, ?)", hashed(token), req["id"], me["id"], req["ends_at"])
+            return {"view": token, "request": self.describe(req)}
+        return await getattr(self, "_" + kind.replace("-", "_"))(me, act, req, key)
+
+    async def _vouch_key(self, me: dict, act: dict, key: dict) -> dict:
+        target = self.store.one("SELECT * FROM keys WHERE credential_id=?", act["credential"])
+        if not target or target["state"] != "pending" or target["key_hash"] != act["key"]:
+            raise Refused("That key is not the one that was shown, or it is not waiting any more.")
+        await self.record({"what": "security key vouched for", "credential": act["credential"], "key": act["key"], "for": act["for"], "by": self.person(me["id"]),
+                           "signature": key["digest"]})
+        self.store.run("UPDATE keys SET state='active', vouched_by=? WHERE credential_id=? AND state='pending'", me["id"], act["credential"])
+        await self._alert("vouch:" + act["credential"], "key", {"what": "security key vouched for", "by": self.person(me["id"]), "for": act["for"], "label": act["label"]},
+                          "A security key was vouched for in Wardroom's unlock service",
+                          f"{self.person(me['id'])['name']} vouched for the security key “{act['label']}” of {act['for']['name']} ({act['for']['email']}). It can sign from now on.\n")
+        return {"credential_id": act["credential"], "state": "active"}
 
     async def _requested(self, me: dict, act: dict, key: dict) -> dict:
-        if act["emergency"]:
-            self._no_open_emergency()
-        digest = key["signed"][0]
-        await self.record({"what": "emergency unlock asked" if act["emergency"] else "unlock asked", "request": act["id"], "by": self.person(me["id"]),
-                           "scope": {"namespace": act["namespace"], "thread": act["thread"]}, "minutes": act["minutes"], "reason": act["reason"],
-                           "export": act["export"], "hold": act["hold"], "signature": digest})
+        """The request is in the database before anything waits: the index there lets only one unreviewed emergency in."""
         hold = act["hold"] or {}
-        self.store.run("INSERT INTO requests (id, kind, act, digest, by_id, namespace_id, thread_id, minutes, emergency, export, hold_case, hold_days, made_at, status) "
-                       "VALUES (?, 'access', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting')", act["id"], webauthn.canonical(act), digest, me["id"], act["namespace"],
-                       act["thread"], act["minutes"], int(act["emergency"]), int(act["export"]), hold.get("case"), hold.get("days"), self.clock())
-        self._keep_signature(me, key)
-        req = self._request(act["id"])
+        people = {me["id"]: {"id": me["id"], "name": act["by_name"] or me["id"], "email": act["by_email"]}}
+        try:
+            self.store.run("INSERT INTO requests (id, kind, act, digest, by_id, namespace_id, thread_id, minutes, emergency, export, hold_case, hold_days, made_at, status, people) "
+                           "VALUES (?, 'access', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'logging', ?)", act["id"], webauthn.canonical(act), key["digest"], me["id"],
+                           act["namespace"], act["thread"], act["minutes"], int(act["emergency"]), int(act["export"]), hold.get("case"), hold.get("days"),
+                           self.clock(), json.dumps(people))
+        except sqlite3.IntegrityError:
+            self._no_open_emergency()
+            raise
+        try:
+            if act["emergency"]:
+                self._nobody_put_away(act["namespace"])
+            await self.record({"what": "emergency unlock asked" if act["emergency"] else "unlock asked", "request": act["id"], "by": people[me["id"]],
+                               "scope": {"namespace": act["namespace"], "thread": act["thread"]}, "minutes": act["minutes"], "reason": act["reason"],
+                               "export": act["export"], "hold": act["hold"], "signature": key["digest"]})
+        except BaseException:
+            self.store.run("UPDATE requests SET status='failed' WHERE id=?", act["id"])
+            raise
+        self.store.run("UPDATE requests SET status='waiting' WHERE id=? AND status='logging'", act["id"])
         if act["emergency"]:
-            await self._open(req, None)
+            await self._open(self._request(act["id"]), key)
         return self.describe(self._request(act["id"]))
 
     async def _approve(self, me: dict, act: dict, req: dict, key: dict) -> dict:
+        self._keep_people(req["id"], me["id"])
+        self.store.run("UPDATE requests SET disabled_ack=? WHERE id=?", json.dumps(act["disabled_lately"]), req["id"])
+        req = self._request(req["id"])
         if req["hold_case"] and not req["hold_by"]:
-            await self.record({"what": "unlock approved, waiting for the delay's own approval", "request": req["id"], "by": self.person(me["id"]),
-                               "signature": key["signed"][0]})
+            await self.record({"what": "unlock approved, waiting for the delay's own approval", "request": req["id"], "by": self.named(req, me["id"]),
+                               "disabled_lately": act["disabled_lately"], "signature": key["digest"]})
             self.store.run("UPDATE requests SET approved_by=?, approved_at=? WHERE id=? AND status='waiting'", me["id"], self.clock(), req["id"])
         else:
             await self._open({**req, "approved_by": me["id"]}, key)
-        self._keep_signature(me, key)
         return self.describe(self._request(req["id"]))
 
     async def _approve_hold(self, me: dict, act: dict, req: dict, key: dict) -> dict:
+        self._keep_people(req["id"], me["id"])
+        req = self._request(req["id"])
         if req["approved_by"]:
             await self._open({**req, "hold_by": me["id"]}, key)
         else:
-            await self.record({"what": "delay of the notice approved, waiting for the unlock's approval", "request": req["id"], "by": self.person(me["id"]),
-                               "case": req["hold_case"], "days": req["hold_days"], "signature": key["signed"][0]})
+            await self.record({"what": "delay of the notice approved, waiting for the unlock's approval", "request": req["id"], "by": self.named(req, me["id"]),
+                               "case": req["hold_case"], "days": req["hold_days"], "signature": key["digest"]})
             self.store.run("UPDATE requests SET hold_by=? WHERE id=?", me["id"], req["id"])
-        self._keep_signature(me, key)
         return self.describe(self._request(req["id"]))
 
     async def _open(self, req: dict, key: dict | None) -> None:
-        """Log, tell, open: in that order, and not at all unless each step holds."""
+        """Log, write the notices, open, mail: in that order, and not open at all unless the first two hold."""
         now = self.clock()
         if req["status"] != "waiting":
             raise Refused(f"This request is {req['status']}.")
         if now - req["made_at"] > LAPSE_SECONDS:
             raise Refused("More than 24 hours passed without an approval, so the request lapsed. Ask again.")
+        gone = self.disabled_lately(req["namespace_id"])
+        if req["emergency"] and gone:
+            self._nobody_put_away(req["namespace_id"])
+        if not req["emergency"] and not {p["id"] for p in gone} <= {p["id"] for p in json.loads(req["disabled_ack"] or "[]")}:
+            raise Refused("Somebody concerned was disabled after the approval. It has to be approved again, naming them.")
         ends = now + req["minutes"] * 60
         held = now + req["hold_days"] * 86_400 if req["hold_case"] else None
         await self.record({"what": "emergency access opened" if req["emergency"] else "access opened", "request": req["id"],
-                           "by": self.person(req["by_id"]), "approved_by": self.person(req["approved_by"]) if req["approved_by"] else None,
-                           "hold_approved_by": self.person(req["hold_by"]) if req["hold_by"] else None, "reason": json.loads(req["act"])["reason"],
-                           "scope": {"namespace": req["namespace_id"], "thread": req["thread_id"]}, "until": stamp(ends),
-                           "notice": f"delayed until {stamp(held)} for case {req['hold_case']}" if held else "given now",
-                           **({"signature": key["signed"][0]} if key else {})})
+                           "by": self.named(req, req["by_id"]), "approved_by": self.named(req, req["approved_by"]), "hold_approved_by": self.named(req, req["hold_by"]),
+                           "reason": json.loads(req["act"])["reason"], "scope": {"namespace": req["namespace_id"], "thread": req["thread_id"]}, "until": stamp(ends),
+                           "disabled_lately": gone, "notice": f"delayed until {stamp(held)} for case {req['hold_case']}" if held else "to be given now",
+                           **({"signature": key["digest"]} if key else {})})
         opened = {**req, "status": "open", "opened_at": now, "ends_at": ends, "held_until": held}
-        if not held:
-            await self._tell(opened, "open")
-        if req["emergency"]:
-            await self._alert_admins(opened)
+        written = []
+        try:
+            if not held:
+                written.append(await self._write_notice(opened, req["namespace_id"], "open"))
+            if req["emergency"]:
+                written.append(await self._write_notice(opened, ADMINS, "emergency"))
+        except Exception:
+            self._withdraw(written)
+            await self.record_later({"what": "access did not open: the notice could not be written", "request": req["id"]})
+            raise
         self.store.run("UPDATE requests SET status='open', opened_at=?, ends_at=?, held_until=?, told_at=?, approved_by=?, approved_at=COALESCE(approved_at, ?), "
                        "hold_by=? WHERE id=? AND status='waiting'", now, ends, held, None if held else now, req["approved_by"], now, req["hold_by"], req["id"])
+        await self._send_pending_mail()
+
+    def _withdraw(self, notice_ids: list[str]) -> None:
+        if notice_ids:
+            conn = self._notices_conn()
+            try:
+                conn.execute(f"UPDATE access_notices SET kind='not opened' WHERE id IN ({','.join('?' * len(notice_ids))})", notice_ids)
+            finally:
+                conn.close()
 
     async def _review(self, me: dict, act: dict, req: dict, key: dict) -> dict:
-        await self.record({"what": "emergency unlock reviewed", "request": req["id"], "by": self.person(me["id"]), "note": act["note"], "signature": key["signed"][0]})
+        self._keep_people(req["id"], me["id"])
+        await self.record({"what": "emergency unlock reviewed", "request": req["id"], "by": self.named(self._request(req["id"]), me["id"]), "note": act["note"],
+                           "signature": key["digest"]})
         self.store.run("UPDATE requests SET reviewed_by=?, reviewed_at=?, review_note=? WHERE id=?", me["id"], self.clock(), act["note"], req["id"])
-        self._keep_signature(me, key)
         await self._write_notice(self._request(req["id"]), ADMINS)
         return self.describe(self._request(req["id"]))
 
     async def _renew(self, me: dict, act: dict, req: dict, key: dict) -> dict:
         await self.record({"what": "renewal of the delay asked", "request": req["id"], "by": self.person(me["id"]), "case": act["case"], "days": act["days"],
-                           "signature": key["signed"][0]})
+                           "signature": key["digest"]})
         self.store.run("UPDATE requests SET status='lapsed' WHERE kind='renewal' AND of_request=? AND status='waiting'", req["id"])
-        self.store.run("INSERT INTO requests (id, kind, act, digest, by_id, namespace_id, thread_id, minutes, emergency, export, hold_case, hold_days, made_at, status, of_request) "
-                       "VALUES (?, 'renewal', ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, 'waiting', ?)", "rn_" + act["draft"][3:], webauthn.canonical(act), key["signed"][0],
-                       me["id"], req["namespace_id"], req["thread_id"], act["case"], act["days"], self.clock(), req["id"])
-        self._keep_signature(me, key)
+        self.store.run("INSERT INTO requests (id, kind, act, digest, by_id, namespace_id, thread_id, minutes, emergency, export, hold_case, hold_days, made_at, status, of_request, people) "
+                       "VALUES (?, 'renewal', ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, 'waiting', ?, ?)", "rn_" + act["draft"][3:], webauthn.canonical(act), key["digest"],
+                       me["id"], req["namespace_id"], req["thread_id"], act["case"], act["days"], self.clock(), req["id"], json.dumps({me["id"]: self.person(me["id"])}))
         return self.describe(req)
 
     async def _approve_renewal(self, me: dict, act: dict, req: dict, key: dict) -> dict:
         renewal = self._renewal(req)
-        if me["id"] == renewal["by"]:
-            raise Refused("The approval has to come from another administrator than the one who asked.")
         row = renewal["row"]
         if self.clock() - row["made_at"] > LAPSE_SECONDS:
             raise Refused("More than 24 hours passed without an approval, so the renewal lapsed. Ask again.")
-        until = max(req["held_until"] or 0, self.clock()) + renewal["days"] * 86_400
-        until = min(until, self.clock() + HOLD_DAYS * 86_400)
-        await self.record({"what": "delay of the notice renewed", "request": req["id"], "asked_by": self.person(renewal["by"]), "by": self.person(me["id"]),
-                           "case": renewal["case"], "until": stamp(until), "signature": key["signed"][0]})
+        until = min(max(req["held_until"] or 0, self.clock()) + renewal["days"] * 86_400, self.clock() + HOLD_DAYS * 86_400)
+        await self.record({"what": "delay of the notice renewed", "request": req["id"], "renewal": act["renewal"], "asked_by": self.named(row, renewal["by"]),
+                           "by": self.person(me["id"]), "until": stamp(until), "signature": key["digest"]})
         self.store.run("UPDATE requests SET status='done', approved_by=?, approved_at=? WHERE id=?", me["id"], self.clock(), row["id"])
         self.store.run("UPDATE requests SET held_until=?, hold_case=? WHERE id=?", until, renewal["case"], req["id"])
-        self._keep_signature(me, key)
         return self.describe(self._request(req["id"]))
 
     async def end(self, me: dict, request_id: str) -> dict:
@@ -494,7 +673,7 @@ class Unlock:
     # ------------------------------------------------------------------ the view
     def _viewing(self, me: dict, token: str) -> tuple[dict, ScopedView]:
         self._admin(me)
-        row = self.store.one("SELECT * FROM views WHERE token_hash=?", hashlib.sha256(str(token or "").encode()).hexdigest())
+        row = self.store.one("SELECT * FROM views WHERE token_hash=?", hashed(str(token or "")))
         if not row or row["user_id"] != me["id"]:
             raise PermissionError("Sign to open the view first.")
         req = self._request(row["request_id"])
@@ -506,30 +685,39 @@ class Unlock:
         return req, view
 
     async def read(self, me: dict, token: str, what: str, **params: Any) -> dict:
-        """Rows of the approved scope. The log has the list of every record in them before they are returned."""
+        """Rows of the approved scope. The log has the list of every record in them before they are returned, and a search before it runs."""
         req, view = self._viewing(me, token)
         await self._warm(req)
         try:
-            if what == "kinds":
-                return {"kinds": view.kinds(), "request": self.describe(req)}
+            offset = max(int(params.get("offset") or 0), 0)
+        except (TypeError, ValueError):
+            offset = 0
+        more = False
+        if what == "kinds":
+            return {"kinds": view.kinds(), "request": self.describe(req)}
+        if what == "search":
+            query = str(params.get("q") or "")[:200]
+            await self.record({"what": "search", "request": req["id"], "by": self.named(req, me["id"]), "query": query})
+            self.store.run("INSERT INTO reads (request_id, at, what, records, query) VALUES (?, ?, 'search', '[]', ?)", req["id"], self.clock(), query)
+        if what == "export" and not req["export"]:
+            raise PermissionError("An export has to be named in the request. Ask again, with it.")
+        try:
             if what == "search":
-                rows = view.search(str(params.get("q") or ""))
+                rows, more = view.search(query)
             elif what == "export":
-                if not req["export"]:
-                    raise PermissionError("An export has to be named in the request. Ask again, with it.")
-                rows = [{"kind": k, **r} for k in view.kinds() for r in view.rows(k)]
+                everything = [{"kind": k, **r} for k in view.kinds() for r in view.rows(k, limit=None)]
+                rows, more = everything[offset:offset + PAGE], len(everything) > offset + PAGE
             else:
-                rows = view.rows(str(params.get("kind")), params.get("thread_id"), params.get("agent_id"))
+                rows = view.rows(str(params.get("kind")), params.get("thread_id"), params.get("agent_id"), offset, PAGE + 1)
+                rows, more = rows[:PAGE], len(rows) > PAGE
         except CryptoError as e:
             log.warning("unlock %s: a record could not be read: %s", req["id"], e)
             raise Refused("Something in scope cannot be read (it was damaged, or is not part of what was approved). Nothing of it is shown.") from None
         records = [r["record"] for r in rows]
         if records:
-            await self.record({"what": "records read", "request": req["id"], "by": self.person(me["id"]), "how": what,
-                               **({"query": str(params.get("q"))[:200]} if what == "search" else {}), "records": records})
-            self.store.run("INSERT INTO reads (request_id, at, what, records) VALUES (?, ?, ?, ?)", req["id"], self.clock(), what,
-                           json.dumps(records))
-        return {"rows": rows}
+            await self.record({"what": "records read", "request": req["id"], "by": self.named(req, me["id"]), "how": what, "records": records})
+            self.store.run("INSERT INTO reads (request_id, at, what, records) VALUES (?, ?, ?, ?)", req["id"], self.clock(), what, json.dumps(records))
+        return {"rows": rows, "more": more, "offset": offset}
 
     async def _warm(self, req: dict) -> None:
         """The keys in memory before reading, which cannot wait for the KMS."""
@@ -546,6 +734,9 @@ class Unlock:
                 out.setdefault(tuple(rec), r["at"])
         return [[t, i, stamp(at)] for (t, i), at in out.items()]
 
+    def searches(self, request_id: str) -> int:
+        return self.store.val("SELECT COUNT(*) FROM reads WHERE request_id=? AND what='search'", request_id)
+
     # ------------------------------------------------------------------ the clock
     def tick_now(self) -> None:
         """What has run out by itself. Lapsing needs no log entry to take effect: it takes nothing away from anybody."""
@@ -559,95 +750,113 @@ class Unlock:
                                   "AND told_at IS NULL", self.clock()):
             await self._release(req)
         for req in self.store.all("SELECT * FROM requests WHERE kind='access' AND status='ended' AND told_at IS NOT NULL AND ended_told_at IS NULL"):
-            await self._tell(req, "ended")               # also again, if the key service or the database was away when it ended
-            self.store.run("UPDATE requests SET ended_told_at=? WHERE id=?", self.clock(), req["id"])
+            await self._tell_ended(req)               # also again, if the key service or the database was away when it ended
+        await self._send_pending_mail()
         await self.catch_up()
 
     async def _close(self, req: dict, by: dict | None) -> None:
         """Access ends at once, whether or not the log answers: ending takes nothing from anybody. Its entry goes out when it can."""
-        now = self.clock()
-        if self.store.run("UPDATE requests SET status='ended', ended_at=? WHERE id=? AND status='open'", now, req["id"]).rowcount == 0:
+        if self.store.run("UPDATE requests SET status='ended', ended_at=? WHERE id=? AND status='open'", self.clock(), req["id"]).rowcount == 0:
             return
         view = self._views.pop(req["id"], None)
         if view:
             view.close()
         self.store.run("DELETE FROM views WHERE request_id=?", req["id"])
-        opened = self.opened(req["id"])
-        try:
-            await self.record({"what": "access ended", "request": req["id"], "by": self.person(by["id"]) if by else "the time was up",
-                               "records": [r[:2] for r in opened]})
-        except NotRecorded:
-            pass                                 # it is in the chain, and goes out before anything new can open
+        await self.record_later({"what": "access ended", "request": req["id"], "by": self.person(by["id"]) if by else "the time was up",
+                                 "records": [r[:2] for r in self.opened(req["id"])], "searches": self.searches(req["id"])})
         req = self._request(req["id"])
         if req["told_at"]:
             try:
-                await self._tell(req, "ended")
-                self.store.run("UPDATE requests SET ended_told_at=? WHERE id=?", self.clock(), req["id"])
+                await self._tell_ended(req)
             except Exception as e:                   # the next tick tries again; access is closed whatever happens here
                 log.warning("unlock %s ended, and telling the people concerned failed for now: %s", req["id"], e)
+        self._forget_keys_of(req["namespace_id"])
+
+    def _forget_keys_of(self, namespace_id: str) -> None:
+        """The namespace's key leaves this process's memory once nothing here needs it."""
+        if not self.store.val("SELECT 1 FROM requests WHERE status='open' AND namespace_id=?", namespace_id):
+            self.ring.evict(namespace_id)
 
     async def _release(self, req: dict) -> None:
         """A delayed notice is due: everything that would have been said, said now, and the delay with it."""
-        try:
-            await self.record({"what": "delayed notice given", "request": req["id"], "case": req["hold_case"]})
-        except NotRecorded:
-            pass
-        await self._tell(req, "open" if req["status"] == "open" else "ended")
-        self.store.run("UPDATE requests SET told_at=?, ended_told_at=CASE WHEN status='ended' THEN ? ELSE ended_told_at END WHERE id=?",
-                       self.clock(), self.clock(), req["id"])
+        await self.record_later({"what": "delayed notice given", "request": req["id"], "case": req["hold_case"]})
+        if req["status"] == "open":
+            await self._write_notice(req, req["namespace_id"], "open")
+            self.store.run("UPDATE requests SET told_at=? WHERE id=?", self.clock(), req["id"])
+        else:
+            self.store.run("UPDATE requests SET told_at=?, mailed_at=? WHERE id=?", self.clock(), self.clock(), req["id"])          # the mail at the end says it all
+            await self._tell_ended(self._request(req["id"]))
+        await self._send_pending_mail()
 
     # ------------------------------------------------------------------ telling people
     def details(self, req: dict) -> dict:
         act = json.loads(req["act"])
-        return {"request": req["id"], "by": self.person(req["by_id"]), "approved_by": self.person(req["approved_by"]) if req["approved_by"] else None,
+        return {"request": req["id"], "by": self.named(req, req["by_id"]), "approved_by": self.named(req, req["approved_by"]),
                 "emergency": bool(req["emergency"]), "reason": act["reason"], "scope": {"namespace": req["namespace_id"], "thread": req["thread_id"]},
                 "minutes": req["minutes"], "export": bool(req["export"]), "opened_at": stamp(req["opened_at"]) if req["opened_at"] else None,
                 "ends_at": stamp(req["ends_at"]) if req["ends_at"] else None, "ended_at": stamp(req["ended_at"]) if req["ended_at"] else None,
                 "held": {"case": req["hold_case"], "until": stamp(req["held_until"])} if req["held_until"] else None,
-                "reviewed": {"by": self.person(req["reviewed_by"]), "note": req["review_note"]} if req["reviewed_at"] else None,
+                "reviewed": {"by": self.named(req, req["reviewed_by"]), "note": req["review_note"]} if req["reviewed_at"] else None,
                 "review_due": stamp(req["opened_at"] + REVIEW_SECONDS) if req["emergency"] and req["opened_at"] else None,
-                "opened": self.opened(req["id"]) if req["status"] == "ended" else []}
+                "opened": self.opened(req["id"]) if req["status"] == "ended" else [], "searches": self.searches(req["id"]) if req["status"] == "ended" else 0}
 
-    async def _tell(self, req: dict, moment: str) -> None:
-        """The row in the main database first: if it cannot be written, the caller does not go on. Then the mail."""
-        mailed = await self._write_notice(req, req["namespace_id"], moment)
-        sent = {}
-        who = self.members(req["namespace_id"])
+    def _words(self, req: dict, moment: str) -> tuple[str, str]:
         d = self.details(req)
-        names = d["by"]["name"] + (f", approved by {d['approved_by']['name']}" if d["approved_by"] else ", alone, in an emergency")
+        names = f"{d['by']['name']} ({d['by']['email']})" + (f", approved by {d['approved_by']['name']} ({d['approved_by']['email']})" if d["approved_by"]
+                                                             else ", alone, in an emergency")
         where = "one of your threads" if req["thread_id"] else "a namespace you are in"
+        link = f"{self.public_url}/#/settings/supervised"
+        delayed = "Telling you was delayed, with a second approval, for a legal case. " if req["hold_case"] else ""
         if moment == "open":
-            subject = "An administrator can read your content in Wardroom"
-            text = (f"{names}, opened {where} to read, from {d['opened_at']} until {d['ends_at']} (UTC).\n\nThe reason given: {d['reason']}\n\n"
-                    f"{'A delay of this notice was approved for a legal case (' + req['hold_case'] + '). ' if req['hold_case'] else ''}"
-                    f"When it ends you will be told what was read. Wardroom shows the same under Settings, Who read what: {self.public_url}/#/settings/supervised\n")
-        else:
-            opened = d["opened"]
-            listing = "\n".join(f"  {at}  {table} {rid}" for table, rid, at in opened) or "  nothing"
-            subject = "What an administrator read in Wardroom"
-            text = (f"The access that {names}, had to {where} ended at {d['ended_at']} (UTC).\n\nThe reason given: {d['reason']}\n\n"
-                    f"What was opened ({len(opened)} records):\n{listing}\n\nWardroom shows the same, with titles, under Settings, Who read what: "
-                    f"{self.public_url}/#/settings/supervised\n")
-        for person in who:
-            sent[person["id"]] = await self._mail(req["id"], person, moment, subject, text)
-        mailed[moment] = sent
-        self._update_mail(req, req["namespace_id"], mailed)
+            return ("An administrator can read your content in Wardroom",
+                    f"{names}, opened {where} to read, from {d['opened_at']} until {d['ends_at']} (UTC).\n\nThe reason given: {d['reason']}\n\n{delayed}"
+                    f"When it ends you will be told what was read. Wardroom shows the same under Settings, Who read what: {link}\n")
+        opened = d["opened"]
+        listing = "\n".join(f"  {at}  {table} {rid}" for table, rid, at in opened) or "  nothing"
+        return ("What an administrator read in Wardroom",
+                f"The access that {names}, had to {where} ended at {d['ended_at']} (UTC).\n\nThe reason given: {d['reason']}\n\n{delayed}"
+                f"What was opened ({len(opened)} records, and {d['searches']} searches):\n{listing}\n\nWardroom shows the same, with titles, under Settings, "
+                f"Who read what: {link}\n")
 
-    async def _alert_admins(self, req: dict) -> None:
-        mailed = await self._write_notice(req, ADMINS, "emergency")
-        d = self.details(req)
-        text = (f"{d['by']['name']} opened content in Wardroom alone, in an emergency, until {d['ends_at']} (UTC).\n\nThe reason given: {d['reason']}\n\n"
-                f"Another administrator has to review it by {d['review_due']} (UTC), with a security key, in the unlock service: {self.public_url}/unlock/\n"
-                "Until then no further emergency unlock is possible.\n")
-        mailed["emergency"] = {a["id"]: await self._mail(req["id"], a, "emergency", "An emergency unlock in Wardroom", text) for a in self.admins()}
-        self._update_mail(req, ADMINS, mailed)
+    async def _send_pending_mail(self) -> None:
+        """The mail of access that opened and was written in Wardroom, once. Also after a stop between the two."""
+        for req in self.store.all("SELECT * FROM requests WHERE kind='access' AND status IN ('open','ended') AND told_at IS NOT NULL AND mailed_at IS NULL"):
+            if self.store.run("UPDATE requests SET mailed_at=? WHERE id=? AND mailed_at IS NULL", self.clock(), req["id"]).rowcount == 0:
+                continue
+            subject, text = self._words(req, "open")
+            await self._mail_all(req, req["namespace_id"], "open", self.members(req["namespace_id"]), subject, text)
+        for req in self.store.all("SELECT * FROM requests WHERE kind='access' AND emergency=1 AND status IN ('open','ended') AND mailed_at IS NOT NULL"):
+            if self.store.val("SELECT 1 FROM mail WHERE request_id=? AND what='emergency'", req["id"]):
+                continue
+            d = self.details(req)
+            text = (f"{d['by']['name']} ({d['by']['email']}) opened content in Wardroom alone, in an emergency, until {d['ends_at']} (UTC).\n\nThe reason given: "
+                    f"{d['reason']}\n\nAnother administrator has to review it by {d['review_due']} (UTC), with a security key, in the unlock service: "
+                    f"{self.public_url}/auth/unlock\nUntil then no further emergency unlock is possible.\n")
+            await self._mail_all(req, ADMINS, "emergency", self.admins(), "An emergency unlock in Wardroom", text)
+
+    async def _tell_ended(self, req: dict) -> None:
+        await self._write_notice(req, req["namespace_id"], "ended")
+        self.store.run("UPDATE requests SET ended_told_at=? WHERE id=?", self.clock(), req["id"])
+        subject, text = self._words(self._request(req["id"]), "ended")
+        await self._mail_all(req, req["namespace_id"], "ended", self.members(req["namespace_id"]), subject, text)
+        self._forget_keys_of(req["namespace_id"])
+
+    async def _mail_all(self, req: dict, audience: str, moment: str, people: list[dict], subject: str, text: str) -> None:
+        """Everybody on the list, whatever their status, and then on record who was told and how."""
+        said = {p["id"]: await self._mail(req["id"], p, moment, subject, text) for p in people}
+        self._update_mail(req, audience, moment, said)
+        await self.record_later({"what": "people told", "request": req["id"], "moment": moment, "in_wardroom": "everybody with access to the notice",
+                                 "by_mail": [{"id": p["id"], "name": p.get("name"), "email": p.get("email"), "status": p.get("status"), "outcome": said[p["id"]]}
+                                             for p in people]})
 
     async def _mail(self, request_id: str, person: dict, what: str, subject: str, text: str) -> str:
         if self.mailer is None:
             outcome = mail_module.NOT_SET
+        elif not person.get("email"):
+            outcome = "No email was sent: Wardroom has no address for you."
         else:
             try:
-                await asyncio.to_thread(self.mailer.send, person.get("email") or "", subject, text)
+                await asyncio.to_thread(self.mailer.send, person["email"], subject, text)
                 outcome = "sent"
             except mail_module.MailFailed as e:
                 outcome = f"The email could not be sent: {e}."
@@ -655,39 +864,60 @@ class Unlock:
                        person.get("email"), outcome, self.clock())
         return outcome
 
-    def _notice_id(self, req: dict, audience: str) -> str:
-        return "an_" + hashlib.sha256(f"{req['id']}|{audience}".encode()).hexdigest()[:20]
+    def _notice_id(self, grant: str, audience: str) -> str:
+        return "an_" + hashlib.sha256(f"{grant}|{audience}".encode()).hexdigest()[:20]
 
-    async def _write_notice(self, req: dict, audience: str, moment: str = "") -> dict:
+    async def _put_notice(self, nid: str, namespace: str | None, grant: str, kind: str, at: str, details: dict,
+                          ends_at: str | None = None, ended_at: str | None = None, due_at: str | None = None) -> str:
         """The one row this service writes in the main database: encrypted under the namespace's own key (or the install's, for
-        administrators), as the main server would. Returns what was said of mail so far."""
-        d = self.details(req)
-        namespace = None if audience == ADMINS else req["namespace_id"]
-        nid = self._notice_id(req, audience)
-        kind = ("reviewed" if req["reviewed_at"] else "emergency") if audience == ADMINS else ("ended" if req["status"] == "ended" or moment == "ended" else "open")
-        if audience == ADMINS:
-            d = {k: v for k, v in d.items() if k not in ("opened",)}
+        administrators), as the main server would."""
         scope = await self.ring.open_personal(namespace or INSTALL)
-        details = scope.encrypt("access_notices", nid, "details", json.dumps(d, sort_keys=True))
-        conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=10)
+        sealed = scope.encrypt("access_notices", nid, "details", json.dumps(details, sort_keys=True))
+        conn = self._notices_conn()
         try:
-            row = conn.execute("SELECT mail FROM access_notices WHERE id=?", (nid,)).fetchone()
             conn.execute("INSERT INTO access_notices (id, namespace_id, audience, grant_id, kind, at, ends_at, ended_at, due_at, details) "
                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, ends_at=excluded.ends_at, "
                          "ended_at=excluded.ended_at, due_at=excluded.due_at, details=excluded.details",
-                         (nid, namespace, audience if audience == ADMINS else "", req["id"], kind, d["opened_at"] or stamp(self.clock()), d["ends_at"],
-                          d["ended_at"], d["review_due"] if audience == ADMINS and not req["reviewed_at"] else None, details))
+                         (nid, namespace, "" if namespace else ADMINS, grant, kind, at, ends_at, ended_at, due_at, sealed))
         finally:
             conn.close()
-        mail = json.loads(scope.decrypt("access_notices", nid, "mail", row[0])) if row and row[0] else {}
-        return mail
+        return nid
 
-    def _update_mail(self, req: dict, audience: str, mailed: dict) -> None:
+    async def _write_notice(self, req: dict, audience: str, moment: str = "") -> str:
+        d = self.details(req)
         namespace = None if audience == ADMINS else req["namespace_id"]
-        nid = self._notice_id(req, audience)
-        scope = self.ring.open_now(namespace or INSTALL, PERSONAL, namespace or INSTALL)
-        conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=10)
+        if audience == ADMINS:
+            kind, d = ("reviewed" if req["reviewed_at"] else "emergency"), {k: v for k, v in d.items() if k not in ("opened", "searches")}
+        else:
+            kind = "ended" if req["status"] == "ended" or moment == "ended" else "open"
+        return await self._put_notice(self._notice_id(req["id"], audience), namespace, req["id"], kind, d["opened_at"] or stamp(self.clock()), d,
+                                      d["ends_at"], d["ended_at"], d["review_due"] if audience == ADMINS and not req["reviewed_at"] else None)
+
+    async def _alert(self, grant: str, kind: str, details: dict, subject: str, text: str) -> None:
+        """Every administrator, in Wardroom and by mail, whatever their status: of keys registered, vouched for or forgotten."""
+        nid = self._notice_id(grant, ADMINS)
+        await self._put_notice(nid, None, grant, kind, stamp(self.clock()), details)
+        said = {}
+        for a in self.admins():
+            said[a["id"]] = await self._mail(grant, a, kind, subject, text)
+        scope = await self.ring.open_personal(INSTALL)
+        conn = self._notices_conn()
         try:
+            conn.execute("UPDATE access_notices SET mail=? WHERE id=?", (scope.encrypt("access_notices", nid, "mail", json.dumps({kind: said}, sort_keys=True)), nid))
+        finally:
+            conn.close()
+
+    def _update_mail(self, req: dict, audience: str, moment: str, said: dict) -> None:
+        namespace = None if audience == ADMINS else req["namespace_id"]
+        nid = self._notice_id(req["id"], audience)
+        scope = self.ring.open_now(namespace or INSTALL, PERSONAL, namespace or INSTALL)
+        conn = self._notices_conn()
+        try:
+            row = conn.execute("SELECT mail FROM access_notices WHERE id=?", (nid,)).fetchone()
+            if row is None:
+                return
+            mailed = json.loads(scope.decrypt("access_notices", nid, "mail", row[0])) if row[0] else {}
+            mailed[moment] = said
             conn.execute("UPDATE access_notices SET mail=? WHERE id=?", (scope.encrypt("access_notices", nid, "mail", json.dumps(mailed, sort_keys=True)), nid))
         finally:
             conn.close()
@@ -695,16 +925,20 @@ class Unlock:
     # ------------------------------------------------------------------ what administrators see here
     def describe(self, req: dict) -> dict:
         d = self.details(req)
+        renewal = self.store.one("SELECT * FROM requests WHERE kind='renewal' AND of_request=? AND status='waiting'", req["id"])
         d.update({"id": req["id"], "kind": req["kind"], "status": req["status"], "made_at": stamp(req["made_at"]),
                   "lapses_at": stamp(req["made_at"] + LAPSE_SECONDS) if req["status"] == "waiting" else None,
-                  "hold_requested": {"case": req["hold_case"], "days": req["hold_days"], "approved_by": self.person(req["hold_by"]) if req["hold_by"] else None}
-                  if req["hold_case"] else None,
-                  "renewal": next(({"by": self.person(r["by_id"]), "case": r["hold_case"], "days": r["hold_days"]} for r in self.store.all(
-                      "SELECT * FROM requests WHERE kind='renewal' AND of_request=? AND status='waiting'", req["id"])), None),
-                  "opened": self.opened(req["id"]),
+                  "hold_requested": {"case": req["hold_case"], "days": req["hold_days"], "approved_by": self.named(req, req["hold_by"])} if req["hold_case"] else None,
+                  "renewal": {"id": renewal["id"], "by": self.named(renewal, renewal["by_id"]), "case": renewal["hold_case"], "days": renewal["hold_days"]} if renewal else None,
+                  "disabled_lately": self.disabled_lately(req["namespace_id"]) if req["status"] == "waiting" else [],
+                  "opened": self.opened(req["id"]), "searches": self.searches(req["id"]),
                   "mail": self.store.all("SELECT user_id, what, outcome, at FROM mail WHERE request_id=? ORDER BY id", req["id"])})
         return d
 
     def requests(self) -> list[dict]:
         self.tick_now()
-        return [self.describe(r) for r in self.store.all("SELECT * FROM requests WHERE kind='access' ORDER BY made_at DESC LIMIT 200")]
+        return [self.describe(r) for r in self.store.all("SELECT * FROM requests WHERE kind='access' AND status != 'failed' ORDER BY made_at DESC LIMIT 200")]
+
+    def waiting_keys(self) -> list[dict]:
+        return [{**k, "for": self.person(k["user_id"])} for k in self.store.all(
+            "SELECT credential_id, user_id, label, added_at, key_hash FROM keys WHERE state='pending' ORDER BY added_at")]

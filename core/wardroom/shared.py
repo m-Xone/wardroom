@@ -17,7 +17,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html
+import secrets
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 from urllib.parse import urlsplit
@@ -115,6 +118,20 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
         """`{location}`: where the page goes next, which is the provider's own sign-out if it has one."""
         gone = await signin.sign_out(request.cookies)
         return answer(JSONResponse({"location": gone.location if gone.location != "/" else "/auth/signed-out"}), gone.cookies)
+
+    @api.get("/auth/unlock")
+    async def to_unlock(request: Request):
+        """Administrators only: over to the unlock service, which is at an origin of its own, with a ticket good for a minute and once."""
+        user = access.user(request)
+        if not user:
+            return answer(RedirectResponse("/auth/sign-in?to=/auth/unlock", 303), ())
+        if user["role"] != "admin" or not core.cfg.unlock_url:
+            return answer(page("Supervised access", "Only administrators use the unlock service." if user["role"] != "admin" else
+                               "No unlock service is set up for this install (WARDROOM_UNLOCK_URL).", "Back", 403 if user["role"] != "admin" else 404), ())
+        ticket = secrets.token_urlsafe(32)
+        core.db.run("DELETE FROM unlock_tickets WHERE expires<?", time.time())
+        core.db.run("INSERT INTO unlock_tickets (hash, user_id, expires) VALUES (?, ?, ?)", hashlib.sha256(ticket.encode()).hexdigest(), user["id"], time.time() + 60)
+        return answer(RedirectResponse(f"{core.cfg.unlock_url}/unlock/hand-over?ticket={ticket}", 303), ())
 
     @api.get("/auth/signed-out")
     async def signed_out():

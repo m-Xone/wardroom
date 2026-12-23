@@ -86,7 +86,7 @@ def clear(conn: sqlite3.Connection, user_id: str) -> tuple[int, int]:
     memory = conn.execute("DELETE FROM main.memory WHERE namespace_id=?", (user_id,)).rowcount
     for table in ("memory_log", "requests", "goal_parts", "goals", "members", "access_notices"):           # the unlock service's own record and the log outside keep theirs
         conn.execute(f"DELETE FROM main.{table} WHERE namespace_id=?", (user_id,))
-    for table in ("user_settings", "sessions", "legal_holds", "own_keys", "thread_reads"):
+    for table in ("user_settings", "sessions", "legal_holds", "own_keys", "thread_reads", "unlock_tickets"):
         conn.execute(f"DELETE FROM main.{table} WHERE user_id=?", (user_id,))
     conn.execute("DELETE FROM main.events WHERE owner_id=?", (user_id,))
     conn.execute("DELETE FROM main.namespaces WHERE id=? AND kind='private'", (user_id,))

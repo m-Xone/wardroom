@@ -1,5 +1,5 @@
-// The unlock service's page, served by that service at /unlock/ (core/wardroom/unlock/web.py). It imports nothing from the main web
-// app: the main server must not be able to change what is shown here before somebody signs it. Every act is prepared by the service,
+// The unlock service's page, served by that service at /unlock/ on an origin of its own (core/wardroom/unlock/web.py). It imports
+// nothing from the main web app: the main server must not be able to change what is shown here before somebody signs it. Every act is prepared by the service,
 // shown here as it will be signed, and signed with a security key over exactly that.
 const root = document.getElementById('unlock');
 let me = null;
@@ -61,14 +61,13 @@ async function act(what) {
 async function addKey() {
   try {
     const begun = await call('POST', '/unlock/api/keys/begin', { label: document.getElementById('key-label').value });
-    const vouch = begun.vouch ? (say('First touch a key you have registered already…'), await signed(begun.vouch)) : undefined;
     const o = begun.create;
-    say('Now touch the new key…');
+    say('Touch the new key…');
     const c = await navigator.credentials.create({ publicKey: { ...o, challenge: unb64u(o.challenge), user: { ...o.user, id: unb64u(o.user.id) },
       excludeCredentials: o.excludeCredentials.map((x) => ({ ...x, id: unb64u(x.id) })) } });
-    await call('POST', '/unlock/api/keys/finish', { draft: begun.draft, vouch,
+    const done = await call('POST', '/unlock/api/keys/finish', { draft: begun.draft,
       credential: { id: b64u(c.rawId), clientDataJSON: b64u(c.response.clientDataJSON), attestationObject: b64u(c.response.attestationObject) } });
-    say('The key is registered.');
+    say(done.state === 'active' ? 'The key is registered.' : 'The key is registered. It signs nothing until another administrator vouches for it (or, for a further key, one of yours). Every administrator was told.');
   } catch (e) { say(e.message, true); }
   await render();
 }
@@ -110,7 +109,9 @@ function requestBlock(r) {
   }
   if (r.held && r.status !== 'waiting') {
     buttons.push(el('button', { onclick: () => { const days = prompt('Renew the delay for how many days (up to 90)?', '30'); if (days) act({ act: 'renew', request: r.id, case: r.held.case, days: Number(days) }); } }, 'Ask to renew the delay'));
-    if (r.renewal && r.renewal.by.id !== me.user.id) buttons.push(el('button', { onclick: () => act({ act: 'approve-renewal', request: r.id }) }, 'Approve the renewal'));
+    if (r.renewal && r.renewal.by.id !== me.user.id) {
+      buttons.push(el('button', { onclick: () => act({ act: 'approve-renewal', request: r.id }) }, `Approve the renewal: case ${r.renewal.case}, ${r.renewal.days} days`));
+    }
   }
   if (mine && r.status === 'open') {
     buttons.push(el('button', { onclick: async () => { const done = await act({ act: 'view', request: r.id }); if (done) { view = { token: done.view, request: done.request }; render(); } } }, 'Read'));
@@ -127,23 +128,29 @@ function requestBlock(r) {
       r.ends_at && r.status === 'open' ? `Open until ${r.ends_at}. ` : '', r.held ? `Notice delayed until ${r.held.until} (case ${r.held.case}). ` : '',
       r.hold_requested && !r.held ? `A delay of the notice is asked for (case ${r.hold_requested.case}, ${r.hold_requested.days} days). ` : '',
       r.review_due && !r.reviewed ? `To be reviewed by ${r.review_due}. ` : '', r.reviewed ? `Reviewed by ${r.reviewed.by.name}: ${r.reviewed.note}. ` : '',
-      `${r.opened.length} records read.`, ...r.mail.filter((m) => m.outcome !== 'sent').slice(0, 1).map((m) => ` ${m.outcome}`)].join('')),
+      r.disabled_lately && r.disabled_lately.length ? `Disabled lately, which an approval covers: ${r.disabled_lately.map((p) => `${p.name} (${p.email})`).join(', ')}. ` : '',
+      `${r.opened.length} records read, ${r.searches} searches.`, ...r.mail.filter((m) => m.outcome !== 'sent').slice(0, 1).map((m) => ` ${m.outcome}`)].join('')),
     el('div', { class: 'buttons' }, buttons));
 }
 
-async function readView(what, query) {
+async function readView(what, query, offset = 0) {
   const out = document.getElementById('rows');
   try {
-    const q = new URLSearchParams(query || {}).toString();
+    const q = new URLSearchParams({ ...(query || {}), offset }).toString();
     const data = await call('GET', `/unlock/api/view/${what}${q ? `?${q}` : ''}`, null, { 'x-unlock-view': view.token });
     if (what === 'export') {
-      const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data.rows, null, 2)], { type: 'application/json' })), download: `${view.request.id}.json` });
+      if (data.more) readView(what, query, offset + data.rows.length);
+      const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data.rows, null, 2)], { type: 'application/json' })), download: `${view.request.id}-${offset}.json` });
       a.click();
       return;
     }
     out.replaceChildren(...data.rows.map((r) => el('details', {}, el('summary', {}, `${r.record[0]} ${r.record[1]}${r.title ? ` — ${r.title}` : ''}`),
       el('pre', {}, JSON.stringify(r, null, 2)))));
     if (!data.rows.length) out.replaceChildren(el('p', {}, 'Nothing.'));
+    if (data.more) {
+      out.append(what === 'search' ? el('p', { class: 'note' }, 'There are more matches than are shown: search for something narrower.')
+        : el('button', { onclick: () => readView(what, query, offset + data.rows.length) }, `There is more: show the next ${data.rows.length}`));
+    }
   } catch (e) {
     out.replaceChildren(el('p', { class: 'bad' }, e.message));
     if (/ended|Sign/.test(e.message)) { view = null; render(); }
@@ -165,18 +172,22 @@ async function render() {
   try {
     me = await call('GET', '/unlock/api/me');
   } catch (e) {
-    root.replaceChildren(el('h1', {}, 'Supervised access'), el('p', { class: 'bad' }, e.message), el('p', {}, el('a', { href: '/auth/sign-in?to=/unlock/' }, 'Sign in')));
+    root.replaceChildren(el('h1', {}, 'Supervised access'), el('p', { class: 'bad' }, e.message),
+      el('p', {}, el('a', { href: root.dataset.wardroom }, 'Come here from Wardroom')));
     return;
   }
-  const [people, requests] = await Promise.all([call('GET', '/unlock/api/people'), call('GET', '/unlock/api/requests')]);
+  const [people, requests, waiting] = await Promise.all([call('GET', '/unlock/api/people'), call('GET', '/unlock/api/requests'), call('GET', '/unlock/api/keys/waiting')]);
   const parts = [el('h1', {}, 'Supervised access'), el('p', { id: 'said', role: 'status' }),
     me.trial_log ? el('p', { class: 'bad' }, 'The log is a file on this machine, for trying this out only: whoever runs the machine can change it.') : null,
     me.mail ? null : el('p', { class: 'bad' }, 'This install has no mail settings, so nobody is told by email. They are told in Wardroom.'),
     el('h2', {}, 'Your security keys'),
-    el('ul', {}, me.keys.map((k) => el('li', {}, `${k.label}`))),
+    el('ul', {}, me.keys.map((k) => el('li', {}, `${k.label}${k.state === 'pending' ? ' (waiting to be vouched for)' : ''}`))),
+    waiting.length ? el('h2', {}, 'Keys waiting to be vouched for') : null,
+    ...waiting.map((k) => el('p', {}, `${k.for.name} (${k.for.email}): “${k.label}”, key ${k.key_hash.slice(0, 16)}… `,
+      el('button', { onclick: () => act({ act: 'vouch-key', credential: k.credential_id }) }, 'Vouch for it'))),
     el('form', { onsubmit: (e) => { e.preventDefault(); addKey(); } }, el('input', { id: 'key-label', placeholder: 'A name for the key' }), el('button', { type: 'submit' }, 'Register a security key'))];
   if (view) parts.push(await viewPanel());
-  if (me.keys.length) parts.push(askForm(people));
+  if (me.keys.some((k) => k.state === 'active')) parts.push(askForm(people));
   parts.push(el('h2', {}, 'Requests'), ...(requests.length ? requests.map(requestBlock) : [el('p', {}, 'None.')]));
   root.replaceChildren(...parts);
 }
