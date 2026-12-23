@@ -39,6 +39,7 @@ export const state = {
   lineageVersion: 0,              // bumps on lineage.changed → lineage views refetch
   egressVersion: 0,               // bumps on egress.event → blocked-request views refetch
   appsVersion: 0,
+  watchVersion: 0,                // bumps on watch.changed → the Watch page refetches
   schedVersion: {},               // threadId → n
   attention: null,                // last GET /attention: {items, count, threads: {threadId → n}}; null until first loaded
 };
@@ -309,6 +310,7 @@ const handlers = {
   'memory.changed': () => set({ memoryVersion: state.memoryVersion + 1 }),
   'lineage.changed': () => set({ lineageVersion: state.lineageVersion + 1 }),
   'egress.event': () => { set({ egressVersion: state.egressVersion + 1 }); touchAttention(); },
+  'watch.changed': () => { set({ watchVersion: state.watchVersion + 1 }); touchAttention(); },
   'schedule.changed': (d, env) => {
     const tid = (d && d.thread_id) || env.thread_id;
     if (tid) set({ schedVersion: { ...state.schedVersion, [tid]: (state.schedVersion[tid] || 0) + 1 } });

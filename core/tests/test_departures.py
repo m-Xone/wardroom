@@ -27,7 +27,7 @@ from test_owners import MARK, records  # noqa: E402
 from test_sealing import cfg_at, close, raw  # noqa: E402
 from test_shared import BOB, ROOT, Browser, install, me  # noqa: E402
 
-KEEPS = {"users", "people_log", "usage_daily", "members", "threads", "agents", "events", "transcript", "apps"}      # (of an app, until the app host has removed it: test_hosting.py) where the name of somebody who left may still be
+KEEPS = {"users", "people_log", "usage_daily", "members", "threads", "agents", "events", "transcript", "apps", "watch_log"}      # (of an app, until the app host has removed it: test_hosting.py) where the name of somebody who left may still be
 
 
 class Office:

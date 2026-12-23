@@ -29,6 +29,7 @@ from urllib.parse import urlencode
 from .crypto import CryptoError, KMSUnavailable
 from .db import ADMINS, LOCAL, NotFound, now
 from .stoa_client import StoaError
+from .waits import event_or_time
 
 if TYPE_CHECKING:
     from .app import App
@@ -64,6 +65,7 @@ class Hosting:
         self._deploying: set[str] = set()                  # apps whose deploy is under way
         self._swept = 0.0
         self._poked = asyncio.Event()
+        self.stopping = False              # read by run(), which a swallowed cancellation would otherwise keep going (waits.py)
 
     @property
     def shared(self) -> bool:
@@ -488,7 +490,7 @@ class Hosting:
         await self.look_for_unknown(min(at - last, 2 * SWEEP_SECONDS) if last else 0.0)
 
     async def run(self) -> None:
-        while True:
+        while not self.stopping:
             self._poked.clear()
             try:
                 await self.sweep()
@@ -498,7 +500,4 @@ class Hosting:
                 pass                         # it is not running, or not yet
             except Exception:
                 log.exception("looking after hosted apps failed")
-            try:
-                await asyncio.wait_for(self._poked.wait(), SWEEP_SECONDS)
-            except asyncio.TimeoutError:
-                pass
+            await event_or_time(self._poked, SWEEP_SECONDS)

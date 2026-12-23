@@ -63,6 +63,10 @@ export function attentionWords(item) {
       return { label: 'emergency unlock', text: `${item.title}. ${item.detail}`, href: '/auth/unlock' };
     case 'security_key':
       return { label: 'security key', text: `${item.title}. ${item.detail}`, href: links.settings('supervised') };
+    case 'watch':
+      return { label: item.held ? 'agent paused by the watch' : 'agent to look at', text: `${item.title}. ${item.detail}`, href: item.finding_id ? links.watch(item.finding_id) : links.watch() };
+    case 'watch_budget':
+      return { label: 'watch budget spent', text: `${item.title}. ${item.detail}`, href: links.watch() };
     case 'daily_limit':
       return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };

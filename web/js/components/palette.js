@@ -22,6 +22,7 @@ const PAGES = [
   ['Lineage', links.lineage(), 'lineage', 'families generations heirs'],
   ['Apps', links.apps(), 'apps', 'deployed web apps stoa'],
   ['Usage', links.usage(), 'usage', 'tokens cost cache spending fleet'],
+  ['Watch', links.watch(), 'target', 'security escape paused suspicious agents monitor'],
   ['Settings', links.settings(), 'settings', 'preferences configuration'],
 ];
 const KIND_WORD = { need: 'needs you', action: 'action', page: 'page', thread: 'thread', agent: 'agent', family: 'family', setting: 'settings' };

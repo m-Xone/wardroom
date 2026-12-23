@@ -41,6 +41,7 @@ from .store import Conflict, NotFound, transcript_item
 from .timeline import mission_timeline
 from .usage import fleet
 from .viewer import LOCAL_USER, Viewer, Viewers, audiences
+from . import watch_api
 
 # The web app is files of its own and nothing else. Styles are also set on elements, by its own code.
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; "
@@ -501,17 +502,21 @@ def create_app(cfg: Config) -> FastAPI:
         # Agents' code can change the tree at any moment: what is checked here is reached without following links.
         target = confine(root, path)
         rel = target.relative_to(root).as_posix() if target != root else ""
+        if core.watch.kept_back(thread_id, rel):
+            raise NotFound("not a directory")
         try:
             found = Tree(root).entries(rel)
         except OSError:
             raise NotFound("not a directory") from None
         entries = [{"name": name, "path": f"{rel}/{name}" if rel else name, "type": "dir" if stat.S_ISDIR(st.st_mode) else "file",
                     "size": st.st_size if stat.S_ISREG(st.st_mode) else 0, "modified_at": _iso(st.st_mtime)}
-                   for name, st in sorted(found, key=lambda e: (not stat.S_ISDIR(e[1].st_mode), e[0].lower()))]
+                   for name, st in sorted(found, key=lambda e: (not stat.S_ISDIR(e[1].st_mode), e[0].lower())) if not core.watch.hidden(thread_id, rel, name)]
         return {"path": rel, "entries": entries}
 
-    def _open(root: Path, path: str):
+    def _open(root: Path, path: str, thread_id: str):
         target = confine(root, path)
+        if core.watch.kept_back(thread_id, target.relative_to(root).as_posix()):        # the security watch's decoy (decoys.py)
+            raise NotFound("not a file")
         try:
             return target, Tree(root).open(target.relative_to(root).as_posix())
         except OSError:
@@ -520,7 +525,7 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.get("/threads/{thread_id}/files/content", MEMBER)
     async def file_content(thread_id: str, path: str):
         root = _workspace(thread_id)
-        target, fh = _open(root, path)
+        target, fh = _open(root, path, thread_id)
         with fh:
             size = os.fstat(fh.fileno()).st_size
             data = fh.read(MAX_TEXT + 1)
@@ -531,7 +536,7 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.get("/threads/{thread_id}/files/raw", MEMBER)
     async def file_raw(thread_id: str, path: str):
         root = _workspace(thread_id)
-        target, fh = _open(root, path)
+        target, fh = _open(root, path, thread_id)
         size = os.fstat(fh.fileno()).st_size
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         inline = mime.startswith("image/") and mime != "image/svg+xml"
@@ -863,6 +868,7 @@ def create_app(cfg: Config) -> FastAPI:
             "sandbox": await core.sandboxes.probe(),
             "egress": await core.sandboxes.egress.describe(),
             "stoa": {"available": not why, "reason": why, "services": (health or {}).get("services", ""), "base_url": cfg.apps_url} if cfg.oidc else {"available": bool(health), "base_url": cfg.stoa_public_url},
+            "watch": core.watch.describe(),
             "version": __version__,
         }
         if cfg.oidc:               # one's own API key: whether there is one, and what is wrong with it (own_keys.py)
@@ -1000,6 +1006,7 @@ def create_app(cfg: Config) -> FastAPI:
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
+    watch_api.mount(routes, core)
     routes.check()
     api.include_router(r)
 

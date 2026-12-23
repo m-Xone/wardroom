@@ -177,6 +177,13 @@ export const api = {
   users: () => get('/users'),
   people: () => get('/people'),
   accessNotices: () => get('/access'),
+  // the security watch (docs/API.md §1.12); `…ForAll` and the record are for administrators
+  watch: () => get('/watch'),
+  watchFinding: (id) => get(`/watch/findings/${enc(id)}`),
+  decideWatch: (id, decision, reason) => post(`/watch/findings/${enc(id)}/decide`, { decision, reason }),
+  watchEverybody: () => get('/watch/everybody'),
+  decideWatchForAll: (id, decision, reason) => post(`/watch/everybody/${enc(id)}/decide`, { decision, reason }),
+  watchRecord: () => get('/watch/record'),
   fleetUsage: (days) => get('/usage/fleet', { days }),
   peopleRecord: (before) => get(`/people/record${before ? `?before=${before}` : ''}`),
   setPerson: (id, status) => patch(`/people/${enc(id)}`, { status }),

@@ -23,6 +23,7 @@ import { LineagePage } from './pages/lineage.js';
 import { MemoryPage } from './pages/memory.js';
 import { AppsPage } from './pages/apps.js';
 import { UsagePage } from './pages/usage.js';
+import { WatchPage } from './pages/watch.js';
 import { SettingsPage } from './pages/settings.js';
 
 const NAV = [
@@ -34,10 +35,11 @@ const NAV = [
   { id: 'lineage', label: 'Lineage', icon: 'lineage', href: links.lineage() },
   { id: 'apps', label: 'Apps', icon: 'apps', href: links.apps() },
   { id: 'usage', label: 'Usage', icon: 'usage', href: links.usage() },
+  { id: 'watch', label: 'Watch', icon: 'target', href: links.watch() },
   { id: 'settings', label: 'Settings', icon: 'settings', href: links.settings() },
 ];
 const PAGE_NAMES = { threads: 'Threads', goals: 'Goals', activity: 'Activity', agent: 'Agent', feed: 'Feed', 'all-hands': 'All Hands', memory: 'Memory', lineage: 'Lineage',
-  apps: 'Apps', usage: 'Usage', settings: 'Settings' };
+  apps: 'Apps', usage: 'Usage', watch: 'Watch', settings: 'Settings' };
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘' : 'Ctrl+';
 
 function Rail({ route, onJump }) {
@@ -72,7 +74,7 @@ function Rail({ route, onJump }) {
       <span class="rail-label">Jump</span>
     </button>
     <ul class="rail-nav">
-      ${NAV.filter((n) => (n.id !== 'usage' || (settings && settings.user && settings.user.role === 'admin'))).map((n) => html`<li key=${n.id}>
+      ${NAV.filter((n) => (n.id !== 'usage' || (settings && settings.user && settings.user.role === 'admin'))).map((n) => html`<li key=${n.id} class=${n.id === 'watch' ? 'rail-wide' : null}>
         <a class=${cx('rail-link', current === n.id && 'is-active')} href=${n.href}
           aria-current=${current === n.id ? 'page' : null} title=${n.label}>
           <span class="rail-icon">
@@ -132,6 +134,7 @@ function Page({ route, onExitRoom }) {
     case 'memory': return html`<${MemoryPage} query=${route.query} />`;
     case 'apps': return html`<${AppsPage} />`;
     case 'usage': return html`<${UsagePage} />`;
+    case 'watch': return html`<${WatchPage} findingId=${route.findingId} />`;
     case 'settings': return html`<${SettingsPage} section=${route.section} />`;
     default: return html`<${ThreadsPage} threadId=${route.threadId} isNew=${!!route.isNew} />`;
   }

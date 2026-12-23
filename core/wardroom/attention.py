@@ -26,6 +26,8 @@ no longer so:
 * `access_open`  an administrator can read content of the user's namespace now, through the unlock service (unlock/)
 * `access_read`  such access ended in the last two weeks; what was read is under Settings, Who read what (supervised.py)
 * `emergency_review`  administrators: an emergency unlock that another administrator has to review
+* `watch`        the security watch paused an agent, or found something that a person should judge (watch.py). Of an archived thread as well:
+                 nobody has said that they are done with this
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
 * `daily_soon`   it is close to that, and agents are at work: a last chance to raise it before they pause
 
@@ -40,6 +42,7 @@ from .db import now
 from .goals import stuck
 from .orch_common import BUDGET_WARNING, MAX_NUDGES
 from .supervised import attention_items
+from .watch import finding_obj
 
 # The hold reasons that want the user (a mission waiting for an answer, or one the user paused, is as intended).
 HOLD_KINDS = {"budget": "budget", "stalled": "stalled", "error": "error"}
@@ -94,6 +97,11 @@ def _attention(core) -> dict:
         if q["thread_id"] in threads:
             add("question", q["thread_id"], "A question for you", q["content"], q["created_at"], key=q["id"],
                 agent_id=q["agent_id"], message_id=q["id"])
+
+    for f in db.all("SELECT f.*, COALESCE(a.name, f.agent_name) AS name FROM watch_findings f LEFT JOIN agents a ON a.id=f.agent_id WHERE f.status='open' AND (f.held IS NOT NULL OR f.level != 'low') ORDER BY f.created_at"):
+        found = finding_obj(db, core.store, f)
+        add("watch", f["thread_id"], f"{'The crew of ' if f['held'] == 'crew' else ''}{f['name']} {'is paused' if f['held'] else 'should be looked at'}", found["judged"] or found["words"], f["held_at"] or f["updated_at"],
+            key=f["id"], mission_id=f["mission_id"], agent_id=f["agent_id"], finding_id=f["id"], held=f["held"])
 
     held_on_error: set[str] = set()
     for m in db.all("SELECT * FROM missions WHERE status IN ('queued','running') ORDER BY created_at"):

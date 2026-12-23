@@ -135,3 +135,19 @@
 .use-table th:first-child { text-align: left; padding-left: 0; font-weight: 600; width: 40%; }
 .use-sub { display: block; font-weight: 400; color: var(--text-3); font-size: var(--fs-sm); }
 .use-days > summary { cursor: pointer; font-weight: 650; font-size: var(--fs-md); }
+
+/* ---- the security watch: a list to read, one line of state and what can be done under each ---- */
+.watch { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; padding-bottom: 24px; }
+.watch-how { color: var(--text-2); max-width: 72ch; }
+.watch-items { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--border); }
+.watch-item { padding: 14px 2px; border-bottom: 1px solid var(--border); display: grid; gap: 5px; overflow-wrap: anywhere; }
+.watch-what { font-size: var(--fs-md); font-weight: 600; }
+.watch-item.is-open .watch-what { font-weight: 650; }
+.watch-what a { color: inherit; }
+.watch-meta { color: var(--text-2); font-size: var(--fs-sm); }
+.watch-more { display: grid; gap: 8px; margin: 6px 0; }
+.watch-more h3 { font-size: var(--fs-sm); font-weight: 650; margin-top: 6px; }
+.watch-list { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+.watch-text { display: block; margin-top: 3px; font-size: 12px; color: var(--text-2); white-space: pre-wrap; }
+.watch-acts { margin-top: 4px; }
+@media (max-width: 700px) { .rail-nav li.rail-wide { display: none; } }        /* the bar at the bottom of a phone is full: Jump and what needs you lead there */

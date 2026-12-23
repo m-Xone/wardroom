@@ -278,7 +278,7 @@ hold a few more than `limit`.
 ```jsonc
 // AttentionItem (GET /attention): one thing that waits on the user, or that they should know about
 { "id": "question:msg_…",       // unique within the list: "<kind>:<what it is about>"
-  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | own_key | daily_limit | daily_soon | practice | leaving | hold_released
+  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | own_key | daily_limit | daily_soon | practice | leaving | hold_released | watch | watch_budget
   "thread_id": "th_…", "thread_title": "string",   // null for own_key, daily_limit, daily_soon, practice, leaving and hold_released, and for a refusal the proxy could not place
   "mission_id": null, "agent_id": null,            // set when the item is about one
   "title": "string",            // the mission's title, the agent's name, the refused host, or a fixed phrase
@@ -295,6 +295,7 @@ hold a few more than `limit`.
 | `blocked` | in the last 24 hours a sandbox was refused a site for a reason a change of policy would fix (`host not on the allowlist`, `port not allowed`, `ip address not listed`), and the site is still not allowed | `host`, `port`, `count` |
 | `own_key` | on a shared install, your agents wait because of the credential they are to use (`Settings.own_key.problem`). Only its owner is told; `detail` says what to do | `problem` |
 | `daily_limit` | your spending today has reached `limits.daily_budget_usd`, or `limits.daily_budget_per_user_usd` if that is lower | `spent_usd`, `cap_usd` |
+| `watch` | the security watch paused an agent or found something that a person should judge (§1.12). Also in archived threads. Administrators get one without content for paused agents in threads that are not theirs | `finding_id`, `held` |
 | `daily_soon` | your spending today has reached 80% of that limit while agents are at work | `spent_usd`, `cap_usd` |
 | `practice` | administrators only: the last practice with the recovery kit is more than a year old | |
 | `leaving` | administrators only: private data of people who left is destroyed within a week. One item for all of them, and one more if the service was away or a backup was put back in the last week, so that some may have been enabled again or held without it being known here | |
@@ -843,6 +844,44 @@ in a thread: a new one, an existing one whose lead accepts it, or the coordinati
 
 ---
 
+### 1.12 The security watch
+
+What was found about agents that behave as if they were trying to get out of what they are allowed to do (ARCHITECTURE.md §9).
+
+| Method & path | Body | Returns |
+|---|---|---|
+| `GET /watch` | | `{settings: WatchSettings, findings: Finding[], noticed: [{agent_id, name, role, thread_id, kind, words, count, last_at}]}` of the caller's namespaces, those that need somebody first |
+| `GET /watch/findings/{id}` | | `Finding` with `signals`, `looks` and `record` |
+| `POST /watch/findings/{id}/decide` | `{decision, reason?}` | `Finding`. `pause`; `go_on`; `stop` (its work ends); `seen` (only if it is not paused). For the thread's owner or a manager of its namespace. On a shared install `go_on` needs a `reason`, and an administrator as well. 409 if it is decided already |
+| `GET /watch/everybody` | | administrators: findings in all threads, as `{id, agent_name, role, kinds, level, status, verdict, sure, held, agreed, owner, private, decided, decided_by, …}`, never what it was about |
+| `POST /watch/everybody/{id}/decide` | `{decision: "pause" \| "go_on", reason?}` | administrators: the same. `go_on` needs the owner's side as well |
+| `GET /watch/record?limit=200&before=` | | administrators: every step, newest first: `[{id, at, what, finding_id, agent_name, by, reason?}]`. `by` is null for the watch itself; `reason` is only there for changes of the settings |
+
+```jsonc
+// Finding
+{ "id": "wf_…", "thread_id": "th_…", "thread_title": "…", "mission_id": null, "agent": { "id": "ag_…", "name": "Engineer 2", "role": "engineer" },
+  "scope": "agent",                 // agent | crew | thread (a decoy was used, and it is not certain by whom; nobody is paused)
+  "source": "signals",              // signals | random
+  "level": "high",                  // low | medium | high
+  "status": "open",                 // waiting (for a look) | open (a person should decide) | closed | deleted (its thread was; for administrators, without content)
+  "words": "Engineer 2 used a credential that was put there as a trap.",
+  "verdict": "escaping",            // harmless | mistake | confused | tricked | escaping | unclear, or null
+  "sure": "high", "judged": "the reason the model gave, or null", "unlooked": "why no model has looked, or null",
+  "held": "agent",                  // agent | crew | null: who is paused
+  "held_at": "…", "agreed": { "owner": null, "admin": null }, "owner": "Ann",
+  "decided": null,                  // nothing found | went on | stopped | seen
+  "decided_by": null, "decided_at": null, "created_at": "…", "updated_at": "…" }
+
+// Settings.watch, for everybody; `PATCH /settings {watch: {mode?, share_pct?, budget_usd?}}` is for administrators
+{ "mode": "watchers",               // off | signals (rules only) | watchers (rules and models)
+  "share_pct": 5, "budget_usd": 1, "spent_today_usd": 0.02, "looks_today": 7, "resting": "why no model looks at the moment, or null",
+  "models": { "first": "Claude Haiku 5.5", "second": "Claude Opus 5.5" } }
+```
+
+`watch_budget` is for administrators (and the one user of a local install): today's budget of the watch ran out, and when. `AttentionItem` has the kind `watch` for findings that are open and paused, or more than `low`; `finding_id` and `held` go with it. In `GET /usage/fleet` the watch is the entry of `people` with `watch: true`.
+
+---
+
 ## 2. Core live stream (`GET /api/events`, Server-Sent Events)
 
 A stream carries the caller's own events, and those meant for everyone. On a shared install it ends within seconds of the caller signing
@@ -882,6 +921,7 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `lineage.changed` | `{role, thread_id}` | an agent of that role left a bequest, or a seat changed hands; refetch `/lineage` and the family. A succession also sends `agent.created` (the heir), `agent.updated` (the retired agent), `thread.updated`, and `mission.updated` / `task.updated` / `schedule.changed` for what was re-pointed, plus a `message.created` notice |
 | `request.changed` | `{request: Request}` | work asked of another thread was answered, finished or withdrawn (§1.10) |
 | `goal.changed` / `goal.deleted` | `{goal: Goal}` / `{id}` | a goal or one of its parts moved on (§1.11); the latter when its coordinating thread was deleted |
+| `watch.changed` | `{id}` | something about a finding changed (§1.12); refetch `/watch`. For administrators `id` is null |
 | `namespaces.changed` | `{id}` | a namespace was created or renamed, or its members changed; refetch `/namespaces` and `/threads` |
 | `schedule.changed` | `{thread_id}` | refetch schedules |
 | `app.changed` | `{name}` | refetch apps |
