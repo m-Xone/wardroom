@@ -248,11 +248,11 @@ class Docker:
         )  # fmt: skip
 
     async def try_out(self, network: str, address: str, runtime: str | None, image: str, script: str, argument: str) -> str:
-        """Run a few lines of Python in a container on `network`, and return what they print."""
+        """Run a few lines of Python in a container on `network`, and return what they print, with line ends as on Linux whatever the host."""
         await self._exec("rm", "-f", TRIAL, missing_ok=True)
-        return await self._exec("run", "--rm", "--name", TRIAL, *(("--runtime", runtime) if runtime else ()), "--network", network, "--ip", address,
+        return (await self._exec("run", "--rm", "--name", TRIAL, *(("--runtime", runtime) if runtime else ()), "--network", network, "--ip", address,
                                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "256m", "--read-only",
-                                image, "python3", "-c", script, argument)  # fmt: skip
+                                image, "python3", "-c", script, argument)).replace("\r\n", "\n")  # fmt: skip
 
     async def usage(self, *names: str) -> dict[str, tuple[int, float, int]]:
         """What running containers use: bytes of memory, percent of one processor, and bytes written outside their volumes."""
