@@ -16,12 +16,20 @@ from aiohttp.test_utils import TestClient, TestServer
 from multidict import CIMultiDictProxy
 from yarl import URL
 
+from stoa import walls
 from stoa.config import Config
-from stoa.docker import ContainerInfo, DockerError, DockerInfo, DockerUnavailable, RunSpec, container_name
+from stoa.docker import ContainerInfo, DockerError, DockerInfo, DockerUnavailable, Network, RunSpec, container_name
 from stoa.proxy import Target, Upstream
 from stoa.server import SERVER_LIMITS, TOKEN, create_app
 
 ADMIN = "localhost:7800"
+
+
+async def _not_refused() -> bool:
+    return False
+
+
+walls._refused_here = _not_refused  # no test goes to the network, and none waits for it
 
 
 class FakeDocker:
@@ -38,6 +46,10 @@ class FakeDocker:
         self.log_text = "Error: something broke\n"
         self.networks: set[str] = {"stoa-apps"}
         self.published: dict[str, int] = {}  # container -> loopback host port (containers run with publish=True)
+        self.connected: set[str] = set()  # networks whose containers can reach each other
+        self.answers: dict[str, str] = {}  # what a trial on the apps' network gets, by address (walls.py); the rest is silent
+        self.trials = 0
+        self.uses: dict[str, tuple[int, float, int]] = {}
         self._next_ip = 2
 
     def _check(self) -> None:
@@ -57,7 +69,7 @@ class FakeDocker:
         self.containers[name] = ContainerInfo(
             name=name, status="restarting" if crashing else "running", running=True, restarting=crashing,
             restart_count=4 if crashing else 0, exit_code=1 if crashing else 0, started_at=f"t{len(self.calls)}",
-            ips={spec.network: f"10.87.16.{self._next_ip}"},
+            ips={spec.network: spec.address or f"10.87.16.{self._next_ip}"},
             labels={"stoa.app": spec.app, "stoa.release": str(spec.release)},
         )  # fmt: skip
         self.specs[name] = spec
@@ -72,6 +84,20 @@ class FakeDocker:
         created = name not in self.networks
         self.networks.add(name)
         return created
+
+    async def network(self, name: str) -> Network | None:
+        self._check()
+        return Network(name not in self.connected, False, "10.87.16.0/20", "10.87.16.1") if name in self.networks else None
+
+    async def try_out(self, network: str, address: str, runtime: str | None, image: str, script: str, argument: str) -> str:
+        self._check()
+        self.trials += 1
+        said = {"192.0.2.87": "refused", **self.answers}
+        return json.dumps({f"{host}:{port}": said.get(f"{host}:{port}", said.get(host, "silent")) for host, port in json.loads(argument)})
+
+    async def usage(self, *names: str) -> dict[str, tuple[int, float, int]]:
+        self._check()
+        return {name: self.uses.get(name, (50_000_000, 1.5, 0)) for name in names if name in self.containers}
 
     async def published_port(self, name: str, port: int) -> int | None:
         self._check()
@@ -165,7 +191,8 @@ class Harness:
     token: str
 
     def auth(self, host: str = ADMIN) -> dict[str, str]:
-        return {"Host": host, "Authorization": f"Bearer {self.token}"}
+        guarded = {"X-Stoa-Guarded": "1"} if self.config.guarded else {}
+        return {"Host": host, "Authorization": f"Bearer {self.token}", **guarded}
 
     async def api(self, method: str, path: str, **kwargs: Any) -> tuple[int, Any]:
         headers = {**self.auth(), **kwargs.pop("headers", {})}
@@ -189,12 +216,12 @@ class Harness:
 
 @contextlib.asynccontextmanager
 async def running(home: Path, *, docker: FakeDocker | None = None, resolver: FakeResolver | None = None,
-                  **overrides: Any) -> AsyncIterator[Harness]:  # fmt: skip
+                  ask: Any = None, **overrides: Any) -> AsyncIterator[Harness]:  # fmt: skip
     """A Stoa server on an ephemeral local port, with fakes for docker and upstream resolution."""
     config = Config(home=home, **{"health_timeout": 0.2, "health_interval": 0.01, **overrides})
     docker = docker or FakeDocker()
     resolver = resolver or FakeResolver()
-    app = create_app(config, docker=docker, resolver=resolver, prober=docker.probe, run_monitor=False)  # type: ignore[arg-type]
+    app = create_app(config, docker=docker, resolver=resolver, prober=docker.probe, run_monitor=False, ask=ask)  # type: ignore[arg-type]
     server = TestServer(app)
     await server.start_server(**SERVER_LIMITS)
     client = TestClient(server)

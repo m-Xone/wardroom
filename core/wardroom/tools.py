@@ -125,8 +125,7 @@ class Ctx:
         return p
 
 
-NO_HOSTING = ("Hosted apps and previews are not available on a shared Wardroom yet. Put what you built in the workspace and say in your result how to "
-              "run it; tell the user that it could not be hosted.")
+NO_HOSTING = " Put what you built in the workspace and say in your result how to run it; tell the user that it could not be hosted, and why."
 
 Handler = Callable[[Ctx, dict], Awaitable[Any]]
 
@@ -608,8 +607,7 @@ async def sandbox_destroy(ctx: Ctx, a: dict):
       {"port": {"type": "integer", "description": "Port the server listens on inside the sandbox."},
        "sandbox": s("Sandbox name (default 'main').")}, ["port"])
 async def sandbox_expose(ctx: Ctx, a: dict):
-    if ctx.app.store.shared:
-        raise ToolError(NO_HOSTING)
+    await hosting(ctx)
     sb = await ctx.app.sandboxes.ensure(ctx.thread_id, _not_reserved(a.get("sandbox") or "main"), ctx.agent["id"])
     return {"url": await ctx.app.sandboxes.expose(sb, int(a["port"]))}
 
@@ -1011,6 +1009,16 @@ async def consult_ancestors(ctx: Ctx, a: dict):
 
 # ====================================================================== hosted apps (Stoa)
 
+WHO_CAN_OPEN = ("The members of this thread's namespace, signed in to Wardroom, and whoever its owner adds on the Apps page. It cannot be opened to the internet, "
+                "and nothing outside a browser can call it. It stops when nobody uses it for some hours, and the next visit starts it again.")
+
+
+async def hosting(ctx: Ctx) -> None:
+    why = await ctx.app.hosting.why_not() if ctx.app.store.shared else ""
+    if why:
+        raise ToolError(why + NO_HOSTING)
+
+
 @tool("deploy_app", "both", """Deploy a web app from the shared workspace to Stoa, the hosting service on this machine,
       and get a stable URL the user can open. kind 'static' serves a directory of built files. kind 'service' runs a
       server process in its own isolated container (the Wardroom image: Node, Python), where this machine can run
@@ -1027,8 +1035,7 @@ async def consult_ancestors(ctx: Ctx, a: dict):
        "description": s("One line describing the app.")},
       ["name", "source_dir", "kind"])
 async def deploy_app(ctx: Ctx, a: dict):
-    if ctx.app.store.shared:
-        raise ToolError(NO_HOSTING)
+    await hosting(ctx)
     if not APP_NAME.match(a["name"]):
         raise ToolError("invalid app name: use 3-40 lowercase letters, digits and '-', starting with a letter")
     source = ctx.at(a["source_dir"])
@@ -1040,34 +1047,32 @@ async def deploy_app(ctx: Ctx, a: dict):
                         env={str(k): str(v) for k, v in (a.get("env") or {}).items()})
     else:
         manifest["spa"] = bool(a.get("spa"))
-    app_obj = await ctx.app.stoa.deploy(a["name"], source, manifest)
-    ctx.app.events.emit("app.changed", {"name": a["name"]}, ctx.thread_id)
+    app_obj = await ctx.app.hosting.deploy(ctx.thread_id, a["name"], source, manifest)
     if app_obj.get("status") == "failed":
         # Stoa answers 200 for a deploy that did not come up (it has already rolled back to the previous release).
         raise ToolError(f"Deploy of '{a['name']}' failed and was rolled back: {app_obj.get('status_detail') or 'no detail'}")
     return {"name": app_obj.get("name"), "url": app_obj.get("url"), "status": app_obj.get("status"),
-            "release": app_obj.get("release"), "detail": app_obj.get("status_detail", "")}
+            "release": app_obj.get("release"), "detail": app_obj.get("status_detail", ""),
+            **({"who_can_open_it": WHO_CAN_OPEN} if ctx.app.store.shared else {})}
 
 
 @tool("app_status", "both", "Check a hosted app: status, URL, current release, and the tail of its logs.",
       {"name": s("App name."), "log_lines": {"type": "integer", "description": "How many log lines to include (default 60)."}},
       ["name"])
 async def app_status(ctx: Ctx, a: dict):
-    if ctx.app.store.shared:
-        raise ToolError(NO_HOSTING)
-    app_obj = await ctx.app.stoa.app(a["name"])
+    await hosting(ctx)
+    app_obj = await ctx.app.hosting.status(ctx.thread_id, a["name"])
     logs = ""
     if app_obj.get("kind") == "service":
-        logs = (await ctx.app.stoa.logs(a["name"], int(a.get("log_lines") or 60))).get("text", "")
+        logs = await ctx.app.hosting.logs(ctx.thread_id, a["name"], int(a.get("log_lines") or 60))
     return {"name": app_obj["name"], "url": app_obj["url"], "status": app_obj["status"],
             "detail": app_obj.get("status_detail", ""), "release": app_obj.get("release"), "logs": clip(logs, 8000)}
 
 
 @tool("list_apps", "both", "List the web apps hosted on Stoa with their URLs and status.")
 async def list_apps(ctx: Ctx, a: dict):
-    if ctx.app.store.shared:
-        raise ToolError(NO_HOSTING)
-    apps = await ctx.app.stoa.apps()
+    await hosting(ctx)
+    apps = await ctx.app.hosting.names(ctx.thread_id)
     return [{"name": x["name"], "url": x["url"], "kind": x["kind"], "status": x["status"],
              "description": (x.get("manifest") or {}).get("description", "")} for x in apps] or "No apps deployed."
 

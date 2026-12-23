@@ -45,6 +45,8 @@ export function attentionWords(item) {
         href: links.thread(item.thread_id) };
     case 'unreadable':
       return { label: 'cannot be read', text: item.detail, href: links.home() };
+    case 'unknown_apps':
+      return { label: 'unknown apps', text: `${item.title}: ${item.detail}`, href: links.apps() };
     case 'own_key':
       return { label: 'waiting for an API key', text: item.detail, href: links.settings('own-key') };
     case 'practice':

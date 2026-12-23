@@ -238,6 +238,11 @@ def test_the_service_does_not_start_without_a_log_outside_or_on_a_local_install(
     monkeypatch.setenv("WARDROOM_UNLOCK_URL", "https://unlock.example")
     assert main(["serve"]) == 5 and "hosted apps" in caplog.text
     monkeypatch.setenv("STOA_PUBLIC_URL", "https://apps.example")
+    for apps in ("https://unlock.example", "https://example", "https://apps.unlock.example"):       # the apps' own setting: the same, above, below
+        caplog.clear()
+        monkeypatch.setenv("WARDROOM_APPS_URL", apps)
+        assert main(["serve"]) == 5 and "hosted apps (WARDROOM_APPS_URL)" in caplog.text, apps
+    monkeypatch.setenv("WARDROOM_APPS_URL", "https://apps.example.net")
     assert main(["serve"]) == 5 and "WARDROOM_UNLOCK_LOG is not set" in caplog.text
     monkeypatch.setenv("WARDROOM_UNLOCK_LOG", "syslog://logs.example:514")
     assert main(["serve"]) == 5 and "never says whether it kept" in caplog.text

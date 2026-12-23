@@ -49,9 +49,9 @@ class Browser:
                 "query_string": query.encode(), "root_path": "", "scheme": "http", "server": ("10.0.0.1", 7700), "client": ("10.0.0.2", 1),
                 "headers": [(k.encode(), v.encode()) for k, v in sent.items() if v is not None]}
 
-    async def ask(self, method, target, body=None, headers=None):
+    async def ask(self, method, target, body=None, headers=None, raw=None):
         """(status, headers, text)"""
-        inbound, sent = [{"type": "http.request", "body": json.dumps(body or {}).encode(), "more_body": False}], []
+        inbound, sent = [{"type": "http.request", "body": json.dumps(body or {}).encode() if raw is None else raw.encode(), "more_body": False}], []
 
         async def receive():
             if inbound:
@@ -68,7 +68,7 @@ class Browser:
                     if c["max-age"] == "0":
                         self.cookies.pop(c.key, None)
                     else:
-                        self.cookies[c.key] = c.value
+                        self.cookies[c.key] = c.coded_value            # quotes included, as browsers keep them
         return head["status"], {k.decode(): v.decode() for k, v in head["headers"]}, b"".join(m.get("body", b"") for m in sent).decode()
 
     async def get(self, path, **headers):
@@ -320,7 +320,7 @@ async def test_hosting_is_off_and_there_are_fair_shares(tmp_path):
                            ("sandbox_expose", {"port": 80})):
             who = next(a for a in (c["worker"], c["director"], c["lead"]) if tools.REGISTRY[name].who in ("both", "lead" if a == c["lead"] else "crew"))
             text, is_error = await tools.execute(it.core, it.core.store.agent_row(who), name, args)
-            assert is_error and "not available on a shared" in text, (name, text)
+            assert is_error and "no address for them yet" in text and "could not be hosted" in text, (name, text)
 
 
 @sync

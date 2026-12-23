@@ -84,7 +84,8 @@ def unlock_origin(env: Mapping[str, str], public: str) -> str:
     host, main_host = (parts.hostname or "").lower(), (main.hostname or "").lower()
     if url.lower() == public.lower() or host == main_host or main_host.endswith("." + host):
         raise ValueError("WARDROOM_UNLOCK_URL needs a host of its own: not Wardroom's, and not one that Wardroom's address is part of.")
-    stoa = urlsplit(env.get("STOA_PUBLIC_URL", "")).hostname or ""
-    if stoa and (stoa.lower() == host or stoa.lower().endswith("." + host)):
-        raise ValueError("WARDROOM_UNLOCK_URL may not share its host with hosted apps (STOA_PUBLIC_URL).")
+    for name in ("WARDROOM_APPS_URL", "STOA_PUBLIC_URL"):        # apps are at <id>.<that host>: none of them may be this host, above it or below it
+        apps = (urlsplit(env.get(name, "").strip()).hostname or "").lower()
+        if apps and (apps == host or apps.endswith("." + host) or host.endswith("." + apps)):
+            raise ValueError(f"WARDROOM_UNLOCK_URL may not share its host with hosted apps ({name}).")
     return url

@@ -9,7 +9,10 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
+
+import aiohttp
 
 _MIB = 1024 * 1024
 _DOCKER_ARG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$")
@@ -86,6 +89,13 @@ class Config:
     health_timeout: float = 120.0
     health_interval: float = 1.0
     monitor_interval: float = 5.0
+    #: An install that people sign in to: Wardroom is asked who may open each app (gate.py), and nothing else is served.
+    guarded: bool = False
+    apps_url: str = ""  # guarded: apps are at <name>.<this host>. Without it none is served at all.
+    wardroom_url: str = ""  # where browsers reach Wardroom
+    core_url: str = "http://127.0.0.1:7700"  # and where this service does
+    gate_fresh: float = 2.0  # seconds an answer about a visitor is used, and between looks at an open connection
+    gate_stale: float = 10.0  # how long a yes lasts while Wardroom does not answer
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Config:
@@ -110,6 +120,7 @@ class Config:
             max_upload_bytes=upload_mb * _MIB,
             max_extract_bytes=upload_mb * _MIB * 4,
             health_timeout=float(_int(env, "STOA_HEALTH_TIMEOUT", 120, 1, 3600)),
+            **_guard(env),
         )
 
     @property
@@ -129,6 +140,10 @@ class Config:
         return self.home / "token"
 
     @property
+    def gate_key_path(self) -> Path:
+        return self.home / "gate-key"
+
+    @property
     def resolv_conf_path(self) -> Path:
         return self.home / "resolv.conf"
 
@@ -142,9 +157,40 @@ class Config:
         return self.apps_dir / name / "data"
 
     def url_for(self, label: str) -> str:
-        """Public URL of the app or preview served at ``<label>.localhost``."""
+        """Public URL of the app or preview with this label."""
+        if self.guarded:
+            scheme, _, host = self.apps_url.partition("://")
+            return f"{scheme}://{label}.{host}/"
         port = "" if self.public_port == 80 else f":{self.public_port}"
         return f"http://{label}.localhost{port}/"
+
+
+def _guard(env: Mapping[str, str]) -> dict[str, Any]:
+    """The settings of an install with sign-in, which are Wardroom's own (docs/SHARED.md). It checks them more closely."""
+    if not (env.get("WARDROOM_OIDC_ISSUER") or "").strip():
+        return {}
+    if tuple(int(n) for n in re.findall(r"\d+", aiohttp.__version__)[:3]) < (3, 14, 5):
+        raise ConfigError(f"aiohttp {aiohttp.__version__} is too old for apps of several people: it keeps messages without end in memory. Install ops/requirements.txt")
+    apps, public = _origin(env, "WARDROOM_APPS_URL"), _origin(env, "WARDROOM_PUBLIC_URL")
+    if apps and not public:
+        raise ConfigError("WARDROOM_APPS_URL needs WARDROOM_PUBLIC_URL, where people are sent to sign in")
+    core = f"http://127.0.0.1:{_int(env, 'WARDROOM_PORT', 7700, 1, 65535)}"
+    return {"guarded": True, "apps_url": apps, "wardroom_url": public, "core_url": (env.get("STOA_CORE_URL") or core).rstrip("/")}
+
+
+def _origin(env: Mapping[str, str], key: str) -> str:
+    value = (env.get(key) or "").strip().rstrip("/").lower()
+    if not value:
+        return ""
+    try:
+        parts = urlsplit(value)
+        fine = parts.scheme == "https" or (parts.scheme == "http" and parts.hostname == "localhost")
+        fine = fine and value == f"{parts.scheme}://{parts.hostname}" + (f":{parts.port}" if parts.port else "")
+    except ValueError:
+        fine = False
+    if not fine:
+        raise ConfigError(f"{key} must be an https address without a path (http is accepted for localhost only), got {value!r}")
+    return value.removesuffix(":443" if parts.scheme == "https" else ":80")
 
 
 def ensure_resolv_conf(config: Config) -> Path:
@@ -159,10 +205,10 @@ def ensure_resolv_conf(config: Config) -> Path:
     return path
 
 
-def load_or_create_token(config: Config) -> str:
-    """Return the admin token, creating ``$STOA_HOME/token`` (mode 0600) when it is missing."""
+def load_or_create_token(config: Config, path: Path | None = None) -> str:
+    """Return the admin token, creating ``$STOA_HOME/token`` (mode 0600) when it is missing. Or another secret at `path`."""
     config.home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = config.token_path
+    path = path or config.token_path
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:

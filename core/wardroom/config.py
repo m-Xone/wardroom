@@ -47,6 +47,7 @@ class Config:
     encryption: Any = None                     # sealing.Encryption, or None: content is stored as it is
     leave_shared: bool = False                 # make a local install of what was a shared one (App)
     public_url: str = ""        # of a shared install (shared.py): the address browsers use
+    apps_url: str = ""          # ... where its hosted apps are: <id>.<this host>. "": there are none (hosting.py)
     oidc: Any = None            # ... and its sign-in provider, an oidc.OidcConfig. None: a local install
     unlock_url: str = ""        # ... and the origin of its unlock service (unlock/), where /auth/unlock hands administrators over. "": none
 
@@ -79,10 +80,11 @@ def load() -> Config:
     env = os.environ.get
     home = Path(env("WARDROOM_HOME") or default_home("wardroom")).expanduser().resolve()
     stoa_home = Path(env("STOA_HOME") or default_home("stoa")).expanduser()
-    shared = None
+    shared, apps_url = None, ""
     if env("WARDROOM_OIDC_ISSUER"):
-        from .shared import from_environment
+        from .shared import apps_address, from_environment
         shared = from_environment(os.environ)
+        apps_url = apps_address(os.environ, shared[0])
     from .sealing import from_environment as encryption_from
     encryption = encryption_from(os.environ, shared=shared is not None)
     stoa_url = env("STOA_URL", "http://127.0.0.1:7800").rstrip("/")
@@ -106,6 +108,7 @@ def load() -> Config:
         leave_shared=bool(_flag(env("WARDROOM_LEAVE_SHARED", ""))),
         sandbox_images=tuple(env("WARDROOM_SANDBOX_IMAGES", "").replace(",", " ").split()),
         public_url=shared[0] if shared else "",
+        apps_url=apps_url,
         oidc=shared[1] if shared else None,
         unlock_url=_unlock_url(shared[0]) if shared and env("WARDROOM_UNLOCK_URL") else "",
     )
