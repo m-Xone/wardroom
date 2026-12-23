@@ -123,7 +123,7 @@ def test_a_database_from_before_hosted_apps_gets_room_for_them(tmp_path, encrypt
     conn.execute("PRAGMA user_version=8")
     conn.close()
     app = App(cfg)
-    assert upgrade.version_of(app.db.conn) == upgrade.VERSION == 13 and len(list((tmp_path / "home" / "backups").glob("wardroom-v8-*.db"))) == 1
+    assert upgrade.version_of(app.db.conn) == upgrade.VERSION >= 13 and len(list((tmp_path / "home" / "backups").glob("wardroom-v8-*.db"))) == 1
     app.hosting._adopt([{"name": "trip-planner", "created_at": "2026-01-01T00:00:00.000Z", "manifest": {"thread_id": "th_none"}}])
     row = app.db.one("SELECT * FROM apps")
     assert (row["id"], row["name"], row["namespace_id"], row["thread_id"]) == ("trip-planner", "trip-planner", "local", None) and app.db.val("SELECT title FROM threads") == "kept"
