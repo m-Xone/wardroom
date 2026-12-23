@@ -141,7 +141,7 @@ its own. Nothing in Wardroom itself shows an administrator anybody's threads, wh
   devices are refused, as far as they say so of themselves.
 * **Keys.** The first two administrators' keys are taken as they come, while the install is set up. After that a new administrator's first key
   signs nothing until **two** other administrators vouch for it, over that very key, and they must not be linked to each other (below): so no one
-  person can make an account that signs. A further key is vouched for by its owner's own key, or by one other administrator. Then a key signs
+  person can make an account that signs. A further key is vouched for by its owner's own key, and by nobody else: a link made that way would stay for good. Then a key signs
   nothing for another 72 hours, in which everybody has heard of it. Every registration, vouching and forgetting is told to every administrator, in
   Wardroom and by mail. One key cannot be registered to two accounts.
 * **Two people, not two accounts.** Two accounts count as linked, and their two signatures as one person's, when one's keys descend from the
@@ -195,7 +195,12 @@ Wardroom server that was taken over, cannot read its pages, call it with its coo
   every administrator hears of. The person registers a new one, which another administrator vouches for.
 * **No key left that signs**, so that nobody can vouch: whoever runs the unlock service runs
   `python -m wardroom.unlock set-up-again <administrator id> <administrator id> <reason>`. For a day, those two and nobody else can each register
-  one key that signs at once, as at set-up. It is refused while any key still signs, and it is on record and told to every administrator.
+  one key, which signs 72 hours later (`--at-once`, which is on record and told, for at once). It is refused while any key still signs, or if
+  the two are linked by vouching, and it is on record and told to every administrator.
+* **A link by vouching made by mistake**, which keeps two people from approving each other for good:
+  `python -m wardroom.unlock unlink <voucher id> <account id> <reason>`, on record and told to every administrator.
+* **The hand-over asks first.** A link can bring anybody's browser to Wardroom's `/auth/unlock`; it makes nothing, but shows a page of Wardroom's
+  own that names whom the unlock service will be signed in as, and only that page's form makes the ticket.
 * `python -m wardroom.unlock check` says whether its own chain holds and sends the log what it has not confirmed yet.
 
 ## What to expect

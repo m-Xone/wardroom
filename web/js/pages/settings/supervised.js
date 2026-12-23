@@ -24,7 +24,9 @@ function Notice({ n }) {
   if (n.kind === 'not opened') return html`<div class="net-block"><h3 class="net-title">${who} asked for access, and it did not open</h3><p>${n.reason}</p></div>`;
   if (n.kind === 'key' || n.kind === 'keys forgotten') {
     return html`<div class="net-block"><h3 class="net-title">${n.what === 'security keys forgotten' ? `The security keys of ${who} were forgotten`
-      : n.what === 'security key vouched for' ? `${who} vouched for a key of ${n.for ? named(n.for) : 'another administrator'}` : `${who} registered a security key`}
+      : n.what === 'security key vouched for' ? `${who} vouched for a key of ${n.for ? named(n.for) : 'another administrator'}`
+        : n.what === 'link by vouching removed' ? `The record that ${who} vouched for ${n.for ? named(n.for) : 'another administrator'} was removed`
+          : n.what === 'set-up opened again' ? 'Security keys are being set up again' : `${who} registered a security key`}
       <span class="net-count">${fullTime(n.at)}</span></h3>${n.reason ? html`<p>${n.reason}</p>` : null}</div>`;
   }
   const what = n.scope && n.scope.thread ? 'one thread' : 'a namespace';

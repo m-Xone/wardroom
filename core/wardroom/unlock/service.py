@@ -317,10 +317,12 @@ class Unlock:
             (not self.store.val("SELECT value FROM facts WHERE name=?", SET_UP) and self.store.val("SELECT COUNT(DISTINCT user_id) FROM keys WHERE state='active'") < 2)
             or bool(again and again["until"] > self.clock() and me["id"] in again["people"]))
         state = "active" if setting_up else "pending"
+        again_now = bool(again and again["until"] > self.clock() and me["id"] in again["people"])
+        usable = self.clock() + QUIET_SECONDS if again_now and not again.get("at_once") else 0
         await self.record({"what": "security key added", "by": self.person(me["id"]), "credential": cid, "key": key_hash, "label": label, "state": state})
         self.store.run("DELETE FROM challenges WHERE id=?", draft)
-        self.store.run("INSERT INTO keys (credential_id, user_id, label, alg, public_key, key_hash, count, added_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       cid, me["id"], label, made.key.alg, made.key.der, key_hash, made.count, self.clock(), state)
+        self.store.run("INSERT INTO keys (credential_id, user_id, label, alg, public_key, key_hash, count, added_at, state, usable_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       cid, me["id"], label, made.key.alg, made.key.der, key_hash, made.count, self.clock(), state, usable if setting_up else 0)
         if self.store.val("SELECT COUNT(DISTINCT user_id) FROM keys WHERE state='active'") >= 2:
             self.store.run("INSERT OR IGNORE INTO facts (name, value) VALUES (?, ?)", SET_UP, stamp(self.clock()))
         if again and all(self.keys_of(u, "active") for u in again["people"]):
@@ -348,7 +350,23 @@ class Unlock:
                           f"The reason given: {reason}\n\nA new key of theirs signs nothing until another administrator vouches for it.\n")
         return gone
 
-    async def set_up_again(self, people: list[str], reason: str) -> dict:
+    async def unlink(self, voucher: str, account: str, reason: str) -> None:
+        """For whoever runs this service: a link by vouching that was made by mistake, which would keep two people from approving each other
+        for good. On record, and told to every administrator."""
+        reason = " ".join(str(reason or "").split())[:500]
+        if len(reason) < 10:
+            raise Refused("Give the reason, in a sentence that every administrator will read.")
+        if not self.store.val("SELECT 1 FROM vouches WHERE voucher_id=? AND account_id=?", voucher, account):
+            raise Refused("There is no such link: that administrator never vouched for that account's keys.")
+        a, b = self.person(voucher), self.person(account)
+        await self.record({"what": "link by vouching removed", "voucher": a, "account": b, "reason": reason})
+        self.store.run("DELETE FROM vouches WHERE voucher_id=? AND account_id=?", voucher, account)
+        await self._alert(f"unlink:{voucher}:{account}:{int(self.clock())}", "keys forgotten", {"what": "link by vouching removed", "by": a, "for": b, "reason": reason},
+                          "A link between administrators was removed in Wardroom's unlock service",
+                          f"Whoever runs the unlock service removed the record that {a['name']} ({a['email']}) vouched for a key of {b['name']} ({b['email']}). "
+                          f"They can approve each other's requests again.\n\nThe reason given: {reason}\n\nIf this is not right, tell the people who run Wardroom at once.\n")
+
+    async def set_up_again(self, people: list[str], reason: str, at_once: bool = False) -> dict:
         """For whoever runs this service, when no administrator has a key that signs any more, so that nobody can vouch: the two
         administrators named, and nobody else, may register a key each within a day that is taken as at set-up. Refused while any key
         signs. On record, and told to every administrator."""
@@ -357,19 +375,24 @@ class Unlock:
         named = [self._main_one("SELECT id, name, email FROM users WHERE id=? AND role='admin' AND status='active'", u) for u in people]
         if len(set(people)) != 2 or not all(named):
             raise Refused("Name two different administrators who are active in Wardroom, and who will register their keys today.")
+        if self.linked(*people):
+            raise Refused("Those two are linked by vouching, so they would count as one person. Name two who are not.")
         reason = " ".join(str(reason or "").split())[:500]
         if len(reason) < 10:
             raise Refused("Give the reason, in a sentence that every administrator will read.")
         until = self.clock() + 86_400
-        await self.record({"what": "set-up opened again", "people": named, "reason": reason, "until": stamp(until)})
+        await self.record({"what": "set-up opened again", "people": named, "reason": reason, "until": stamp(until),
+                           "keys_sign": "at once, as the person who ran it asked" if at_once else "after 72 hours"})
         self.store.run("INSERT INTO facts (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", AGAIN,
-                       json.dumps({"people": people, "until": until}))
+                       json.dumps({"people": people, "until": until, "at_once": at_once}))
         await self._alert(f"again:{int(self.clock())}", "keys forgotten", {"what": "set-up opened again", "by": named[0], "reason": reason},
                           "Security keys in Wardroom's unlock service are being set up again",
                           f"No administrator had a security key that signs, so whoever runs the unlock service let {named[0]['name']} ({named[0]['email']}) and "
-                          f"{named[1]['name']} ({named[1]['email']}) register one each, taken as it comes, until {stamp(until)} (UTC).\n\nThe reason given: {reason}\n\n"
+                          f"{named[1]['name']} ({named[1]['email']}) register one each, until {stamp(until)} (UTC). "
+                          + ("They sign at once, because whoever ran it said so." if at_once else "They sign 72 hours after they are registered.")
+                          + f"\n\nThe reason given: {reason}\n\n"
                           "If this is not right, tell the people who run Wardroom at once.\n")
-        return {"people": named, "until": stamp(until)}
+        return {"people": named, "until": stamp(until), "at_once": at_once}
 
     # ------------------------------------------------------------------ signing
     def _draft(self, me: dict, draft: str) -> dict:
@@ -426,7 +449,9 @@ class Unlock:
             if not key or key["state"] != "pending":
                 raise Refused("There is no security key waiting to be vouched for by that id.")
             if key["user_id"] == me["id"] and not self.keys_of(me["id"], "active"):
-                raise Refused("Your first key has to be vouched for by another administrator.")
+                raise Refused("Your first key has to be vouched for by two other administrators.")
+            if key["user_id"] != me["id"] and self.keys_of(key["user_id"], "active"):
+                raise Refused("A further key is vouched for by its owner's own key, not by anybody else: a link made that way would stay for good.")
             act = {"act": "vouch-key", "credential": key["credential_id"], "key": key["key_hash"], "for": self.person(key["user_id"]), "label": key["label"],
                    "by": me["id"], "draft": draft}
         elif kind == "lift-block":
@@ -630,6 +655,8 @@ class Unlock:
             raise Refused("That key is not the one that was shown, or it is not waiting any more.")
         owner, who = target["user_id"], self.person(me["id"])
         first = owner != me["id"] and not self.keys_of(owner, "active")
+        if owner != me["id"] and not first:
+            raise Refused("A further key is vouched for by its owner's own key, not by anybody else: a link made that way would stay for good.")
         earlier = [r["voucher_id"] for r in self.store.all("SELECT voucher_id FROM pending_vouches WHERE credential_id=? AND key_hash=? AND user_id=?",
                                                             act["credential"], target["key_hash"], owner)] if first else []
         if me["id"] in earlier:

@@ -48,7 +48,12 @@ async def begin(main: Browser, u: "UnlockBrowser") -> tuple[int, str]:
     (Wardroom's status, the path of the way back on the unlock service, or "")"""
     status, head, _ = await u.ask("GET", "/unlock/sign-in")
     assert status == 303 and head["location"].startswith(PUBLIC + "/auth/unlock?n=")
-    status, head, _ = await main.ask("GET", head["location"][len(PUBLIC):])
+    asked = head["location"][len(PUBLIC):]
+    status, head, text = await main.ask("GET", asked)
+    if status != 200:
+        return status, ""
+    assert f'action="{asked}"' in text                                     # Wardroom asks first, on its own page
+    status, head, _ = await main.ask("POST", asked)
     return status, head["location"][len(UNLOCK):] if status == 303 else ""
 
 
