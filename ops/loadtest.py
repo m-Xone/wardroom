@@ -11,7 +11,7 @@ directory (or --work): the scripted model, no Docker, no Stoa, a port of its own
 
 The child's model is the scripted one with a delay that stands in for the API: every call takes a time drawn from --delay,
 streams its answer as deltas over that time, and the request is serialised as the SDK would. A turn is --calls model calls:
-write a file of --result-kb, read it back with a memory search beside it, then a recall search every fifth turn and a
+write a file of --result-kb, read it back with a memory search beside it, then a recall search every fifth turn (--recall-every) and a
 memory save every third, then an answer. When a lead's turn ends it is given the next message, so every agent in a step
 stays at work. Every agent starts with --history-kb of transcript, and one big thread has --big-mb of it, 2000 messages
 and 500 bus posts, for the heavy pages.
@@ -401,7 +401,7 @@ class Child:
         db.set_setting("limits", {"max_concurrent_agents": 2000, "max_concurrent_missions": 50, "max_agents_per_user": 0, "daily_budget_per_user_usd": 0})
         for p in people:
             db.set_user_setting(p["id"], "limits", {"daily_budget_usd": 0, "mission_budget_usd": 0})
-        threads, owners, leads = [], {}, {}
+        threads, owners, leads, who = [], {}, {}, {}           # who: which of the people, for the parent's requests
         n = self.spec["threads"] + 1
         for i in range(n):
             p = people[i % len(people)]
@@ -411,6 +411,7 @@ class Child:
             made = (await ask("POST", "/api/threads", body, jar=p.get("jar"), bearer=p.get("bearer")))[2]
             threads.append(made["id"])
             owners[made["id"]] = p["id"]
+            who[made["id"]] = i % len(people)
             leads[made["id"]] = db.val("SELECT lead_agent_id FROM threads WHERE id=?", made["id"])
         big, threads = threads[0], threads[1:]
         pool = text_pool(self.rand, 30, self.spec["result_kb"] * 1024)
@@ -425,7 +426,7 @@ class Child:
         for i in range(500):
             store.add_bus(big, None, leads[big], "Lead", "all", "everyone", self.rand.choice(pool)[:400])
         self.say(seeded=round(time.perf_counter() - t, 1))
-        return {"threads": threads, "owners": owners, "leads": leads, "big": big, "access": access}
+        return {"threads": threads, "owners": owners, "leads": leads, "who": who, "big": big, "access": access}
 
     def seed(self, agent_id: str, size: int, pool: list[str]) -> None:
         """Earlier turns of an agent: a request, a file read, its result, an answer, until there is `size` of it."""
@@ -500,6 +501,7 @@ def make_load_model():
             super().__init__(0.0)
             self.lo, self.hi = spec["delay"]
             self.calls = spec["calls"]
+            self.recall_every = spec.get("recall_every", 5)
             self.child = child
             self.rand = random.Random(spec.get("seed", 7) + 1)
             self.files = text_pool(self.rand, 30, spec["result_kb"] * 1024)
@@ -567,7 +569,7 @@ def make_load_model():
                 return [("fs_write", {"path": path, "content": self.rand.choice(self.files), "overwrite": True})], "Writing that down first."
             if step == 1:
                 return [("fs_read", {"path": path}), ("memory_search", {"query": " ".join(self.rand.sample(WORDS, 3))})], ""
-            if turn % 5 == 0 and step == 2:
+            if self.recall_every and turn % self.recall_every == 0 and step == 2:
                 return [("recall", {"query": " ".join(self.rand.sample(WORDS, 3))})], ""
             if turn % 3 == 0 and step == 2:
                 return [("memory_save", {"kind": "memory", "scope": "thread", "title": f"Turn {turn} of {aid[-6:]}",
@@ -726,17 +728,17 @@ class Web:
         return out
 
 
-async def probe(web: Web, threads: list[str], stop: asyncio.Event, post_every: float = 2.0) -> None:
+async def probe(web: Web, threads: list[str], who: dict, stop: asyncio.Event, post_every: float = 2.0) -> None:
     """Every second, what a person looking at the app asks; every few seconds, a message posted to a busy thread."""
     n, last_post = 0, 0.0
     while not stop.is_set():
-        who = n
-        await web.timed("threads", "GET", "/api/threads", who)
-        await web.timed("activity", "GET", "/api/activity", who)
-        await web.timed("attention", "GET", "/api/attention", who)
+        await web.timed("threads", "GET", "/api/threads", n)          # each of the people in turn
+        await web.timed("activity", "GET", "/api/activity", n)
+        await web.timed("attention", "GET", "/api/attention", n)
         if threads and time.time() - last_post > post_every:
             last_post = time.time()
-            await web.timed("post message", "POST", f"/api/threads/{threads[n % len(threads)]}/messages", 0, {"content": BUSY_MESSAGE})
+            tid = threads[n % len(threads)]
+            await web.timed("post message", "POST", f"/api/threads/{tid}/messages", who.get(tid, 0), {"content": BUSY_MESSAGE})
         n += 1
         try:
             await asyncio.wait_for(stop.wait(), 1.0)
@@ -781,7 +783,7 @@ async def run_config(name: str, args, work: Path) -> dict:
     steps = [int(s) for s in args.steps.split(",")]
     lo, hi = (float(x) for x in args.delay.split("-"))
     spec = {"home": str(home), "port": args.port, "users": users, "encrypt": encrypt, "threads": max(steps), "delay": [lo, hi],
-            "calls": args.calls, "result_kb": args.result_kb, "answer_chars": args.answer_chars, "history_kb": args.history_kb, "big_mb": args.big_mb}
+            "calls": args.calls, "result_kb": args.result_kb, "answer_chars": args.answer_chars, "history_kb": args.history_kb, "big_mb": args.big_mb, "recall_every": args.recall_every}
     print(f"\n== {name}: {users} user(s), {'encrypted' if encrypt else 'plain'}, steps {steps}, {args.step_seconds} s each, model {lo}-{hi} s per call", flush=True)
     core = Core(spec, home.parent)
     out: dict = {"config": name, "users": users, "encrypted": encrypt, "steps": []}
@@ -796,7 +798,7 @@ async def run_config(name: str, args, work: Path) -> dict:
             await core.ask("agents", n=n)
             await asyncio.sleep(min(15, args.step_seconds / 4))           # let it settle into the new number
             stop = asyncio.Event()
-            prober = asyncio.create_task(probe(web, saved["threads"][:n], stop))
+            prober = asyncio.create_task(probe(web, saved["threads"][:n], saved.get("who", {}), stop))
             web.take()
             await core.ask("profile")
             a = time.time()
@@ -906,6 +908,7 @@ def main() -> None:
     p.add_argument("--answer-chars", type=int, default=1500, help="size of each answer (default 1500)")
     p.add_argument("--history-kb", type=int, default=150, help="transcript every agent starts with (default 150)")
     p.add_argument("--big-mb", type=float, default=3, help="transcript of the big thread's lead (default 3)")
+    p.add_argument("--recall-every", type=int, default=5, help="every how many turns an agent searches its history with recall (default 5; 0: never)")
     p.add_argument("--port", type=int, default=7791)
     p.add_argument("--cprofile", action="store_true", help="also run cProfile for a while at the top step")
     p.add_argument("--work", help="folder for the throwaway data folders and results.json (default: <temp>/wardroom-loadtest)")
