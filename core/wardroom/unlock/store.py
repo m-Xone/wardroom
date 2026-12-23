@@ -52,7 +52,9 @@ CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT 
 -- adds nothing, so a chain through an account's own keys keeps where it began; and nothing here goes when keys are forgotten
 CREATE TABLE IF NOT EXISTS vouches (voucher_id TEXT NOT NULL, account_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY (voucher_id, account_id));
 -- A new administrator's first key needs two vouchers who are not linked to each other: the first waits here for the second
-CREATE TABLE IF NOT EXISTS pending_vouches (credential_id TEXT NOT NULL, voucher_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY (credential_id, voucher_id));
+-- (bound to the key itself and its account, not only its id: a key registered later under the same id gets nothing of this)
+CREATE TABLE IF NOT EXISTS pending_vouches (credential_id TEXT NOT NULL, key_hash TEXT NOT NULL, user_id TEXT NOT NULL, voucher_id TEXT NOT NULL, at REAL NOT NULL,
+  PRIMARY KEY (credential_id, key_hash, user_id, voucher_id));
 CREATE TABLE IF NOT EXISTS allowances (id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, people TEXT NOT NULL, by_id TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS tickets_used (hash TEXT PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL);

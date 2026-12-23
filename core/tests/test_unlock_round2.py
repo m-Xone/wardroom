@@ -238,3 +238,23 @@ async def test_a_key_is_never_active_without_its_link(tmp_path):
             await act(s, "rita", {"act": "vouch-key", "credential": made["credential_id"]})
         assert s.unlock.store.val("SELECT state FROM keys WHERE credential_id=?", made["credential_id"]) == "pending"
         assert s.unlock.store.val("SELECT COUNT(*) FROM pending_vouches WHERE voucher_id=?", s.ids["rita"]) == 0
+
+
+@sync
+async def test_a_first_vouch_does_not_count_for_another_key_under_the_same_id(tmp_path):
+    async with setup(tmp_path) as s:
+        await two_keys(s)
+        old = key()
+        made = (await s.register("sam", old))[1]
+        await act(s, "root", {"act": "vouch-key", "credential": made["credential_id"]})              # one of two
+        await s.unlock.forget_keys(s.ids["sam"], "replaced")
+        assert s.unlock.store.val("SELECT COUNT(*) FROM pending_vouches") == 0                        # gone with the key
+        new = key()
+        new.id = old.id                                                                               # another key, the same id
+        assert (await s.register("sam", new))[1]["credential_id"] == made["credential_id"]
+        # A first vouch left behind from before, for the old key: it does not count for the new one either
+        old_hash = "0" * 64
+        s.unlock.store.run("INSERT INTO pending_vouches (credential_id, key_hash, user_id, voucher_id, at) VALUES (?, ?, ?, ?, 0)",
+                           made["credential_id"], old_hash, s.ids["sam"], s.ids["root"])
+        assert (await act(s, "rita", {"act": "vouch-key", "credential": made["credential_id"]}))["state"] == "pending"
+        assert s.unlock.store.val("SELECT state FROM keys WHERE credential_id=?", made["credential_id"]) == "pending"

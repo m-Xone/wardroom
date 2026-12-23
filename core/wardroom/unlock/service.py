@@ -339,7 +339,9 @@ class Unlock:
         to be vouched for by another administrator."""
         who = self.person(user_id)
         await self.record({"what": "security keys forgotten", "about": who, "reason": reason})
-        gone = self.store.run("DELETE FROM keys WHERE user_id=?", user_id).rowcount
+        with self.store.tx():            # a key that goes takes its first vouches with it
+            self.store.run("DELETE FROM pending_vouches WHERE credential_id IN (SELECT credential_id FROM keys WHERE user_id=?) OR user_id=?", user_id, user_id)
+            gone = self.store.run("DELETE FROM keys WHERE user_id=?", user_id).rowcount
         await self._alert(f"forgot:{user_id}:{int(self.clock())}", "keys forgotten", {"what": "security keys forgotten", "by": who, "reason": reason},
                           "Security keys were forgotten in Wardroom's unlock service",
                           f"The {gone} security keys of {who['name']} ({who['email']}) were forgotten by whoever runs the unlock service, at {stamp(self.clock())} (UTC).\n\n"
@@ -628,7 +630,8 @@ class Unlock:
             raise Refused("That key is not the one that was shown, or it is not waiting any more.")
         owner, who = target["user_id"], self.person(me["id"])
         first = owner != me["id"] and not self.keys_of(owner, "active")
-        earlier = [r["voucher_id"] for r in self.store.all("SELECT voucher_id FROM pending_vouches WHERE credential_id=?", act["credential"])] if first else []
+        earlier = [r["voucher_id"] for r in self.store.all("SELECT voucher_id FROM pending_vouches WHERE credential_id=? AND key_hash=? AND user_id=?",
+                                                            act["credential"], target["key_hash"], owner)] if first else []
         if me["id"] in earlier:
             raise Refused("You vouched for this key already. A second administrator has to, who is not linked to you by vouching.")
         if any(self.linked(me["id"], e) for e in earlier):
@@ -638,11 +641,14 @@ class Unlock:
                            "credential": act["credential"], "key": act["key"], "for": act["for"], "by": who, "with": [self.person(e) for e in earlier],
                            "signature": key["digest"]})
         with self.store.tx():            # the key and its link are written together, or neither
-            if first:
-                self.store.run("INSERT INTO pending_vouches (credential_id, voucher_id, at) VALUES (?, ?, ?)", act["credential"], me["id"], self.clock())
+            if first and not done:
+                self.store.run("INSERT INTO pending_vouches (credential_id, key_hash, user_id, voucher_id, at) VALUES (?, ?, ?, ?, ?)", act["credential"],
+                               target["key_hash"], owner, me["id"], self.clock())
             if done:
-                self.store.run("UPDATE keys SET state='active', vouched_by=?, usable_at=? WHERE credential_id=? AND state='pending'", me["id"],
-                               self.clock() + QUIET_SECONDS, act["credential"])
+                if self.store.run("UPDATE keys SET state='active', vouched_by=?, usable_at=? WHERE credential_id=? AND key_hash=? AND user_id=? AND state='pending'",
+                                  me["id"], self.clock() + QUIET_SECONDS, act["credential"], target["key_hash"], owner).rowcount != 1:
+                    raise Refused("That key changed while it was being vouched for. Nothing was changed; look at it again.")
+                self.store.run("DELETE FROM pending_vouches WHERE credential_id=?", act["credential"])
                 for voucher in {*earlier, me["id"]} - {owner}:
                     self.store.run("INSERT OR IGNORE INTO vouches (voucher_id, account_id, at) VALUES (?, ?, ?)", voucher, owner, self.clock())
         said = (f"It can sign from {stamp(self.clock() + QUIET_SECONDS)} (UTC). If it should not, tell the people who run Wardroom before then.\n" if done else
