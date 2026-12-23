@@ -42,13 +42,15 @@ RULES: dict[str, str] = {
     "bus": f"EXISTS (SELECT 1 FROM {THREAD} WHERE o.id IN ({{table}}.thread_id, {{table}}.other_thread_id))",
     "transcript": f"EXISTS (SELECT 1 FROM main.agents a JOIN {THREAD} WHERE o.id=a.thread_id AND a.id={{table}}.agent_id)",
     "memory": IN_NAMESPACE, "memory_log": IN_NAMESPACE, "requests": IN_NAMESPACE, "goals": IN_NAMESPACE, "goal_parts": IN_NAMESPACE, "members": IN_NAMESPACE,
+    "apps": f"(gone_at IS NULL AND {IN_NAMESPACE})",
+    "app_people": "EXISTS (SELECT 1 FROM main.apps o JOIN main.members n ON n.user_id='{me}' AND n.namespace_id=o.namespace_id WHERE o.id={table}.app_id)",
     "memory_events": "EXISTS (SELECT 1 FROM main.memory o JOIN main.members n ON n.user_id='{me}' AND n.namespace_id=o.namespace_id WHERE o.id={table}.memory_id)",
     "namespaces": "EXISTS (SELECT 1 FROM main.members n WHERE n.user_id='{me}' AND n.namespace_id={table}.id)",
     "events": "(owner_id IN ({audiences}) OR EXISTS (SELECT 1 FROM main.members n WHERE n.user_id='{me}' AND n.namespace_id={table}.owner_id))",
     # oneself, and whoever one shares a namespace with
     "users": "(id='{me}' OR EXISTS (SELECT 1 FROM main.members n JOIN main.members k ON k.namespace_id=n.namespace_id "
              "WHERE n.user_id='{me}' AND k.user_id={table}.id))",
-    "user_settings": "user_id='{me}'", "thread_reads": "user_id='{me}'", "sessions": "user_id='{me}'", "usage_daily": "user_id='{me}'",
+    "user_settings": "user_id='{me}'", "thread_reads": "user_id='{me}'", "sessions": "user_id='{me}'", "visits": "user_id='{me}'", "app_told": "user_id='{me}'", "usage_daily": "user_id='{me}'",
     "own_keys": "0",               # not even one's own: whether there is one is all that anybody is told (own_keys.py)
     "legal_holds": "0", "people_log": "0",         # for administrators, whom the engine tells (departures.py)
     # The install's settings, which reading code needs (limits, for one). What of them a user is shown is up to the route.
@@ -133,6 +135,7 @@ class Viewer:
             log_rows=lambda *args: egress.log_rows(*args, db=self.db)))
         self.own_key = lambda: (core.keys.trouble(self.id), core.keys.words(self.id))
         self.resting = lambda: core.db.seal.resting_of(self.db) if core.db.seal else []
+        self.unknown_apps = lambda: [u for u in [core.hosting.unknown() if user["role"] == "admin" else None] if u]
         self.reminders = lambda: core.care.reminders(user["id"]) if user["role"] == "admin" else []
         self.lineage = Lineage(self)
         self.feed = Feed(self)

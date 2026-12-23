@@ -16,7 +16,7 @@ jobs:
   tests:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}${{ matrix.encryption && ', encrypted' || '' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50          # Windows needs about 30
+    timeout-minutes: 60          # Windows needs about 40
     strategy:
       fail-fast: false
       matrix:

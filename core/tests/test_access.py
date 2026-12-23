@@ -193,7 +193,8 @@ def test_a_deploy_packs_the_source_and_nothing_a_link_points_at(tmp_path):
     sent = []
 
     async def capture(method, path, **kw):
-        sent.append(kw["data"].read())
+        if method == "PUT":                   # it asks first whether it is Stoa that it talks to
+            sent.append(kw["data"].read())
         return {}
     stoa = Stoa(app.cfg)
     stoa._call = capture

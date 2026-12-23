@@ -72,7 +72,7 @@ function Rail({ route, onJump }) {
       <span class="rail-label">Jump</span>
     </button>
     <ul class="rail-nav">
-      ${NAV.filter((n) => (n.id !== 'apps' || !(settings && settings.sign_in)) && (n.id !== 'usage' || (settings && settings.user && settings.user.role === 'admin'))).map((n) => html`<li key=${n.id}>
+      ${NAV.filter((n) => (n.id !== 'usage' || (settings && settings.user && settings.user.role === 'admin'))).map((n) => html`<li key=${n.id}>
         <a class=${cx('rail-link', current === n.id && 'is-active')} href=${n.href}
           aria-current=${current === n.id ? 'page' : null} title=${n.label}>
           <span class="rail-icon">

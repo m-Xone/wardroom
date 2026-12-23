@@ -73,6 +73,20 @@ CREATE TABLE IF NOT EXISTS goal_parts (
   request_id TEXT, note TEXT, result TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT, UNIQUE (goal_id, key));
 CREATE INDEX IF NOT EXISTS goal_parts_thread ON goal_parts (thread_id);
 
+-- Hosted apps (hosting.py). The id is what Stoa knows an app by, and its address. gone_at: deleted here, and still to be removed there.
+CREATE TABLE IF NOT EXISTS apps (
+  id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, thread_id TEXT, name TEXT NOT NULL, description TEXT, everyone INTEGER NOT NULL DEFAULT 0,
+  tell_visitor INTEGER NOT NULL DEFAULT 0, created_by TEXT, created_at TEXT NOT NULL, gone_at TEXT);
+CREATE INDEX IF NOT EXISTS apps_namespace ON apps (namespace_id);
+-- Who else may open one, besides the members of its namespace
+CREATE TABLE IF NOT EXISTS app_people (
+  app_id TEXT NOT NULL, user_id TEXT NOT NULL, added_by TEXT, added_at TEXT NOT NULL, PRIMARY KEY (app_id, user_id));
+-- Who has been told that an app learns who visits it, and opened it all the same
+CREATE TABLE IF NOT EXISTS app_told (app_id TEXT NOT NULL, user_id TEXT NOT NULL, told_at TEXT NOT NULL, PRIMARY KEY (app_id, user_id));
+-- Somebody who is in an app now. Like a session: the hash of what the browser has, and nothing without the session it came from.
+CREATE TABLE IF NOT EXISTS visits (id_hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL, user_id TEXT NOT NULL, app_id TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS visits_session ON visits (session_hash, app_id);
+
 CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, key));
 
 -- A person's own API key (own_keys.py). `problem`: why it is not used at the moment. No view of viewer.py shows any of it.
@@ -236,7 +250,8 @@ OWNED = {"threads": ("owner_id", "namespace_id"), "memory": ("namespace_id",), "
 
 
 # The limits that are about the machine or the organization rather than about one user's work.
-SHARED_LIMITS = ("max_concurrent_agents", "max_concurrent_missions", "max_agents_per_user", "daily_budget_per_user_usd")
+APP_LIMITS = ("max_apps_per_namespace", "max_apps_per_user", "max_apps", "max_apps_running", "app_memory_mb", "app_disk_mb", "app_idle_minutes")         # hosted apps of a shared install
+SHARED_LIMITS = ("max_concurrent_agents", "max_concurrent_missions", "max_agents_per_user", "daily_budget_per_user_usd", *APP_LIMITS)
 
 
 def drop_thread(conn: sqlite3.Connection, thread_id: str) -> None:
@@ -250,6 +265,7 @@ def drop_thread(conn: sqlite3.Connection, thread_id: str) -> None:
     conn.execute("UPDATE main.requests SET status='cancelled', finished_at=? WHERE ? IN (from_thread_id, to_thread_id) AND status IN ('open','accepted')", (now(), thread_id))
     conn.execute("DELETE FROM main.goal_parts WHERE goal_id IN (SELECT id FROM main.goals WHERE thread_id=?)", (thread_id,))
     conn.execute("DELETE FROM main.goals WHERE thread_id=?", (thread_id,))
+    conn.execute("UPDATE main.apps SET thread_id=NULL WHERE thread_id=?", (thread_id,))         # what was deployed stays, with the namespace
     conn.execute("DELETE FROM main.threads WHERE id=?", (thread_id,))
 
 

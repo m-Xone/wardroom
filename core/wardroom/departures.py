@@ -86,7 +86,9 @@ def clear(conn: sqlite3.Connection, user_id: str) -> tuple[int, int]:
     memory = conn.execute("DELETE FROM main.memory WHERE namespace_id=?", (user_id,)).rowcount
     for table in ("memory_log", "requests", "goal_parts", "goals", "members"):
         conn.execute(f"DELETE FROM main.{table} WHERE namespace_id=?", (user_id,))
-    for table in ("user_settings", "sessions", "legal_holds", "own_keys", "thread_reads"):
+    # Their apps are closed with this, and Stoa removes them with their data as soon as it can (hosting.py). What says so is the row.
+    conn.execute("UPDATE main.apps SET gone_at=?, thread_id=NULL, name='', description=NULL WHERE namespace_id=? AND gone_at IS NULL", (stamp_now(), user_id))
+    for table in ("user_settings", "sessions", "legal_holds", "own_keys", "thread_reads", "app_people", "app_told", "visits"):
         conn.execute(f"DELETE FROM main.{table} WHERE user_id=?", (user_id,))
     conn.execute("DELETE FROM main.events WHERE owner_id=?", (user_id,))
     conn.execute("DELETE FROM main.namespaces WHERE id=? AND kind='private'", (user_id,))
@@ -290,6 +292,7 @@ class Departures:
         for r in self.db.all("SELECT id, data_until FROM main.users WHERE status='disabled' AND data_destroyed_at IS NULL AND data_until <= ?", stamp(now)):
             await self._destroy(r["id"], now)
         await self._clear_away()
+        self.app.hosting.poke()                          # and their apps, which it goes on trying every minute
 
     def away(self) -> dict | None:
         """`{from, to}` while it is worth a look whether something was undone in between: for a week."""
@@ -415,7 +418,8 @@ class Departures:
     def _stay_destroyed(self) -> None:
         """What a crash left undone, or an older copy of either file brought back."""
         for user_id in self.store.destroyed_users():
-            if self.db.val("SELECT 1 FROM main.namespaces WHERE id=?1 AND kind='private' UNION ALL SELECT 1 FROM main.threads WHERE namespace_id=?1", user_id):
+            if self.db.val("SELECT 1 FROM main.namespaces WHERE id=?1 AND kind='private' UNION ALL SELECT 1 FROM main.threads WHERE namespace_id=?1 "
+                           "UNION ALL SELECT 1 FROM main.apps WHERE namespace_id=?1 AND gone_at IS NULL", user_id):
                 with self.db.tx():
                     clear(self.db.conn, user_id)
                 self._forget(user_id)

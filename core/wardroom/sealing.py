@@ -70,6 +70,7 @@ COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "requests": (("title", "brief", "done_when", "answer"), ID, "namespace_id"),
     "goals": (("title", "brief", "done_when", "report"), ID, "namespace_id"),
     "goal_parts": (("key", "title", "brief", "done_when", "depends_on", "note", "result"), ID, "namespace_id"),
+    "apps": (("name", "description"), ID, "namespace_id"),
     "memory": (("title", "content", "tags", "retired_reason", "source_ref"), ID, "namespace_id"),
     "memory_events": (("note", "before"), UID, "memory_id"),
     "memory_log": (("title",), UID, "namespace_id"),
