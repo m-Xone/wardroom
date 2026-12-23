@@ -139,14 +139,17 @@ its own. Nothing in Wardroom itself shows an administrator anybody's threads, wh
   approves within 24 hours, or the request lapses. The approver cannot be the one who asked, nor a member of that namespace. Both sign the exact
   request with a hardware security key that has a PIN (WebAuthn, ES256 or EdDSA, registered with attestation "none"). Passkeys that sync to other
   devices are refused, as far as they say so of themselves.
-* **Keys.** The first two administrators' keys are taken as they come, while the install is set up. After that a new key signs nothing until
-  another administrator's key vouches for it, over that very key (a further key of one's own can be vouched for with one's own), and then
-  nothing for another 72 hours, in which everybody has heard of it. Every registration, vouching and forgetting is told to every administrator,
-  in Wardroom and by mail. One key cannot be registered to two accounts.
-* **Two people, not two accounts.** An approval does not count when either account's keys descend by vouching from the other's, however far
-  back and whichever keys were used or forgotten since: one person with two administrator accounts, or holding a colleague's session, could
-  otherwise sign twice. So an administrator who vouched for many others' first keys cannot approve their requests, nor they theirs; the two
-  administrators of the set-up vouching for different people keeps enough pairs that can.
+* **Keys.** The first two administrators' keys are taken as they come, while the install is set up. After that a new administrator's first key
+  signs nothing until **two** other administrators vouch for it, over that very key, and they must not be linked to each other (below): so no one
+  person can make an account that signs. A further key is vouched for by its owner's own key, or by one other administrator. Then a key signs
+  nothing for another 72 hours, in which everybody has heard of it. Every registration, vouching and forgetting is told to every administrator, in
+  Wardroom and by mail. One key cannot be registered to two accounts.
+* **Two people, not two accounts.** Two accounts count as linked, and their two signatures as one person's, when one's keys descend from the
+  other's by vouching, however far back and whichever keys were used or forgotten since; or when both were vouched for by somebody who is the
+  only one who vouched for either. An approval needs two accounts that are not linked, and so does lifting the 14-day block below. Accounts
+  that the same two administrators vouched for are not linked, so in a small organization where two people vouch for everybody, the others can
+  still approve each other's requests. Those two cannot approve the requests of anybody they vouched for, nor be approved by them; with only
+  three administrators, the third pairs with nobody.
 * **The log outside comes first.** Nothing opens, no search runs and no record is shown until the log has confirmed the entry about it. Each
   entry says who asked, who approved, why, what scope, every search and every record shown, who was told and how, and when access ended.
   Entries are chained by hash. **The people who run that log see the search terms**, which can say a lot on their own.

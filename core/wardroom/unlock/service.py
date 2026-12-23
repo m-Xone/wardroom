@@ -606,8 +606,13 @@ class Unlock:
         return seen
 
     def linked(self, a: str, b: str) -> bool:
-        """Whether one of the two accounts descends from the other by vouching. Then their signatures may be one person's."""
-        return a == b or a in self._vouched_from(b) or b in self._vouched_from(a)
+        """Whether two accounts may be one person's: one descends from the other by vouching, or both were vouched for by somebody who is
+        the only one who vouched for either of them. Two accounts that the same two administrators vouched for are not linked: in a small
+        organization everybody may have been vouched for by the same people."""
+        if a == b or a in self._vouched_from(b) or b in self._vouched_from(a):
+            return True
+        va, vb = ({r["voucher_id"] for r in self.store.all("SELECT voucher_id FROM vouches WHERE account_id=?", x)} for x in (a, b))
+        return bool(va & vb) and (len(va) == 1 or len(vb) == 1)
 
     def _not_vouched_between(self, me: dict, act: dict, answer: dict, asked: dict) -> None:
         """Two signers have to be two people: an approval is refused if either account's keys descend, by vouching, from the other's. One
@@ -616,20 +621,36 @@ class Unlock:
             raise Refused("One of you vouched for the other's security key, so your two signatures do not count as two people's. Ask another administrator.")
 
     async def _vouch_key(self, me: dict, act: dict, key: dict) -> dict:
+        """One's own further key: one's own signature. Somebody's further key: one other administrator. A new administrator's first key
+        (after set-up): two administrators who are not linked to each other, so that no one person can make an account that signs."""
         target = self.store.one("SELECT * FROM keys WHERE credential_id=?", act["credential"])
         if not target or target["state"] != "pending" or target["key_hash"] != act["key"]:
             raise Refused("That key is not the one that was shown, or it is not waiting any more.")
-        await self.record({"what": "security key vouched for", "credential": act["credential"], "key": act["key"], "for": act["for"], "by": self.person(me["id"]),
+        owner, who = target["user_id"], self.person(me["id"])
+        first = owner != me["id"] and not self.keys_of(owner, "active")
+        earlier = [r["voucher_id"] for r in self.store.all("SELECT voucher_id FROM pending_vouches WHERE credential_id=?", act["credential"])] if first else []
+        if me["id"] in earlier:
+            raise Refused("You vouched for this key already. A second administrator has to, who is not linked to you by vouching.")
+        if any(self.linked(me["id"], e) for e in earlier):
+            raise Refused("You and the administrator who vouched for this key first are linked by vouching, so you count as one. Ask another administrator.")
+        done = not first or bool(earlier)
+        await self.record({"what": "security key vouched for" if done else "security key vouched for once, waiting for a second administrator",
+                           "credential": act["credential"], "key": act["key"], "for": act["for"], "by": who, "with": [self.person(e) for e in earlier],
                            "signature": key["digest"]})
-        self.store.run("UPDATE keys SET state='active', vouched_by=?, usable_at=? WHERE credential_id=? AND state='pending'", me["id"],
-                       self.clock() + QUIET_SECONDS, act["credential"])
-        if target["user_id"] != me["id"]:
-            self.store.run("INSERT OR IGNORE INTO vouches (voucher_id, account_id, at) VALUES (?, ?, ?)", me["id"], target["user_id"], self.clock())
-        await self._alert("vouch:" + act["credential"], "key", {"what": "security key vouched for", "by": self.person(me["id"]), "for": act["for"], "label": act["label"]},
+        with self.store.tx():            # the key and its link are written together, or neither
+            if first:
+                self.store.run("INSERT INTO pending_vouches (credential_id, voucher_id, at) VALUES (?, ?, ?)", act["credential"], me["id"], self.clock())
+            if done:
+                self.store.run("UPDATE keys SET state='active', vouched_by=?, usable_at=? WHERE credential_id=? AND state='pending'", me["id"],
+                               self.clock() + QUIET_SECONDS, act["credential"])
+                for voucher in {*earlier, me["id"]} - {owner}:
+                    self.store.run("INSERT OR IGNORE INTO vouches (voucher_id, account_id, at) VALUES (?, ?, ?)", voucher, owner, self.clock())
+        said = (f"It can sign from {stamp(self.clock() + QUIET_SECONDS)} (UTC). If it should not, tell the people who run Wardroom before then.\n" if done else
+                "It is a first key, so it waits for a second administrator who is not linked to the first by vouching.\n")
+        await self._alert("vouch:" + act["credential"] + ("" if done else ":1"), "key", {"what": "security key vouched for", "by": who, "for": act["for"], "label": act["label"]},
                           "A security key was vouched for in Wardroom's unlock service",
-                          f"{self.person(me['id'])['name']} vouched for the security key “{act['label']}” of {act['for']['name']} ({act['for']['email']}). It can sign from "
-                          f"{stamp(self.clock() + QUIET_SECONDS)} (UTC). If it should not, tell the people who run Wardroom before then.\n")
-        return {"credential_id": act["credential"], "state": "active"}
+                          f"{who['name']} vouched for the security key “{act['label']}” of {act['for']['name']} ({act['for']['email']}). " + said)
+        return {"credential_id": act["credential"], "state": "active" if done else "pending"}
 
     async def _requested(self, me: dict, act: dict, key: dict) -> dict:
         """The request is in the database before anything waits: the index there lets only one unreviewed emergency in."""

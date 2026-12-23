@@ -39,6 +39,7 @@ async def test_a_vouched_key_waits_72_hours_and_signs_nothing_with_whoever_vouch
         await two_keys(s)
         made = (await s.register("sam"))[1]                                # an account of root's, say
         await act(s, "root", {"act": "vouch-key", "credential": made["credential_id"]})
+        await act(s, "rita", {"act": "vouch-key", "credential": made["credential_id"]})
         with pytest.raises(service.Refused, match="signs from"):
             await act(s, "sam", {"act": "request", "namespace_id": s.ids["bob"], "reason": "Looking into a leak report"})
         s.clock.t += 72 * 3600 + 1
@@ -49,7 +50,8 @@ async def test_a_vouched_key_waits_72_hours_and_signs_nothing_with_whoever_vouch
         asked = await act(s, "sam", {"act": "request", "namespace_id": s.ids["bob"], "reason": "Looking into a leak report"})
         with pytest.raises(service.Refused, match="vouched for the other's"):
             await act(s, "root", {"act": "approve", "request": asked["id"]})
-        assert (await act(s, "rita", {"act": "approve", "request": asked["id"]}))["status"] == "open"
+        with pytest.raises(service.Refused, match="vouched for the other's"):        # rita vouched too: with three administrators, sam pairs with nobody
+            await act(s, "rita", {"act": "approve", "request": asked["id"]})
 
 
 # ------------------------------------------------------------------ 2. the hand-over is the browser's that began it
@@ -139,6 +141,7 @@ async def test_a_chain_through_an_accounts_own_key_still_links_it(tmp_path):
         await two_keys(s)
         made = (await s.register("sam"))[1]
         await act(s, "root", {"act": "vouch-key", "credential": made["credential_id"]})
+        await act(s, "rita", {"act": "vouch-key", "credential": made["credential_id"]})
         s.clock.t += 72 * 3600 + 1
         further = key()
         made2 = await reg(s, "sam", further)
@@ -158,13 +161,14 @@ async def test_a_block_lifted_by_a_linked_or_disabled_administrator_stays(tmp_pa
         await two_keys(s)
         made = (await s.register("sam"))[1]
         await act(s, "root", {"act": "vouch-key", "credential": made["credential_id"]})
+        await act(s, "rita", {"act": "vouch-key", "credential": made["credential_id"]})
         s.clock.t += 72 * 3600 + 1
         await disable(s, "root", "ann")
         await s.b["ann"].change("PUT", f"/api/namespaces/{s.team}/members/{s.ids['sam']}")          # (ann is disabled; the team still has her)
         what = {"act": "request", "namespace_id": s.team, "emergency": True, "reason": "Emergency, servers on fire"}
         with pytest.raises(service.Refused, match="Ann was disabled"):
             await act(s, "root", what)
-        await act(s, "sam", {"act": "lift-block", "namespace_id": s.team, "people": [s.ids["ann"]]})   # root's own other account
+        await act(s, "sam", {"act": "lift-block", "namespace_id": s.team, "people": [s.ids["ann"]]})   # an account root vouched for
         with pytest.raises(service.Refused, match="Ann was disabled"):
             await act(s, "root", what)
         await act(s, "rita", {"act": "lift-block", "namespace_id": s.team, "people": [s.ids["ann"]]})
@@ -182,3 +186,55 @@ async def test_links_go_through_any_number_of_accounts_and_only_along_vouching(t
             s.unlock.store.run("INSERT INTO vouches (voucher_id, account_id, at) VALUES (?, ?, 0)", voucher, account)
         assert s.unlock.linked("usr_a", "usr_d") and s.unlock.linked("usr_d", "usr_a") and s.unlock.linked("usr_x", "usr_d")
         assert not s.unlock.linked("usr_a", "usr_x") and not s.unlock.linked("usr_b", "usr_x")      # two who vouched for the same account are not linked
+
+
+# ------------------------------------------------------------------ siblings
+@sync
+async def test_one_administrator_alone_cannot_make_an_account_that_signs(tmp_path):
+    async with setup(tmp_path) as s:
+        await two_keys(s)
+        made = (await s.register("sam"))[1]                                # root's puppet, say
+        assert (await act(s, "root", {"act": "vouch-key", "credential": made["credential_id"]}))["state"] == "pending"
+        with pytest.raises(service.Refused, match="vouched for this key already"):
+            await act(s, "root", {"act": "vouch-key", "credential": made["credential_id"]})
+        s.unlock.store.run("INSERT INTO vouches (voucher_id, account_id, at) VALUES (?, ?, 0)", s.ids["root"], s.ids["rita"])   # were rita root's...
+        with pytest.raises(service.Refused, match="linked by vouching"):
+            await act(s, "rita", {"act": "vouch-key", "credential": made["credential_id"]})
+        assert s.unlock.store.val("SELECT state FROM keys WHERE credential_id=?", made["credential_id"]) == "pending"
+
+
+@sync
+async def test_siblings_of_one_voucher_are_linked_and_of_two_unlinked_vouchers_are_not(tmp_path):
+    async with setup(tmp_path) as s:
+        for voucher, account in (("usr_v", "usr_p"), ("usr_v", "usr_q"),                               # one person's two puppets, from before the rule
+                                 ("usr_r", "usr_a"), ("usr_t", "usr_a"), ("usr_r", "usr_b"), ("usr_t", "usr_b")):   # a small organization: r and t vouched for everybody
+            s.unlock.store.run("INSERT INTO vouches (voucher_id, account_id, at) VALUES (?, ?, 0)", voucher, account)
+        assert s.unlock.linked("usr_p", "usr_q")
+        assert not s.unlock.linked("usr_a", "usr_b") and not s.unlock.linked("usr_r", "usr_t")       # honest pairs can still approve each other
+        assert s.unlock.linked("usr_r", "usr_a")
+
+
+# ------------------------------------------------------------------ the table of vouching: from older keys, and with the key or not at all
+def test_vouching_is_filled_in_from_keys_vouched_for_before(tmp_path):
+    from wardroom.unlock.store import Store
+    store = Store(tmp_path / "unlock.db")
+    store.run("INSERT INTO keys (credential_id, user_id, label, alg, public_key, key_hash, count, added_at, state, vouched_by) VALUES "
+              "('c1', 'usr_b', 'k', -7, x'00', 'h1', 0, 1, 'active', 'usr_a'), ('c2', 'usr_b', 'k', -7, x'01', 'h2', 0, 2, 'active', 'usr_b')")
+    store.run("DROP TABLE vouches")                                         # as a database from before the table
+    store.close()
+    store = Store(tmp_path / "unlock.db")
+    assert store.all("SELECT voucher_id, account_id FROM vouches") == [{"voucher_id": "usr_a", "account_id": "usr_b"}]
+    store.close()
+
+
+@sync
+async def test_a_key_is_never_active_without_its_link(tmp_path):
+    async with setup(tmp_path) as s:
+        await two_keys(s)
+        made = (await s.register("sam"))[1]
+        await act(s, "root", {"act": "vouch-key", "credential": made["credential_id"]})
+        s.unlock.store.run("CREATE TEMP TRIGGER breaks BEFORE INSERT ON vouches BEGIN SELECT RAISE(ABORT, 'the disk is full'); END")
+        with pytest.raises(Exception, match="the disk is full"):
+            await act(s, "rita", {"act": "vouch-key", "credential": made["credential_id"]})
+        assert s.unlock.store.val("SELECT state FROM keys WHERE credential_id=?", made["credential_id"]) == "pending"
+        assert s.unlock.store.val("SELECT COUNT(*) FROM pending_vouches WHERE voucher_id=?", s.ids["rita"]) == 0

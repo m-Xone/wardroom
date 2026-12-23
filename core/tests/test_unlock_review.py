@@ -91,7 +91,8 @@ async def test_a_new_key_signs_nothing_until_another_administrator_vouches_and_e
         status, draft = await s.u["root"].change("POST", "/unlock/api/drafts", {"act": "vouch-key", "credential": made["credential_id"]})
         der = s.unlock.store.val("SELECT public_key FROM keys WHERE credential_id=?", made["credential_id"])
         assert draft["act"]["key"] == hashlib.sha256(der).hexdigest() and draft["act"]["for"]["email"] == "sam@example.com"
-        assert (await s.u["root"].change("POST", "/unlock/api/sign", {"draft": draft["draft"], "signature": s.keys["root"].get(draft["sign"])}))[1]["state"] == "active"
+        assert (await s.u["root"].change("POST", "/unlock/api/sign", {"draft": draft["draft"], "signature": s.keys["root"].get(draft["sign"])}))[1]["state"] == "pending"
+        assert (await s.act("rita", {"act": "vouch-key", "credential": made["credential_id"]}))[1]["state"] == "active"     # a first key: two administrators
         assert "signs from" in (await s.act("sam", {"act": "request", "namespace_id": s.ids["bob"], "reason": "A reason long enough"}))[1]["error"]   # 72 hours on
         # A further key of one's own, vouched for by one's own; the same public key cannot go to another account.
         extra = key()

@@ -10,8 +10,9 @@ import os
 import sqlite3
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .outlog import START, chain_hash
 
@@ -50,6 +51,8 @@ CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT 
 -- Who vouched for whom, between accounts: one row the first time an administrator vouches for another's key. Vouching for one's own key
 -- adds nothing, so a chain through an account's own keys keeps where it began; and nothing here goes when keys are forgotten
 CREATE TABLE IF NOT EXISTS vouches (voucher_id TEXT NOT NULL, account_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY (voucher_id, account_id));
+-- A new administrator's first key needs two vouchers who are not linked to each other: the first waits here for the second
+CREATE TABLE IF NOT EXISTS pending_vouches (credential_id TEXT NOT NULL, voucher_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY (credential_id, voucher_id));
 CREATE TABLE IF NOT EXISTS allowances (id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, people TEXT NOT NULL, by_id TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS tickets_used (hash TEXT PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -81,6 +84,9 @@ class Store:
             if sqlite3.complete_statement(statement):
                 self.conn.execute(statement)
                 statement = ""
+        # Vouching between accounts, from keys that were vouched for before `vouches` existed (it is kept from then on, keys or no keys)
+        self.conn.execute("INSERT OR IGNORE INTO vouches (voucher_id, account_id, at) SELECT vouched_by, user_id, added_at FROM keys "
+                          "WHERE vouched_by IS NOT NULL AND vouched_by != user_id AND state='active'")
         self.conn.execute(f"PRAGMA user_version={VERSION}")
 
     def close(self) -> None:
@@ -99,6 +105,18 @@ class Store:
         with self.lock:
             row = self.conn.execute(sql, params).fetchone()
         return row[0] if row else None
+
+    @contextmanager
+    def tx(self) -> Iterator[None]:
+        """All of it or none, also if the process stops half-way."""
+        with self.lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.conn.execute("COMMIT")
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
 
     def run(self, sql: str, *params: Any) -> sqlite3.Cursor:
         with self.lock:
