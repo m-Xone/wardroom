@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
 
+from .gate import GUARDED
+
 _STANDARD = frozenset(logging.LogRecord("", 0, "", 0, "", None, None).__dict__) | {"message", "asctime", "taskName"}
 
 
@@ -40,9 +42,10 @@ class AccessLogger(AbstractAccessLogger):
         self.logger.info(
             "request",
             extra={
-                "method": request.method,
-                "host": request.headers.get("Host", ""),
-                "path": request.path,
+                "method": request.method[:20],
+                "host": request.headers.get("Host", "")[:100],
+                # What people do in their apps is not for whoever reads the log.
+                "path": request.path if GUARDED not in request else "",
                 "status": response.status,
                 "ms": round(time * 1000, 1),
                 "remote": request.remote,

@@ -36,6 +36,8 @@ READABLE = {
     "requests": "id namespace_id from_thread_id from_agent_id from_mission_id to_thread_id status mission_id created_at answered_at finished_at part_id",
     "goals": "id namespace_id thread_id status created_by created_at finished_at",
     "goal_parts": "id goal_id namespace_id thread_id status request_id created_at updated_at finished_at",
+    "apps": "id namespace_id thread_id created_by created_at gone_at", "app_people": "app_id user_id added_by added_at", "app_told": "app_id user_id told_at",
+    "visits": "id_hash session_hash user_id app_id created_at",
     "user_settings": "user_id key", "usage_daily": "user_id day model paid_by", "own_keys": "user_id version saved_at problem problem_at", "threads": "id created_at updated_at lead_agent_id agent_seq owner_id namespace_id",
     "messages": "id thread_id role agent_id created_at reply_to kind question_status answered_via question_id mission_id",
     "agents": "id thread_id mission_id task_id role name model effort status created_at last_active_at usage parent_id heir_id retired_at bequeathed_at legacy_deferred",
@@ -114,7 +116,7 @@ def test_nothing_that_was_written_is_in_the_database(tmp_path):
     close(app)
     found = {(t, c) for t, rows in raw(app.cfg.db_path).items() for r in rows for c, v in r.items() if WORD in str(v)}
     assert found == {("users", "name"), ("sandboxes", "name"), ("sandboxes", "container"), ("bus", "from_name"), ("egress_log", "host"), ("egress_log", "reason"),
-                     ("jobs", "log_path"), ("sessions", "id_hash")}         # what the test puts there; the service never puts content there
+                     ("jobs", "log_path"), ("sessions", "id_hash"), ("visits", "id_hash"), ("visits", "session_hash")}         # what the test puts there; the service never puts content there
     for table, (columns, _, _) in sealing.COLUMNS.items():
         for r in raw(app.cfg.db_path)[table]:
             assert all(r[c] in (None, *sealing.EMPTY) or r[c].startswith("wr-enc:1:") for c in columns), table

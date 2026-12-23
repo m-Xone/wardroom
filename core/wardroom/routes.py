@@ -5,6 +5,7 @@
   MEMBER   the route names a record, which has to be in a namespace the caller is in. Any other is answered exactly like
            one that does not exist, so that nobody can find out which records there are
   STEWARD  the same, and the caller has to be the owner of the thread it belongs to or a manager of the namespace
+  HOST     the app host (Stoa), which signs what it asks and is not anybody: whether a visitor may open an app (hosting.py)
   ADMIN    what belongs to the whole install
 
 A route cannot be added without one: `Routes` asks for it, checks it against the names in the path, and `check` refuses
@@ -18,20 +19,23 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .db import NotFound
+from .signing import in_time, signed
 from .viewer import Viewer, Viewers
 
-PUBLIC, USER, MEMBER, STEWARD, ADMIN = "public", "user", "member", "steward", "admin"
+PUBLIC, USER, MEMBER, STEWARD, ADMIN, HOST = "public", "user", "member", "steward", "admin", "host"
 # path parameter -> (table, what the record is called)
 RECORDS = {"thread_id": ("threads", "thread"), "message_id": ("messages", "message"), "task_id": ("tasks", "task"),
            "schedule_id": ("schedules", "schedule"), "agent_id": ("agents", "agent"), "mission_id": ("missions", "mission"),
-           "sandbox_id": ("sandboxes", "sandbox"), "memory_id": ("memory", "memory"), "namespace_id": ("namespaces", "namespace"), "request_id": ("requests", "request"), "finding_id": ("watch_findings", "finding"), "goal_id": ("goals", "goal")}
+           "sandbox_id": ("sandboxes", "sandbox"), "memory_id": ("memory", "memory"), "namespace_id": ("namespaces", "namespace"), "request_id": ("requests", "request"), "finding_id": ("watch_findings", "finding"), "goal_id": ("goals", "goal"),
+           "app_id": ("apps", "app")}
 # parameters that name no record of a table: the handler looks these up through the caller's view
 OTHER = {"post_id", "role", "name", "verb", "user_id", "case_id"}         # case_id: a finding of anybody's, for administrators (watch_api.py)
 
 
 class Routes:
-    def __init__(self, router: APIRouter, viewers: Viewers):
+    def __init__(self, router: APIRouter, viewers: Viewers, host_key: Callable[[], bytes] = lambda: b""):
         self.router = router
+        self.host_key = host_key
         self.viewers = viewers
         self.declared: dict[tuple[str, str], str] = {}
 
@@ -43,6 +47,12 @@ class Routes:
     def _guard(self, access: str, names: list[str]) -> Callable:
         async def guard(request: Request) -> None:
             if access == PUBLIC:
+                return
+            if access == HOST:
+                sent = request.headers
+                at = sent.get("x-gate-time", "")
+                if not in_time(at) or not signed(self.host_key(), "ask", sent.get("x-gate-nonce", ""), f"{at} {request.url.path}", await request.body(), sent.get("x-gate-sign", "")):
+                    raise HTTPException(401, "This is for the app host.")
                 return
             user = getattr(request.state, "user", None)
             if not user:
@@ -68,7 +78,7 @@ class Routes:
         if unknown:
             raise RuntimeError(f"{method} {path}: say in routes.py what '{unknown[0]}' names")
         records = [n for n in names if n in RECORDS]
-        if access not in (PUBLIC, USER, MEMBER, STEWARD, ADMIN) or (access in (MEMBER, STEWARD)) != bool(records):
+        if access not in (PUBLIC, USER, MEMBER, STEWARD, ADMIN, HOST) or (access in (MEMBER, STEWARD)) != bool(records):
             raise RuntimeError(f"{method} {path}: access '{access}' does not fit a path that names {records or 'no record'}")
         self.declared[(method, self.router.prefix + path)] = access
         return getattr(self.router, method.lower())(path, dependencies=[Depends(self._guard(access, records))])
@@ -99,6 +109,8 @@ def steward(viewer: Viewer, name: str, value: str) -> bool:
     """Whether the caller owns the thread this record belongs to, or manages its namespace."""
     if name == "namespace_id":
         return bool(viewer.db.val("SELECT 1 FROM members WHERE namespace_id=? AND user_id=? AND role='manager'", value, viewer.id))
+    if name == "app_id" and viewer.db.val("SELECT 1 FROM apps a JOIN members m ON m.namespace_id=a.namespace_id WHERE a.id=? AND m.user_id=? AND m.role='manager'", value, viewer.id):
+        return True              # also once the thread it was made in is deleted
     thread = value if name == "thread_id" else viewer.db.val(f"SELECT thread_id FROM {RECORDS[name][0]} WHERE id=?", value)
     return bool(viewer.db.val("SELECT 1 FROM threads t WHERE t.id=? AND (t.owner_id=? OR EXISTS (SELECT 1 FROM members m WHERE "
                               "m.namespace_id=t.namespace_id AND m.user_id=? AND m.role='manager'))", thread, viewer.id, viewer.id))

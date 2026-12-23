@@ -123,15 +123,20 @@ def test_stoa_error_text_and_status_pass_through_unchanged(tmp_path: Path) -> No
     message = ("Previews of sandbox ports need a Linux host and are not available on this one. "
                "Deploy the app instead; deployed apps work on every host.")
 
-    async def refuse(_request: web.Request) -> web.Response:
-        return web.json_response({"error": message}, status=501)
+    from wardroom.signing import sign
+    (tmp_path / "token").write_text("stoa-token")
+
+    async def refuse(request: web.Request) -> web.Response:                         # signed as Stoa signs, so that it is believed
+        body = json.dumps({"error": message}).encode()
+        signature = sign(b"stoa-token", "answer", request.headers["X-Stoa-Nonce"], f"{request.raw_path} 501", body)
+        return web.Response(body=body, status=501, content_type="application/json", headers={"X-Stoa-Sign": signature})
 
     async def scenario() -> None:
         stoa_app = web.Application()
         stoa_app.router.add_post("/api/previews", refuse)
         server = TestServer(stoa_app)
         await server.start_server()
-        client = Stoa(mock_config(tmp_path, stoa_url=f"http://127.0.0.1:{server.port}"))
+        client = Stoa(mock_config(tmp_path, stoa_url=f"http://127.0.0.1:{server.port}", stoa_token_path=tmp_path / "token"))
         try:
             with pytest.raises(StoaError) as raised:
                 await client.create_preview("wardroom-sbx-th_1-main", 3000, "main:3000")

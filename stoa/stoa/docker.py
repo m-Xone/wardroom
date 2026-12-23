@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 CONTAINER_PREFIX = "stoa-app-"
+TRIAL = "stoa-walls"  # the container of walls.py
 INSTALL_FAILED_EXIT = 70
 _DAEMON_DOWN = (
     "cannot connect to the docker daemon",
@@ -21,6 +24,14 @@ _NO_SUCH_NETWORK = ("not found", "no such network")
 
 class DockerError(RuntimeError):
     """A docker command failed."""
+
+
+class Refused(DockerError):
+    """Nothing went wrong: it is not to be started, and the message says why. `status` is for the API."""
+
+    def __init__(self, message: str, status: int = 409) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class DockerUnavailable(DockerError):
@@ -48,6 +59,22 @@ class ContainerInfo:
 
 
 @dataclass(frozen=True)
+class Network:
+    apart: bool  # its containers cannot reach each other
+    ipv6: bool
+    subnet: str
+    gateway: str
+
+    def addresses(self) -> range:
+        """The addresses for apps, as numbers: without the first few, which the engine gives out, and the last, for trials."""
+        net = ipaddress.ip_network(self.subnet)
+        return range(int(net.network_address) + 16, int(net.broadcast_address) - 16)
+
+    def last(self, n: int) -> str:
+        return str(ipaddress.ip_network(self.subnet).broadcast_address - n)
+
+
+@dataclass(frozen=True)
 class RunSpec:
     app: str
     release: int
@@ -62,6 +89,8 @@ class RunSpec:
     network: str
     resolv_conf: Path | None = None  # mounted read-only over /etc/resolv.conf when set
     publish: bool = False  # also publish `port` on a random loopback port of the host
+    address: str = ""  # a fixed one on `network`, which no other app ever has
+    memory_mb: int | None = None  # None: an install for one user, with room to spare
 
 
 def container_name(app: str) -> str:
@@ -86,11 +115,11 @@ def run_args(spec: RunSpec) -> list[str]:
         "--name", container_name(spec.app),
         *(("--runtime", spec.runtime) if spec.runtime else ()),
         "--network", spec.network,
+        *(("--ip", spec.address) if spec.address else ()),
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
         "--pids-limit", "512",
-        "--memory", "2g",
-        "--cpus", "2",
+        *(("--memory", "2g", "--cpus", "2") if spec.memory_mb is None else _share(spec.memory_mb)),
         "--restart", "unless-stopped",
         "--label", f"stoa.app={spec.app}",
         "--label", f"stoa.release={spec.release}",
@@ -114,6 +143,15 @@ def run_args(spec: RunSpec) -> list[str]:
         args += ["-e", f"{key}={value}"]
     args += [spec.image, "sh", "-c", build_script(spec.install, spec.start)]
     return args
+
+
+def _share(memory_mb: int) -> tuple[str, ...]:
+    """What one app gets of a machine that many people use. What it prints is kept by the engine, on the engine's disk."""
+    return ("--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m", "--cpus", "1", "--log-driver", "json-file", "--log-opt", "max-size=10m")
+
+
+_SIZE = re.compile(r"^([0-9.]+)\s*([kKMGT]?i?)B")
+_UNIT = {"": 1, "k": 1000, "K": 1000, "Ki": 1024, "ki": 1024, "M": 1000**2, "Mi": 1024**2, "G": 1000**3, "Gi": 1024**3, "T": 1000**4, "Ti": 1024**4}
 
 
 class Docker:
@@ -189,6 +227,49 @@ class Docker:
                     raise
                 return False
         return True
+
+    async def network(self, name: str) -> Network | None:
+        """What there is to know about a network, or None if there is none of that name."""
+        try:
+            found = json.loads(await self._exec("network", "inspect", "--format", "{{json .}}", name))
+        except DockerUnavailable:
+            raise
+        except DockerError as exc:
+            if any(marker in str(exc).lower() for marker in _NO_SUCH_NETWORK):
+                return None
+            raise
+        except ValueError:
+            raise DockerError("unexpected output from docker network inspect") from None
+        ranges = [r for r in ((found.get("IPAM") or {}).get("Config") or []) if ":" not in str(r.get("Subnet") or ":")]
+        first = ranges[0] if ranges else {}
+        return Network(
+            apart=str((found.get("Options") or {}).get("com.docker.network.bridge.enable_icc")).lower() == "false",
+            ipv6=bool(found.get("EnableIPv6")), subnet=str(first.get("Subnet") or ""), gateway=str(first.get("Gateway") or ""),
+        )  # fmt: skip
+
+    async def try_out(self, network: str, address: str, runtime: str | None, image: str, script: str, argument: str) -> str:
+        """Run a few lines of Python in a container on `network`, and return what they print."""
+        await self._exec("rm", "-f", TRIAL, missing_ok=True)
+        return await self._exec("run", "--rm", "--name", TRIAL, *(("--runtime", runtime) if runtime else ()), "--network", network, "--ip", address,
+                                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "256m", "--read-only",
+                                image, "python3", "-c", script, argument)  # fmt: skip
+
+    async def usage(self, *names: str) -> dict[str, tuple[int, float, int]]:
+        """What running containers use: bytes of memory, percent of one processor, and bytes written outside their volumes."""
+        if not names:
+            return {}
+        out = await self._exec("stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}", *names, missing_ok=True)
+        used = {}
+        for line in out.splitlines():
+            name, _, rest = line.partition("\t")
+            memory, _, cpu = rest.partition("\t")
+            size = _SIZE.match(memory.strip())
+            if name in names and size:
+                percent = cpu.strip().rstrip("%")
+                used[name] = (int(float(size[1]) * _UNIT.get(size[2], 1)), float(percent) if percent.replace(".", "", 1).isdigit() else 0.0)
+        written = json.loads(await self._exec("inspect", "--size", "--type", "container", *names, missing_ok=True) or "[]")
+        sizes = {str(d.get("Name", "")).lstrip("/"): int(d.get("SizeRw") or 0) for d in written}
+        return {name: (*what, sizes.get(name, 0)) for name, what in used.items()}
 
     async def inspect(self, *names: str) -> dict[str, ContainerInfo]:
         """Inspect containers by name. Containers that do not exist are absent from the result."""

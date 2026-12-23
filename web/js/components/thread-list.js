@@ -33,7 +33,7 @@ export async function deleteThread(thread, { isOpen } = {}) {
     danger: true,
     confirmLabel: 'Delete thread',
     requireText: phrase,
-    body: html`<p><strong>${title || 'This thread'}</strong> will be deleted, along with its conversation, agents, sandboxes and workspace files. This cannot be undone.</p>`,
+    body: html`<p><strong>${title || 'This thread'}</strong> will be deleted, along with its conversation, agents, sandboxes and workspace files. This cannot be undone. Apps it deployed stay, on the Apps page.</p>`,
   });
   if (!ok) return;
   const done = await attempt(() => api.deleteThread(thread.id), 'Thread deleted');

@@ -18,6 +18,7 @@ no longer so:
 * `goal_stuck`   nothing is happening on a goal, and prompting its coordinating lead changed nothing
 * `ownerless`    a thread's owner has left its namespace: its agents wait until a member takes the thread over
 * `unreadable`   something in a namespace cannot be decrypted, so its agents rest (sealing.py)
+* `unknown_apps` administrators only: the app host has apps that the database does not know (hosting.py)
 * `own_key`      the user's agents wait because of the credential they are to use: there is none, or it does not work (own_keys.py)
 * `practice`     administrators: the last practice with the recovery kit is more than a year old (key_care.py)
 * `leaving`      administrators: private data of people who left is destroyed within a week (departures.py)
@@ -151,6 +152,8 @@ def _attention(core) -> dict:
     for namespace_id in core.resting():
         add("unreadable", "", "Agents are resting", UNREADABLE, None, key=namespace_id)
 
+    for r in core.unknown_apps():
+        add(r["kind"], "", r["title"], r["detail"], r["since"], key="host")
     problem, words = core.own_key()
     if problem:
         add("own_key", "", "Your agents are waiting for an API key", "", None, key=problem, problem=problem)

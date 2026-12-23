@@ -120,6 +120,10 @@ is asked for its own when its work is done; an agent whose context grows too lar
 *What it is for:* web apps your agents have built and deployed on this machine: open one, read its logs, roll it
 back to an earlier release.
 
+Where several people share a Wardroom, it also says whose an app is, who can open it and what it uses. **Share** lets in others by their email
+address or name, or everybody who can sign in, and decides whether the app is told who visits. Apps that others have shared with you are below your
+own. No app can be opened to the internet.
+
 ## Usage
 
 *What it is for:* seeing what the whole install spends, and how well the prompt cache works. Administrators have it, which on your own computer

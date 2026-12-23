@@ -24,6 +24,9 @@ iptables -A WARDROOM-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 for dst in "${PRIVATE[@]}"; do
   iptables -A WARDROOM-EGRESS -d "$dst" -j DROP
 done
+# An address for documentation, where nobody is. Being refused there shows a container that the rules above are in force for it:
+# Stoa tries that before it starts apps on a shared install (stoa/stoa/walls.py).
+iptables -A WARDROOM-EGRESS -d 192.0.2.87 -p tcp --dport 87 -j REJECT --reject-with tcp-reset
 iptables -A WARDROOM-EGRESS -j RETURN
 
 iptables -N WARDROOM-HOST 2>/dev/null || iptables -F WARDROOM-HOST
@@ -32,6 +35,15 @@ iptables -A WARDROOM-HOST -j DROP
 
 # DOCKER-USER exists once dockerd has started; create it defensively so this script is order-tolerant.
 iptables -N DOCKER-USER 2>/dev/null || true
+
+# The networks have to be there before their rules. Whoever sets this up by hand gets them here, as ops/provision.sh makes them:
+# with containers that cannot reach each other, and a range of their own.
+make_net() { # name bridge subnet
+  docker network inspect "$1" >/dev/null 2>&1 || docker network create --driver bridge --subnet "$3" \
+    -o com.docker.network.bridge.name="$2" -o com.docker.network.bridge.enable_icc=false "$1" >/dev/null || true
+}
+make_net wardroom-sbx wrdsbx0 10.87.0.0/20
+make_net stoa-apps  stoa0   10.87.16.0/20
 
 missing=0
 for net in "${NETWORKS[@]}"; do
