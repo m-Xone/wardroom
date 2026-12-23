@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -797,11 +798,16 @@ async def test_what_is_packed_has_a_limit(tmp_path, monkeypatch):
         thread = await it.thread(ann)
         folder = it.core.cfg.workspace(thread) / "big"
         folder.mkdir(parents=True)
-        with open(folder / "sparse", "wb") as f:
-            f.truncate(1 << 40)                       # a terabyte that takes up nothing
+        with open(folder / "sparse", "wb") as f:      # a terabyte that takes up nothing; NTFS would really fill it, so there just over the limit
+            f.truncate(1 << 40 if os.name == "posix" else 51 << 20)
+        import tarfile
+        packed, add = [], tarfile.TarFile.addfile
+        monkeypatch.setattr(tarfile.TarFile, "addfile", lambda tar, info, f=None: (packed.append(info.name), add(tar, info, f))[1])
         began = time.monotonic()
         text, refused = await deploy(it.core, thread, "big")
         assert refused and "more than 50 MB" in text and time.monotonic() - began < 5
+        assert packed and not [name for name in packed if name.endswith("sparse")]     # refused before it is read
+        monkeypatch.undo()
         (folder / "sparse").unlink()
         monkeypatch.setattr(stoa_client, "MOST_FILES", 20)
         for n in range(21):

@@ -100,19 +100,20 @@ async def test_an_app_that_fills_the_disk_is_stopped(tmp_path: Path) -> None:
     async with guarded(tmp_path) as stoa:
         await stoa.api("PUT", "/api/limits", json={**LIMITS, "disk_mb": 50, "idle_minutes": 0})
         assert (await stoa.deploy(APP, SERVICE))[0] == 200
+        stoa.app[STORE].limits["disk_mb"] = 1  # below what may be set, so that no disk is really filled
         record, data = stoa.app[STORE].apps[APP], stoa.config.data_dir(APP)
-        (data / "big").write_bytes(b"x" * 60_000_000)
+        (data / "big").write_bytes(b"x" * 1_200_000)
         await tick(stoa)
         assert record["status"] == "running"  # it was only just started, and may be about to delete something
         stoa.app[MONITOR]._manager._launched[APP] -= 601
         await tick(stoa)
-        assert record["status"] == "stopped" and "may use 50 MB" in record["status_detail"]
+        assert record["status"] == "stopped" and "may use 1 MB" in record["status_detail"]
         shown = (await stoa.api("GET", f"/api/apps/{APP}"))[1]["usage"]
-        assert 60_000_000 <= shown["disk_bytes"] < 62_000_000
+        assert 1_200_000 <= shown["disk_bytes"] < 1_300_000
         status, _, body = await stoa.get(HOST, headers=COOKIE)
         assert status == 503 and b"MB" not in body  # visitors are not told how it is run
         assert (await stoa.api("POST", f"/api/apps/{APP}/start"))[0] == 200
-        stoa.docker.uses[f"stoa-app-{APP}"] = (1, 0.0, 50_000_000)  # written in the container itself, beside the volumes
+        stoa.docker.uses[f"stoa-app-{APP}"] = (1, 0.0, 1_000_000)  # written in the container itself, beside the volumes
         await tick(stoa)
         assert record["status"] == "stopped"  # twice as much is not waited for
         assert (await stoa.api("POST", f"/api/apps/{APP}/start"))[0] == 200  # that part went with the old container
@@ -146,7 +147,8 @@ async def test_a_release_has_to_fit_and_older_ones_make_way(tmp_path: Path) -> N
         await stoa.api("PUT", "/api/limits", json={**LIMITS, "disk_mb": 50, "idle_minutes": 0})
         half = {"index.html": b"\x00" * 20_000_000}
         for _ in range(3):
-            assert (await stoa.deploy(APP, STATIC, half))[1]["status"] == "running"
+            said = await stoa.deploy(APP, STATIC, half)
+            assert said[0] == 200 and said[1].get("status") == "running", said
         kept = [r["n"] for r in (await stoa.api("GET", f"/api/apps/{APP}"))[1]["releases"]]
         assert kept == [3, 2] and sorted(p.name for p in stoa.config.release_dir(APP, 1).parent.iterdir()) == ["2", "3"]
         assert (await stoa.deploy(APP, STATIC, {"index.html": b"\x00" * 45_000_000}))[0] == 413
@@ -246,7 +248,7 @@ async def test_apps_stop_when_the_firewall_goes_and_come_back_with_it(tmp_path: 
 
 async def test_the_trial_runs_where_the_apps_are(tmp_path: Path) -> None:
     network = {"Options": {"com.docker.network.bridge.enable_icc": "false"}, "EnableIPv6": False, "IPAM": {"Config": [{"Subnet": "10.87.16.0/20", "Gateway": "10.87.16.1"}]}}
-    docker, record = fake(tmp_path, {"network inspect": {"stdout": json.dumps(network)}, "run": {"stdout": "{}\n"}})
+    docker, record = fake(tmp_path, {"network inspect": {"stdout": json.dumps(network)}, "run": {"stdout": "{}\r\n"}})  # as a Windows host may hand it on
     found = await docker.network("stoa-apps")
     assert found and (found.apart, found.ipv6, found.gateway, found.last(1)) == (True, False, "10.87.16.1", "10.87.31.254") and len(found.addresses()) > 4000
     assert await docker.try_out("stoa-apps", "10.87.31.254", "runsc", "image", "code", "[]") == "{}\n"
