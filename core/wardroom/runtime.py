@@ -29,6 +29,7 @@ from .own_keys import ORGANIZATION
 from .sandbox import REVIEW_SANDBOX
 from .store import DEFAULT_PROFILE
 from .watch import RESUMED
+from .waits import event_or_time
 
 if TYPE_CHECKING:
     from .app import App
@@ -155,10 +156,7 @@ class Runtime:
                 self._cannot_read(e)
             except Exception:
                 self.app.log.exception("supervisor step failed")
-            try:
-                await asyncio.wait_for(self._wake.wait(), POLL_SECONDS)
-            except asyncio.TimeoutError:
-                pass
+            await event_or_time(self._wake, POLL_SECONDS)
             self._wake.clear()
 
     # ------------------------------------------------------------------ when content cannot be decrypted (sealing.py)

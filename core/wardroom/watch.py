@@ -33,6 +33,7 @@ from .prompts import is_review_role
 from .sandbox import REVIEW_SANDBOX
 from .watch_model import CHEAP, STRONG, Look
 from .watch_signals import CREW_FLAG, FLAG, ID, KINDS, NETWORK_PROGRAM, URL, Signal, Step, all_strings, in_words, look, refused_address, score, segments
+from .waits import event_or_time
 
 if TYPE_CHECKING:
     from .app import App
@@ -79,6 +80,7 @@ class Watch:
         self._rounds = 0
         self._served: Counter = Counter()      # looks for the threads of each person in this round, so that they take turns
         self._wake = asyncio.Event()
+        self._stopping = False
         self._task: asyncio.Task | None = None
         self._ran: dict[str, deque] = {}       # thread -> who ran what in its sandboxes, for what the proxy refuses
         self._said: set[str] = set()
@@ -613,25 +615,25 @@ class Watch:
         for r in self.db.all("SELECT id, held FROM main.watch_findings WHERE status='waiting' OR status='open' AND looks='[]' AND unlooked IS NULL ORDER BY created_at"):      # cut off by a restart
             if not any(j.get("finding") == r["id"] for j in self.queue):
                 self._add({"finding": r["id"], "strong": bool(r["held"])})
+        self._stopping = False
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
+        self._stopping = True
+        self._wake.set()
         if self._task:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
 
     async def _run(self) -> None:
-        while True:
+        while not self._stopping:          # and not only the cancellation, which a model call may swallow on Python 3.11 (waits.py)
             self._wake.clear()
             try:
                 await self.round()
             except Exception:
                 self._failed("a round of looks was cut off")
-            try:
-                await asyncio.wait_for(self._wake.wait(), 5)
-            except asyncio.TimeoutError:
-                pass
+            await event_or_time(self._wake, 5)
 
     async def round(self) -> None:
         """Everything that waits for a look and may have one now, one after the other, and each time the most urgent: a decoy, then signals

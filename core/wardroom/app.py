@@ -119,6 +119,8 @@ class App:
             self._runner.cancel()
             await asyncio.gather(self._runner, return_exceptions=True)
         if self._host:
+            self.hosting.stopping = True
+            self.hosting._poked.set()
             self._host.cancel()
             await asyncio.gather(self._host, return_exceptions=True)
         await self.stoa.close()
