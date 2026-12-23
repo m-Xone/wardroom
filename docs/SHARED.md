@@ -143,8 +143,10 @@ its own. Nothing in Wardroom itself shows an administrator anybody's threads, wh
   another administrator's key vouches for it, over that very key (a further key of one's own can be vouched for with one's own), and then
   nothing for another 72 hours, in which everybody has heard of it. Every registration, vouching and forgetting is told to every administrator,
   in Wardroom and by mail. One key cannot be registered to two accounts.
-* **Two people, not two accounts.** An approval does not count when the approver's key was vouched for by the one who asked, or the asker's by
-  the approver: one person with two administrator accounts, or holding a colleague's session, could otherwise sign twice.
+* **Two people, not two accounts.** An approval does not count when either account's keys descend by vouching from the other's, however far
+  back and whichever keys were used or forgotten since: one person with two administrator accounts, or holding a colleague's session, could
+  otherwise sign twice. So an administrator who vouched for many others' first keys cannot approve their requests, nor they theirs; the two
+  administrators of the set-up vouching for different people keeps enough pairs that can.
 * **The log outside comes first.** Nothing opens, no search runs and no record is shown until the log has confirmed the entry about it. Each
   entry says who asked, who approved, why, what scope, every search and every record shown, who was told and how, and when access ended.
   Entries are chained by hash. **The people who run that log see the search terms**, which can say a lot on their own.
@@ -156,7 +158,7 @@ its own. Nothing in Wardroom itself shows an administrator anybody's threads, wh
   every record that was opened and how many searches were made. If a mail could not be sent, Wardroom says so.
 * **Somebody disabled lately.** If a member of the namespace was disabled in the last 14 days, or an administrator whom the one asking disabled,
   an emergency unlock is refused, unless another administrator lets it go ahead with a signature, for that namespace and those people, for a
-  day. The approval of any other request names them, so that the approver signs for that too.
+  day. That signature counts only while its signer is an active administrator not linked to the one asking by vouching. The approval of any other request names them, so that the approver signs for that too.
 * **A legal hold** can delay that, with its own second signature and a case reference, for up to 90 days, renewed the same way: the approval of a
   renewal is of that renewal, its case and its days. The log shows the delay. The case reference is not put in mail.
 * **An emergency**: one administrator alone, for up to an hour. Every administrator is alerted at once and the people concerned are told as usual.

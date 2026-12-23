@@ -27,6 +27,11 @@ async def act(s, name: str, what: dict, k=None) -> dict:
     return await s.unlock.sign(me(s, name), draft["draft"], (k or s.keys[name]).get(draft["sign"]))
 
 
+async def reg(s, name: str, k) -> dict:
+    begun = s.unlock.begin_key(me(s, name), "another key")
+    return await s.unlock.finish_key(me(s, name), begun["draft"], k.create(begun["create"]))
+
+
 # ------------------------------------------------------------------ 1. two accounts, one person
 @sync
 async def test_a_vouched_key_waits_72_hours_and_signs_nothing_with_whoever_vouched(tmp_path):
@@ -125,3 +130,55 @@ async def test_opening_mail_is_sent_after_a_stop_in_the_middle_of_sending(tmp_pa
         finally:
             again.close()
             ring.release()
+
+
+# ------------------------------------------------------------------ the same, through an account's own further keys, and for lifting a block
+@sync
+async def test_a_chain_through_an_accounts_own_key_still_links_it(tmp_path):
+    async with setup(tmp_path) as s:
+        await two_keys(s)
+        made = (await s.register("sam"))[1]
+        await act(s, "root", {"act": "vouch-key", "credential": made["credential_id"]})
+        s.clock.t += 72 * 3600 + 1
+        further = key()
+        made2 = await reg(s, "sam", further)
+        await act(s, "sam", {"act": "vouch-key", "credential": made2["credential_id"]})
+        s.clock.t += 72 * 3600 + 1
+        assert s.unlock.store.val("SELECT vouched_by FROM keys WHERE credential_id=?", made2["credential_id"]) == s.ids["sam"]   # the key itself says only "sam"
+        asked = await act(s, "root", {"act": "request", "namespace_id": s.ids["bob"], "reason": "Looking into a leak report"})
+        with pytest.raises(service.Refused, match="vouched for the other's"):
+            await act(s, "sam", {"act": "approve", "request": asked["id"]}, k=further)
+        await s.unlock.forget_keys(s.ids["sam"], "lost")                                             # forgetting keys does not forget the link
+        assert s.unlock.linked(s.ids["sam"], s.ids["root"]) and not s.unlock.linked(s.ids["rita"], s.ids["root"])
+
+
+@sync
+async def test_a_block_lifted_by_a_linked_or_disabled_administrator_stays(tmp_path):
+    async with setup(tmp_path) as s:
+        await two_keys(s)
+        made = (await s.register("sam"))[1]
+        await act(s, "root", {"act": "vouch-key", "credential": made["credential_id"]})
+        s.clock.t += 72 * 3600 + 1
+        await disable(s, "root", "ann")
+        await s.b["ann"].change("PUT", f"/api/namespaces/{s.team}/members/{s.ids['sam']}")          # (ann is disabled; the team still has her)
+        what = {"act": "request", "namespace_id": s.team, "emergency": True, "reason": "Emergency, servers on fire"}
+        with pytest.raises(service.Refused, match="Ann was disabled"):
+            await act(s, "root", what)
+        await act(s, "sam", {"act": "lift-block", "namespace_id": s.team, "people": [s.ids["ann"]]})   # root's own other account
+        with pytest.raises(service.Refused, match="Ann was disabled"):
+            await act(s, "root", what)
+        await act(s, "rita", {"act": "lift-block", "namespace_id": s.team, "people": [s.ids["ann"]]})
+        s.core.db.run("UPDATE users SET status='disabled' WHERE id=?", s.ids["rita"])                  # the one who lifted it is gone
+        with pytest.raises(service.Refused, match="Ann was disabled"):
+            await act(s, "root", what)
+        s.core.db.run("UPDATE users SET status='active' WHERE id=?", s.ids["rita"])
+        assert (await act(s, "root", what))["status"] == "open"                                        # by rita, active and not linked, it counts
+
+
+@sync
+async def test_links_go_through_any_number_of_accounts_and_only_along_vouching(tmp_path):
+    async with setup(tmp_path) as s:
+        for voucher, account in (("usr_a", "usr_b"), ("usr_b", "usr_c"), ("usr_c", "usr_d"), ("usr_x", "usr_d")):
+            s.unlock.store.run("INSERT INTO vouches (voucher_id, account_id, at) VALUES (?, ?, 0)", voucher, account)
+        assert s.unlock.linked("usr_a", "usr_d") and s.unlock.linked("usr_d", "usr_a") and s.unlock.linked("usr_x", "usr_d")
+        assert not s.unlock.linked("usr_a", "usr_x") and not s.unlock.linked("usr_b", "usr_x")      # two who vouched for the same account are not linked

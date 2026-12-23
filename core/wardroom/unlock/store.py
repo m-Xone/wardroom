@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS mail (id INTEGER PRIMARY KEY AUTOINCREMENT, request_i
 -- main_session: the hash of the Wardroom session it was handed over from, which has to be there still: signing out of Wardroom ends this one too
 CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL, main_session TEXT NOT NULL);
 -- A second administrator lets an emergency unlock of one namespace go ahead although people named here were disabled lately, for a day
+-- Who vouched for whom, between accounts: one row the first time an administrator vouches for another's key. Vouching for one's own key
+-- adds nothing, so a chain through an account's own keys keeps where it began; and nothing here goes when keys are forgotten
+CREATE TABLE IF NOT EXISTS vouches (voucher_id TEXT NOT NULL, account_id TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY (voucher_id, account_id));
 CREATE TABLE IF NOT EXISTS allowances (id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, people TEXT NOT NULL, by_id TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS tickets_used (hash TEXT PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL);

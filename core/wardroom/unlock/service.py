@@ -503,7 +503,9 @@ class Unlock:
 
     def _nobody_put_away(self, namespace: str, requester: str) -> None:
         gone = self.disabled_lately(namespace, requester)
-        allowed = {p for a in self.store.all("SELECT people FROM allowances WHERE namespace_id=? AND until>? AND by_id != ?", namespace, self.clock(), requester)
+        allowed = {p for a in self.store.all("SELECT people, by_id FROM allowances WHERE namespace_id=? AND until>?", namespace, self.clock())
+                   if not self.linked(a["by_id"], requester)                       # the requester, or an account of theirs by vouching, counts for nothing
+                   and self._main_one("SELECT 1 FROM users WHERE id=? AND role='admin' AND status='active'", a["by_id"])
                    for p in json.loads(a["people"])}
         if {p["id"] for p in gone} - allowed:
             raise Refused(f"{', '.join(p['name'] for p in gone)} {'was' if len(gone) == 1 else 'were'} disabled in the last {DISABLED_DAYS} days. An emergency "
@@ -593,12 +595,24 @@ class Unlock:
             return {"view": token, "request": self.describe(req)}
         return await getattr(self, "_" + kind.replace("-", "_"))(me, act, req, key)
 
+    def _vouched_from(self, user_id: str) -> set[str]:
+        """Every account from which this one's keys descend by vouching, however far back: who vouched for it, who vouched for them..."""
+        seen, todo = set(), [user_id]
+        while todo:
+            for r in self.store.all("SELECT voucher_id FROM vouches WHERE account_id=?", todo.pop()):
+                if r["voucher_id"] not in seen:
+                    seen.add(r["voucher_id"])
+                    todo.append(r["voucher_id"])
+        return seen
+
+    def linked(self, a: str, b: str) -> bool:
+        """Whether one of the two accounts descends from the other by vouching. Then their signatures may be one person's."""
+        return a == b or a in self._vouched_from(b) or b in self._vouched_from(a)
+
     def _not_vouched_between(self, me: dict, act: dict, answer: dict, asked: dict) -> None:
-        """Two signers have to be two people: an approval is refused if the approver's key was vouched for by the one who asked, or the
-        key that asked by the approver. One person with two accounts would otherwise vouch for themselves."""
-        mine = self.store.one("SELECT vouched_by FROM keys WHERE credential_id=?", str((answer or {}).get("id"))) or {}
-        theirs = self.store.one("SELECT k.vouched_by FROM signatures s JOIN keys k ON k.credential_id=s.credential_id WHERE s.digest=?", asked["digest"]) or {}
-        if mine.get("vouched_by") == asked["by_id"] or theirs.get("vouched_by") == me["id"]:
+        """Two signers have to be two people: an approval is refused if either account's keys descend, by vouching, from the other's. One
+        person with two accounts would otherwise vouch for themselves, also by way of the second account's own further keys."""
+        if self.linked(me["id"], asked["by_id"]):
             raise Refused("One of you vouched for the other's security key, so your two signatures do not count as two people's. Ask another administrator.")
 
     async def _vouch_key(self, me: dict, act: dict, key: dict) -> dict:
@@ -609,6 +623,8 @@ class Unlock:
                            "signature": key["digest"]})
         self.store.run("UPDATE keys SET state='active', vouched_by=?, usable_at=? WHERE credential_id=? AND state='pending'", me["id"],
                        self.clock() + QUIET_SECONDS, act["credential"])
+        if target["user_id"] != me["id"]:
+            self.store.run("INSERT OR IGNORE INTO vouches (voucher_id, account_id, at) VALUES (?, ?, ?)", me["id"], target["user_id"], self.clock())
         await self._alert("vouch:" + act["credential"], "key", {"what": "security key vouched for", "by": self.person(me["id"]), "for": act["for"], "label": act["label"]},
                           "A security key was vouched for in Wardroom's unlock service",
                           f"{self.person(me['id'])['name']} vouched for the security key “{act['label']}” of {act['for']['name']} ({act['for']['email']}). It can sign from "
