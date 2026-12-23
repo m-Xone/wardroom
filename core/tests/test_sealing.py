@@ -111,7 +111,7 @@ def test_nothing_that_was_written_is_in_the_database(tmp_path):
     close(app)
     found = {(t, c) for t, rows in raw(app.cfg.db_path).items() for r in rows for c, v in r.items() if WORD in str(v)}
     assert found == {("users", "name"), ("sandboxes", "name"), ("sandboxes", "container"), ("bus", "from_name"), ("egress_log", "host"), ("egress_log", "reason"),
-                     ("jobs", "log_path"), ("sessions", "id_hash")}         # what the test puts there; the service never puts content there
+                     ("jobs", "log_path"), ("sessions", "id_hash"), ("unlock_tickets", "hash")}         # what the test puts there; the service never puts content there
     for table, (columns, _, _) in sealing.COLUMNS.items():
         for r in raw(app.cfg.db_path)[table]:
             assert all(r[c] in (None, *sealing.EMPTY) or r[c].startswith("wr-enc:1:") for c in columns), table

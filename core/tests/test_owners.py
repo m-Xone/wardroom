@@ -363,7 +363,7 @@ def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
     for user in (ANN, BOB):
         db, rows = viewer.ReadDB(world.app.cfg.db_path, user, world.app.db.seal), world.rows(user["id"])
         for table in rows:
-            hidden = table in ("own_keys", "legal_holds")              # which not even the one they are about sees this way
+            hidden = table in ("own_keys", "legal_holds", "unlock_tickets")              # which not even the one they are about sees this way
             assert rows[table] and sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, [] if hidden else rows[table])), table
 
 

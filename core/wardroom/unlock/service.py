@@ -182,7 +182,7 @@ class Unlock:
                 at = self.clock()
             if at >= since:
                 out[p["id"]] = {"id": p["id"], "name": p["name"] or p["id"], "email": p["email"] or ""}
-        return [out[k] for k in sorted(out)]
+        return sorted(out.values(), key=lambda p: (p["name"], p["id"]))
 
     # ------------------------------------------------------------------ this service's own sign-in
     def hand_over(self, ticket: str) -> str:
@@ -614,10 +614,10 @@ class Unlock:
                 written.append(await self._write_notice(opened, req["namespace_id"], "open"))
             if req["emergency"]:
                 written.append(await self._write_notice(opened, ADMINS, "emergency"))
-        except Exception:
+        except Exception as e:
             self._withdraw(written)
             await self.record_later({"what": "access did not open: the notice could not be written", "request": req["id"]})
-            raise
+            raise Refused(f"The notice could not be written in Wardroom ({type(e).__name__}), so nothing opened. Try again.") from None
         self.store.run("UPDATE requests SET status='open', opened_at=?, ends_at=?, held_until=?, told_at=?, approved_by=?, approved_at=COALESCE(approved_at, ?), "
                        "hold_by=? WHERE id=? AND status='waiting'", now, ends, held, None if held else now, req["approved_by"], now, req["hold_by"], req["id"])
         await self._send_pending_mail()
