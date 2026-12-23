@@ -248,7 +248,7 @@ async def test_apps_stop_when_the_firewall_goes_and_come_back_with_it(tmp_path: 
 
 async def test_the_trial_runs_where_the_apps_are(tmp_path: Path) -> None:
     network = {"Options": {"com.docker.network.bridge.enable_icc": "false"}, "EnableIPv6": False, "IPAM": {"Config": [{"Subnet": "10.87.16.0/20", "Gateway": "10.87.16.1"}]}}
-    docker, record = fake(tmp_path, {"network inspect": {"stdout": json.dumps(network)}, "run": {"stdout": "{}\r\n"}})  # as a Windows host may hand it on
+    docker, record = fake(tmp_path, {"network inspect": {"stdout": json.dumps(network)}, "run": {"stdout": "{}\r\r\n"}})  # as a Windows host may hand it on
     found = await docker.network("stoa-apps")
     assert found and (found.apart, found.ipv6, found.gateway, found.last(1)) == (True, False, "10.87.16.1", "10.87.31.254") and len(found.addresses()) > 4000
     assert await docker.try_out("stoa-apps", "10.87.31.254", "runsc", "image", "code", "[]") == "{}\n"
