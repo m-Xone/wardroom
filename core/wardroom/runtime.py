@@ -609,7 +609,7 @@ class Runtime:
 
         blocks: list[dict] = []
         tags: list[dict] = []
-        if not self.app.db.val("SELECT COUNT(*) FROM transcript WHERE agent_id=?", agent_id):
+        if not self.app.db.val("SELECT 1 FROM transcript WHERE agent_id=? LIMIT 1", agent_id):        # not COUNT: that reads every row
             context = self._context(agent)
             blocks.append({"type": "text", "text": context})
             tags.append({"kind": "context", "from": "system", "text": context[:6000]})

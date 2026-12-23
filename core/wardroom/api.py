@@ -46,6 +46,7 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 MAX_TEXT = 400_000
 STREAM_CHECK = 5               # seconds between looks at whether a live stream's reader is still signed in
+STREAM_BATCH = 500             # events of a live stream sent in one write at most
 AUTH_REQUIRED = True           # always, outside the test-suite: no setting and no variable turns it off
 
 
@@ -935,11 +936,19 @@ def create_app(cfg: Config) -> FastAPI:
                             spoke = time.monotonic()
                             yield ": ping\n\n"
                         continue
-                    if event is None:
+                    # What else is waiting goes out with it, in one write: with hundreds of agents streaming, a write per event
+                    # was a tenth of the event loop's time (docs/SCALE.md). None, the end, is always last.
+                    batch = [event]
+                    while len(batch) < STREAM_BATCH and batch[-1] is not None:
+                        try:
+                            batch.append(sub.queue.get_nowait())
+                        except asyncio.QueueEmpty:
+                            break
+                    said = "".join(_sse(_own(e, v)) for e in batch if e is not None and not (e["id"] and e["id"] <= seen))
+                    if said:
+                        yield said
+                    if batch[-1] is None:
                         break
-                    if event["id"] and event["id"] <= seen:
-                        continue
-                    yield _sse(_own(event, v))
             finally:
                 core.events.unsubscribe(sub)
 
