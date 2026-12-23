@@ -132,41 +132,56 @@ five shares on paper, of which any three together make it. All commands are run 
 
 ## Supervised access
 
-An administrator reads somebody's content only through the unlock service, a second process with its own data. Nothing in Wardroom
-itself shows an administrator anybody's threads, whatever happens here.
+An administrator reads somebody's content only through the unlock service, a second process with its own data and an address of
+its own. Nothing in Wardroom itself shows an administrator anybody's threads, whatever happens here.
 
 * **Two people.** One administrator asks for one namespace or one thread, for 15 minutes to 8 hours (an hour unless said), with a reason. Another
   approves within 24 hours, or the request lapses. The approver cannot be the one who asked, nor a member of that namespace. Both sign the exact
-  request with a security key that has a PIN (WebAuthn: keys that offer ES256 or EdDSA; a key is registered with attestation "none").
-* **The log outside comes first.** Nothing opens, and no record is shown, until the log has confirmed the entry about it. Each entry says who
-  asked, who approved, why, what scope, every record shown, and when access ended. Entries are chained by hash.
+  request with a hardware security key that has a PIN (WebAuthn, ES256 or EdDSA, registered with attestation "none"). Passkeys that sync to other
+  devices are refused, as far as they say so of themselves.
+* **Keys.** The first two administrators' keys are taken as they come, while the install is set up. After that a new key signs nothing until
+  another administrator's key vouches for it, over that very key (a further key of one's own can be vouched for with one's own). Every
+  registration, vouching and forgetting is told to every administrator, in Wardroom and by mail. One key cannot be registered to two accounts.
+* **The log outside comes first.** Nothing opens, no search runs and no record is shown until the log has confirmed the entry about it. Each
+  entry says who asked, who approved, why, what scope, every search and every record shown, who was told and how, and when access ended.
+  Entries are chained by hash. **The people who run that log see the search terms**, which can say a lot on their own.
 * **Read-only.** The administrator who asked signs once more to read, and sees threads, messages, agents' transcripts, missions, tasks, decisions,
-  messages between agents and, for a namespace, its memory, goals and requests; and can search in them. Not people's settings, API keys,
-  sessions, environment secrets, files of workspaces or events. An export has to be named in the request.
-* **Everybody concerned is told**, in Wardroom (Settings, Who read what, and the list of what needs them) and by email: when access opens, with the
-  names of both administrators and the reason, and when it ends, with every record that was opened. If a mail could not be sent, Wardroom says so.
-* **A legal hold** can delay that, with its own second signature and a case reference, for up to 90 days, renewed the same way. The log shows it.
+  messages between agents and, for a namespace, its memory, goals and requests; 500 at a time; and can search in them. Not people's settings, API
+  keys, sessions, environment secrets, files of workspaces or events. An export has to be named in the request.
+* **Everybody concerned is told**, whatever their status: in Wardroom (Settings, Who read what, and the list of what needs them) and by email,
+  when access opens, with the names and addresses of both administrators as they were when they signed and the reason, and when it ends, with
+  every record that was opened and how many searches were made. If a mail could not be sent, Wardroom says so.
+* **Somebody disabled lately.** If a member of the namespace or an administrator was disabled in the last 14 days, an emergency unlock is refused,
+  and the approval of any other names them, so that the approver signs for that too.
+* **A legal hold** can delay that, with its own second signature and a case reference, for up to 90 days, renewed the same way: the approval of a
+  renewal is of that renewal, its case and its days. The log shows the delay. The case reference is not put in mail.
 * **An emergency**: one administrator alone, for up to an hour. Every administrator is alerted at once and the people concerned are told as usual.
   Another administrator reviews it, with a security key, within three days; until then no further emergency unlock is possible.
 
-To run it, start `python -m wardroom.unlock serve` in `core/` with the same settings as Wardroom and the ones below, and have the proxy send
-`/unlock/` to `127.0.0.1:7701`. Administrators find the way there under Settings, Who read what.
+To run it, give it an address of its own, such as `https://unlock.wardroom.example.org`, start `python -m wardroom.unlock serve` in `core/` with
+the same settings as Wardroom and the ones below, and have the proxy send that address to `127.0.0.1:7701`. Set `WARDROOM_UNLOCK_URL` for Wardroom as
+well: administrators go there from Settings, Who read what, through `/auth/unlock`, which hands them over with a ticket good for a minute and once.
+The unlock service then has a cookie of its own. Being another origin is what keeps the main web app out of it: a script on a Wardroom page, or a
+Wardroom server that was taken over, cannot read its pages, call it with its cookie, or ask a security key for its signatures.
 
 | Variable | |
 |---|---|
-| `WARDROOM_UNLOCK_LOG` | Where the log is: an `https://` address that takes `POST {seq, prev, hash, entry}` and answers `{"recorded": "<that hash>", "receipt": "…"}`; anything else does not count. `file:/path` writes a file on this machine, **for trying it out only**: whoever runs the machine can change it. syslog is not offered, because it never says whether it kept a message; put a relay in front of it that answers as above. |
+| `WARDROOM_UNLOCK_URL` | Its own https address. Not Wardroom's host, not a host that Wardroom's is part of, and not that of hosted apps (hosted apps are off on a shared install anyway). |
+| `WARDROOM_UNLOCK_LOG` | Where the log is: an `https://` address that takes `POST {seq, prev, hash, entry}` and answers `{"recorded": "<that hash>", "receipt": "…"}`; anything else does not count. `file:/path` writes a file on this machine, for trying it out only, and only with `WARDROOM_UNLOCK_LOG_TRIAL=1`: whoever runs the machine can change it. syslog is not offered, because it never says whether it kept a message; put a relay in front of it that answers as above. |
 | `WARDROOM_UNLOCK_LOG_TOKEN_FILE`, `WARDROOM_UNLOCK_LOG_CA_FILE` | A bearer token for the log, and its certificate authority, if it needs them. |
 | `WARDROOM_UNLOCK_VAULT_TOKEN_FILE` | The unlock service's own Vault token, with `update` on `transit/decrypt/<key>` and `transit/encrypt/<key>`. Without it, it uses Wardroom's, and Vault's log cannot tell the two apart. |
 | `WARDROOM_UNLOCK_HOME`, `WARDROOM_UNLOCK_PORT` | Its data (default `unlock` in Wardroom's data folder) and port (7701). |
 | `WARDROOM_SMTP_HOST`, `_PORT`, `_SECURITY`, `_FROM`, `_USER`, `_PASSWORD_FILE`, `_CA_FILE` | Mail. `_SECURITY` is `starttls` (default), `tls`, or `none` for a server on this machine. Without a host nobody gets mail, and Wardroom says so to each of them. |
 
 * **What it protects against:** an administrator, or two of them who do not act together, reading without being on record; an approval made
-  up in the database; access wider or longer than approved; a notice left out by Wardroom. **What not:** somebody who has taken over the
-  Wardroom server, the unlock service or the machine: Wardroom can open every namespace's key to run agents, and so can whoever controls it. Run
-  the unlock service as another system user with its own data folder and Vault token, so that a mistake in one is not a way into the other. Vault
-  cannot limit it to one namespace; that is the service's own code. And somebody who runs Vault and is an administrator can read everything anyway.
-* **A lost security key**: whoever runs the unlock service runs `python -m wardroom.unlock forget-keys <user id> <reason>`, which the log records.
-  The person registers a new one. A further key of somebody who has one is vouched for with that one.
+  up in the database; access wider or longer than approved; a notice left out by Wardroom; a script in the main web app. **What not:**
+  somebody who has taken over the Wardroom server, the unlock service or the machine: Wardroom can open every namespace's key to run agents, and
+  so can whoever controls it. Run the unlock service as another system user with its own data folder and Vault token, so that a mistake in one is
+  not a way into the other. It writes one table of Wardroom's database, the notices, and its code allows itself nothing else there; the file
+  itself it can write as a whole, which only the system's own permissions could prevent. Vault cannot limit it to one namespace; that is its own
+  code. And somebody who runs Vault and is an administrator can read everything anyway.
+* **A lost security key**: whoever runs the unlock service runs `python -m wardroom.unlock forget-keys <user id> <reason>`, which the log records and
+  every administrator hears of. The person registers a new one, which another administrator vouches for.
 * `python -m wardroom.unlock check` says whether its own chain holds and sends the log what it has not confirmed yet.
 
 ## What to expect

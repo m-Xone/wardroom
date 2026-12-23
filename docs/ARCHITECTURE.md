@@ -920,11 +920,14 @@ Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shar
 ### Supervised access
 
 The only way an administrator reads somebody's content is `unlock/`, a process of its own (`python -m wardroom.unlock serve`) with its own
-database and its own credential for the key service. The main server has no route that shows content to an administrator, and gets none.
+database, its own credential for the key service and an origin of its own (`WARDROOM_UNLOCK_URL`), so that no script of the main web app can
+reach it; `/auth/unlock` hands an administrator over with a one-time ticket (`unlock_tickets`). The main server has no route that shows content to
+an administrator, and gets none.
 
 * **Signatures** (`unlock/webauthn.py`): security keys, checked with `cryptography` alone. Attestation `none`, ES256 and EdDSA, user present
   and verified, a counter that never goes back. The challenge is the SHA-256 of the act in its one spelling, so a signature says what it is for.
-  Acts are prepared by the service (`/unlock/api/drafts`) and carried out once their signature holds (`/unlock/api/sign`).
+  Acts are prepared by the service (`/unlock/api/drafts`) and carried out once their signature holds (`/unlock/api/sign`); the signature is
+  stored and the draft used up before anything waits. A new key is pending until another administrator's key vouches for it.
 * **Order**: check, log, tell, open. The log outside (`unlock/outlog.py`) has to name an entry's hash before it counts; entries are chained and go
   out in order, so one that was not confirmed holds up everything after it. Ending access needs no log: it takes nothing away from anybody.
 * **The view** (`unlock/view.py`) is the main database opened read-only, every table a view of what is in scope, as in `viewer.py`. Under that,
