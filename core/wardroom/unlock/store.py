@@ -21,7 +21,7 @@ SCHEMA = """
 -- so that one key cannot be registered to two accounts
 CREATE TABLE IF NOT EXISTS keys (
   credential_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, label TEXT NOT NULL, alg INTEGER NOT NULL, public_key BLOB NOT NULL, key_hash TEXT NOT NULL UNIQUE,
-  count INTEGER NOT NULL, added_at REAL NOT NULL, state TEXT NOT NULL, vouched_by TEXT);
+  count INTEGER NOT NULL, added_at REAL NOT NULL, state TEXT NOT NULL, vouched_by TEXT, usable_at REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS challenges (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, challenge BLOB NOT NULL, expires REAL NOT NULL, data TEXT NOT NULL);
 -- kind: access | renewal (of a legal hold). status: logging (until the log has the request), failed, waiting, lapsed, withdrawn, open, ended;
 -- a renewal: waiting, lapsed, done. people: name and email of everybody named, as they were when they signed
@@ -44,7 +44,10 @@ CREATE TABLE IF NOT EXISTS chain (
 CREATE TABLE IF NOT EXISTS mail (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, user_id TEXT NOT NULL, what TEXT NOT NULL,
   address TEXT, outcome TEXT NOT NULL, at REAL NOT NULL);
 -- This service's own sign-in: a hand-over from Wardroom (web.py), then a cookie of its own origin. Hashes only, as in sessions.py
-CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL);
+-- main_session: the hash of the Wardroom session it was handed over from, which has to be there still: signing out of Wardroom ends this one too
+CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL, main_session TEXT NOT NULL);
+-- A second administrator lets an emergency unlock of one namespace go ahead although people named here were disabled lately, for a day
+CREATE TABLE IF NOT EXISTS allowances (id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, people TEXT NOT NULL, by_id TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS tickets_used (hash TEXT PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS chain_stays BEFORE DELETE ON chain BEGIN SELECT RAISE(ABORT, 'the chain is only added to'); END;

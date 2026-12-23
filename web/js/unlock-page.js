@@ -188,6 +188,13 @@ async function render() {
     el('form', { onsubmit: (e) => { e.preventDefault(); addKey(); } }, el('input', { id: 'key-label', placeholder: 'A name for the key' }), el('button', { type: 'submit' }, 'Register a security key'))];
   if (view) parts.push(await viewPanel());
   if (me.keys.some((k) => k.state === 'active')) parts.push(askForm(people));
+  if (me.keys.some((k) => k.state === 'active')) {
+    parts.push(el('p', {}, el('button', { onclick: () => {
+      const ns = prompt('Which namespace (its id) may another administrator open in an emergency, for a day, although people were disabled?');
+      const who = ns && prompt('The ids of the people disabled, separated by spaces:');
+      if (ns && who) act({ act: 'lift-block', namespace_id: ns.trim(), people: who.split(/\s+/).filter(Boolean) });
+    } }, 'Let an emergency go ahead although people were disabled')));
+  }
   parts.push(el('h2', {}, 'Requests'), ...(requests.length ? requests.map(requestBlock) : [el('p', {}, 'None.')]));
   root.replaceChildren(...parts);
 }

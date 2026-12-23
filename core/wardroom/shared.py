@@ -19,18 +19,20 @@ from __future__ import annotations
 
 import hashlib
 import html
+import re
 import secrets
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from .oidc import ConfigError, OidcConfig, SignInError, usable_url
 from .sealing import not_practised
-from .signin import HEADERS, SignIn
+from .sessions import hash_of
+from .signin import HEADERS, SESSION_COOKIE, SignIn
 
 if TYPE_CHECKING:
     from .app import App
@@ -120,17 +122,23 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
         return answer(JSONResponse({"location": gone.location if gone.location != "/" else "/auth/signed-out"}), gone.cookies)
 
     @api.get("/auth/unlock")
-    async def to_unlock(request: Request):
-        """Administrators only: over to the unlock service, which is at an origin of its own, with a ticket good for a minute and once."""
+    async def to_unlock(request: Request, n: str = ""):
+        """Administrators only: over to the unlock service, which is at an origin of its own, with a ticket good for a minute and once.
+        The hand-over begins there (/unlock/sign-in), which puts a value in a cookie of its own and sends its hash here as `n`: the ticket
+        then works in that browser alone, and a link to somebody's hand-over signs nobody else in as them."""
+        if not core.cfg.unlock_url:
+            return answer(page("Supervised access", "No unlock service is set up for this install (WARDROOM_UNLOCK_URL).", "Back", 404), ())
+        if not re.fullmatch(r"[0-9a-f]{64}", n):
+            return answer(RedirectResponse(f"{core.cfg.unlock_url}/unlock/sign-in", 303), ())
         user = access.user(request)
         if not user:
-            return answer(RedirectResponse("/auth/sign-in?to=/auth/unlock", 303), ())
-        if user["role"] != "admin" or not core.cfg.unlock_url:
-            return answer(page("Supervised access", "Only administrators use the unlock service." if user["role"] != "admin" else
-                               "No unlock service is set up for this install (WARDROOM_UNLOCK_URL).", "Back", 403 if user["role"] != "admin" else 404), ())
+            return answer(RedirectResponse("/auth/sign-in?" + urlencode({"to": f"/auth/unlock?n={n}"}), 303), ())
+        if user["role"] != "admin":
+            return answer(page("Supervised access", "Only administrators use the unlock service.", "Back", 403), ())
         ticket = secrets.token_urlsafe(32)
         core.db.run("DELETE FROM unlock_tickets WHERE expires<?", time.time())
-        core.db.run("INSERT INTO unlock_tickets (hash, user_id, expires) VALUES (?, ?, ?)", hashlib.sha256(ticket.encode()).hexdigest(), user["id"], time.time() + 60)
+        core.db.run("INSERT INTO unlock_tickets (hash, user_id, expires, nonce, session) VALUES (?, ?, ?, ?, ?)", hashlib.sha256(ticket.encode()).hexdigest(),
+                    user["id"], time.time() + 60, n, hash_of(request.cookies.get(SESSION_COOKIE, "")))
         return answer(RedirectResponse(f"{core.cfg.unlock_url}/unlock/hand-over?ticket={ticket}", 303), ())
 
     @api.get("/auth/signed-out")

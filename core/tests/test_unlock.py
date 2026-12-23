@@ -43,14 +43,23 @@ class UnlockBrowser(Browser):
         return super().scope(method, target, {"host": "unlock.example", **({"origin": UNLOCK} if method not in ("GET", "HEAD") else {}), **(headers or {})})
 
 
-async def handed_over(main: Browser, app) -> UnlockBrowser:
-    """Signed in to the unlock service the way a browser is: Wardroom's /auth/unlock, then the hand-over on the unlock service's origin."""
+async def begin(main: Browser, u: "UnlockBrowser") -> tuple[int, str]:
+    """The hand-over as a browser goes through it: begun on the unlock service's origin, through Wardroom's /auth/unlock, and back.
+    (Wardroom's status, the path of the way back on the unlock service, or "")"""
+    status, head, _ = await u.ask("GET", "/unlock/sign-in")
+    assert status == 303 and head["location"].startswith(PUBLIC + "/auth/unlock?n=")
+    status, head, _ = await main.ask("GET", head["location"][len(PUBLIC):])
+    return status, head["location"][len(UNLOCK):] if status == 303 else ""
+
+
+async def handed_over(main: Browser, app) -> "UnlockBrowser":
     u = UnlockBrowser(app)
-    status, head, _ = await main.ask("GET", "/auth/unlock")
+    status, back = await begin(main, u)
     if status == 303:
-        assert head["location"].startswith(UNLOCK + "/unlock/hand-over?ticket=")
-        assert (await u.ask("GET", head["location"][len(UNLOCK):]))[0] == 303
+        assert back.startswith("/unlock/hand-over?ticket=") and (await u.ask("GET", back))[0] == 303
     return u
+
+
 ANN = {"sub": "ann-1", "email": "ann@example.com", "name": "Ann", "groups": ["others"]}
 
 

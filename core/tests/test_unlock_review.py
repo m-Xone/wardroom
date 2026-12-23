@@ -19,7 +19,7 @@ from wardroom.unlock.store import Store  # noqa: E402
 
 from helpers_oidc import sync  # noqa: E402
 from test_shared import Browser  # noqa: E402
-from test_unlock import UNLOCK, UnlockBrowser, beside, key, opened, setup  # noqa: E402
+from test_unlock import UNLOCK, UnlockBrowser, begin, beside, key, opened, setup  # noqa: E402
 
 WEB = Path(__file__).resolve().parents[2] / "web" / "js"
 
@@ -92,7 +92,7 @@ async def test_a_new_key_signs_nothing_until_another_administrator_vouches_and_e
         der = s.unlock.store.val("SELECT public_key FROM keys WHERE credential_id=?", made["credential_id"])
         assert draft["act"]["key"] == hashlib.sha256(der).hexdigest() and draft["act"]["for"]["email"] == "sam@example.com"
         assert (await s.u["root"].change("POST", "/unlock/api/sign", {"draft": draft["draft"], "signature": s.keys["root"].get(draft["sign"])}))[1]["state"] == "active"
-        assert (await s.act("sam", {"act": "request", "namespace_id": s.ids["bob"], "reason": "A reason long enough"}))[0] == 200
+        assert "signs from" in (await s.act("sam", {"act": "request", "namespace_id": s.ids["bob"], "reason": "A reason long enough"}))[1]["error"]   # 72 hours on
         # A further key of one's own, vouched for by one's own; the same public key cannot go to another account.
         extra = key()
         assert (await s.register("sam", extra))[1]["state"] == "pending"
@@ -162,14 +162,15 @@ async def test_the_unlock_service_is_not_reachable_from_the_main_origin(tmp_path
         misplaced = key()
         misplaced.rp_id, misplaced.origin = "wardroom.example", "https://wardroom.example"            # a signature a main page could get
         assert re.search("another (page|site)", (await s.register("root", misplaced))[1]["error"])
-        status, head, _ = await s.b["root"].ask("GET", "/auth/unlock")
-        path = head["location"][len(UNLOCK):]
-        assert (await UnlockBrowser(s.app).ask("GET", path))[0] == 303
-        assert (await UnlockBrowser(s.app).ask("GET", path))[0] == 403                                # once only
-        assert (await s.b["ann"].ask("GET", "/auth/unlock"))[0] == 403                               # members are not handed over
+        u = UnlockBrowser(s.app)
+        _, path = await begin(s.b["root"], u)
+        assert (await u.ask("GET", path))[0] == 303
+        assert (await u.ask("GET", path))[0] == 403                                                  # once only
+        assert (await begin(s.b["ann"], UnlockBrowser(s.app)))[0] == 403                             # members are not handed over
         s.clock.t += 120
-        status, head, _ = await s.b["root"].ask("GET", "/auth/unlock")
-        assert (await UnlockBrowser(s.app).ask("GET", head["location"][len(UNLOCK):]))[0] == 403     # a minute at most (by the ticket's own time)
+        u = UnlockBrowser(s.app)
+        _, path = await begin(s.b["root"], u)
+        assert (await u.ask("GET", path))[0] == 403                                                  # a minute at most (by the ticket's own time)
 
 
 # ------------------------------------------------------------------ 7. names as they were

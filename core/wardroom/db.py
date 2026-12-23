@@ -49,8 +49,9 @@ CREATE TABLE IF NOT EXISTS access_notices (
 CREATE INDEX IF NOT EXISTS access_notices_namespace ON access_notices (namespace_id, at);
 
 -- A hand-over to the unlock service (unlock/web.py): an administrator signed in here, for a minute. The hash only; the unlock service reads it and
--- keeps for itself that it was used
-CREATE TABLE IF NOT EXISTS unlock_tickets (hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires REAL NOT NULL);
+-- keeps for itself that it was used. nonce: the hash of a value in a cookie of the browser that began the hand-over, so that a ticket works in that
+-- browser alone. session: the hash of this session, whose end ends the unlock service's as well
+CREATE TABLE IF NOT EXISTS unlock_tickets (hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires REAL NOT NULL, nonce TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '');
 
 -- Of a shared install (sessions.py). The hash of the id in the browser's cookie, never the id.
 CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL NOT NULL);

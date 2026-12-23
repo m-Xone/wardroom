@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
+import secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,8 +24,6 @@ from fastapi import Body, FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 from ..crypto import CryptoError, KMSUnavailable
-import html
-
 from ..sessions import ABSOLUTE_SECONDS
 from .outlog import NotRecorded
 from .service import Unlock
@@ -33,6 +33,7 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 TICK_SECONDS = 15
 COOKIE = "__Host-wardroom-unlock"       # of this origin only; Wardroom's own cookie is never sent here
+NONCE = "__Host-wardroom-unlock-begun"  # the browser that began a hand-over (`sign_in`)
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Supervised access · Wardroom</title><link rel="icon" href="data:,"></head><body><main id="unlock" data-wardroom="{wardroom}"><p>Loading…</p></main>
 <script type="module" src="/unlock/page.js"></script></body></html>"""
@@ -94,12 +95,23 @@ def create(unlock: Unlock, unlock_url: str, web_dir: Path, *, ticking: bool = Tr
 
     @app.get("/unlock/")
     async def page():
-        return HTMLResponse(PAGE.replace("{wardroom}", html.escape(unlock.public_url + "/auth/unlock")))
+        return HTMLResponse(PAGE.replace("{wardroom}", "/unlock/sign-in"))
+
+    @app.get("/unlock/sign-in")
+    async def sign_in():
+        """The hand-over begins here: a value in a cookie of this browser, and its hash to Wardroom, which keeps it with the ticket."""
+        nonce = secrets.token_urlsafe(32)
+        response = RedirectResponse(f"{unlock.public_url}/auth/unlock?n={hashlib.sha256(nonce.encode()).hexdigest()}", 303)
+        # Lax: it has to come back with the top-level navigation from Wardroom's origin
+        response.set_cookie(NONCE, nonce, max_age=300, path="/", secure=True, httponly=True, samesite="lax")
+        return response
 
     @app.get("/unlock/hand-over")
-    async def hand_over(ticket: str = ""):
+    async def hand_over(request: Request, ticket: str = ""):
         response = RedirectResponse("/unlock/", 303)
-        response.set_cookie(COOKIE, unlock.hand_over(ticket), max_age=ABSOLUTE_SECONDS, path="/", secure=True, httponly=True, samesite="strict")
+        response.set_cookie(COOKIE, unlock.hand_over(ticket, request.cookies.get(NONCE, "")), max_age=ABSOLUTE_SECONDS, path="/", secure=True,
+                            httponly=True, samesite="strict")
+        response.delete_cookie(NONCE, path="/", secure=True, httponly=True, samesite="lax")
         return response
 
     @app.post("/unlock/api/sign-out")
