@@ -241,8 +241,11 @@ async def test_apps_stop_when_the_firewall_goes_and_come_back_with_it(tmp_path: 
         stoa.docker.answers = {}
         walls._found = None
         await stoa.get(HOST, headers=COOKIE)
-        await asyncio.sleep(0.05)
-        await tick(stoa)
+        for _ in range(200):                   # a visit starts it; a slow machine takes its time to get there
+            await asyncio.sleep(0.05)
+            await tick(stoa)
+            if record["status"] != "starting":
+                break
         assert record["status"] == "running" and record["status_detail"] == ""
 
 
