@@ -273,7 +273,7 @@ every worker.
    with the runtime taken away. Still used directly by routes, and to be parted in step 8: the sandboxes, and hosted apps.
 4. `DB` on Postgres as well as SQLite (done: `postgres.py`): dialect, the views as row-level security, CI on both. Plain installs only. Not a
    pool but two connections, the engine's and one that all readers take turns on: everything still asks from one thread.
-5. **A working copy, saved in batches** (tried out, see below; being built). A worker keeps the tables in an SQLite file beside it and works on
+5. **A working copy, saved in batches** (done for plain installs: `saving.py`; the key store is still to come). A worker keeps the tables in an SQLite file beside it and works on
    them as a local install does. What changes is saved to Postgres in the background. First for one worker that has everything. That already
    lets a shared install use Postgres, since what is encrypted is saved as it is, encrypted. The key store goes to the server as well.
 6. Events through `LISTEN/NOTIFY`, deltas from workers. With one worker and several web processes this already gives a web
@@ -334,7 +334,11 @@ That is about 1.3 batches for each model call instead of 52 queries. (That a ser
 agents, to be too hopeful: a loop that is nearly full is already slow.) In another test 92 workers were killed at any moment, each succeeded by one that
 loaded from the server: of 26,185 transactions that had been confirmed none was lost, and none was there by half.
 
-Not shown yet: several workers, what they share, web pages that read from the server, and how long a large install takes to load.
+As built (`saving.py`), with the server on the same Mac and no simulated distance: 99% at 200 agents, a loop delay of 8 ms at p99, 6.5% of the time in the
+database. Killed and started again with 200 agents at work, all were back after 1.7 s. A database of 1 GB (300,000 transcript rows) takes 7 s to load
+from the server, 4 s if the file here can be used again, and 19 s to save the first time.
+
+Not shown yet: several workers, what they share, and web pages that read from the server.
 
 ## What was not measured
 
