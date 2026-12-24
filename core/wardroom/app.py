@@ -455,6 +455,7 @@ class App:
                 self.log.error("deleting %s, whoever waited for it could not be told: %s", thread_id, e)
         with self.db.tx():
             drop_thread(self.db.conn, thread_id)
+            self.db.forget()
         self.history.forget(agent_ids)
         self.provider.forget_sessions(agent_ids)
         if self.db.seal:                 # at once: whatever is still said about it belongs to nobody, and is under no key of its own

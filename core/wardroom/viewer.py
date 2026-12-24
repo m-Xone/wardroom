@@ -117,6 +117,10 @@ class ReadDB:
         row = self._ask(sql, params, "fetchone")
         return row[0] if row else None
 
+    def agent(self, agent_id: str) -> dict | None:
+        """As `db.DB.agent`. Nothing is remembered here: a reader is not told of changes."""
+        return self.one("SELECT * FROM agents WHERE id=?", agent_id)
+
     def get_setting(self, key: str, default: Any = None) -> Any:
         raw = self.val("SELECT value FROM settings WHERE key=?", key)
         return json.loads(raw) if raw is not None else default

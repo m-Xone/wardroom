@@ -82,6 +82,9 @@ def data_object(raw: Any, what: str) -> dict:
     return {}
 
 
+PASSING = {"activity", "last_active_at"}           # of an agent: what it is doing at the moment
+
+
 # Every line of the list of threads, for one reader. `threads` is what they may see (viewer.py), and what is counted in `main` belongs to such
 # a thread: the rule for those tables is that of their thread, and need not be gone through again for every message. What has a text or a name in
 # it is read through the reader's own views.
@@ -349,7 +352,7 @@ class Store(MemoryMixin):
 
     # ------------------------------------------------------------------ agents
     def agent_row(self, agent_id: str) -> dict:
-        row = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
+        row = self.db.agent(agent_id)
         if not row:
             raise NotFound(f"agent {agent_id} not found")
         return row
@@ -433,21 +436,21 @@ class Store(MemoryMixin):
         return self.agent_row(row["id"])
 
     def set_agent(self, agent_id: str, **fields: Any) -> None:
-        if ("status" in fields or "activity" in fields) and \
-                self.db.val("SELECT status FROM agents WHERE id=?", agent_id) == "retired":
+        row = self.agent_row(agent_id)
+        if ("status" in fields or "activity" in fields) and row["status"] == "retired":
             # Retirement is final: whatever the caller thinks happened to this agent, it stays retired and inactive.
             fields = {k: v for k, v in fields.items() if k not in ("status", "activity")}
         self.db.update("agents", agent_id, **fields)
-        row = self.agent_row(agent_id)
-        self.events.emit("agent.updated", {"agent": self.agent_obj(row)}, row["thread_id"], agent_id)
+        # What it is doing at the moment is news and not history: whoever comes back gets it with the next change that is kept.
+        self.events.emit("agent.updated", {"agent": self.agent_obj(agent_id)}, row["thread_id"], agent_id, keep=not fields or bool(fields.keys() - PASSING))
 
     def _release(self, agent_id: str) -> None:
         """An agent that was 'waiting' on work that has now settled goes back to 'idle' (still wakeable)."""
-        if self.db.val("SELECT status FROM agents WHERE id=?", agent_id) == "waiting":
+        if (self.db.agent(agent_id) or {}).get("status") == "waiting":
             self.set_agent(agent_id, status="idle", activity="")
 
     def agent_state(self, agent_id: str) -> dict:
-        return json.loads(self.db.val("SELECT state FROM agents WHERE id=?", agent_id) or "{}")
+        return json.loads((self.db.agent(agent_id) or {}).get("state") or "{}")
 
     def patch_agent_state(self, agent_id: str, **changes: Any) -> dict:
         state = self.agent_state(agent_id)
@@ -519,7 +522,7 @@ class Store(MemoryMixin):
                    "meta": dumps(meta or {}), "created_at": now()}
             self.db.insert("transcript", row)
         item = transcript_item(row)
-        thread_id = self.db.val("SELECT thread_id FROM agents WHERE id=?", agent_id)
+        thread_id = (self.db.agent(agent_id) or {}).get("thread_id")
         self.events.emit("agent.step", {"agent_id": agent_id, "item": item}, thread_id, agent_id)
         return row
 

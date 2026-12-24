@@ -193,9 +193,8 @@ In order of what they would save, from the measurements:
 2. **The thread list and global activity in a few queries** (done, `store.THREAD_LINES` and `store.agent_objs`). They held the loop longest when
    people open the app. The list was eight queries for each thread: 400 threads take 11 ms instead of 25 plain, 20 instead of 36 encrypted.
    Of 400 agents at work, activity takes 8 ms instead of 24 plain, 9 instead of 27 encrypted.
-3. **Fewer kept events.** `agent.updated` is written as a row each time an agent's activity line changes ("thinking", "calling
-   fs_write", ...), several times a call. Keeping only the last per agent, or sending activity as an ephemeral event, would take
-   most of `events.emit`'s 3-6%.
+3. **Fewer kept events** (done, `store.PASSING`). `agent.updated` was written as a row each time an agent's activity line changed ("thinking",
+   "calling fs_write", ...), several times a call. That is only sent now. A change of its status is kept, and carries the whole agent.
 4. **The pages that read whole tables** (done, `db.LOOKUPS`). Nothing found the tasks of a mission, or of an agent, by an index, which the engine asks
    for all the time and the pages once for each mission. With 158 crews (1,000 tasks) activity takes 15 ms instead of 113, the feed 26 instead of 82,
    and neither grows with the tasks of others any more. The slowest page is now the feed, at 26 ms plain and 44 encrypted. Reading in a worker
@@ -293,10 +292,17 @@ person, calls of 2-6 s, 15 s a step, one run each:
 | 200 | SQLite | 96% | 9% | 13 ms | 36 ms |
 | 200 | Postgres | 95% | 30% | 48 ms | 64 ms |
 
-**One process gains nothing from a server; what it is for is several.** And the server has to be near: Wardroom asks about 97 small things of its
-database for each model call, 4,650 a second at 200 agents, one after the other on the event loop. On the same machine each takes 0.06 ms. Over
-a network with a round trip of 0.5 ms (calculated, not measured) that would be 2.3 s of waiting in every second, so the loop would be full at
-fewer than 100 agents. Before a server on another machine is recommended, there have to be fewer questions for each call, or several workers.
+**One process gains nothing from a server; what it is for is several.** And the server has to be near. Wardroom asks many small things of its
+database for each model call, one after the other on the event loop: 97 in the runs above. Most were the same ones again: an agent's own row
+was read 24 times and the settings 20, because nothing is cheaper than asking SQLite. The database now remembers those rows until they change
+(`db.KEPT`), and what an agent is doing at the moment is told to whoever is looking and not written down. That leaves 52 for each call at 200
+agents, 2,600 a second. The cheapest went first, so on the same machine it saves little: on Postgres 25% of the time in the database instead of
+30%, on SQLite nothing that can be told from chance. Over a network with a round trip of 0.5 ms (calculated, not measured) it is 1.3 s of waiting
+in every second instead of 2.4, so the loop would be full at about 150 agents and not at 80. Before a server on another machine is recommended,
+there have to be fewer still, or several workers.
+
+An encrypted install does not gain from it yet: nothing decrypted is remembered, or it would outlive its key. When decrypting moves out of
+SQLite (step 5 above), the encrypted rows can be remembered instead.
 
 ## What was not measured
 

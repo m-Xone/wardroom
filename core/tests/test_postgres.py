@@ -161,11 +161,9 @@ def test_a_reader_cannot_write_and_cannot_see_what_the_rules_are_made_of(db):
 
 @on_a_server
 def test_the_tables_are_those_of_sqlite(db, tmp_path):
-    file = sqlite3.connect(tmp_path / "file.db", isolation_level=None)
-    file.row_factory = sqlite3.Row
     there = DB.__new__(DB)
-    there.conn, there.seal, there.server, there._depth = file, None, None, 0
-    upgrade.bring_up_to_date(file, tmp_path / "file.db", there._migrate)
+    DB.plain_init(there, tmp_path / "file.db")
+    file = there.conn
     assert set(there.tables()) == set(db.tables())
     for table in there.tables():
         assert db._columns(table) - {"rowid"} == there._columns(table), table

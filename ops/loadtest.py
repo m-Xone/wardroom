@@ -271,8 +271,8 @@ class Child:
         store.claim_inbox = claim_inbox
         emit = self.core.events.emit
 
-        def watching(type, data, thread_id=None, agent_id=None, to=None):
-            emit(type, data, thread_id, agent_id, to)
+        def watching(type, data, thread_id=None, agent_id=None, to=None, **more):
+            emit(type, data, thread_id, agent_id, to, **more)
             if type == "agent.turn_started" and thread_id in me.leads:
                 me.turns_started += 1
                 me.back.add(thread_id)

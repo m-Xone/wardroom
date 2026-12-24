@@ -162,7 +162,7 @@ class Lineage(SuccessionMixin, ViewsMixin):
         is put off while it already has more to do on the mission (another task open, or one queued for it): it is
         asked when that settles instead, or when it turns out the further work will never reach it. Without a
         subject the rule is simply once per agent."""
-        agent = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
+        agent = self.db.agent(agent_id)
         if not agent or agent["status"] in ("error", "retired"):
             return False
         if not int(self.store.limits(self.store.owner_of(agent["thread_id"])).get("legacy_reflection") or 0):

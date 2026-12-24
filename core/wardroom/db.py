@@ -11,10 +11,11 @@ import json
 import re
 import secrets
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from . import postgres, state_columns, upgrade, watch_tables
 
@@ -297,6 +298,12 @@ def user_setting(db: Any, user_id: str | None, key: str, default: Any = None) ->
     return json.loads(raw) if raw is not None else default
 
 
+# Rows that are asked for by their id many times for each model call, and change only through this class: an agent's was read 24 times, the
+# settings 20 (docs/SCALE.md). They are remembered until they change. Whoever writes to these tables past this class calls `DB.forget`.
+KEPT = ("agents", "settings", "user_settings")
+NOT_SET = object()              # that there is no such setting is remembered as well
+KEPT_ROWS = 5_000               # of a table; then all of it is let go of
+WRITTEN = re.compile(r"\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:main\.)?(\w+)")
 WRITES = re.compile(r"\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+")
 
 
@@ -306,6 +313,9 @@ class DB:
         self.seal: Seal | None = None
         self.server: postgres.Server | None = None
         self._depth = 0
+        self._kept: dict[str, dict[Any, Any]] = {t: {} for t in KEPT}
+        self._changes = 0                        # so that what was read before a change is not remembered after it
+        self._keeping = threading.Lock()         # history of workspaces is read in other threads
         path.parent.mkdir(parents=True, exist_ok=True)
         if url:
             self._open_server(url, password_file)
@@ -573,7 +583,38 @@ class DB:
 
     def run(self, sql: str, *params: Any) -> sqlite3.Cursor:
         """Not for writing content: that goes through `insert` and `update`, which know what has to be encrypted."""
-        return self._execute(sql, params)
+        done = self._execute(sql, params)
+        if (found := WRITTEN.match(sql)) and found[1] in KEPT:
+            self.forget(found[1])
+        return done
+
+    # -- rows that are remembered ----------------------------------------------------------------
+    def _keep(self, table: str, key: Any, read: Callable[[], Any]) -> Any:
+        """What `read` gives, or gave when nothing had changed since. Never of a table with encrypted columns on an encrypted install:
+        what is readable must not outlive the key it was opened with."""
+        if self.seal is not None and table != "settings":
+            return read()
+        rows = self._kept[table]
+        if (row := rows.get(key)) is not None:
+            return row
+        before, row = self._changes, read()
+        with self._keeping:
+            if row is not None and before == self._changes:
+                if len(rows) >= KEPT_ROWS:
+                    rows.clear()
+                rows[key] = row
+        return row
+
+    def forget(self, *tables: str) -> None:
+        """Something in these tables, or in any, was changed past `insert` and `update`."""
+        with self._keeping:
+            self._changes += 1
+            for table in tables or KEPT:
+                self._kept[table].clear()
+
+    def agent(self, agent_id: str) -> dict | None:
+        row = self._keep("agents", agent_id, lambda: self.one("SELECT * FROM agents WHERE id=?", agent_id))
+        return dict(row) if row else None
 
     @contextmanager
     def tx(self) -> Iterator[None]:
@@ -586,15 +627,29 @@ class DB:
         except BaseException:
             self._depth -= 1
             if self._depth == 0:
-                self.conn.execute("ROLLBACK")
+                try:
+                    self.conn.execute("ROLLBACK")
+                finally:
+                    self.forget()
             raise
         else:
             self._depth -= 1
             if self._depth == 0:
-                self.conn.execute("COMMIT")
+                try:
+                    self.conn.execute("COMMIT")
+                except BaseException:            # it may not have been written
+                    self.forget()
+                    raise
 
     def insert(self, table: str, row: dict) -> int:
         """Returns the number of the row."""
+        try:
+            return self._insert(table, row)
+        finally:
+            if table in KEPT:
+                self.forget(table)
+
+    def _insert(self, table: str, row: dict) -> int:
         row = {**row, **state_columns.derive(table, row)}
         if self.seal is not None:
             row = self.seal.close(table, row)
@@ -609,15 +664,21 @@ class DB:
         if not fields:
             return
         fields.update(state_columns.derive(table, fields))
+        plain = fields
         if self.seal is not None:
             fields = self.seal.close_fields(table, row_id, fields)
         sets = ", ".join(f"{k}=?" for k in fields)
         self.conn.execute(f"UPDATE main.{table} SET {sets} WHERE id=?", (*fields.values(), row_id))
+        if table in KEPT:
+            with self._keeping:
+                self._changes += 1
+                if row := self._kept[table].get(row_id):
+                    self._kept[table][row_id] = {**row, **{k: int(v) if isinstance(v, bool) else v for k, v in plain.items()}}
 
     # -- global key/value settings ---------------------------------------------------------------
     def get_setting(self, key: str, default: Any = None) -> Any:
-        raw = self.val("SELECT value FROM settings WHERE key=?", key)
-        return json.loads(raw) if raw is not None else default
+        raw = self._keep("settings", key, lambda: self.val("SELECT value FROM settings WHERE key=?", key) or NOT_SET)
+        return json.loads(raw) if raw is not NOT_SET else default
 
     def set_setting(self, key: str, value: Any) -> None:
         self.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -625,7 +686,8 @@ class DB:
 
     # -- one user's settings and spending --------------------------------------------------------
     def get_user_setting(self, user_id: str | None, key: str, default: Any = None) -> Any:
-        return user_setting(self, user_id, key, default)
+        raw = self._keep("user_settings", (user_id, key), lambda: self.val("SELECT value FROM user_settings WHERE user_id=? AND key=?", user_id, key) or NOT_SET)
+        return json.loads(raw) if raw is not NOT_SET else default
 
     def set_user_setting(self, user_id: str, key: str, value: Any) -> None:
         row = {"user_id": user_id, "key": key, "value": dumps(value)}

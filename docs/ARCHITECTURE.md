@@ -987,6 +987,10 @@ No query looks inside a JSON column for engine state. What queries need is copie
 `DB.update` (`state_columns.py`), so code sets the JSON and never those columns. Searching content (memory, transcripts)
 is the one use of `LIKE`.
 
+The rows of agents and settings are remembered until they change (`db.KEPT`), because they are asked for many times for each model call.
+`DB.insert`, `DB.update` and `DB.run` keep that true; code that writes to those tables on the bare connection has to call `DB.forget`. In the
+tests each remembered row is compared with the table whenever it is used. Nothing encrypted is remembered.
+
 #### On a PostgreSQL server
 
 `WARDROOM_DATABASE_URL=postgresql://user@host/database` keeps the tables there instead (`postgres.py`). It is the first part of running several
