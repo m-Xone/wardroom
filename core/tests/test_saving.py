@@ -15,10 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import helpers_postgres  # noqa: E402
 from wardroom import postgres, saving  # noqa: E402
+from wardroom.app import App  # noqa: E402
 from wardroom.db import DB, now  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not helpers_postgres.URL, reason="WARDROOM_TEST_POSTGRES says where a server is")
 OPEN = getattr(DB, "plain_init", DB.__init__)
+OPEN_APP = App.__init__
 
 
 class Worker:
@@ -228,8 +230,8 @@ def test_workers_that_are_killed_lose_nothing_that_was_confirmed(server, tmp_pat
 @pytest.fixture
 def made(tmp_path, _databases, monkeypatch):
     """Makes the application on a data folder, over one database on the server."""
-    from wardroom.app import App
     monkeypatch.setattr(DB, "__init__", OPEN)
+    monkeypatch.setattr(App, "__init__", OPEN_APP)
     url, open_apps = _databases.of(tmp_path / "saved"), []
 
     def make(home: str = "home") -> App:
@@ -392,3 +394,90 @@ def test_the_unlock_service_can_write_its_notices_and_nothing_else(made):
     conn.close()
     asyncio.run(app.copy.saved())
     assert there(app.copy.server, "SELECT id, kind FROM access_notices") == [("x", "closed")]
+
+
+# ====================================================================== what a review found
+
+def test_what_an_earlier_version_kept_on_the_server_is_still_there(made, tmp_path, _databases):
+    """For one version Wardroom asked the server itself. Its tables hold everything, and nothing says who writes."""
+    url = _databases.empty(tmp_path / "earlier")
+    before = DB.__new__(DB)
+    OPEN(before, Path("unused"), url)
+    before.insert("threads", {"id": "th_1", "title": "From before", "owner_id": "local", "namespace_id": "local", "created_at": now(), "updated_at": now()})
+    before.close()
+    from dataclasses import replace
+    app = App(replace(made("aside").cfg, home=tmp_path / "home", database_url=url))
+    assert app.db.val("SELECT title FROM threads") == "From before"
+    app.db.set_setting("k", 1)
+    asyncio.run(app.copy.saved())
+    assert there(app.copy.server, "SELECT id FROM threads") == [("th_1",)]
+    app.copy.end()
+    app.db.close()
+
+
+def test_a_data_folder_is_one_processs(made, monkeypatch):
+    """Whatever the server says about who is at work: here it lets a second one in, as after a lost connection."""
+    first = made("one")
+    monkeypatch.setattr(postgres, "WAIT_FOR_LOCK", 0.3)
+    from wardroom.upgrade import DatabaseError
+    with pytest.raises(DatabaseError, match="using this data folder"):
+        made("one")
+    first.db.set_setting("k", 1)
+    asyncio.run(first.copy.saved())                    # it was not disturbed
+    first.copy.end()
+    assert made("one").db.get_setting("k") == 1
+
+
+def test_a_start_that_fails_leaves_the_folder_free(made, monkeypatch):
+    def fail(*a):
+        raise RuntimeError("no")
+    with monkeypatch.context() as m:
+        m.setattr("wardroom.app.open_seal", fail)
+        with pytest.raises(RuntimeError):
+            made("one")
+    monkeypatch.setattr(postgres, "WAIT_FOR_LOCK", 0.3)
+    made("one")
+
+
+def test_a_server_that_lost_what_it_had_confirmed_gets_all_of_it_again(server, worker, _databases):
+    """As when a standby takes over that was behind: rows, changes and deletions of before are missing there."""
+    for i in range(3):
+        worker.agent(f"ag_{i}")
+    worker.save()
+    early = there(server, "SELECT saved FROM wr_worker")[0][0]
+    worker.agent("ag_late")
+    worker.db.update("agents", "ag_0", turns=5)
+    worker.db.run("DELETE FROM agents WHERE id='ag_1'")
+    worker.save()
+    worker.saver.tidy()
+    name = there(server, "SELECT current_database()")[0][0]
+    conn = server._open()
+    conn.execute("UPDATE agents SET turns=0 WHERE id='ag_0'")
+    conn.execute("DELETE FROM agents WHERE id='ag_late'")
+    conn.execute("CREATE TEMP TABLE again AS SELECT * FROM agents WHERE id='ag_2'")
+    conn.execute("UPDATE again SET id='ag_1', rowid=50")
+    conn.execute("INSERT INTO agents SELECT * FROM again")                        # which had been deleted
+    conn.execute("UPDATE wr_worker SET saved=%s", (early,))
+    conn.close()
+    _databases.admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=%s", (name,))
+    worker.agent("ag_after")
+    worker.save()
+    assert there(server, "SELECT id, turns FROM agents ORDER BY id") == [("ag_0", 5), ("ag_2", 0), ("ag_after", 0), ("ag_late", 0)]
+
+
+def test_a_lock_that_the_server_keeps_for_a_lost_connection_is_waited_for(server, worker, monkeypatch, caplog):
+    worker.agent("ag_1")
+    worker.save()
+    free = []
+    monkeypatch.setattr(server, "locked", lambda conn: bool(free))
+    worker.there.close()
+    worker.agent("ag_2")
+
+    async def go():
+        waiting = asyncio.create_task(worker.saver.saved())
+        await asyncio.sleep(1.2)
+        assert not waiting.done() and worker.saver.trouble is None and "still with the connection that was lost" in caplog.text
+        free.append(1)
+        await asyncio.wait_for(waiting, 10)
+    asyncio.run(go())
+    assert there(server, "SELECT COUNT(*) FROM agents") == [(2,)]

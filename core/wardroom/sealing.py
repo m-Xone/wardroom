@@ -119,7 +119,7 @@ class Encryption:
         from .postgres import Server
         path = home / "keys" / "keys.db"
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return ServerKeyStore(Server(*self.key_database), path, create=create)
+        return ServerKeyStore(Server(*self.key_database, patience=3), path, create=create)
 
 
 def from_environment(env: Mapping[str, str], shared: bool) -> Encryption | None:
@@ -368,7 +368,7 @@ class Seal:
         return values.decrypt_blob(key_id, self.ring.key(key_id).aead, f"{place}/{thread_id}", name, stored)
 
     def forget_thread(self, namespace_id: str, thread_id: str) -> None:
-        """After its rows are deleted: copies of the database cannot bring back what it said either."""
+        """Before its rows are deleted: copies of the database cannot bring back what it said either."""
         self._namespaces.pop(thread_id, None)
         self.ring.destroy_thread(namespace_id or INSTALL, thread_id)
 

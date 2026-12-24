@@ -212,9 +212,9 @@ class Connection:
 # ====================================================================== the server
 
 class Server:
-    def __init__(self, url: str, password_file: str = "", *, alone: bool = True):
-        """`alone`: refuse if another process already runs the agents of this database."""
-        self.url, self.password_file, self.alone = url, password_file, alone
+    def __init__(self, url: str, password_file: str = "", *, alone: bool = True, patience: int = 10):
+        """`alone`: refuse if another process already runs the agents of this database. `patience`: seconds to wait for an answer when connecting."""
+        self.url, self.password_file, self.alone, self.patience = url, password_file, alone, patience
         self._reading: Connection | None = None
         self._reads = threading.Lock()
         self._as: tuple[str, str] | None = None
@@ -226,7 +226,7 @@ class Server:
         more = {"password": _password(self.password_file)} if self.password_file else {}
         # Values are put into the statement by libpq's own quoting (ClientCursor) and not sent beside it: Postgres would have to guess the
         # type of each, and refuses `? IS NULL`.
-        conn = psycopg.connect(self.url, autocommit=True, cursor_factory=psycopg.ClientCursor, row_factory=_rows, connect_timeout=10,
+        conn = psycopg.connect(self.url, autocommit=True, cursor_factory=psycopg.ClientCursor, row_factory=_rows, connect_timeout=self.patience,
                                keepalives_idle=30, keepalives_interval=10, keepalives_count=3, tcp_user_timeout=30_000,
                                application_name="wardroom", **more)
         try:
@@ -245,6 +245,9 @@ class Server:
             conn.execute("SET TIME ZONE 'UTC'")
             conn.execute("SET lock_timeout TO '5s'")
             conn.execute("SET jit TO off")            # it costs more than any query here takes
+            conn.execute("SELECT set_config('synchronous_commit', 'on', false) WHERE current_setting('synchronous_commit') IN ('off', 'local')")
+            for name, seconds in (("idle", 30), ("interval", 10), ("count", 3)):          # or the server keeps a session whose machine is gone, and its lock, for hours
+                conn.execute(f"SET tcp_keepalives_{name} TO {seconds}")
         except BaseException:
             conn.close()
             raise
@@ -257,7 +260,7 @@ class Server:
             if conn.info.server_version < OLDEST * 10_000:
                 raise DatabaseError(f"The PostgreSQL server is version {conn.info.server_version // 10_000}. Wardroom needs {OLDEST} or newer.")
             until = time.monotonic() + WAIT_FOR_LOCK
-            while self.alone and not conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,)).fetchone()[0]:
+            while not self.locked(conn):
                 if time.monotonic() > until:
                     raise DatabaseError("Another Wardroom is using this database. Only one may at a time: stop it first, or give this one a database of its own.")
                 time.sleep(0.25)
@@ -265,6 +268,10 @@ class Server:
             conn.close()
             raise
         return conn
+
+    def locked(self, conn: "psycopg.Connection") -> bool:
+        """Whether this connection has the lock of the one process at work, or need not have it."""
+        return not self.alone or conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,)).fetchone()[0]
 
     def engine(self) -> Connection:
         """For the process itself, which sees everything."""

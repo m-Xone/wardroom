@@ -66,7 +66,11 @@ class Databases:
     def _fill_template(self, path: Path) -> None:
         from wardroom import postgres, upgrade
         from wardroom.db import DB
-        DB.plain_init(DB.__new__(DB), path, self.address(self.template))
+        if COPIES:
+            from wardroom import saving
+            saving.prepare(postgres.Server(self.address(self.template)))
+        else:
+            DB.plain_init(DB.__new__(DB), path, self.address(self.template))
         assert upgrade.VERSION and postgres
         self.admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=%s", (self.template,))
         self.templated = True
@@ -138,8 +142,8 @@ def take_over(databases: Databases) -> None:
         databases.open.append(self)
     DB.on_the_server = init                          # for the tests of postgres.py, which ask the server itself
 
-    def not_alone(self, url: str, password_file: str = "", *, alone: bool = False) -> None:         # tests of a restart leave the first one open
-        server(self, url, password_file, alone=alone)
+    def not_alone(self, url: str, password_file: str = "", *, alone: bool = False, patience: int = 10) -> None:         # tests of a restart leave the first one open
+        server(self, url, password_file, alone=alone, patience=patience)
     postgres.Server.__init__ = not_alone
     if COPIES:
         work_on_copies(databases)
@@ -165,6 +169,9 @@ def work_on_copies(databases: Databases) -> None:
     def saved_app(self, cfg) -> None:
         if cfg.encryption and not cfg.encryption.key_database:
             cfg = replace(cfg, encryption=replace(cfg.encryption, key_database=(databases.empty(cfg.encryption.store_path(cfg.home)), "")))
+        for before in databases.apps:                    # tests of a restart leave the first one as it is; it saves nothing any more
+            if before.cfg.home == cfg.home:
+                before.copy.end()
         app(self, cfg if cfg.database_url else replace(cfg, database_url=databases.of(cfg.home)))
         databases.apps.append(self)
     App.__init__ = saved_app

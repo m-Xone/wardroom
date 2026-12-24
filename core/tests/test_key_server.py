@@ -224,3 +224,125 @@ def test_commands_need_wardroom_stopped_and_the_present_copy(install, tmp_path, 
     saving.stopped(first.cfg).close()
     with pytest.raises(DatabaseError, match="not the present one"):
         saving.stopped(replace(first.cfg, home=tmp_path / "elsewhere"))
+
+
+# ====================================================================== what a review found
+
+@on_a_server
+def test_a_thread_is_not_deleted_while_its_key_cannot_be(install, monkeypatch):
+    app = install()
+    thread = app.store.create_thread(WORD)["id"]
+    app.store.add_message(thread, "user", WORD)
+    store = app.db.seal.ring.store
+    with monkeypatch.context() as m:
+        def away(*a):
+            raise KMSUnavailable("the key database does not answer")
+        m.setattr(store, "destroy_scope", away)
+        with pytest.raises(KMSUnavailable):
+            asyncio.run(app.delete_thread(thread))
+    assert app.store.thread_row(thread)["title"] == WORD
+    asyncio.run(app.delete_thread(thread))
+    assert store.data_keys("local", "thread", thread) == [] and app.db.val("SELECT COUNT(*) FROM main.threads") == 0
+
+
+@on_a_server
+def test_a_key_server_that_is_away_is_not_asked_by_everybody_in_turn(keys, monkeypatch):
+    store, asked = keys(), []
+
+    def away():
+        import psycopg
+        asked.append(1)
+        raise psycopg.OperationalError("timed out")
+    real = store._conn._connect
+    monkeypatch.setattr(store._conn, "_connect", away)
+    store._conn._real.close()
+    for _ in range(20):
+        with pytest.raises(KMSUnavailable):
+            store.user("ann")
+        with pytest.raises(KMSUnavailable):
+            store.drop_fact("x")
+    assert len(asked) <= 2
+    monkeypatch.setattr(store._conn, "_connect", real)
+    store._away = 0.0                              # the moment has passed
+    assert store.user("ann") is None
+
+
+@on_a_server
+def test_moving_keys_while_the_server_is_away(keys, monkeypatch):
+    import psycopg
+    store = keys()
+
+    def away():
+        raise psycopg.OperationalError("refused")
+    monkeypatch.setattr(store._server, "_open", away)
+    with pytest.raises(KMSUnavailable):
+        with store.moving_keys():
+            pass
+
+
+@on_a_server
+def test_a_destroyed_key_is_not_in_the_tables_file(keys, _databases):
+    """In each place on a page: read from the file itself, which only a superuser of the server can."""
+    from psycopg.conninfo import make_conninfo
+    import psycopg
+    store = keys()
+    for i in range(4):
+        store.add_user(f"u{i}", f"k{i}", f"wrapped-user-{i}-" + "x" * 40, None)
+        store.add_data_key(f"u{i}", "thread", f"t{i}", f"k{i}", f"d{i}", f"wrapped-data-{i}-" + "y" * 40, replacing=False)
+    name = store._conn.execute("SELECT current_database()").fetchone()[0]
+
+    def content() -> bytes:
+        with psycopg.connect(make_conninfo(helpers_postgres.URL, dbname=name), autocommit=True) as admin:
+            admin.execute("CHECKPOINT")
+            return b"".join(bytes(admin.execute("SELECT pg_read_binary_file(pg_relation_filepath(%s))", (f"wardroom_keys.{t}",)).fetchone()[0]) for t in ("users", "data_keys"))
+    assert b"wrapped-user-3" in content() and b"wrapped-data-0" in content()
+    for i in (3, 0):
+        store.destroy_user(f"u{i}")
+        if store._tidying:                         # something else on the server was in the way
+            store._tidying.join(30)
+        left = content()
+        assert f"wrapped-user-{i}".encode() not in left and f"wrapped-data-{i}".encode() not in left and b"wrapped-data-1" in left
+
+
+def test_the_unlock_service_goes_by_the_file_that_is_there(tmp_path):
+    """Wardroom may make its working copy again beside a running unlock service, which must not go by who was an administrator before."""
+    import os
+    import sqlite3
+
+    from wardroom.unlock.service import Unlock
+    path = tmp_path / "wardroom.db"
+
+    def make(role: str, at: Path) -> None:
+        conn = sqlite3.connect(at)
+        conn.execute("CREATE TABLE users (id TEXT, role TEXT)")
+        conn.execute("INSERT INTO users VALUES ('ann', ?)", (role,))
+        conn.commit()
+        conn.close()
+    make("admin", path)
+    service = Unlock.__new__(Unlock)
+    service.db_path, service._views, service._main, service._file = path, {}, None, None
+    closed = []
+    assert service._main_one("SELECT role FROM users") == {"role": "admin"}
+    service._views["r"] = type("View", (), {"close": lambda self: closed.append(1)})()
+    make("member", tmp_path / "new.db")
+    if sys.platform == "win32":
+        service._main.close()
+    os.replace(tmp_path / "new.db", path)
+    assert service._main_one("SELECT role FROM users") == {"role": "member"} and closed == [1] and service._views == {}
+    service._main.close()
+
+
+@on_a_server
+def test_tidying_goes_on_until_nobody_can_see_what_was_deleted(keys):
+    """Somebody looks at the tables for a while, and then no more."""
+    store = keys()
+    store.add_user("ann", "k", "wrapped", None)
+    looking = store._open()
+    looking.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    looking.execute("SELECT 1 FROM pg_class LIMIT 1")
+    store.destroy_user("ann")
+    assert store._tidying is not None and store._tidying.is_alive() and store.user("ann")["state"] == "destroyed"
+    looking.execute("COMMIT")
+    looking.close()
+    store._tidying.join(30)
+    assert not store._tidying.is_alive()

@@ -3,15 +3,18 @@
 Of its own, and never the one with the data, for the reason in keystore.py: a copy of the data from last month, put back, must not bring destroyed
 keys back. Its own backups should be few and short-lived, which also goes for the log that the server keeps for restoring to a point in time.
 
-Keys are asked for when they are loaded, and not for every query, so this works on the server itself and keeps nothing here. A new key is there
+Keys are asked for when they are loaded, and whether they are still the ones when something is written. So this works on the server itself and keeps
+nothing here. While it does not answer, everybody is told so at once instead of waiting for it one after the other (`AWAY`). A new key is there
 before anything is encrypted with it, and a destroyed one is gone from there before what it opened is deleted.
 """
 from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -23,13 +26,34 @@ log = logging.getLogger("wardroom")
 PLACE = "wardroom_keys"          # the schema, by which such a database is known
 MOVING = 0x57524B53              # the advisory lock of whoever wraps or replaces keys
 TABLES = ("users", "data_keys", "facts")
+AWAY = 5.0                       # seconds after a server did not answer in which it is not asked again
+
+
+def _write_anew(conn: Any) -> bool:
+    """Whether something deleted is still there. The server says how many such rows it kept, for each table, as the first number in a detail."""
+    kept: list[int] = []
+
+    def heard(said: Any) -> None:
+        if found := re.search(r"\d+", said.message_detail or ""):
+            kept.append(int(found[0]))
+    conn.add_notice_handler(heard)
+    try:
+        conn.execute("SET client_min_messages TO info")
+        conn.execute("VACUUM (FULL, VERBOSE) users, data_keys")
+    finally:
+        conn.remove_notice_handler(heard)
+        if not conn.closed:
+            conn.execute("RESET client_min_messages")
+    return len(kept) < 2 or any(kept)
 
 
 class ServerKeyStore(KeyStore):
     def __init__(self, server: Any, beside: Path, *, create: bool = True):
         """`server`: postgres.Server. `beside`: a file name in the folder where copies of it are put (recovery_kit.py)."""
         from .. import postgres
-        self.path, self._server, self._lock = beside, server, threading.RLock()
+        self.path, self._server, self._lock, self._away = beside, server, threading.RLock(), 0.0
+        self._tidying: threading.Thread | None = None
+        self._closed = threading.Event()
         try:
             self._conn = postgres.Connection(self._open)
         except Exception as e:
@@ -49,7 +73,6 @@ class ServerKeyStore(KeyStore):
         conn = self._server._open()
         try:
             conn.execute(f"SET search_path TO {PLACE}")
-            conn.execute("SET synchronous_commit TO on")          # whatever the server's default: a key has to be safe before what it opens is written
         except BaseException:
             conn.close()
             raise
@@ -98,7 +121,17 @@ class ServerKeyStore(KeyStore):
                     raise KMSUnavailable("the key database went away while keys were being changed") from e
                 raise
 
+    def _gone(self, e: Exception, what: str = "the key database does not answer") -> KMSUnavailable:
+        if self._conn._real.closed:
+            self._away = time.monotonic() + AWAY
+        return KMSUnavailable(what)
+
+    def _there(self) -> None:
+        if time.monotonic() < self._away:
+            raise KMSUnavailable("the key database did not answer a moment ago")
+
     def _begin(self) -> None:
+        self._there()
         for again in (True, False):
             try:
                 self._conn.execute("BEGIN")
@@ -107,22 +140,28 @@ class ServerKeyStore(KeyStore):
             except sqlite3.OperationalError as e:
                 self._conn.execute("ROLLBACK")
                 if not again:
-                    raise KMSUnavailable("the key database does not answer") from e
+                    raise self._gone(e) from e
 
     def _rows(self, sql: str, *params) -> list:
         with self._lock:
+            if not self._conn._begun:
+                self._there()
             for again in (True, False):          # a connection that nobody used for a while may be gone without a word
                 try:
                     return self._conn.execute(sql, params).fetchall()
                 except sqlite3.OperationalError as e:
                     if self._conn._begun or not again:
-                        raise KMSUnavailable("the key database does not answer") from e
+                        raise self._gone(e) from e
         raise AssertionError
 
     @contextmanager
     def moving_keys(self) -> Iterator[bool]:
         """On a connection of its own: the same one could take the lock twice."""
-        conn = self._server._open()
+        import psycopg
+        try:
+            conn = self._server._open()
+        except psycopg.Error as e:
+            raise KMSUnavailable("the key database does not answer") from e
         try:
             yield conn.execute("SELECT pg_try_advisory_lock(%s)", (MOVING,)).fetchone()[0]
         finally:
@@ -137,12 +176,37 @@ class ServerKeyStore(KeyStore):
         self._overwrite()
 
     def _overwrite(self) -> None:
-        """What was deleted is only marked as such until the server tidies up, so it is asked to. What it does not reach, says docs/SHARED.md."""
+        """What was deleted stays in the table's file until that is written anew, so it is, which for tables as small as these takes a moment. The
+        server still keeps a row that other work on it could be looking at, and says so: then it is done again beside whatever is going on. What
+        that does not reach, says docs/SHARED.md."""
         try:
             with self._lock:
-                self._conn.execute("VACUUM users, data_keys")
-        except sqlite3.Error as e:
-            log.warning("the key database could not be tidied after keys were destroyed, and does it by itself later: %s", e)
+                left = _write_anew(self._conn._real)
+        except Exception as e:
+            log.warning("the key database could not be tidied after keys were destroyed. It is tried again: %s", e)
+            left = True
+        if left and not (self._tidying and self._tidying.is_alive()):
+            self._tidying = threading.Thread(target=self._tidy, name="key tidying", daemon=True)
+            self._tidying.start()
+
+    def _tidy(self) -> None:
+        for pause in (0.2, 0.5, 1, 2, 5, 10, 30, 60, 300, 600, 1800, 3600):
+            if self._closed.wait(pause):
+                return
+            try:
+                conn = self._open()
+                try:
+                    if not _write_anew(conn):
+                        return
+                finally:
+                    conn.close()
+            except Exception as e:
+                log.info("tidying the key database: %s", e)
+        log.warning("destroyed keys may still be in the files of the key database, because something there has been open for hours. `VACUUM FULL` in it removes them")
+
+    def close(self) -> None:
+        self._closed.set()
+        super().close()
 
     def copy_to(self, target: Path) -> None:
         os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))

@@ -469,13 +469,15 @@ class App:
                 tell(thread_id)
             except (CryptoError, NotFound) as e:
                 self.log.error("deleting %s, whoever waited for it could not be told: %s", thread_id, e)
+        if self.db.seal:                 # first, and while the key database is away not at all: cut off after this, the next start deletes the rest
+            self.db.seal.forget_thread(namespace, thread_id)
         with self.db.tx():
             drop_thread(self.db.conn, thread_id)
             self.db.forget()
         self.history.forget(agent_ids)
         self.provider.forget_sessions(agent_ids)
         if self.db.seal:                 # at once: whatever is still said about it belongs to nobody, and is under no key of its own
-            self.db.seal.forget_thread(namespace, thread_id)
+            self.db.seal._namespaces.pop(thread_id, None)
             self.db.run("DELETE FROM events WHERE thread_id=?", thread_id)
         await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
         self.events.emit("thread.deleted", {"thread_id": thread_id}, to=namespace)

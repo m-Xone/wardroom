@@ -141,8 +141,8 @@ five shares on paper, of which any three together make it. All commands are run 
 `WARDROOM_DATABASE_PASSWORD_FILE` and `WARDROOM_KEY_DATABASE_PASSWORD_FILE` name. Begin with empty databases: an install that keeps its data in files is
 not moved, and what a server has unencrypted cannot be encrypted afterwards.
 
-* **Back them up apart.** Keep backups of the keys for a few days only, and those of the data as long as you like. Destroying somebody's keys removes
-  them from the database at once, but not from its backups, nor from the log that the server keeps for restoring to a point in time.
+* **Back them up apart**, and delete backups of the keys after 30 days, as above. Those of the data you can keep as long as you like. Destroying somebody's keys removes
+  them from the database at once, but not from its backups, from the log that the server keeps for restoring to a point in time, or from free space on its disk.
   Until those are gone, whoever has them *and* the organization key can still open what those keys opened.
 * **Putting a backup of the data back:** stop Wardroom, delete the folder `copy` in its data folder, restore the database, start Wardroom.
 * **The organization key** is where it was: in Vault, or in a file on this machine, which then has to be backed up from here.

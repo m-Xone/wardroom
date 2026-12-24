@@ -19,10 +19,12 @@ import signal
 import sqlite3
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import postgres, upgrade
+from .secretfile import only_one
 
 if TYPE_CHECKING:
     from .db import DB
@@ -72,6 +74,7 @@ class Saver:
         self.done = done                           # everything up to this change is on the server
         self.trouble: Exception | None = None
         self.batches = self.rows = 0
+        self._whole = False                        # the next batch is everything there is, instead of whatever the server has
         self._waiting: list[tuple[int, asyncio.AbstractEventLoop, asyncio.Future]] = []
         self._lock, self._wake, self._stop = threading.Lock(), threading.Event(), False
         self._shape = {t: columns(conn, t) for t in tables(conn)}
@@ -115,17 +118,17 @@ class Saver:
             last = self._stop
             try:
                 if there is None or there.closed:
-                    there = self.server._engine()
+                    there = self._again(mine)
                 if self._batch(mine, there):
                     looked = time.monotonic()
                 elif time.monotonic() - looked > LOOK:
                     looked = time.monotonic()
                     if there.execute("SELECT worker FROM wr_worker").fetchone()[0] != self.worker:
                         raise Fenced("another worker has taken over")
-            except (Fenced, upgrade.DatabaseError) as e:          # the second: the lock is somebody else's now
-                self._fail(e if isinstance(e, Fenced) else Fenced(str(e)))
+            except Fenced as e:
+                self._fail(e)
                 return
-            except psycopg.OperationalError as e:          # the server is away: the changes stay noted, and whoever waits goes on waiting
+            except (psycopg.OperationalError, upgrade.DatabaseError) as e:          # the server is away, or its password: the changes stay noted, and whoever waits goes on waiting
                 log.warning("saving waits for the database server: %s", e)
                 if there is not None:
                     there.close()                          # it may be half way through a batch
@@ -141,6 +144,29 @@ class Saver:
                 there.close()
                 mine.close()
                 return
+
+    def _again(self, mine: sqlite3.Connection) -> Any:
+        """A new connection after one was lost. It needs the lock, which the server may keep for a while for the session that is gone."""
+        import psycopg
+        there = self.server._open()
+        try:
+            worker, saved = there.execute("SELECT worker, saved FROM wr_worker").fetchone()
+            if worker != self.worker:
+                raise Fenced("another worker has taken over")
+            if not self.server.locked(there):
+                raise psycopg.OperationalError("the lock is still with the connection that was lost")
+            if saved < self.done:
+                log.warning("the database server has less than it had confirmed, as after a change to a standby that was behind. Everything is saved there again")
+                mine.execute("BEGIN IMMEDIATE")
+                note_all(mine)
+                mine.execute("COMMIT")
+                self._whole = True
+        except BaseException:
+            if mine.in_transaction:
+                mine.execute("ROLLBACK")
+            there.close()
+            raise
+        return there
 
     def _fail(self, e: Exception) -> None:
         self._answer(self.done, e)
@@ -171,6 +197,7 @@ class Saver:
             self._send(there, noted, found, top)
         except errors.DivisionByZero:
             raise Fenced("another worker has taken over") from None
+        self._whole = False
         self.batches += 1
         self.rows += sum(map(len, noted.values()))
         self._answer(top, None)
@@ -182,6 +209,9 @@ class Saver:
     def _send(self, there: Any, noted: dict, found: dict, top: int) -> None:
         with there.pipeline(), there.transaction():
             there.execute("UPDATE wr_worker SET saved=%s, filled=1 WHERE worker=%s", (top, self.worker))         # taking over waits for this transaction
+            for t in self._shape if self._whole else ():
+                if t not in ONLY_ADDED_TO:
+                    there.execute(f"DELETE FROM {t}")
             for t, numbers in noted.items():          # all of them go first: two rows may have changed names with each other
                 if t not in ONLY_ADDED_TO:
                     there.execute(f"DELETE FROM {t} WHERE {self._number(t)} = ANY(%s)", (list(numbers),))
@@ -216,6 +246,11 @@ class Saver:
 def prepare(server: postgres.Server) -> None:
     """Wardroom's tables, numbered by the working copy, and who writes."""
     from .db import DB
+    looking = server._open()
+    try:
+        fresh = looking.execute("SELECT to_regclass('main.wardroom_facts')").fetchone()[0] is None
+    finally:
+        looking.close()
     made = DB.__new__(DB)
     DB.__init__(made, Path(), server.url, server.password_file)
     conn = made.conn
@@ -224,11 +259,12 @@ def prepare(server: postgres.Server) -> None:
         if conn.execute("SELECT to_regclass('main.wr_worker')").fetchone()[0] is None:
             for t in made.tables():
                 conn._real.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS wr_{t}_rowid ON main.{t} (rowid)")
-                if t not in ONLY_ADDED_TO:
+                if fresh and t not in ONLY_ADDED_TO:
                     conn._real.execute(f"DELETE FROM main.{t}")          # what making the tables put there: the working copy has its own
             conn._real.execute("CREATE TABLE main.wr_worker (only_one INT PRIMARY KEY DEFAULT 1 CHECK (only_one = 1), worker BIGINT NOT NULL, saved BIGINT NOT NULL DEFAULT 0, "
                                "filled INT NOT NULL DEFAULT 0, name TEXT NOT NULL)")
-            conn._real.execute("INSERT INTO main.wr_worker (worker, name) VALUES (0, gen_random_uuid()::text)")
+            # A Wardroom that asked the server itself, for one version, may have worked with it: then what is there is loaded like any other
+            conn._real.execute("INSERT INTO main.wr_worker (worker, name, filled) VALUES (0, gen_random_uuid()::text, %s)", (int(not fresh),))
         conn.execute("COMMIT")
     finally:
         made.close()
@@ -295,9 +331,9 @@ def stopped(cfg, copy: bool = True) -> Any:
         return None
     server = postgres.Server(cfg.database_url, cfg.database_password_file)
     try:
-        there = server._engine()
-    except upgrade.DatabaseError:
-        raise upgrade.DatabaseError("Wardroom is running. Stop it first.") from None
+        there = server.engine()._real
+    except upgrade.DatabaseError as e:
+        raise upgrade.DatabaseError("Wardroom is running. Stop it first." if "Another Wardroom" in str(e) else str(e)) from None
     if copy and not still_good(cfg.db_path, there):
         there.close()
         raise upgrade.DatabaseError("The copy of the database here is not the present one. Start Wardroom on this machine and stop it again, then repeat this.")
@@ -312,16 +348,34 @@ class Copy:
         self.path, self.server = path, postgres.Server(url, password_file)
         self.saver: Saver | None = None
         self._new = self._started = False
-        prepare(self.server)
-        try:
-            self._there = self.server._engine()
-        except psycopg.Error as e:
-            raise upgrade.DatabaseError(f"The database server cannot be used: {e}") from None
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._again = self._still_good()
-        if not self._again:
-            for end in ("", "-wal", "-shm"):
-                path.with_name(path.name + end).unlink(missing_ok=True)
+        self._folder = self._only_here()
+        try:
+            prepare(self.server)
+            self._there = self.server._engine()
+            self._again = self._still_good()
+            if not self._again:
+                for end in ("", "-wal", "-shm"):
+                    path.with_name(path.name + end).unlink(missing_ok=True)
+        except BaseException as e:
+            self._folder.close()
+            if isinstance(e, psycopg.Error):
+                raise upgrade.DatabaseError(f"The database server cannot be used: {e}") from None
+            if isinstance(e, PermissionError):             # Windows: a file that somebody has open
+                raise upgrade.DatabaseError(f"The working copy has to be made again, and another program has {path} open. Stop the unlock service, then start again.") from None
+            raise
+
+    def _only_here(self) -> ExitStack:
+        """The folder is one process's, also while the server cannot say who is at work: two would write to one file, each for the other."""
+        until = time.monotonic() + postgres.WAIT_FOR_LOCK
+        while True:
+            held = ExitStack()
+            if held.enter_context(only_one(self.path.parent / ".lock")):
+                return held
+            held.close()
+            if time.monotonic() > until:
+                raise upgrade.DatabaseError("Another Wardroom is using this data folder. Stop it first.")
+            time.sleep(0.2)
 
     def _still_good(self) -> bool:
         return still_good(self.path, self._there)
@@ -358,6 +412,7 @@ class Copy:
         if self._started:
             self.saver.stop()
         self._there.close()
+        self._folder.close()
 
     async def saved(self) -> None:
         await self.saver.saved()
@@ -372,5 +427,6 @@ class Copy:
 
     def end(self) -> None:
         self.saver.stop()
+        self._folder.close()
         if self.saver.trouble:
             log.error("the last changes were not saved: %s", self.saver.trouble)
