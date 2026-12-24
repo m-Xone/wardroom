@@ -176,6 +176,7 @@ export const api = {
   leaveNamespace: (id) => post(`/namespaces/${enc(id)}/leave`),
   users: () => get('/users'),
   people: () => get('/people'),
+  accessNotices: () => get('/access'),
   // the security watch (docs/API.md §1.12); `…ForAll` and the record are for administrators
   watch: () => get('/watch'),
   watchFinding: (id) => get(`/watch/findings/${enc(id)}`),

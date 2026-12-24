@@ -49,6 +49,7 @@ class Config:
     public_url: str = ""        # of a shared install (shared.py): the address browsers use
     apps_url: str = ""          # ... where its hosted apps are: <id>.<this host>. "": there are none (hosting.py)
     oidc: Any = None            # ... and its sign-in provider, an oidc.OidcConfig. None: a local install
+    unlock_url: str = ""        # ... and the origin of its unlock service (unlock/), where /auth/unlock hands administrators over. "": none
 
     @property
     def db_path(self) -> Path:
@@ -109,7 +110,13 @@ def load() -> Config:
         public_url=shared[0] if shared else "",
         apps_url=apps_url,
         oidc=shared[1] if shared else None,
+        unlock_url=_unlock_url(shared[0]) if shared and env("WARDROOM_UNLOCK_URL") else "",
     )
+
+
+def _unlock_url(public: str) -> str:
+    from .unlock import unlock_origin
+    return unlock_origin(os.environ, public)
 
 
 def _flag(value: str) -> bool | None:

@@ -28,6 +28,7 @@ from .crypto import CryptoError, KMSUnavailable
 from .db import APP_LIMITS, EVERYONE, SHARED_LIMITS, day_start, dumps
 from .memory_outline import memory_outline
 from .namespaces import listing
+from .supervised import notices
 from .orchestrator import OrchestrationError
 from .own_keys import ORGANIZATION
 from .sandbox import SandboxError, confine
@@ -454,6 +455,14 @@ def create_app(cfg: Config) -> FastAPI:
     async def attention_route(v: Viewer = Depends(routes.viewer)):
         """Where the user is needed, across every thread that is not archived (docs/API.md §1.3)."""
         return attention(v)
+
+    @routes.get("/access", USER)
+    async def access_notices(v: Viewer = Depends(routes.viewer)):
+        """Supervised access to the caller's namespaces, newest first (supervised.py): `[{id, kind: open | ended | emergency | reviewed, for_admins,
+        namespace_id, at, ends_at, ended_at, review_due, by: {id, name}, approved_by, emergency, reason, scope: {namespace, thread}, export, held,
+        reviewed, opened: [{table, id, at, thread_id, title}], mail: {open | ended | emergency: "sent" or why not}}]`. Administrators also get
+        the emergency unlocks. Nothing here opens anything: that is the unlock service's, under /unlock/."""
+        return notices(v)
 
     @routes.get("/missions/{mission_id}", MEMBER)
     async def get_mission(mission_id: str, v: Viewer = Depends(routes.viewer)):

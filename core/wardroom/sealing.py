@@ -83,6 +83,7 @@ COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "watch_log": (("reason",), UID, "thread_id"),
     "watch_decoys": (("seed",), ("thread_id",), "thread_id"),
     "people_log": (("reason",), UID, "about_id"),          # under the install's own key: it stays when that person's is destroyed
+    "access_notices": (("details", "mail"), ID, "namespace_id"),       # written by the unlock service; for administrators under the install's key
 }
 
 

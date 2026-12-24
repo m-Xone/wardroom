@@ -19,9 +19,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 import secrets
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -31,6 +33,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from .oidc import ConfigError, OidcConfig, SignInError, is_loopback, usable_url
 from .sealing import not_practised
+from .sessions import hash_of
 from .signin import HEADERS, SESSION_COOKIE, SignIn, read_cookies
 
 if TYPE_CHECKING:
@@ -174,6 +177,44 @@ def mount(api: FastAPI, core: "App", access: SharedAccess) -> None:
         gone = await signin.sign_out(cookies_of(request))
         return answer(JSONResponse({"location": gone.location if gone.location != "/" else "/auth/signed-out"}), gone.cookies)
 
+    @api.get("/auth/unlock")
+    async def to_unlock(request: Request, n: str = ""):
+        """Administrators only: over to the unlock service, which is at an origin of its own, with a ticket good for a minute and once.
+        The hand-over begins there (/unlock/sign-in), which puts a value in a cookie of its own and sends its hash here as `n`: the ticket
+        then works in that browser alone. A link from anywhere can bring a browser here, so nothing is made on this request: a page of this
+        origin asks first, and only its own form, sent from here (the Origin is checked for every change), makes the ticket."""
+        refused = unlock_refused(request, n)
+        if refused:
+            return refused
+        name = core.store.user_name(access.user(request)["id"])
+        body = (f"Go on to the unlock service as {html.escape(name)}? Only if you began this yourself, just now: somebody else's link would sign you in "
+                "there as somebody else.")
+        return answer(HTMLResponse(PAGE.replace('<p><a href="{at}">{link}</a></p>', f'<form method="post" action="/auth/unlock?n={n}">'
+                                                '<button type="submit">Go on</button></form>').format(title="Supervised access", text=body)), ())
+
+    @api.post("/auth/unlock")
+    async def unlock_ticket(request: Request, n: str = ""):
+        refused = unlock_refused(request, n)
+        if refused:
+            return refused
+        user = access.user(request)
+        ticket = secrets.token_urlsafe(32)
+        core.db.run("DELETE FROM unlock_tickets WHERE expires<?", time.time())
+        core.db.run("INSERT INTO unlock_tickets (hash, user_id, expires, nonce, session) VALUES (?, ?, ?, ?, ?)", hashlib.sha256(ticket.encode()).hexdigest(),
+                    user["id"], time.time() + 60, n, hash_of(request.cookies.get(SESSION_COOKIE, "")))
+        return answer(RedirectResponse(f"{core.cfg.unlock_url}/unlock/hand-over?ticket={ticket}", 303), ())
+
+    def unlock_refused(request: Request, n: str) -> Response | None:
+        if not core.cfg.unlock_url:
+            return answer(page("Supervised access", "No unlock service is set up for this install (WARDROOM_UNLOCK_URL).", "Back", 404), ())
+        if not re.fullmatch(r"[0-9a-f]{64}", n):
+            return answer(RedirectResponse(f"{core.cfg.unlock_url}/unlock/sign-in", 303), ())
+        user = access.user(request)
+        if not user:
+            return answer(RedirectResponse("/auth/sign-in?" + urlencode({"to": f"/auth/unlock?n={n}"}), 303), ())
+        if user["role"] != "admin":
+            return answer(page("Supervised access", "Only administrators use the unlock service.", "Back", 403), ())
+        return None
     @api.get("/auth/app")
     async def open_app(request: Request, app: str = "", state: str = "", to: str = "/"):
         """On the way into a hosted app (hosting.py). What it answers is the same for one that does not exist and one that is not for

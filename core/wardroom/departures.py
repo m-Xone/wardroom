@@ -84,11 +84,11 @@ def clear(conn: sqlite3.Connection, user_id: str) -> tuple[int, int]:
         drop_thread(conn, thread)
     conn.execute("DELETE FROM main.memory_events WHERE memory_id IN (SELECT id FROM main.memory WHERE namespace_id=?)", (user_id,))
     memory = conn.execute("DELETE FROM main.memory WHERE namespace_id=?", (user_id,)).rowcount
-    for table in ("memory_log", "requests", "goal_parts", "goals", "members"):
+    for table in ("memory_log", "requests", "goal_parts", "goals", "members", "access_notices"):           # the unlock service's own record and the log outside keep theirs
         conn.execute(f"DELETE FROM main.{table} WHERE namespace_id=?", (user_id,))
     # Their apps are closed with this, and Stoa removes them with their data as soon as it can (hosting.py). What says so is the row.
     conn.execute("UPDATE main.apps SET gone_at=?, thread_id=NULL, name='', description=NULL WHERE namespace_id=? AND gone_at IS NULL", (stamp_now(), user_id))
-    for table in ("user_settings", "sessions", "legal_holds", "own_keys", "thread_reads", "app_people", "app_told", "visits"):
+    for table in ("user_settings", "sessions", "legal_holds", "own_keys", "thread_reads", "app_people", "app_told", "visits", "unlock_tickets"):
         conn.execute(f"DELETE FROM main.{table} WHERE user_id=?", (user_id,))
     conn.execute("DELETE FROM main.events WHERE owner_id=?", (user_id,))
     conn.execute("DELETE FROM main.namespaces WHERE id=? AND kind='private'", (user_id,))

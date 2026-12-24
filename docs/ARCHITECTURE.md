@@ -583,7 +583,9 @@ all the same because parts of macOS and many programs rest on the same mechanism
   model, its name, the macOS version) can be read too.
 * *Limits*, kept by a guard outside the sandbox (`basic_mac_guard.py`): the time, 256 processes, and 8 GB of memory or
   half of what the Mac has, for all processes of a command together. The guard looks ten times a second, so a command can be
-  over a limit for a moment. Two kinds of memory are not counted: files that a program maps, and memory that several
+  over a limit for a moment. macOS counts processes for the whole account, so a command can start no more once the
+  account has 512 more than when it began, whoever started them: with many large builds side by side one may fail with
+  "Resource temporarily unavailable". Two kinds of memory are not counted: files that a program maps, and memory that several
   processes share once the one that filled it has ended. When a command ends, everything it started is ended with it, also
   what tried to get away; a Mac has no container that could be closed, so the processes are found by a mark in their rules
   that they cannot take off. The guard ends the command too if Wardroom is gone, and what a crash of the guard itself leaves
@@ -1016,6 +1018,24 @@ Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shar
   as destroyed is never missing: what an older database still has under it is deleted at the start.
 * **What is committed while the key store or files change along with it** goes inside `sealing.on_disk`. Otherwise the database may lose its last moments when the
   power goes, and the others not.
+
+### Supervised access
+
+The only way an administrator reads somebody's content is `unlock/`, a process of its own (`python -m wardroom.unlock serve`) with its own
+database, its own credential for the key service and an origin of its own (`WARDROOM_UNLOCK_URL`), so that no script of the main web app can
+reach it; `/auth/unlock` hands an administrator over with a one-time ticket (`unlock_tickets`). The main server has no route that shows content to
+an administrator, and gets none.
+
+* **Signatures** (`unlock/webauthn.py`): security keys, checked with `cryptography` alone. Attestation `none`, ES256 and EdDSA, user present
+  and verified, a counter that never goes back. The challenge is the SHA-256 of the act in its one spelling, so a signature says what it is for.
+  Acts are prepared by the service (`/unlock/api/drafts`) and carried out once their signature holds (`/unlock/api/sign`); the signature is
+  stored and the draft used up before anything waits. A new key is pending until another administrator's key vouches for it.
+* **Order**: check, log, tell, open. The log outside (`unlock/outlog.py`) has to name an entry's hash before it counts; entries are chained and go
+  out in order, so one that was not confirmed holds up everything after it. Ending access needs no log: it takes nothing away from anybody.
+* **The view** (`unlock/view.py`) is the main database opened read-only, every table a view of what is in scope, as in `viewer.py`. Under that,
+  the function that decrypts asks whose key a value is under before anything is unwrapped and refuses any other. Only listed columns are selected.
+* **Telling people**: the service writes `access_notices`, its only table in the main database, encrypted under the namespace's own key, and
+  mails the members (`mail.py`). `supervised.py` reads the notices through the caller's view for Settings and for needs-you.
 
 ### Namespaces and owners
 

@@ -55,6 +55,14 @@ export function attentionWords(item) {
       return { label: 'hold released', text: item.detail, href: links.settings('people') };
     case 'leaving':
       return { label: 'private data', text: `${item.title}. ${item.detail}`, href: links.settings('people') };
+    case 'access_open':
+      return { label: 'an administrator can read', text: `${item.title}: ${item.detail}`, href: links.settings('supervised') };
+    case 'access_read':
+      return { label: 'an administrator read', text: `${item.title}. ${item.detail}`, href: links.settings('supervised') };
+    case 'emergency_review':
+      return { label: 'emergency unlock', text: `${item.title}. ${item.detail}`, href: '/auth/unlock' };
+    case 'security_key':
+      return { label: 'security key', text: `${item.title}. ${item.detail}`, href: links.settings('supervised') };
     case 'watch':
       return { label: item.held ? 'agent paused by the watch' : 'agent to look at', text: `${item.title}. ${item.detail}`, href: item.finding_id ? links.watch(item.finding_id) : links.watch() };
     case 'watch_budget':

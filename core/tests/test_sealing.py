@@ -31,7 +31,7 @@ FILE = sealing.Encryption("file")
 WORD = "zebrafinch"
 # Text columns that are left readable, and hold nothing anybody wrote: ids, times, states, models, names the system gives.
 READABLE = {
-    "settings": "key value", "users": "id issuer subject email name role status created_at last_seen_at disabled_at data_until data_destroyed_at data_due_at data_moved_at", "people_log": "at by_id what about_id uid", "legal_holds": "user_id set_by set_at", "sessions": "id_hash user_id", "thread_reads": "user_id thread_id",
+    "settings": "key value", "access_notices": "id namespace_id audience grant_id kind at ends_at ended_at due_at", "unlock_tickets": "hash user_id nonce session", "users": "id issuer subject email name role status created_at last_seen_at disabled_at data_until data_destroyed_at data_due_at data_moved_at", "people_log": "at by_id what about_id uid", "legal_holds": "user_id set_by set_at", "sessions": "id_hash user_id", "thread_reads": "user_id thread_id",
     "namespaces": "id kind created_by created_at", "members": "user_id namespace_id role added_at",
     "requests": "id namespace_id from_thread_id from_agent_id from_mission_id to_thread_id status mission_id created_at answered_at finished_at part_id",
     "goals": "id namespace_id thread_id status created_by created_at finished_at",
@@ -116,7 +116,7 @@ def test_nothing_that_was_written_is_in_the_database(tmp_path):
     close(app)
     found = {(t, c) for t, rows in raw(app.cfg.db_path).items() for r in rows for c, v in r.items() if WORD in str(v)}
     assert found == {("users", "name"), ("sandboxes", "name"), ("sandboxes", "container"), ("bus", "from_name"), ("egress_log", "host"), ("egress_log", "reason"),
-                     ("jobs", "log_path"), ("sessions", "id_hash"), ("visits", "id_hash"), ("visits", "session_hash")}         # what the test puts there; the service never puts content there
+                     ("jobs", "log_path"), ("sessions", "id_hash"), ("visits", "id_hash"), ("visits", "session_hash"), ("unlock_tickets", "hash")}         # what the test puts there; the service never puts content there
     for table, (columns, _, _) in sealing.COLUMNS.items():
         for r in raw(app.cfg.db_path)[table]:
             assert all(r[c] in (None, *sealing.EMPTY) or r[c].startswith("wr-enc:1:") for c in columns), table

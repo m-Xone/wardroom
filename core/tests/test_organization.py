@@ -32,6 +32,8 @@ from test_pipeline import until  # noqa: E402
 from test_recovery_kit import People, run  # noqa: E402
 from test_sealing import FILE, holds, told  # noqa: E402
 from test_shared import PUBLIC, Browser, Install  # noqa: E402
+from test_unlock import UNLOCK, Clock, Setup, beside, handed_over  # noqa: E402
+from test_unlock_parts import Collector  # noqa: E402
 
 PEOPLE = max(6, int(os.environ.get("WARDROOM_TEST_PEOPLE", "12")))
 TEAMS = {"Payments": 0.34, "Research": 0.34, "Website": 0.34, "Everybody": 1.0}         # and the share of people in each
@@ -56,6 +58,7 @@ class Organization:
         self.let_in: dict[str, set[str]] = {}         # name -> addresses of apps they were added to
         self.keys: dict[str, str] = {}                # name -> their own API key
         self.settings = replace(FILE, recovery_key=self.public)
+        self.admins = 1                               # the first this many people are administrators
 
     @asynccontextmanager
     async def open(self, running: bool = True):
@@ -63,7 +66,7 @@ class Organization:
         async with app_host(self.tmp / "stoa") as host, provider(self.tmp, time.time) as (fake, oidc):
             fake_issuer = "http://127.0.0.1"                       # the provider has another port each time, and people are its subjects
             cfg = with_apps(replace(config.load(), home=self.tmp / "home", llm_mode="mock", docker="none", sandbox_mode="off",
-                                    public_url=PUBLIC, oidc=oidc, encryption=self.settings), host)
+                                    public_url=PUBLIC, oidc=oidc, encryption=self.settings, unlock_url=UNLOCK), host)
             self.cfg = cfg
             api = api_module.create_app(cfg)
             it, self.core = Install(api, fake), api.state.core
@@ -80,7 +83,7 @@ class Organization:
             self.core.db.run("UPDATE users SET issuer=? WHERE issuer LIKE ?", fake.issuer, fake_issuer + "%")
             try:
                 for n, name in enumerate(self.names):
-                    self.browsers[name] = await it.sign_in({"sub": f"p{n}", "name": name, "email": f"p{n}@example.com", "groups": ["wardroom-admins"] if n == 0 else []})
+                    self.browsers[name] = await it.sign_in({"sub": f"p{n}", "name": name, "email": f"p{n}@example.com", "groups": ["wardroom-admins"] if n < self.admins else []})
                 self.declared = api.state.routes.declared
                 if running:
                     await self.core.start()
@@ -482,3 +485,80 @@ def test_an_organization_at_work(organization, monkeypatch, caplog):
             await org.quiet()
             org.every_row_is_where_it_belongs()
     asyncio.run(second_day())
+
+
+def test_supervised_access_opens_exactly_what_was_approved_and_then_nothing(organization, caplog):
+    """Two administrators open one person's private namespace through the unlock service. Through it they read that and nothing else,
+    by any kind, search or export; through the main server, by any route, the event stream or the files, they read nothing of it, as
+    before; afterwards nothing at all; and every record that was shown is in the log outside, and in what the person is told."""
+    caplog.set_level(logging.INFO)
+    org = organization
+    org.names, org.admins = org.names[:6], 2
+
+    async def day():
+        async with org.open():
+            await org.found()
+            await org.work()
+            first, second = org.names[:2]
+            target = next(n for n in org.names[2:] if org.ids[n] in {r["user_id"] for r in org.core.db.all("SELECT user_id FROM members")})
+            space, word = org.ids[target], org.word[org.ids[target]]
+            others = set(org.word.values()) - {word}
+            before = {name: (await org.look(name))[0] for name in (first, second)}
+            async with Collector() as sink:
+                s, clock = Setup(), Clock()
+                s.unlock, s.app, ring = beside(org.cfg, org.tmp / "unlock", sink.url, None, clock)
+                s.sink, s.keys = sink, {}
+                s.u = {"root": await handed_over(org.browsers[first], s.app), "rita": await handed_over(org.browsers[second], s.app)}
+                try:
+                    for name in s.u:
+                        assert (await s.register(name))[0] == 200
+                    asked = (await s.act("root", {"act": "request", "namespace_id": space, "minutes": 60, "export": True, "reason": "A complaint about their work"}))[1]
+                    assert (await s.act("rita", {"act": "approve", "request": asked["id"]}))[1]["status"] == "open"
+                    token = (await s.act("root", {"act": "view", "request": asked["id"]}))[1]["view"]
+                    shown, seen = [], set()
+                    async with org.browsers[first].stream() as (live, _):
+                        for kind in (await s.read("root", token, "kinds"))[1]["kinds"]:
+                            status, got = await s.read("root", token, "rows", kind=kind)
+                            assert status == 200, got
+                            shown += got["rows"]
+                        for query in [word, "zq", *sorted(others)]:
+                            shown += (await s.read("root", token, "search", q=query))[1]["rows"]
+                        exported = (await s.read("root", token, "export"))[1]["rows"]
+                        shown += exported
+                        await org.do(target, "POST", "/api/threads", {"message": f"quick: one more about {word}"})          # while it is open, and watched
+                        await org.quiet()
+                        for name in (first, second):                       # the main server is as it was for them, route by route
+                            assert (await org.look(name))[0] == before[name], name
+                            await org.try_others(name)
+                        for thread in [r["id"] for r in org.core.db.all("SELECT id FROM threads WHERE namespace_id=?", space)]:
+                            for path in (f"/api/threads/{thread}/files", f"/api/threads/{thread}/files/content?path=notes.md", f"/api/threads/{thread}/files/raw?path=notes.md"):
+                                status, _, text = await org.browsers[first].ask("GET", path)
+                                assert status == 404 and word not in text, path
+                        assert word not in "".join(live)
+                    for r in shown:
+                        seen |= set(MARK.findall(json.dumps(r)))
+                    assert seen == {word} and len({tuple(r["record"]) for r in exported}) == len(exported) > 10
+                    assert {r["record"][0] for r in exported} >= {"threads", "messages", "memory"}
+                    # Time is up: nothing more, by any kind.
+                    clock.t += 61 * 60
+                    for what in ("kinds", "rows", "search", "export"):
+                        assert (await s.read("root", token, what, kind="threads", q=word))[0] == 403
+                    await s.unlock.tick()
+                    records = {tuple(r) for e in s.log() if e["what"] == "records read" for r in e["records"]}
+                    assert records == {tuple(r["record"]) for r in shown}
+                    assert {tuple(r) for r in s.log()[-1]["records"]} == records and s.log()[-1]["what"] == "access ended"
+                    told = (await org.browsers[target].get("/api/access"))[1]
+                    told = [n for n in told if not n["for_admins"]]
+                    assert len(told) == 1 and {(o["table"], o["id"]) for o in told[0]["opened"]} == records
+                    assert told[0]["by"]["name"] == first and told[0]["approved_by"]["name"] == second
+                    for name in org.names:
+                        if name != target and space not in {m["namespace_id"] for m in org.core.db.all("SELECT namespace_id FROM members WHERE user_id=?", org.ids[name])}:
+                            assert [n for n in (await org.browsers[name].get("/api/access"))[1] if not n["for_admins"]] == [], name
+                    assert s.unlock.store.broken_link() is None and not s.unlock.store.unrecorded()
+                finally:
+                    s.unlock.close()
+                    ring.release()
+            return word, others
+    word, others = asyncio.run(day())
+    for w in (word, *others):                                              # nothing reached a file but what was searched for, in the service's own record
+        assert not [p for p in holds(org.tmp, w) if Path(p).parts[0] != "unlock"], w
