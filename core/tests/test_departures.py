@@ -112,7 +112,10 @@ def test_ninety_days_after_they_left(office, caplog):
     shared = app.store.create_thread("what we did", "ann", space)["id"]
     message = app.store.add_message(shared, "user", "hers, for all of us")["id"]
     threads = [r["id"] for r in db.all("SELECT id FROM threads WHERE namespace_id='ann'")]
-    bobs = {t: r for t, r in raw(app.cfg.db_path).items() if t in ("memory", "transcript", "tasks", "requests", "goals")}
+    # Bob's rows by whose they are: three letters looked for in a row are in its encrypted text by chance, once in a few thousand runs
+    his = {"bob"} | {r[k] for r in db.all("SELECT t.id, a.id agent FROM threads t JOIN agents a ON a.thread_id=t.id WHERE t.namespace_id='bob'") for k in ("id", "agent")}
+    bobs = {t: [r for r in raw(app.cfg.db_path)[t] if his & set(map(str, r.values()))] for t in ("memory", "transcript", "tasks", "requests", "goals")}
+    assert bobs["transcript"] and bobs["memory"]
     app.set_user_status("ann", "disabled")
     assert when(office.row("ann")["data_until"]) == pytest.approx(office.time + 90 * DAY, abs=1)
     office.days(45)
@@ -127,7 +130,7 @@ def test_ninety_days_after_they_left(office, caplog):
     held = {t for t, rows in raw(app.cfg.db_path).items() for r in rows if "ann" in map(str, r.values()) or set(threads) & set(map(str, r.values()))}
     assert held <= KEEPS and [r["namespace_id"] for r in db.all("SELECT namespace_id FROM members WHERE user_id='ann'")] == [space]
     for table, rows in bobs.items():
-        assert [r for r in raw(app.cfg.db_path)[table] if r in rows and "bob" in json.dumps(r)] == [r for r in rows if "bob" in json.dumps(r)]
+        assert [r for r in raw(app.cfg.db_path)[table] if r in rows] == rows, table
     assert not any((app.cfg.threads_dir / t).exists() for t in threads) and (app.cfg.threads_dir / db.val("SELECT id FROM threads WHERE namespace_id='bob'")).exists()
     assert "the private data of ann, who left, was destroyed: its key, 1 threads" in caplog.text and not any(w in caplog.text for w in MARK.values())
     office.look()
