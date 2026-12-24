@@ -11,17 +11,20 @@ import { OwnKeySection } from './settings/own-key.js';
 import { EndpointSection } from './settings/endpoint.js';
 import { AppearanceSection, DefaultsSection, ProfileSection, SystemSection } from './settings/general.js';
 import { LimitsSection, LineageSection } from './settings/limits.js';
+import { WatchSection } from './settings/watch.js';
 import { SandboxSection } from './settings/sandbox.js';
 import { NetworkSection } from './settings/network.js';
 import { BlockedSection } from './settings/blocked.js';
 import { NamespacesSection } from './settings/namespaces.js';
 import { AccountSection, PeopleSection } from './settings/account.js';
+import { SupervisedSection } from './settings/supervised.js';
 
 /** [section, label, what you would type to find it]. The element id of a section is `set-<section>`. */
 export const SETTINGS_SECTIONS = [
   ['account', 'Your account', 'sign out name email'],
   ['own-key', 'Your API key', 'own personal api key credential anthropic'],
   ['people', 'People', 'users members administrator disable'],
+  ['supervised', 'Who read what', 'unlock administrator read access supervised notice emergency legal hold'],
   ['access', 'Model access', 'api key oauth token sign in credentials'],
   ['endpoint', 'Model endpoint and environment', 'base url gateway proxy custom model names environment variables env headers claude code'],
   ['profile', 'Profile', 'verbosity tone custom instructions'],
@@ -29,6 +32,7 @@ export const SETTINGS_SECTIONS = [
   ['models', 'Models', 'default model effort per role override'],
   ['limits', 'Limits', 'budget daily limit concurrent agents review rounds independent check acceptance reminder'],
   ['lineage', 'Memory and lessons', 'lifespan tokens successor heir lessons estate summary summarise context session compaction handover history'],
+  ['watch', 'Security watch', 'escape monitor decoy watcher suspicious budget'],
   ['sandbox', 'Sandbox', 'code execution isolation gvisor docker'],
   ['network', 'Network access', 'allowlist egress sites ports proxy'],
   ['blocked', 'Blocked requests', 'refused sites network log'],
@@ -42,8 +46,8 @@ export function sectionsFor(settings) {
   const admin = !settings || !settings.user || settings.user.role === 'admin';
   return SETTINGS_SECTIONS.filter(([id]) => (settings || id === 'appearance')
     && ((settings && settings.egress) || (id !== 'network' && id !== 'blocked')) && ((settings && settings.limits && 'lifespan_tokens' in settings.limits) || id !== 'lineage')
-    && ((settings && settings.endpoint) || id !== 'endpoint') && ((settings && settings.own_key) || id !== 'own-key')
-    && (signIn || (id !== 'account' && id !== 'people')) && (admin || !['people', 'access', 'network'].includes(id)));
+    && ((settings && settings.endpoint) || id !== 'endpoint') && ((settings && settings.own_key) || id !== 'own-key') && ((settings && settings.watch) || id !== 'watch')
+    && (signIn || (id !== 'account' && id !== 'people' && id !== 'supervised')) && (admin || !['people', 'access', 'network'].includes(id)));
 }
 
 function jump(section) {
@@ -94,12 +98,14 @@ export function SettingsPage({ section }) {
           ${signIn ? html`<${AccountSection} settings=${settings} />` : null}
           ${settings.own_key ? html`<${OwnKeySection} settings=${settings} />` : null}
           ${signIn && admin ? html`<${PeopleSection} me=${settings.user.id} />` : null}
+          ${signIn ? html`<${SupervisedSection} admin=${admin} />` : null}
           ${admin ? html`<${ApiKeySection} settings=${settings} /><${EndpointSection} settings=${settings} />` : null}
           <${ProfileSection} settings=${settings} />
           <${NamespacesSection} />
           <${DefaultsSection} settings=${settings} />
           <${LimitsSection} settings=${settings} />
           <${LineageSection} settings=${settings} />
+          ${settings.watch ? html`<${WatchSection} settings=${settings} />` : null}
           <${SandboxSection} settings=${settings} />
           ${hasEgress ? html`${admin ? html`<${NetworkSection} settings=${settings} />` : null}<${BlockedSection} />` : null}` : null}
         <${AppearanceSection} />

@@ -19,6 +19,7 @@ counts the things that wait on you or that you should know about, in every threa
 * a lead, or an agent of a running mission, that stopped on an error;
 * a site a sandbox asked for in the last day and was refused, which you could allow;
 * on a shared install, your agents waiting for an API key: none was saved and you need one, or yours does not work;
+* an agent that the security watch has paused, or that you should look at;
 * the daily spending limit being reached.
 
 Click it for the list; each line takes you to the place where you deal with it. The same amber words appear on the
@@ -119,6 +120,10 @@ is asked for its own when its work is done; an agent whose context grows too lar
 *What it is for:* web apps your agents have built and deployed on this machine: open one, read its logs, roll it
 back to an earlier release.
 
+Where several people share a Wardroom, it also says whose an app is, who can open it and what it uses. **Share** lets in others by their email
+address or name, or everybody who can sign in, and decides whether the app is told who visits. Apps that others have shared with you are below your
+own. No app can be opened to the internet.
+
 ## Usage
 
 *What it is for:* seeing what the whole install spends, and how well the prompt cache works. Administrators have it, which on your own computer
@@ -130,6 +135,22 @@ drops soon shows in **Spent each day**.
 *Worth knowing:* costs are at list prices. **Saved** is the difference to the same tokens without a cache; it can be below zero for somebody whose
 agents write to the cache and seldom read it again. There are names and numbers here and nothing about the work.
 Where people sign in, **By whose credential paid** says how much went to the organization's credential and how much to each person's own API key.
+
+## Watch
+
+*What it is for:* agents that behave as if they were trying to get out of what they are allowed to do. Rules look at every step, a model at what stands out.
+
+*Look first at:* the first line of each entry, which says what happened, and the second, which says how sure the model is. Open one for the details and for what was done.
+
+*Worth knowing:*
+
+* An agent that is **paused** makes no further model call and runs no further tool until somebody decides. A command it already started, and its background jobs, go on. *Let it go on* takes up its work where it was. *Stop its work* ends it, and files stay as they are. Where people sign in, going on takes the owner
+  of the thread and an administrator; administrators see that something was found and not what it was about.
+* Security work that you asked for can show up here. *It is fine* puts it away.
+* A file below `.wardroom` with a passphrase in it may be a trap of the watch; it opens nothing, and you can leave it alone.
+* When the watch looks at an agent, a stretch of what it did in your thread is sent to the model with the organization's credential. Findings that are only small things are shown here and not under what needs you.
+* It does not replace the sandbox. A way out through a flaw in the system would leave no trace here.
+* **Settings → Security watch** has what looks, how much is looked at at random, and the daily budget of the models.
 
 ## Settings
 

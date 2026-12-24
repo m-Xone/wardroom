@@ -11,6 +11,8 @@ A personal multi-agent system that runs on your own computer: Windows, macOS, or
   any agent.
 * **Sandboxes.** Agents run code and experiments in sandboxes (Python, Node, build tools), isolated as strongly as
   the machine allows: gVisor containers at best, with weaker tiers as fallbacks (see [Isolation](#isolation)).
+* **A security watch.** Looks for agents that behave as if they were trying to get out of what they are allowed to do, and pauses them until
+  you decide. It does not replace the sandbox.
 * **Stoa.** A hosting service alongside, where agents deploy the web apps they build: `http://<app>.localhost:7800`.
 
 Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Service contracts: [docs/API.md](docs/API.md).
@@ -186,8 +188,9 @@ folder under the system temp directory, on port 7711.
 ## Sharing one install
 
 An organization can run one Wardroom for everybody, with its own sign-in: `./wardroom install --for others` asks for what it needs and
-tries each part, and [docs/SHARED.md](docs/SHARED.md) explains it. It is not ready
-for real use yet; that page says what is missing.
+tries each part, and [docs/SHARED.md](docs/SHARED.md) explains it. Administrators cannot read anybody's work, except through
+[supervised access](docs/SHARED.md#supervised-access): a second process, two people's security keys, a log outside Wardroom, and
+everybody concerned told. It is not ready for real use yet; that page says what is missing.
 
 ## Configuration
 

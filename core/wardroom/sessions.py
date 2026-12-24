@@ -109,19 +109,31 @@ class SessionStore:
         """Whose session this is, if it is good at this moment. `touch=False` for requests that a page makes by itself:
         they do not count as use, so a forgotten tab does not keep a session alive."""
         now, stamp = self._now()
-        row = self.conn.execute(f"{_SELECT_USER}, s.created_at, s.last_used_at FROM sessions s JOIN users u ON u.id=s.user_id "
-                                "WHERE s.id_hash=? AND u.status='active'", (hash_of(session_id),)).fetchone()
+        row = self._good(hash_of(session_id), now)
         if row is None:
             return None
-        created_at, last_used_at = row[len(USER_COLUMNS)], row[len(USER_COLUMNS) + 1]
-        if now - created_at >= ABSOLUTE_SECONDS or now - last_used_at >= IDLE_SECONDS or max(created_at, last_used_at) - now > SKEW_SECONDS:
-            self.revoke(session_id)
-            return None
-        if touch and now - last_used_at >= TOUCH_SECONDS:
+        if touch and now - row[len(USER_COLUMNS) + 1] >= TOUCH_SECONDS:
             with self._together():
                 self.conn.execute("UPDATE sessions SET last_used_at=? WHERE id_hash=?", (now, hash_of(session_id)))
                 self.conn.execute("UPDATE users SET last_seen_at=? WHERE id=?", (stamp, row[0]))
         return _as_user(row)
+
+    def good(self, handle: str) -> User | None:
+        """The same for a session known by its stored hash, as what follows from a session is (hosting.py). It is no use of it."""
+        row = self._good(handle, self.clock())
+        return _as_user(row) if row else None
+
+    def _good(self, id_hash: str, now: float) -> sqlite3.Row | None:
+        """The user's columns, then when the session was made and last used."""
+        row = self.conn.execute(f"{_SELECT_USER}, s.created_at, s.last_used_at FROM sessions s JOIN users u ON u.id=s.user_id "
+                                "WHERE s.id_hash=? AND u.status='active'", (id_hash,)).fetchone()
+        if row is None:
+            return None
+        created_at, last_used_at = row[len(USER_COLUMNS)], row[len(USER_COLUMNS) + 1]
+        if now - created_at >= ABSOLUTE_SECONDS or now - last_used_at >= IDLE_SECONDS or max(created_at, last_used_at) - now > SKEW_SECONDS:
+            self.conn.execute("DELETE FROM sessions WHERE id_hash=?", (id_hash,))
+            return None
+        return row
 
     # -- ending sessions ---------------------------------------------------------------------------
     def revoke(self, session_id: str) -> bool:

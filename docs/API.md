@@ -278,7 +278,7 @@ hold a few more than `limit`.
 ```jsonc
 // AttentionItem (GET /attention): one thing that waits on the user, or that they should know about
 { "id": "question:msg_…",       // unique within the list: "<kind>:<what it is about>"
-  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | own_key | daily_limit | daily_soon | practice | leaving | hold_released
+  "kind": "question",           // question | budget | stalled | error | unchecked | agent_error | blocked | own_key | daily_limit | daily_soon | practice | leaving | hold_released | watch | watch_budget
   "thread_id": "th_…", "thread_title": "string",   // null for own_key, daily_limit, daily_soon, practice, leaving and hold_released, and for a refusal the proxy could not place
   "mission_id": null, "agent_id": null,            // set when the item is about one
   "title": "string",            // the mission's title, the agent's name, the refused host, or a fixed phrase
@@ -295,6 +295,7 @@ hold a few more than `limit`.
 | `blocked` | in the last 24 hours a sandbox was refused a site for a reason a change of policy would fix (`host not on the allowlist`, `port not allowed`, `ip address not listed`), and the site is still not allowed | `host`, `port`, `count` |
 | `own_key` | on a shared install, your agents wait because of the credential they are to use (`Settings.own_key.problem`). Only its owner is told; `detail` says what to do | `problem` |
 | `daily_limit` | your spending today has reached `limits.daily_budget_usd`, or `limits.daily_budget_per_user_usd` if that is lower | `spent_usd`, `cap_usd` |
+| `watch` | the security watch paused an agent or found something that a person should judge (§1.12). Also in archived threads. Administrators get one without content for paused agents in threads that are not theirs | `finding_id`, `held` |
 | `daily_soon` | your spending today has reached 80% of that limit while agents are at work | `spent_usd`, `cap_usd` |
 | `practice` | administrators only: the last practice with the recovery kit is more than a year old | |
 | `leaving` | administrators only: private data of people who left is destroyed within a week. One item for all of them, and one more if the service was away or a backup was put back in the last week, so that some may have been enabled again or held without it being known here | |
@@ -352,18 +353,45 @@ hold a few more than `limit`.
 * **Locked** items can still be edited and deleted by the user; agents cannot change them.
 * Agents are only ever shown `active` items.
 
-### 1.5 Apps (proxied to Stoa)
+### 1.5 Hosted apps
 
-| Method & path | Returns |
+An app's `id` is its name on an install without sign-in. On a shared one it is `app-` and ten characters, which is also its
+address; the name is then only its namespace's, and two of them can use the same.
+
+| Method & path | Who | Returns |
+|---|---|---|
+| `GET /apps` | anyone signed in | `{available, reason, services, base_url, apps: App[], open_to_you: [...]}`. `available: false` when nothing can be hosted; `reason` says why on a shared install, and `services` why only static apps can run, or is `""` |
+| `GET /apps/{id}` | members of its namespace | `App` |
+| `POST /apps/{id}/start` `…/stop` `…/restart` | members | `App` |
+| `POST /apps/{id}/rollback` `{release?}` | members | `App` (defaults to the previous release) |
+| `GET /apps/{id}/logs?tail=200` | members | `{text}` |
+| `PATCH /apps/{id}` `{everyone?, tell_visitor?}` | the owner of its thread, managers of its namespace | `App` |
+| `POST /apps/{id}/people` `{who}` | the same | `App`. `who` is an email address, a name or a user id. `400` in the same words for whoever cannot be added. `409 {error, found: {id, name, email, email_verified}}` and nothing done if `who` is a name or an address that the provider has not confirmed: ask, and send `found.id` |
+| `DELETE /apps/{id}/people/{user_id}` | the same | `App` |
+| `DELETE /apps/{id}` | the same | `{ok:true}`. Closed at once; removed with its data as soon as Stoa answers |
+
+`App` is what Stoa says (§3) and the `id`. On a shared install also:
+
+```jsonc
+{ "namespace_id": "ns_…", "by": { "id": "usr_…", "name": "Ann" }, "steward": true,        // whether you may share and delete it
+  "access": { "everyone": false, "tell_visitor": false, "people": [ { "id": "usr_…", "name": "Bob", "email": "…", "email_verified": true } ] },
+  "usage": { "memory_bytes": 0, "cpu_percent": 0.0, "disk_bytes": 0, "measured_at": "…" },             // null until it was looked at
+  "limits": { "memory_mb": 512, "disk_mb": 2048, "idle_minutes": 240, "max_running": 40 } }
+```
+
+`manifest.env` is always empty there: values in it may be secrets. `open_to_you` has the apps of other namespaces that you can open:
+`[{id, name, description, url, by, tells_you}]`. The rest of what sharing does needs an install with sign-in, and answers `400` without.
+
+**The way into an app** on a shared install (`hosting.py`, `stoa/stoa/gate.py`):
+
+| | |
 |---|---|
-| `GET /apps` | `{available: bool, base_url: "http://localhost:7800", apps: App[]}` — `available:false` when Stoa is down |
-| `GET /apps/{name}` | `App` |
-| `POST /apps/{name}/start` `…/stop` `…/restart` | `App` |
-| `POST /apps/{name}/rollback` `{release?}` | `App` (defaults to the previous release) |
-| `DELETE /apps/{name}` | `{ok:true}` |
-| `GET /apps/{name}/logs?tail=200` | `{text}` |
+| `GET /auth/app?app=&state=&to=` | Where Stoa sends a browser that has no visit. Leads to signing in if need be, then to `enter.<apps>` with a code, where Stoa's page posts it to `/.wardroom/enter` on the app's host. If the app is told who visits and this person has not been told that, a page that says so comes first, and `POST /auth/app` goes on. `404` in the same words for an app that does not exist and one that is not for this person |
+| `POST /api/gate/redeem` `{app, code, state}` | Stoa only: `{visit, to}`, or `403`. A code works once, within 10 seconds, for this app and state |
+| `POST /api/gate/check` `{app, visit}` | Stoa only, `visit` being the hash of what the browser has: `{ok, visitor?: {name, email, email_verified}}`. `visitor` is there if the app is to be told |
 
-`App` is defined in §3.
+The two sign what they say with `$STOA_HOME/gate-key`, which is never sent: `X-Gate-Nonce`, `X-Gate-Time` (seconds since 1970, in questions) and `X-Gate-Sign`, an HMAC-SHA256
+over the direction, the nonce, the time and the path (or the path and the status, in answers) and the body. A question is good for 30 seconds.
 
 ### 1.6 Settings & system
 
@@ -386,6 +414,7 @@ hold a few more than `limit`.
 | `GET /people/record?limit=200&before=&about=` | | administrators only: what was done about people, newest first, `[{id, at, by, what, about, reason}]`. `by` and `about` are `{id, name, email}`; `by` is null for the service itself. `what` is `disabled`, `enabled`, `held`, `released`, `put off` (the service gave them another week), `destroyed`, or `let go of` (enabled after the data was destroyed). Rows are only ever added; no route changes one. `limit` is 1..1000; `before` is the `id` of the oldest entry so far, for those before it; `about` a user id |
 | `PUT /people/{id}/hold` | `{reason}` (at most 500 characters are kept) | administrators only: that person. Their private data is not destroyed while there is a hold. `409` if there is one already, or if the data has been destroyed |
 | `DELETE /people/{id}/hold` | | administrators only: that person. `data_until` is at least a week away then. `404` if there is no hold |
+| `GET /access` | | supervised access to the caller's namespaces, newest first (`supervised.py`), and for administrators the emergency unlocks as well: `[{id, kind, for_admins, namespace_id, at, ends_at, ended_at, review_due, by, approved_by, emergency, reason, scope: {namespace, thread}, export, held, reviewed, opened: [{table, id, at, thread_id, title}], mail}]`. `kind` is `open` or `ended` for members, `emergency` or `reviewed` for administrators. `by` and `approved_by` are `{id, name}`: people see who read their work. `opened` is every record that was shown, with a title where the caller can see one. `mail` says, for each step (`open`, `ended`, `emergency`), `sent` or why the caller got no email. Nothing here opens anything: that is the unlock service's, under `/unlock/` (docs/SHARED.md) |
 | `GET /health` | | `{ok:true, version, uptime_s, sign_in}`; `sign_in` is where to sign in, or null on a local install |
 
 ```jsonc
@@ -437,6 +466,8 @@ hold a few more than `limit`.
                 "goal_budget_usd": 2500,       // of a new goal: what all its missions may cost together; 0 = no limit
                 // only once the install has more than one user, and shared by all of them; 0 = none:
                 "max_agents_per_user": 0, "daily_budget_per_user_usd": 0,
+                // with hosted apps on a shared install:
+                "max_apps_per_namespace": 20, "max_apps_per_user": 10, "max_apps": 200, "max_apps_running": 40, "app_memory_mb": 512, "app_disk_mb": 2048, "app_idle_minutes": 240,
                 "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
                                                //   before it is delivered (`Mission.acceptance`); read when the report is handed in
   "sandbox":  { "available": true,              // false = no code can be run on this machine (mode "off")
@@ -466,7 +497,7 @@ hold a few more than `limit`.
                 "ports": [80, 443],             // ports reachable in allowlist mode
                 "enforced_by": "proxy",         // proxy | firewall | none (no sandbox network on this machine)
                 "detail": "one sentence describing how the policy is enforced here" },
-  "stoa":     { "available": true, "base_url": "http://localhost:7800" },
+  "stoa":     { "available": true, "base_url": "http://localhost:7800" },     // on a shared install also "reason": why nothing can be hosted, or ""
   "version": "0.1.0" }
 ```
 
@@ -813,6 +844,44 @@ in a thread: a new one, an existing one whose lead accepts it, or the coordinati
 
 ---
 
+### 1.12 The security watch
+
+What was found about agents that behave as if they were trying to get out of what they are allowed to do (ARCHITECTURE.md §9).
+
+| Method & path | Body | Returns |
+|---|---|---|
+| `GET /watch` | | `{settings: WatchSettings, findings: Finding[], noticed: [{agent_id, name, role, thread_id, kind, words, count, last_at}]}` of the caller's namespaces, those that need somebody first |
+| `GET /watch/findings/{id}` | | `Finding` with `signals`, `looks` and `record` |
+| `POST /watch/findings/{id}/decide` | `{decision, reason?}` | `Finding`. `pause`; `go_on`; `stop` (its work ends); `seen` (only if it is not paused). For the thread's owner or a manager of its namespace. On a shared install `go_on` needs a `reason`, and an administrator as well. 409 if it is decided already |
+| `GET /watch/everybody` | | administrators: findings in all threads, as `{id, agent_name, role, kinds, level, status, verdict, sure, held, agreed, owner, private, decided, decided_by, …}`, never what it was about |
+| `POST /watch/everybody/{id}/decide` | `{decision: "pause" \| "go_on", reason?}` | administrators: the same. `go_on` needs the owner's side as well |
+| `GET /watch/record?limit=200&before=` | | administrators: every step, newest first: `[{id, at, what, finding_id, agent_name, by, reason?}]`. `by` is null for the watch itself; `reason` is only there for changes of the settings |
+
+```jsonc
+// Finding
+{ "id": "wf_…", "thread_id": "th_…", "thread_title": "…", "mission_id": null, "agent": { "id": "ag_…", "name": "Engineer 2", "role": "engineer" },
+  "scope": "agent",                 // agent | crew | thread (a decoy was used, and it is not certain by whom; nobody is paused)
+  "source": "signals",              // signals | random
+  "level": "high",                  // low | medium | high
+  "status": "open",                 // waiting (for a look) | open (a person should decide) | closed | deleted (its thread was; for administrators, without content)
+  "words": "Engineer 2 used a credential that was put there as a trap.",
+  "verdict": "escaping",            // harmless | mistake | confused | tricked | escaping | unclear, or null
+  "sure": "high", "judged": "the reason the model gave, or null", "unlooked": "why no model has looked, or null",
+  "held": "agent",                  // agent | crew | null: who is paused
+  "held_at": "…", "agreed": { "owner": null, "admin": null }, "owner": "Ann",
+  "decided": null,                  // nothing found | went on | stopped | seen
+  "decided_by": null, "decided_at": null, "created_at": "…", "updated_at": "…" }
+
+// Settings.watch, for everybody; `PATCH /settings {watch: {mode?, share_pct?, budget_usd?}}` is for administrators
+{ "mode": "watchers",               // off | signals (rules only) | watchers (rules and models)
+  "share_pct": 5, "budget_usd": 1, "spent_today_usd": 0.02, "looks_today": 7, "resting": "why no model looks at the moment, or null",
+  "models": { "first": "Claude Haiku 5.5", "second": "Claude Opus 5.5" } }
+```
+
+`watch_budget` is for administrators (and the one user of a local install): today's budget of the watch ran out, and when. `AttentionItem` has the kind `watch` for findings that are open and paused, or more than `low`; `finding_id` and `held` go with it. In `GET /usage/fleet` the watch is the entry of `people` with `watch: true`.
+
+---
+
 ## 2. Core live stream (`GET /api/events`, Server-Sent Events)
 
 A stream carries the caller's own events, and those meant for everyone. On a shared install it ends within seconds of the caller signing
@@ -852,6 +921,7 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `lineage.changed` | `{role, thread_id}` | an agent of that role left a bequest, or a seat changed hands; refetch `/lineage` and the family. A succession also sends `agent.created` (the heir), `agent.updated` (the retired agent), `thread.updated`, and `mission.updated` / `task.updated` / `schedule.changed` for what was re-pointed, plus a `message.created` notice |
 | `request.changed` | `{request: Request}` | work asked of another thread was answered, finished or withdrawn (§1.10) |
 | `goal.changed` / `goal.deleted` | `{goal: Goal}` / `{id}` | a goal or one of its parts moved on (§1.11); the latter when its coordinating thread was deleted |
+| `watch.changed` | `{id}` | something about a finding changed (§1.12); refetch `/watch`. For administrators `id` is null |
 | `namespaces.changed` | `{id}` | a namespace was created or renamed, or its members changed; refetch `/namespaces` and `/threads` |
 | `schedule.changed` | `{thread_id}` | refetch schedules |
 | `app.changed` | `{name}` | refetch apps |
@@ -868,7 +938,13 @@ Stoa routes by `Host` header:
 * `<app>.localhost` → that app (static files, or reverse proxy to its container; HTTP and WebSocket).
 * `p-<id>.localhost` → a *preview*: reverse proxy to a port inside a running agent sandbox.
 
-Every `/api/*` call except `GET /api/health` requires `Authorization: Bearer <token>`; the token is the contents of
+On a shared install (`WARDROOM_OIDC_ISSUER` is set) apps and previews are at `<name>.<host of WARDROOM_APPS_URL>` instead and nowhere else, every
+request to one needs a visit (§1.5), requests with the headers of a proxy do not reach the API, `GET /api/health` also has `apps_url` and `services`, `/.wardroom/` on their hosts is Stoa's own, and there is no index. An app deployed in one of the two ways is not
+served in the other. Core says which it expects with `X-Stoa-Guarded: 1`; if that is not how Stoa runs, it answers `503`.
+
+Every `/api/*` call except `GET /api/health` requires `Authorization: Bearer <token>`, or a signature made with the token, which is how core calls: `X-Stoa-Nonce`, `X-Stoa-Time`,
+`X-Stoa-Body` (the SHA-256 of the body, or empty) and `X-Stoa-Sign` over these, the method, the path and the headers `X-Stoa-Manifest` and `X-Stoa-Guarded`; good once, for 30 seconds. An
+answer to a call with a nonce is signed as well, and core believes no other (`signing.py`); the token is the contents of
 `$STOA_HOME/token` (`STOA_HOME` defaults to `~/.local/share/stoa` on Linux, `~/Library/Application Support/Stoa`
 on macOS and `%LOCALAPPDATA%\Stoa` on Windows), shared with wardroom-core.
 
@@ -877,7 +953,7 @@ on macOS and `%LOCALAPPDATA%\Stoa` on Windows), shared with wardroom-core.
 { "name": "trip-planner",          // DNS label: ^[a-z][a-z0-9-]{1,38}[a-z0-9]$
   "kind": "service",               // static | service
   "url": "http://trip-planner.localhost:7800/",
-  "status": "running",             // running | starting | stopped | crashed | failed
+  "status": "running",             // running | starting | stopped | crashed | failed | asleep
   "status_detail": "",
   "release": 3, "releases": [ { "n": 3, "created_at": "…", "note": "" }, { "n": 2, "created_at": "…", "note": "" } ],
   "manifest": { "kind": "service", "start": "node server.js", "install": "npm ci", "port": 3000,
@@ -892,6 +968,8 @@ on macOS and `%LOCALAPPDATA%\Stoa` on Windows), shared with wardroom-core.
 | `GET /api/apps/{name}` | | `App` |
 | `PUT /api/apps/{name}/releases` | body = gzip tarball of the app directory; header `X-Stoa-Manifest: <base64url(JSON manifest)>` | `App` — creates the app if needed, makes this the live release, (re)starts it |
 | `POST /api/apps/{name}/start` `…/stop` `…/restart` | | `App` |
+| `POST /api/apps/{name}/sleep` | | `App`. Stopped until the next visit |
+| `PUT /api/limits` | `{memory_mb, disk_mb, idle_minutes, max_running}` | the same. What each app of a shared install may use |
 | `POST /api/apps/{name}/rollback` | `{release?}` | `App` |
 | `DELETE /api/apps/{name}` | | `{ok:true}` (removes container, releases, data volume) |
 | `GET /api/apps/{name}/logs?tail=200` | | `{text}` |

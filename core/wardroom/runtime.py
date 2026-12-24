@@ -28,6 +28,8 @@ from .orch_common import finish_tool
 from .own_keys import ORGANIZATION
 from .sandbox import REVIEW_SANDBOX
 from .store import DEFAULT_PROFILE
+from .watch import RESUMED
+from .waits import event_or_time
 
 if TYPE_CHECKING:
     from .app import App
@@ -154,10 +156,7 @@ class Runtime:
                 self._cannot_read(e)
             except Exception:
                 self.app.log.exception("supervisor step failed")
-            try:
-                await asyncio.wait_for(self._wake.wait(), POLL_SECONDS)
-            except asyncio.TimeoutError:
-                pass
+            await event_or_time(self._wake, POLL_SECONDS)
             self._wake.clear()
 
     # ------------------------------------------------------------------ when content cannot be decrypted (sealing.py)
@@ -546,6 +545,8 @@ class Runtime:
 
     async def ask(self, agent: dict, req: LLMRequest, turn: int) -> LLMResult:
         """A model call, for an answer or for a summary, with what it means for the credential that it used, and what it cost."""
+        if self.app.watch.holds(agent):        # every call of an agent's own model, a summary included, waits while it is paused (watch.py)
+            raise Held("watch")
         try:
             res = await self._call_model(agent, req, turn)
         except LLMError as e:
@@ -673,6 +674,7 @@ class Runtime:
                     store.append_transcript(agent_id, "assistant", res.content, {
                         "prompt": models.context_tokens(res.usage)[0], "by": self.app.compaction.cache_of(
                             {**agent, "model": models.billing_id(res.model, agent["model"])}, req.credential.version if req.credential else "")})
+                    self.app.watch.said(agent, res.content)
                 if any(b.get("type") == "compaction" and b.get("content") for b in res.content):
                     self.app.lineage.note_compacted(agent_id)      # by the API itself, at its own threshold
                 if res.stop_reason == "pause_turn":
@@ -730,7 +732,7 @@ class Runtime:
             # Everything so far is in the transcript; queue the resumption so it runs as soon as the ceiling lifts.
             stop, why = "held", h.reason
             if store.agent_row(agent_id)["status"] != "retired":       # a retired agent has nothing left to resume
-                store.push(agent_id, "notice", KEY_NOTE if why == "own_key" else HELD_NOTE, sender="mission control")
+                store.push(agent_id, "notice", {"own_key": KEY_NOTE, "watch": RESUMED}.get(why, HELD_NOTE), sender="mission control")
             if h.reason == "daily":
                 self.app.orch.announce_daily_hold(agent["thread_id"])
         except LLMError as e:
@@ -804,7 +806,7 @@ class Runtime:
         pending = self.app.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL AND wake=1 AND available_at <= ?",
                                   agent_id, now())
         if stop == "held":
-            store.set_agent(agent_id, status="waiting", activity="waiting for an API key" if why == "own_key" else "paused at a spending limit", last_active_at=now())
+            store.set_agent(agent_id, status="waiting", activity={"own_key": "waiting for an API key", "watch": "paused"}.get(why, "paused at a spending limit"), last_active_at=now())
         else:
             store.set_agent(agent_id, status="queued" if pending else self._rest_status(agent), activity="", last_active_at=now())
         store.events.emit("thread.updated", {"thread": store.thread_obj(agent["thread_id"])}, agent["thread_id"])

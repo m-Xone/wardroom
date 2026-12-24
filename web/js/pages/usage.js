@@ -132,7 +132,7 @@ export function UsagePage() {
           <${DayChart} title="Read from cache" note="Of all tokens read. Agents reread their whole history on every step, so a drop here soon shows in the cost." line max=${100}
             days=${data.by_day} value=${(d) => d.cached_pct} format=${(v) => `${v.toFixed(1)}%`} axis=${(v) => `${v}%`} tip=${(d) => (d.prompt_tokens ? [`${fmtTokens(d.cache_read_tokens)} of ${fmtTokens(d.prompt_tokens)}`] : [])} />
           <section><h2 class="use-title">By person</h2>
-            <${Table} label="Usage by person" head="Person" rows=${data.people.map((p) => ({ ...p, key: p.id, name: p.name || p.email || 'Somebody who has left', sub: p.name && p.email }))} /></section>
+            <${Table} label="Usage by person" head="Person" rows=${data.people.map((p) => ({ ...p, key: p.id, name: p.name || p.email || 'Somebody who has left', sub: p.watch ? 'looks at what agents do; counts against nobody’s limit' : p.name && p.email }))} /></section>
           ${data.by_credential ? html`<section><h2 class="use-title">By whose credential paid</h2>
             <${Table} label="Usage by whose credential paid" head="Credential of" rows=${data.by_credential.map((c, i) => ({ ...c, key: i, name: c.name || 'Somebody who has left', sub: c.organization ? null : 'own API key' }))} /></section>` : null}
           <section><h2 class="use-title">By model</h2>

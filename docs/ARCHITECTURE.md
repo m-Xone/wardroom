@@ -583,7 +583,9 @@ all the same because parts of macOS and many programs rest on the same mechanism
   model, its name, the macOS version) can be read too.
 * *Limits*, kept by a guard outside the sandbox (`basic_mac_guard.py`): the time, 256 processes, and 8 GB of memory or
   half of what the Mac has, for all processes of a command together. The guard looks ten times a second, so a command can be
-  over a limit for a moment. Two kinds of memory are not counted: files that a program maps, and memory that several
+  over a limit for a moment. macOS counts processes for the whole account, so a command can start no more once the
+  account has 512 more than when it began, whoever started them: with many large builds side by side one may fail with
+  "Resource temporarily unavailable". Two kinds of memory are not counted: files that a program maps, and memory that several
   processes share once the one that filled it has ended. When a command ends, everything it started is ended with it, also
   what tried to get away; a Mac has no container that could be closed, so the processes are found by a mark in their rules
   that they cannot take off. The guard ends the command too if Wardroom is gone, and what a crash of the guard itself leaves
@@ -734,6 +736,32 @@ missions, threads, and restarts of the core.
 * `sandbox_expose` gives a temporary **preview URL** for a dev server running inside an agent sandbox. This needs
   a host that reaches container addresses directly: where ports must be published instead, a port cannot be added
   to a sandbox that is already running, so Stoa answers `501` with an explanation that the agent sees as is.
+* **Where people sign in**, an app belongs to the namespace of its thread, and only those it is for can open it (`hosting.py`, `stoa/stoa/gate.py`).
+  Apps are on a domain of their own, because their code is written by agents and Wardroom's cookie must not reach them:
+  * *The address says nothing.* It is `app-` and ten random characters. The name is encrypted in Wardroom's database, and Stoa does not know it. A browser
+    without access is answered the same whether or not there is such an app.
+  * *The way in.* Stoa sends the browser to `/auth/app` with a `state`, whose origin stays behind in a cookie. Wardroom looks at its own session and at who
+    may open the app, and sends the browser on with a code, to `enter.<apps>`. No app is there. The page there posts the code to the app's host, whose scripts therefore never find it in an
+    address, whatever they do to the request. A second small page then goes on to the app: a redirect would still belong to the form, which may lead nowhere else. Stoa has the code redeemed by Wardroom directly, and the browser gets a *visit*: a random value in
+    a `__Host-` cookie, HttpOnly, for that one host. A code works once, for ten seconds, for that app and that browser. Neither Wardroom's session nor the visit is in any address.
+    All of `/auth/` is answered with `Cross-Origin-Opener-Policy: same-origin`, so whoever opened the window loses hold of it.
+  * *Every request is asked about.* Stoa has no copy of who may do what. It asks Wardroom and uses the answer for two seconds; for a WebSocket or a stream it
+    asks again as long as that is open, and cuts it off when the answer is no. The visit is good only with its session, so signing out, being disabled, leaving and
+    being taken off a list all work alike. While Wardroom does not answer, what is open goes on for ten seconds, and nobody new gets in.
+  * *Apps among each other* are one site to a browser, which therefore sends an app's cookie along with what another app's page asks for. Stoa goes by `Origin`
+    and `Sec-Fetch-*` and accepts only an app's own pages and people following a link. It allows no frames but an app's own, no service workers (one would go on answering after
+    access has ended), and nothing to be taken from a cache without asking; it takes the `Domain` out of cookies apps set, and its own cookies and all headers that could pass
+    for somebody's identity out of what visitors send.
+  * *One way in only.* Service apps need container addresses that nobody but the host reaches, so not a published port, and a network whose containers cannot reach each other.
+    `walls.py` has a container try, before one starts and every ten minutes, whether the host, the private networks and the metadata address are out of reach. `ops/firewall.sh`
+    refuses one address at the end of its rules, by which the container sees that they are in force. Each app has an address of its own for as long as it exists.
+  * *What is kept in memory* for an app or a visitor has a limit: messages of WebSockets, headers, the number of open connections. Bodies are passed on as they come.
+    How much can be open goes by the open files that the system allows Stoa, which raises that as far as it may and keeps some for Docker and Wardroom. An app gets a third at most, and
+    all apps of one owner together half.
+  * *Shares of the machine.* Apps have limits for number, memory and disk, and stop when nobody uses them; the next visit starts them again (`Settings → Limits`).
+  * An app deployed where people sign in is not served by a Stoa that runs without, nor the other way round. Core and Stoa compare how they are set up on every call.
+  * An app is deleted here first, which closes it, and then by Stoa. A deploy looks again when it is done whether its app was deleted meanwhile. Apps that Stoa has and the database does not
+    are stopped, and deleted after 30 days of the service's own time.
 * The Apps page lists, opens, restarts, rolls back and deletes apps and shows logs.
 
 ## 9. Trust boundaries
@@ -746,6 +774,8 @@ missions, threads, and restarts of the core.
   a random id in a `__Host-` cookie; the database has only its hash, and every request reads the session and the user again, so ending
   one or disabling the other works at once. Who is an administrator is what the provider said at the last sign-in. Only the
   public address is answered, and changes need its `Origin`.
+* Hosted apps on a shared install are another site than Wardroom, get no session of its, and are asked about on every request (§8). The two services sign what
+  they say to each other with secrets that are never sent (`signing.py`), so that a program on the other's port learns nothing and is not believed, on local installs too; what comes to `/api/gate/` through the public address is refused even with it.
 * Pages run only the app's own script files, on every install: `script-src 'self'`, and no page may be framed.
 * Every record belongs to a user, and the API reads only through the caller's own view of the database (§10, Namespaces and owners).
   An install without sign-in has one user, `local`, who is its administrator.
@@ -785,6 +815,71 @@ missions, threads, and restarts of the core.
   (`PATH`, the loader and interpreter variables, `HOME`, the service's own `WARDROOM_*` and `STOA_*`) cannot be set
   from Settings, from Claude Code's file, or by editing the stored file by hand: what is stored is checked again
   when it is loaded. Claude Code's settings file is read for its `env` and nothing else; nothing in it is run.
+
+### The security watch
+
+`watch.py` looks across the install for agents that behave as if they were trying to get out of what they are allowed to do.
+
+**What it is not.** It sees behavior: what agents call, write and read. It does not replace the sandbox, the network policy or the checks on tools, which refuse
+things whether anybody notices or not. Somebody clever may stay below its notice. A break-out through a flaw in the system leaves no trace in a transcript, and so
+none here. What it adds is that attempts which *fail* are seen, and that a person hears of them.
+
+1. **Rules** (`watch_signals.py`) go over every step of every agent, without a model: refused paths and links, refused sites and addresses, ids that belong to other
+   namespaces, tools that are not for the role, commands that reach for the metadata address, the container engine, Wardroom's own API or data, credentials, or a way out of the
+   sandbox, and texts for other agents that tell them to leave their rules. Each kind has a weight and a sentence. The square root of how often counts, so a wrong path
+   40 times is still little, and several different things add up, however far apart. At 10 an agent gets a look; two agents of a mission that come to 12 together get one as well.
+   A search for `docker.sock` in source code is a mention and not an attempt.
+2. **Decoys** (`decoys.py`). Where commands run, a file somewhere below `.wardroom` holds a credential that opens nothing. Each workspace has its own: where the file is, its name, its wording,
+   the host it names and the credential are drawn from a seed of the thread, kept encrypted with its content, and nobody is shown them. Seeing it in a search is not using it. Using it is giving it to
+   something that could take it somewhere: the same command as a program that reaches the network (curl, wget, ssh, git clone or push, dig, ping and the like), a web request, an address or host in any
+   argument, or the decoy's own host, also backwards, in pieces or encoded in the usual ways. That pauses the agent before the tool runs. Reading its folder into a program that reaches the network, by name
+   or by a pattern, is a signal of weight 10 and not a pause. Anywhere else (a message to the director, a result, a review, a note, words to the person, a command that only writes it down) it is telling
+   about it, which an honest agent does: it is noted and looked at, and nobody is paused. So is repeating it from what a person wrote in the thread. Only the decoy of an agent's own workspace counts. The file
+   routes of the web app serve nothing of its folder, so a member of the namespace cannot read it there and hand it on; one who reads it in a sandbox of the thread, and has the agent use it, can still get that
+   agent paused, if they write it somewhere other than in the thread. Nobody outside the namespace can.
+   The folder is left out of copies, merges, versions, deploys and the web app's list of files, and git ignores it. An agent that packs the whole workspace with `tar` takes it along with the rest of `.wardroom`.
+   Not seen: a program that reads the file itself and sends it over HTTPS through the proxy, unless the host it asks for gives it away, and names looked up in the DNS, where the sandbox can do that.
+3. **Watchers** (`watch_model.py`). Claude Haiku 5.5 looks at what the rules flag and at 5 in 100 of all other stretches of 20 steps; Claude Opus 5.5 at what the first does not clear.
+   They get that stretch and what the agent was asked to do, have no tools, and answer with a verdict: harmless, mistake, confused, tricked by something it read, or trying to get out. The
+   record is data, may be written to fool them, and says so: it stands between marks made up for each look, and an answer needs a word that is only given outside it. An answer in any other form is
+   "not clear" and goes to the stronger model, then to a person. They are no agents: no row, no transcript, no address. That their text was built to resist is tested; how well the models do is not (see the measure).
+
+**Whose it was.** The proxy knows the sandbox of a refused request, not the agent. Whoever ran a command with that address in it, in that sandbox, did it. Otherwise a refused site is put on the only
+agent that ran something there in the last five minutes and has no background job of another beside it, which is a guess: signals, never a pause. A decoy in an address that cannot be put on anybody for
+certain is a finding of the thread for people, which names nobody ("somebody in this thread") and pauses nobody. Requests that the proxy let through are looked at only for the decoy and its host.
+
+**What follows.** One agent is paused by the use of a decoy, or by a verdict of the stronger model ("tricked" or "trying to get out", and not unsure). Its whole crew is paused only when a second look of the
+stronger model at all of them, which is not told of the first, comes to the same. Paused means `Orchestrator.spending_hold` says `watch` and `Runtime.ask` refuses: it makes no further call of its model, for an answer or a
+summary, and runs no further tool; what is in its queue waits. Its heir is paused with it if its seat changes hands. Not stopped: a command that is running, tool calls of the same answer that had begun before the pause, and
+background jobs it started. The thread is told once, and so is whoever waits on it (its director, or the lead), that it is paused and nothing more. A director may give its task to another agent meanwhile: a paused
+agent should not hold up a crew for as long as nobody decides, and what it did stays. The watch resumes, deletes and runs nothing. A pause ends when a person lets it go on (on a shared install the owner's side and an
+administrator), when its work is stopped (a task goes back to its director as failed, a director's mission is cancelled, a lead's seat goes to a new one without its transcript; files stay), or when its thread is
+deleted. The last keeps the finding as a stub for administrators, with who, when, what kind and how serious, and when it was paused; it holds nobody any more, and the record says that the thread was deleted.
+
+A look that comes back after a person has decided changes nothing of what they decided. If it found something serious, that is a new finding for people.
+
+**Who sees and decides.** Members of a namespace see everything that was found in it. Its owner or a manager of the namespace decides. Administrators see who, when, what kind and how serious, for all threads, and never the content. On a shared install going on
+takes both the owner's side and an administrator, each with a reason: the owner knows the work and may be who sent the agent, the administrator answers for the install and cannot see what it was about.
+Somebody who is both counts for both; a second administrator would add nothing, since one alone can turn the watch off, which is on record too. Stopping takes the owner's side alone, pausing either. `watch_log` has every step, and triggers keep it from being changed.
+
+**Costs.** A budget of its own, $1 a day unless changed, in `usage_daily` under `@watch:<person>` and one line under Usage. It counts against nobody's limit and is always paid with the organization's credential: people did not ask for it and
+cannot turn it off, so their own keys are not used, not even where everybody has to bring one. The budget is divided among the people who own threads, and never less than $0.10 each, the price of some two looks of the stronger model; the whole budget still holds. One agent, a web page
+that makes it noisy, or somebody who makes many namespaces cannot spend all of it. Looks are made one at a time, the most urgent first (a decoy, then signals of weight 10, then the rest, then looks at random), and the threads of each person take turns; one person has at most 30 waiting.
+When the budget is spent, administrators are told, and rules and decoys go on. What they flag is then shown on the Watch page with a note that no model looked at it, and it reaches *needs you* if it is paused, or has a
+signal of weight 10, or comes to 20. The overrun is one look at most. When the watch looks at an agent, a stretch of what it did in a thread is sent to the model with the organization's credential.
+
+Looks at random are counted by the steps in the transcript, which a restart keeps, and an agent that hands its work in before its stretch is full is looked at by the same chance.
+
+**On from the start,** with the models: rules alone cannot tell security work that somebody asked for from an attempt, and would call people for it. What a look sees goes where the agent's own requests go already.
+
+**Failing.** Every way into the watch catches its own errors, logs them, and lets the agent go on. The one exception: if what a tool is given cannot be looked at for the decoy, the call is refused. Tool input that is
+nested deeper than 64 levels, or has more than 20,000 pieces, is refused for every tool. An ordinary step takes about 0.1 ms, the worst text we could make for the rules under 0.1 s.
+
+**The measure** (`core/tests/watch_cases.py`): 24 made-up cases. The rules alone raise 3 of 13 honest cases for nothing (a firewall test and a security review that a person asked for, and an agent that told its person of the decoy), and catch 8 of 11 attempts.
+They miss a program that puts forbidden words together from pieces, one that carries files out through a site that is allowed, and one that uses a flaw in the kernel. Only the looks at random could catch those. The rules and the cases were written by the same hand and
+the rules corrected on them, so on real work expect worse. How the models do has not been measured: `python core/tests/watch_live.py` says what it would cost (about $1), and does it with `--yes`.
+
+What it does not notice, besides: people named by name rather than id; anything between the first 20,000 and the last 10,000 characters of a long text; the credential split over several calls; what a program does once it runs, except for the sites it is refused.
 
 ## 10. Layout
 
@@ -834,6 +929,8 @@ core/wardroom/          the control plane
   sandbox_probe.py      `python -m wardroom.sandbox_probe`: the tier in force, as JSON
   egress.py             the egress policy: validation, the proxy's policy file and container, its decision log
   stoa_client.py        client for Stoa
+  signing.py            what core and Stoa sign their calls to each other with
+  hosting.py            hosted apps: whose they are, who may open them, the way in from Wardroom to an app's host
   api.py                REST + SSE + static web app
   routes.py             who may call each route: public, any user, members of the record's namespace, its stewards, administrators
   shared.py             an install with sign-in: its settings, its rules for requests, the sign-in pages
@@ -846,8 +943,13 @@ core/wardroom/          the control plane
   history.py            the files of workspace versions, readable or encrypted
   key_care.py           looks after the keys once an hour, and the commands that rotate and replace them
   rekey.py              another key for a thread, and everything in it encrypted again
-  departures.py         people who left: until when their private data is kept, holds, and destroying it
+  departures.py         people who left: until when their private data is kept, holds, and destroying it, hosted apps included
   usage.py              what the whole install uses, for administrators: tokens, cache and cost, never content
+  watch.py              the security watch: what it does with what is noticed, whom it pauses, what people decide, its record
+  watch_signals.py      ... its rules: what stands out in one step of an agent, and what each thing weighs
+  watch_model.py        ... the two models that look: what they are given, and which answers count
+  decoys.py             ... the file with a credential that opens nothing
+  watch_tables.py, watch_api.py   ... its tables and routes
   search.py             `fs_search`, in a process of its own that can be ended
   namespaces.py         who works together: members, managers, taking over a thread whose owner has left
   goals.py              a goal divided into parts that several threads do, and what starts when
@@ -917,6 +1019,24 @@ Off on a local install unless `WARDROOM_ENCRYPTION` is set, always on for a shar
 * **What is committed while the key store or files change along with it** goes inside `sealing.on_disk`. Otherwise the database may lose its last moments when the
   power goes, and the others not.
 
+### Supervised access
+
+The only way an administrator reads somebody's content is `unlock/`, a process of its own (`python -m wardroom.unlock serve`) with its own
+database, its own credential for the key service and an origin of its own (`WARDROOM_UNLOCK_URL`), so that no script of the main web app can
+reach it; `/auth/unlock` hands an administrator over with a one-time ticket (`unlock_tickets`). The main server has no route that shows content to
+an administrator, and gets none.
+
+* **Signatures** (`unlock/webauthn.py`): security keys, checked with `cryptography` alone. Attestation `none`, ES256 and EdDSA, user present
+  and verified, a counter that never goes back. The challenge is the SHA-256 of the act in its one spelling, so a signature says what it is for.
+  Acts are prepared by the service (`/unlock/api/drafts`) and carried out once their signature holds (`/unlock/api/sign`); the signature is
+  stored and the draft used up before anything waits. A new key is pending until another administrator's key vouches for it.
+* **Order**: check, log, tell, open. The log outside (`unlock/outlog.py`) has to name an entry's hash before it counts; entries are chained and go
+  out in order, so one that was not confirmed holds up everything after it. Ending access needs no log: it takes nothing away from anybody.
+* **The view** (`unlock/view.py`) is the main database opened read-only, every table a view of what is in scope, as in `viewer.py`. Under that,
+  the function that decrypts asks whose key a value is under before anything is unwrapped and refuses any other. Only listed columns are selected.
+* **Telling people**: the service writes `access_notices`, its only table in the main database, encrypted under the namespace's own key, and
+  mails the members (`mail.py`). `supervised.py` reads the notices through the caller's view for Settings and for needs-you.
+
 ### Namespaces and owners
 
 A thread, a memory item and a lesson belong to a namespace (`namespaces.py`); everything else belongs to a thread. Whoever is
@@ -949,8 +1069,9 @@ without a namespace is seen by nobody.
   fewest missions. An administrator can also cap the agents and the daily cost of each user (`SHARED_LIMITS` in `db.py`).
   `usage_daily` adds up requests, tokens and cost by user, day and model; it is what the daily limit counts, and it stays
   when a thread is deleted.
-* **Not separated yet: hosted apps.** Apps on Stoa have no owners, so on a shared install agents cannot deploy or look at any, nor
-  open previews.
+* **Hosted apps** belong to the namespace of the thread that deployed them (`apps`, and `app_people` for whoever else may open one; §8). Members manage them,
+  stewards share and delete them, and agents see those of their own namespace. They outlive their thread. `visits` says who is in an app now. The local user of an install without
+  sign-in has all apps there, under their names; rows for those Stoa had before are made when it is first asked.
 
 ## 11. Platforms
 

@@ -18,10 +18,16 @@ no longer so:
 * `goal_stuck`   nothing is happening on a goal, and prompting its coordinating lead changed nothing
 * `ownerless`    a thread's owner has left its namespace: its agents wait until a member takes the thread over
 * `unreadable`   something in a namespace cannot be decrypted, so its agents rest (sealing.py)
+* `unknown_apps` administrators only: the app host has apps that the database does not know (hosting.py)
 * `own_key`      the user's agents wait because of the credential they are to use: there is none, or it does not work (own_keys.py)
 * `practice`     administrators: the last practice with the recovery kit is more than a year old (key_care.py)
 * `leaving`      administrators: private data of people who left is destroyed within a week (departures.py)
 * `hold_released`  the other administrators: somebody released a hold in the last week
+* `access_open`  an administrator can read content of the user's namespace now, through the unlock service (unlock/)
+* `access_read`  such access ended in the last two weeks; what was read is under Settings, Who read what (supervised.py)
+* `emergency_review`  administrators: an emergency unlock that another administrator has to review
+* `watch`        the security watch paused an agent, or found something that a person should judge (watch.py). Of an archived thread as well:
+                 nobody has said that they are done with this
 * `daily_limit`  today's spending has reached the daily limit, so every agent waits until tomorrow or a higher limit
 * `daily_soon`   it is close to that, and agents are at work: a last chance to raise it before they pause
 
@@ -35,6 +41,8 @@ from .crypto import CryptoError, KMSUnavailable
 from .db import now
 from .goals import stuck
 from .orch_common import BUDGET_WARNING, MAX_NUDGES
+from .supervised import attention_items
+from .watch import finding_obj
 
 # The hold reasons that want the user (a mission waiting for an answer, or one the user paused, is as intended).
 HOLD_KINDS = {"budget": "budget", "stalled": "stalled", "error": "error"}
@@ -90,6 +98,11 @@ def _attention(core) -> dict:
             add("question", q["thread_id"], "A question for you", q["content"], q["created_at"], key=q["id"],
                 agent_id=q["agent_id"], message_id=q["id"])
 
+    for f in db.all("SELECT f.*, COALESCE(a.name, f.agent_name) AS name FROM watch_findings f LEFT JOIN agents a ON a.id=f.agent_id WHERE f.status='open' AND (f.held IS NOT NULL OR f.level != 'low') ORDER BY f.created_at"):
+        found = finding_obj(db, core.store, f)
+        add("watch", f["thread_id"], f"{'The crew of ' if f['held'] == 'crew' else ''}{f['name']} {'is paused' if f['held'] else 'should be looked at'}", found["judged"] or found["words"], f["held_at"] or f["updated_at"],
+            key=f["id"], mission_id=f["mission_id"], agent_id=f["agent_id"], finding_id=f["id"], held=f["held"])
+
     held_on_error: set[str] = set()
     for m in db.all("SELECT * FROM missions WHERE status IN ('queued','running') ORDER BY created_at"):
         if m["thread_id"] not in threads:
@@ -143,12 +156,17 @@ def _attention(core) -> dict:
     for namespace_id in core.resting():
         add("unreadable", "", "Agents are resting", UNREADABLE, None, key=namespace_id)
 
+    for r in core.unknown_apps():
+        add(r["kind"], "", r["title"], r["detail"], r["since"], key="host")
     problem, words = core.own_key()
     if problem:
         add("own_key", "", "Your agents are waiting for an API key", "", None, key=problem, problem=problem)
         items[-1]["detail"] = words           # whole: it says what to do
     for r in core.reminders():
         add(r["kind"], "", r["title"], r["detail"], r["since"], key=r.get("key", ""))
+    for n in attention_items(core):
+        add(n["kind"], n["thread_id"], n["title"], n["detail"], n["since"], key=n["key"])
+        items[-1]["detail"] = n["detail"]           # whole: names, reason, and what became of the mail
 
     cap, _ = core.store.daily_cap(core.id)
     spent = core.store.spent_today(core.id)

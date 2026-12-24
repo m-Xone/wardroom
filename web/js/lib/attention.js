@@ -45,6 +45,8 @@ export function attentionWords(item) {
         href: links.thread(item.thread_id) };
     case 'unreadable':
       return { label: 'cannot be read', text: item.detail, href: links.home() };
+    case 'unknown_apps':
+      return { label: 'unknown apps', text: `${item.title}: ${item.detail}`, href: links.apps() };
     case 'own_key':
       return { label: 'waiting for an API key', text: item.detail, href: links.settings('own-key') };
     case 'practice':
@@ -53,6 +55,18 @@ export function attentionWords(item) {
       return { label: 'hold released', text: item.detail, href: links.settings('people') };
     case 'leaving':
       return { label: 'private data', text: `${item.title}. ${item.detail}`, href: links.settings('people') };
+    case 'access_open':
+      return { label: 'an administrator can read', text: `${item.title}: ${item.detail}`, href: links.settings('supervised') };
+    case 'access_read':
+      return { label: 'an administrator read', text: `${item.title}. ${item.detail}`, href: links.settings('supervised') };
+    case 'emergency_review':
+      return { label: 'emergency unlock', text: `${item.title}. ${item.detail}`, href: '/auth/unlock' };
+    case 'security_key':
+      return { label: 'security key', text: `${item.title}. ${item.detail}`, href: links.settings('supervised') };
+    case 'watch':
+      return { label: item.held ? 'agent paused by the watch' : 'agent to look at', text: `${item.title}. ${item.detail}`, href: item.finding_id ? links.watch(item.finding_id) : links.watch() };
+    case 'watch_budget':
+      return { label: 'watch budget spent', text: `${item.title}. ${item.detail}`, href: links.watch() };
     case 'daily_limit':
       return { label: 'daily limit reached', text: `Today’s spending limit has been reached (${item.detail}). Agents wait until tomorrow, or until you raise it.`,
         href: links.settings('limits') };

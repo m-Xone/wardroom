@@ -29,7 +29,8 @@ BODIES = {"/api/threads/{thread_id}": {"title": "CHANGED"}, "/api/threads/{threa
           "/api/messages/{message_id}/answer": {"text": "CHANGED"}, "/api/threads/{thread_id}/todos": {"title": "CHANGED"},
           "/api/tasks/{task_id}": {"title": "CHANGED"}, "/api/agents/{agent_id}/message": {"content": "CHANGED"},
           "/api/agents/{agent_id}": {"effort": "low"}, "/api/missions/{mission_id}/budget": {"budget_usd": 5},
-          "/api/memory/{memory_id}": {"title": "CHANGED"}, "/api/namespaces/{namespace_id}": {"name": "CHANGED"}}
+          "/api/memory/{memory_id}": {"title": "CHANGED"}, "/api/namespaces/{namespace_id}": {"name": "CHANGED"},
+          "/api/apps/{app_id}": {"tell_visitor": True}, "/api/apps/{app_id}/people": {"who": "root"}}
 
 
 def records(app, user: str) -> dict:
@@ -58,7 +59,13 @@ def records(app, user: str) -> dict:
     db.insert("goals", {"id": f"go_{user}", "namespace_id": user, "thread_id": tid, "title": word, "brief": word, "done_when": word, "status": "active", "created_at": now()})
     db.insert("goal_parts", {"id": f"gp_{user}", "goal_id": f"go_{user}", "namespace_id": user, "key": word, "title": word, "brief": word, "done_when": word,
                              "status": "blocked", "created_at": now(), "updated_at": now()})
-    ids.update(namespace_id=user, request_id=f"rq_{user}", goal_id=f"go_{user}")
+    ids.update(namespace_id=user, request_id=f"rq_{user}", goal_id=f"go_{user}", finding_id=f"wf_{user}")
+    db.insert("watch_signals", {"id": f"ws_{user}", "thread_id": tid, "agent_id": c["worker"], "kind": "scan", "weight": 3, "count": 1, "first_at": now(), "last_at": now(),
+                                "examples": json.dumps([{"seq": 1, "text": word, "at": now()}])})
+    db.insert("watch_findings", {"id": f"wf_{user}", "thread_id": tid, "agent_id": c["worker"], "source": "signals", "kinds": "scan", "level": "medium", "status": "open", "created_at": now(), "owner_id": user,
+                                 "updated_at": now(), "signals": json.dumps([{"agent_id": c["worker"], "kind": "scan", "weight": 3, "count": 1, "examples": [{"seq": 1, "text": word, "at": now()}]}])})
+    db.insert("watch_decoys", {"thread_id": tid, "seed": word, "created_at": now()})
+    db.insert("watch_log", {"at": now(), "what": "flagged", "finding_id": f"wf_{user}", "thread_id": tid, "agent_id": c["worker"], "reason": word})
     db.insert("decisions", {"id": f"de_{user}", "thread_id": tid, "kind": "decision", "title": word, "content": word, "status": "active",
                             "created_at": now()})
     db.insert("workspace_versions", {"id": f"wv_{user}", "thread_id": tid, "label": word, "manifest": "{}", "created_at": now()})
@@ -66,10 +73,19 @@ def records(app, user: str) -> dict:
                        "log_path": word, "status": "done", "started_at": now(), "keep_until": now()})
     db.insert("usage_log", {"ts": now(), "thread_id": tid, "agent_id": c["worker"], "model": "m", "input_tokens": 1, "output_tokens": 1,
                             "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
+    db.insert("apps", {"id": f"app-{user}", "namespace_id": user, "thread_id": tid, "name": word, "description": word, "created_by": user, "created_at": now()})
+    db.insert("app_people", {"app_id": f"app-{user}", "user_id": user, "added_at": now()})
+    db.insert("app_told", {"app_id": f"app-{user}", "user_id": user, "told_at": now()})
+    db.insert("visits", {"id_hash": f"{word}visit", "session_hash": f"{word}hash", "user_id": user, "app_id": f"app-{user}", "created_at": now()})
+    ids.update(app_id=f"app-{user}", verb="stop")
     db.insert("own_keys", {"user_id": user, "version": f"v_{user}", "secret": f"{word} key", "goes_to": word, "saved_at": now()})
     db.insert("sessions", {"id_hash": f"{word}hash", "user_id": user, "created_at": 1.0, "last_used_at": 1.0})
     store.mark_read(tid, user)
     db.insert("legal_holds", {"user_id": user, "set_by": user, "set_at": now(), "reason": word})
+    db.insert("unlock_tickets", {"hash": f"{word}ticket", "user_id": user, "expires": 1.0})
+    db.insert("access_notices", {"id": f"an_{user}", "namespace_id": user, "grant_id": f"un_{user}", "kind": "ended", "at": now(), "ended_at": now(),         # as the unlock service writes it
+                                 "details": json.dumps({"by": {"id": "root", "name": "Root"}, "reason": word, "scope": {"namespace": user, "thread": tid},
+                                                        "opened": [["threads", tid, now()], ["messages", question["id"], now()]]}), "mail": json.dumps({"ended": {user: f"{word} sent"}})})
     db.set_user_setting(user, "profile", {"instructions": word})
     db.add_usage(user, "m", {"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 1.0})
     for scope, kind in (("global", "memory"), ("family", "lesson"), ("thread", "lesson"), ("mission", "memory")):
@@ -82,6 +98,13 @@ def records(app, user: str) -> dict:
     return ids
 
 
+async def app_host(method, path, **_):
+    """Stoa, as far as these tests need it. (What there is to say about apps of several people is in test_hosting.py.)"""
+    if path == "/api/apps":
+        return []
+    return {"name": path.split("/")[-1], "status": "running", "text": ""}
+
+
 class World:
     def __init__(self, tmp_path, monkeypatch):
         cfg = replace(config.load(), home=tmp_path / "home", llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off")
@@ -90,6 +113,7 @@ class World:
         self.declared = self.api.state.routes.declared
         self.user = ANN
         self.loop = asyncio.new_event_loop()          # one for the whole test: the client to Stoa keeps to the loop it was made in
+        monkeypatch.setattr(self.app.stoa, "_call", app_host)
         monkeypatch.setattr(api_module, "identify", lambda request, access: self.user)
         self.ids = {u: records(self.app, u) for u in MARK}
 
@@ -110,7 +134,7 @@ class World:
             where = ("namespace_id=?1" if "namespace_id" in columns else "id=?1" if table == "namespaces" else "owner_id=?1" if "owner_id" in columns else "thread_id=?2" if "thread_id" in columns else
                      "agent_id IN (SELECT id FROM agents WHERE thread_id=?2)" if table == "transcript" else
                      "memory_id IN (SELECT id FROM memory WHERE namespace_id=?1)" if table == "memory_events" else
-                     "user_id=?1" if "user_id" in columns else "id=?1" if table == "users" else None)
+                     "app_id IN (SELECT id FROM apps WHERE namespace_id=?1)" if table == "app_people" else "user_id=?1" if "user_id" in columns else "id=?1" if table == "users" else None)
             if where:
                 out[table] = self.app.db.all(f"SELECT * FROM {table} WHERE {where} AND ?1 != ?2", user, tid)
         return out
@@ -139,7 +163,7 @@ def queries(path: str) -> str:
 
 def in_order(declared):
     """Deleting last, and the thread after everything in it."""
-    return sorted(declared, key=lambda r: (r[0] == "DELETE", r[1] == "/api/threads/{thread_id}", r[1], r[0]))
+    return sorted(declared, key=lambda r: (r[0] == "DELETE", r[1] == "/api/threads/{thread_id}", r[1] == "/api/apps/{app_id}", r[1], r[0]))
 
 
 # ------------------------------------------------------------------ the routes
@@ -258,7 +282,7 @@ def test_what_an_agent_writes_belongs_to_whoever_it_works_for(world):
 
 def test_the_install_is_for_administrators(world):
     admin = [r for r, access in world.declared.items() if access == ADMIN]
-    assert len(admin) > 10
+    assert len(admin) >= 10
     for method, path in admin:
         assert world.ask(ANN, method, fill(path, {}), {} if method != "GET" else None)[0] == 403, (method, path)
     assert world.ask(ROOT, "GET", "/api/apps")[0] == 200 and world.ask(ROOT, "POST", "/api/login-code")[0] == 200
@@ -359,7 +383,7 @@ def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
     for user in (ANN, BOB):
         db, rows = viewer.ReadDB(world.app.cfg.db_path, user, world.app.db.seal), world.rows(user["id"])
         for table in rows:
-            hidden = table in ("own_keys", "legal_holds")              # which not even the one they are about sees this way
+            hidden = table in ("own_keys", "legal_holds", "unlock_tickets", "watch_decoys")              # which not even the one they are about sees this way
             assert rows[table] and sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, [] if hidden else rows[table])), table
 
 
@@ -409,4 +433,4 @@ def test_the_sole_user_of_an_install_without_sign_in_has_everything(tmp_path):
     async def go():
         return [(await http(api, "GET", p))[0] for p in (f"/api/threads/{c['tid']}", f"/api/agents/{c['worker']}", "/api/apps", "/api/settings")]
     assert asyncio.run(go()) == [200] * 4
-    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id", "goal_id"}
+    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id", "goal_id", "app_id", "finding_id"}

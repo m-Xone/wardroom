@@ -16,9 +16,9 @@ async def test_store_round_trips_and_writes_atomically(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     store = Store.load(path)
     assert store.apps == {} and store.previews == {}
-    store.previews["abc12345"] = {"id": "abc12345", "container": "wardroom-sbx-a", "port": 1, "label": "", "created_at": utcnow()}
+    store.previews["abc12345"] = {"id": "abc12345", "container": "wardroom-sbx-a", "port": 1, "label": "", "created_at": utcnow(), "guarded": False}
     await asyncio.gather(*(store.save() for _ in range(20)))  # concurrent saves must not trip over each other
-    assert json.loads(path.read_text())["version"] == 1
+    assert json.loads(path.read_text())["version"] == 2
     assert Store.load(path).previews == store.previews
     assert [p.name for p in tmp_path.iterdir()] == ["state.json"]  # no temp file left behind
 
