@@ -15,17 +15,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
 import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from . import postgres
+from . import postgres, upgrade
+
+if TYPE_CHECKING:
+    from .db import DB
 
 log = logging.getLogger("wardroom")
 EVERY = 0.02             # seconds between two batches when nobody waits
-OWN = ("wr_changed",)
+LOOK = 2.0               # and after which one that has nothing to save looks whether somebody else has taken over
+OWN = ("wr_changed", "wr_copy")
 ONLY_ADDED_TO = {"people_log": ("reason", "uid"), "watch_log": ("reason", "uid")}          # and what may change in them: both databases refuse the rest
 
 
@@ -60,10 +65,11 @@ def note_all(conn: sqlite3.Connection) -> None:
 
 
 class Saver:
-    def __init__(self, conn: sqlite3.Connection, path: Path, server: postgres.Server, worker: int):
-        """`conn`: the engine's, used here from the event loop's thread alone. `worker`: its number, from `take_over`."""
-        self.conn, self.path, self.server, self.worker = conn, path, server, worker
-        self.done = 0                              # everything up to this change is on the server
+    def __init__(self, conn: sqlite3.Connection, path: Path, server: postgres.Server, worker: int, there: Any = None, done: int = 0):
+        """`conn`: the engine's, used here from the event loop's thread alone. `worker`: its number, from `take_over`. `there`: the first
+        connection, which has the lock that keeps other workers away."""
+        self.conn, self.path, self.server, self.worker, self._there = conn, path, server, worker, there
+        self.done = done                           # everything up to this change is on the server
         self.trouble: Exception | None = None
         self.batches = self.rows = 0
         self._waiting: list[tuple[int, asyncio.AbstractEventLoop, asyncio.Future]] = []
@@ -102,17 +108,22 @@ class Saver:
     def _run(self) -> None:
         import psycopg
         mine = sqlite3.connect(self.path, isolation_level=None, timeout=10)
-        there = None
+        there, looked = self._there, time.monotonic()
         while True:
             self._wake.wait(EVERY)
             self._wake.clear()
             last = self._stop
             try:
                 if there is None or there.closed:
-                    there = self.server._open()
-                self._batch(mine, there)
-            except Fenced as e:
-                self._fail(e)
+                    there = self.server._engine()
+                if self._batch(mine, there):
+                    looked = time.monotonic()
+                elif time.monotonic() - looked > LOOK:
+                    looked = time.monotonic()
+                    if there.execute("SELECT worker FROM wr_worker").fetchone()[0] != self.worker:
+                        raise Fenced("another worker has taken over")
+            except (Fenced, upgrade.DatabaseError) as e:          # the second: the lock is somebody else's now
+                self._fail(e if isinstance(e, Fenced) else Fenced(str(e)))
                 return
             except psycopg.OperationalError as e:          # the server is away: the changes stay noted, and whoever waits goes on waiting
                 log.warning("saving waits for the database server: %s", e)
@@ -134,7 +145,7 @@ class Saver:
     def _fail(self, e: Exception) -> None:
         self._answer(self.done, e)
 
-    def _batch(self, mine: sqlite3.Connection, there: Any) -> None:
+    def _batch(self, mine: sqlite3.Connection, there: Any) -> bool:
         mine.execute("BEGIN")
         try:
             noted: dict[str, dict[int, None]] = {}
@@ -154,7 +165,7 @@ class Saver:
         finally:
             mine.execute("COMMIT")
         if top == self.done:
-            return
+            return False
         from psycopg import errors
         try:
             self._send(there, noted, found, top)
@@ -163,13 +174,14 @@ class Saver:
         self.batches += 1
         self.rows += sum(map(len, noted.values()))
         self._answer(top, None)
+        return True
 
     def _number(self, table: str) -> str:
         return "id" if self._shape[table][1] else "rowid"
 
     def _send(self, there: Any, noted: dict, found: dict, top: int) -> None:
         with there.pipeline(), there.transaction():
-            there.execute("UPDATE wr_worker SET saved=%s WHERE worker=%s", (top, self.worker))         # taking over waits for this transaction
+            there.execute("UPDATE wr_worker SET saved=%s, filled=1 WHERE worker=%s", (top, self.worker))         # taking over waits for this transaction
             for t, numbers in noted.items():          # all of them go first: two rows may have changed names with each other
                 if t not in ONLY_ADDED_TO:
                     there.execute(f"DELETE FROM {t} WHERE {self._number(t)} = ANY(%s)", (list(numbers),))
@@ -214,21 +226,18 @@ def prepare(server: postgres.Server) -> None:
                 conn._real.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS wr_{t}_rowid ON main.{t} (rowid)")
                 if t not in ONLY_ADDED_TO:
                     conn._real.execute(f"DELETE FROM main.{t}")          # what making the tables put there: the working copy has its own
-            conn._real.execute("CREATE TABLE main.wr_worker (only_one INT PRIMARY KEY DEFAULT 1 CHECK (only_one = 1), worker BIGINT NOT NULL, saved BIGINT NOT NULL DEFAULT 0)")
-            conn._real.execute("INSERT INTO main.wr_worker (worker) VALUES (0)")
+            conn._real.execute("CREATE TABLE main.wr_worker (only_one INT PRIMARY KEY DEFAULT 1 CHECK (only_one = 1), worker BIGINT NOT NULL, saved BIGINT NOT NULL DEFAULT 0, "
+                               "filled INT NOT NULL DEFAULT 0, name TEXT NOT NULL)")
+            conn._real.execute("INSERT INTO main.wr_worker (worker, name) VALUES (0, gen_random_uuid()::text)")
         conn.execute("COMMIT")
     finally:
         made.close()
 
 
-def take_over(server: postgres.Server) -> tuple[int, bool]:
+def take_over(there: Any) -> tuple[int, bool]:
     """The number of a new worker, and whether something was saved before. From here on whoever was before is refused."""
-    conn = server._open()
-    try:
-        worker, saved = conn.execute("UPDATE main.wr_worker SET worker = worker + 1 RETURNING worker, saved").fetchone()
-        return worker, saved > 0
-    finally:
-        conn.close()
+    worker, filled = there.execute("UPDATE main.wr_worker SET worker = worker + 1, saved = 0 RETURNING worker, filled").fetchone()
+    return worker, bool(filled)
 
 
 def load(server: postgres.Server, conn: sqlite3.Connection) -> None:
@@ -253,3 +262,76 @@ def load(server: postgres.Server, conn: sqlite3.Connection) -> None:
             raise
     finally:
         there.close()
+
+
+class Copy:
+    """The working copy of one process: made or found again at the start, saved while it runs."""
+
+    def __init__(self, path: Path, url: str, password_file: str = ""):
+        import psycopg
+        self.path, self.server = path, postgres.Server(url, password_file)
+        self.saver: Saver | None = None
+        prepare(self.server)
+        try:
+            self._there = self.server._engine()
+        except psycopg.Error as e:
+            raise upgrade.DatabaseError(f"The database server cannot be used: {e}") from None
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._again = self._still_good()
+        if not self._again:
+            for end in ("", "-wal", "-shm"):
+                path.with_name(path.name + end).unlink(missing_ok=True)
+
+    def _still_good(self) -> bool:
+        """Whether the file is what this worker left, nobody has worked since, and it has all that the server has. After a power cut the file
+        can be the older one of the two."""
+        if not self.path.exists():
+            return False
+        name, worker, saved = self._there.execute("SELECT name, worker, saved FROM main.wr_worker").fetchone()
+        try:
+            conn = sqlite3.connect(self.path, isolation_level=None)
+            try:
+                mine = conn.execute("SELECT name, worker FROM wr_copy").fetchone()
+                latest = conn.execute("SELECT COALESCE(MAX(n), 0) FROM wr_changed").fetchone()[0]
+                if upgrade.version_of(conn) != upgrade.VERSION or conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    return False
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return False
+        if mine != (name, worker) and latest:
+            log.warning("another worker has used the database since: the working copy is made again")
+        return mine == (name, worker) and latest >= saved
+
+    def begin(self, db: "DB") -> None:
+        conn, there = db.conn, self._there
+        name, saved = there.execute("SELECT name, saved FROM main.wr_worker").fetchone()
+        worker, filled = take_over(there)
+        if not self._again and filled:
+            began = time.monotonic()
+            load(self.server, conn)
+            db.forget()
+            log.info("the working copy was made in %.1f s", time.monotonic() - began)
+        take_note(conn, not filled)
+        conn.execute("CREATE TABLE IF NOT EXISTS main.wr_copy (only_one INTEGER PRIMARY KEY CHECK (only_one = 1), name TEXT NOT NULL, worker INTEGER NOT NULL)")
+        conn.execute("INSERT INTO main.wr_copy VALUES (1, ?, ?) ON CONFLICT (only_one) DO UPDATE SET name=excluded.name, worker=excluded.worker", (name, worker))
+        done = saved if self._again else 0
+        there.execute("UPDATE main.wr_worker SET saved=%s WHERE worker=%s", (done, worker))
+        self.saver = Saver(conn, self.path, self.server, worker, there, done)
+        self.saver.start()
+
+    async def saved(self) -> None:
+        await self.saver.saved()
+
+    async def watch(self) -> None:
+        """Forget what is saved; and stop the process once nothing can be saved any more: whoever has taken over does the work."""
+        while not self.saver.trouble:
+            await asyncio.sleep(1)
+            self.saver.tidy()
+        log.error("this worker stops, because what it does cannot be saved: %s", self.saver.trouble)
+        signal.raise_signal(signal.SIGTERM)
+
+    def end(self) -> None:
+        self.saver.stop()
+        if self.saver.trouble:
+            log.error("the last changes were not saved: %s", self.saver.trouble)

@@ -45,7 +45,7 @@ class _SavedSettings:
 
 
 async def probe(cfg: config.Config) -> dict:
-    saved = _SavedSettings(cfg.db_path, cfg.database_url, cfg.database_password_file)
+    saved = _SavedSettings(cfg.db_path, "" if cfg.db_path.exists() else cfg.database_url, cfg.database_password_file)
     d = await detect(cfg, basic_on=cfg.oidc is None and saved.get_setting(basic.SETTING, False) is True)
     egress = Egress(SimpleNamespace(cfg=cfg, db=saved), SimpleNamespace(cached=lambda: d))
     return report(d, cfg.sandbox_image, egress.facts(d))

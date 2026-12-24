@@ -13,6 +13,7 @@ import pytest
 
 URL = os.environ.get("WARDROOM_TEST_POSTGRES", "")
 USER = "wardroom_test"
+COPIES = os.environ.get("WARDROOM_TEST_COPIES") == "1"       # the application works on a copy and saves it there (saving.py), as it does where people use it
 
 
 class Databases:
@@ -23,6 +24,7 @@ class Databases:
         self.prefix = f"wr_{os.getpid()}_"
         self.made: dict[str, str] = {}
         self.open: list = []
+        self.apps: list = []
         for role, rights in (("wardroom_reader", "NOLOGIN"), (USER, "LOGIN PASSWORD 'for tests only'")):
             try:
                 self.admin.execute(f"CREATE ROLE {role} {rights}")
@@ -60,7 +62,44 @@ class Databases:
         self.templated = True
 
     def forget(self) -> None:
-        """After a test: what it left open is closed, and its databases go."""
+        """After a test: what it left open is closed, and its databases go. Every row of a copy has to be on the server as it is there."""
+        apps, self.apps = self.apps, []
+        try:
+            for app in apps:
+                self._compare(app)
+        finally:
+            self._forget()
+
+    def _compare(self, app) -> None:
+        from wardroom import saving
+        try:
+            app.db.conn.execute("SELECT 1")
+        except Exception:                                # the test closed it: then there is nothing to compare it with
+            app.copy.end()
+            return
+        if app.db.conn.in_transaction:
+            app.db.conn.execute("ROLLBACK")
+        app.copy.end()
+        if app.copy.saver.trouble:                       # another application of the same test has taken over
+            assert isinstance(app.copy.saver.trouble, saving.Fenced), app.copy.saver.trouble
+            app.db.close()
+            return
+        there = app.copy.server._open()
+        try:
+            if there.execute("SELECT worker FROM wr_worker").fetchone()[0] != app.copy.saver.worker:         # as above, and it had nothing to save since
+                return
+            for table in app.copy.saver._shape:              # not one that the test has made for itself
+                names, by_id = saving.columns(app.db.conn, table)
+                cols = ", ".join(names if by_id else ["rowid", *names])
+                order = "id" if by_id else "rowid"
+                here = [tuple(r) for r in app.db.conn.execute(f"SELECT {cols} FROM main.{table} ORDER BY {order}")]
+                saved = [tuple(r) for r in there.execute(f"SELECT {cols} FROM main.{table} ORDER BY {order}")]
+                assert here == saved, (table, [r for r in here if r not in saved][:2], [r for r in saved if r not in here][:2])
+        finally:
+            there.close()
+            app.db.close()
+
+    def _forget(self) -> None:
         for db in self.open:
             db.close()
         self.open.clear()
@@ -81,6 +120,9 @@ def take_over(databases: Databases) -> None:
     if hasattr(DB, "plain_init"):
         return
     DB.plain_init = DB.__init__
+    if COPIES:
+        work_on_copies(databases)
+        return
     server = postgres.Server.__init__
 
     def init(self, path: Path, url: str = "", password_file: str = "") -> None:
@@ -98,4 +140,24 @@ def take_over(databases: Databases) -> None:
         app(self, cfg)
     App.__init__ = plain_app
     DB.__init__ = init
+    postgres.Server.__init__ = not_alone
+
+
+def work_on_copies(databases: Databases) -> None:
+    """From here on every application keeps its database on the server, one for each data folder, and works on a copy."""
+    from dataclasses import replace
+
+    from wardroom import postgres
+    from wardroom.app import App
+    app, server = App.__init__, postgres.Server.__init__
+
+    def saved_app(self, cfg) -> None:
+        if cfg.encryption:
+            pytest.skip("encrypted, which a database on a server cannot be yet")
+        app(self, cfg if cfg.database_url else replace(cfg, database_url=databases.of(cfg.home)))
+        databases.apps.append(self)
+
+    def not_alone(self, url: str, password_file: str = "", *, alone: bool = False) -> None:
+        server(self, url, password_file, alone=alone)
+    App.__init__ = saved_app
     postgres.Server.__init__ = not_alone

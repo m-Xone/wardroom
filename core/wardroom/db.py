@@ -353,7 +353,7 @@ class DB:
     def tables(self) -> list[str]:
         if self.server is not None:
             return self.server.tables(self.conn)
-        return [r[0] for r in self.conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'").fetchall() if not r[0].startswith("sqlite_")]
+        return [r[0] for r in self.conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'").fetchall() if not r[0].startswith(("sqlite_", "wr_"))]
 
     def _columns(self, table: str) -> set[str]:
         if self.server is not None:

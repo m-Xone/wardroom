@@ -23,13 +23,14 @@ OPEN = getattr(DB, "plain_init", DB.__init__)
 
 class Worker:
     def __init__(self, server: postgres.Server, path: Path, start: bool = True):
-        self.number, before = saving.take_over(server)
+        self.there = server._open()
+        self.number, before = saving.take_over(self.there)
         self.db = DB.__new__(DB)
         OPEN(self.db, path)
         if before:
             saving.load(server, self.db.conn)
         saving.take_note(self.db.conn, not before)
-        self.saver = saving.Saver(self.db.conn, path, server, self.number)
+        self.saver = saving.Saver(self.db.conn, path, server, self.number, self.there)
         if start:
             self.saver.start()
 
@@ -164,17 +165,14 @@ from pathlib import Path
 sys.path[:0] = [{core!r}, {tests!r}]
 from wardroom import postgres, saving
 from wardroom.db import DB, now
-server, path, r = postgres.Server(sys.argv[1]), Path(sys.argv[2]), random.Random(int(sys.argv[3]))
-number, before = saving.take_over(server)
+path, r = Path(sys.argv[2]), random.Random(int(sys.argv[3]))
+copy = saving.Copy(path, sys.argv[1])
 db = DB(path)
-if before:
-    saving.load(server, db.conn)
-else:
+copy.begin(db)
+saver = copy.saver
+if db.get_setting("k") is None:
     for i in range(10):
         db.insert("agents", {{"id": f"ag_{{i}}", "thread_id": "t", "role": "x", "name": "n", "model": "m", "effort": "e", "created_at": now(), "last_active_at": now(), "turns": 100}})
-saving.take_note(db.conn, not before)
-saver = saving.Saver(db.conn, path, server, number)
-saver.start()
 async def go():
     k = db.get_setting("k", 0)
     while True:
@@ -194,13 +192,14 @@ asyncio.run(go())
 
 
 def test_workers_that_are_killed_lose_nothing_that_was_confirmed(server, tmp_path):
-    """Each moves turns between agents in transactions, so the sum shows a transaction that is there by half."""
+    """Each moves turns between agents in transactions, so the sum shows a transaction that is there by half. Every other one finds the file of
+    the one before and goes on with it; the others start with nothing but the server."""
     script = tmp_path / "busy.py"
     script.write_text(BUSY.format(core=str(Path(saving.__file__).resolve().parents[1]), tests=str(Path(__file__).parent)))
     r, told = random.Random(3), 0
     env = {k: v for k, v in os.environ.items() if k != "WARDROOM_TEST_POSTGRES"}
-    for i in range(6):
-        p = subprocess.Popen([sys.executable, str(script), server.url, str(tmp_path / f"w{i}.db"), str(i)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    for i in range(8):
+        p = subprocess.Popen([sys.executable, str(script), server.url, str(tmp_path / f"w{i // 2}.db"), str(i)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         first = p.stdout.readline()
         assert first, p.stderr.read()
         asyncio.run(asyncio.sleep(r.random() * 0.2))
@@ -213,3 +212,136 @@ def test_workers_that_are_killed_lose_nothing_that_was_confirmed(server, tmp_pat
         assert saved >= confirmed > told
         assert there(server, "SELECT SUM(turns) FROM agents") == [(1000,)] and there(server, "SELECT COUNT(*), MAX(seq) FROM transcript") == [(saved, saved)]
         told = confirmed
+
+
+# ====================================================================== the application over it
+
+@pytest.fixture
+def made(tmp_path, _databases, monkeypatch):
+    """Makes the application on a data folder, over one database on the server."""
+    from wardroom.app import App
+    monkeypatch.setattr(DB, "__init__", OPEN)
+    url, open_apps = _databases.of(tmp_path / "saved"), []
+
+    def make(home: str = "home") -> App:
+        from dataclasses import replace
+
+        from wardroom import config
+        app = App(replace(config.load(), home=tmp_path / home, llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off", database_url=url))
+        app.provider.delay = 0
+        open_apps.append(app)
+        return app
+    yield make
+    for app in open_apps:
+        app.copy.end()
+        app.db.close()
+
+
+def test_a_mission_goes_on_with_another_worker(made, tmp_path):
+    from test_pipeline import until
+    first = made("one")
+
+    async def ask():
+        await first.start()
+        thread = first.store.create_thread("Work")
+        first.post_user_message(thread["id"], "build a small thing")
+        await until(lambda: first.db.val("SELECT status FROM missions") == "done", 60)
+        await first.stop()
+        return thread["id"]
+    tid = asyncio.run(ask())
+    second = made("two")
+    assert first.db.val("SELECT COUNT(*) FROM transcript") == second.db.val("SELECT COUNT(*) FROM transcript") > 10
+    assert second.db.val("SELECT status FROM missions") == "done" and second.store.thread_row(tid)["title"]
+    assert not (tmp_path / "two" / "wardroom.db").exists()             # where a local install has its own
+
+
+def test_the_file_is_used_again_unless_somebody_else_was_there(made, caplog):
+    caplog.set_level("INFO")
+    first = made("one")
+    first.db.set_setting("mine", 1)
+    first.copy.end()
+    again = made("one")
+    assert again.db.get_setting("mine") == 1 and "the working copy was made" not in caplog.text
+    again.db.set_setting("mine", 2)
+    again.copy.end()
+    other = made("two")
+    other.db.set_setting("mine", 3)
+    other.copy.end()
+    assert made("one").db.get_setting("mine") == 3 and "another worker has used the database since" in caplog.text
+
+
+def test_a_file_that_is_older_than_the_server_is_not_used(made, tmp_path):
+    """As after a power cut: the server has what the disk here had not written yet."""
+    first = made("one")
+    first.db.set_setting("k", "kept")
+    first.copy.end()
+    first.db.conn.execute("DELETE FROM wr_changed")
+    first.db.conn.execute("DELETE FROM main.settings WHERE key='k'")
+    first.db.conn.execute("DELETE FROM wr_changed")
+    first.db.close()
+    assert made("one").db.get_setting("k") == "kept"
+
+
+def test_a_tool_and_an_answer_wait_until_it_is_saved(made, monkeypatch):
+    from wardroom import tools
+    app = made()
+    thread = app.store.create_thread("T")
+    lead = app.store.agent_row(thread["lead_agent_id"])
+    seen = []
+
+    async def saved():
+        seen.append("saved")
+    monkeypatch.setattr(app.copy, "saved", saved)
+
+    async def run(*a):
+        seen.append("done")
+        return "ok", False
+    monkeypatch.setattr(tools, "_execute", run)
+    asyncio.run(tools.execute(app, lead, "list_tasks", {}))
+    assert seen == ["saved", "done"]
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_a_worker_that_was_taken_over_stops(made, monkeypatch, busy):
+    """One with nothing to do as well: it would show people what is not so any more."""
+    monkeypatch.setattr(saving, "LOOK", 0.2)
+    stopped = []
+    monkeypatch.setattr(saving.signal, "raise_signal", stopped.append)
+    first = made("one")
+
+    async def go():
+        watching = asyncio.create_task(first.copy.watch())
+        made("two")
+        if busy:
+            first.db.set_setting("late", 1)
+        await asyncio.wait_for(watching, 20)
+    asyncio.run(go())
+    assert stopped == [signal.SIGTERM]
+    assert made("three").db.get_setting("late") is None
+
+
+def test_an_answer_over_the_web_waits_as_well(made, monkeypatch):
+    from dataclasses import replace
+
+    from test_goals import http
+    from wardroom import api as api_module
+    first = made("one")
+    first.copy.end()
+    first.db.close()
+    api = api_module.create_app(replace(first.cfg))
+    app = api.state.core
+    asked, real = [], app.copy.saved
+
+    async def saved():
+        asked.append(1)
+        await real()
+    monkeypatch.setattr(app.copy, "saved", saved)
+
+    async def go():
+        assert (await http(api, "POST", "/api/threads", {"title": "New"}))[0] == 200
+        assert asked == [1]
+        assert (await http(api, "GET", "/api/threads"))[0] == 200 and asked == [1]
+    asyncio.run(go())
+    assert there(app.copy.server, "SELECT COUNT(*) FROM threads WHERE title='New'") == [(1,)]
+    app.copy.end()
+    app.db.close()

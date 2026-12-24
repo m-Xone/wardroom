@@ -55,7 +55,8 @@ class Config:
 
     @property
     def db_path(self) -> Path:
-        return self.home / "wardroom.db"
+        """With a database on a server: this worker's working copy of it (saving.py), and never the file of a local install."""
+        return self.home / "copy" / "wardroom.db" if self.database_url else self.home / "wardroom.db"
 
     @property
     def threads_dir(self) -> Path:

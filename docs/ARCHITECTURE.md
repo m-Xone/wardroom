@@ -1001,15 +1001,24 @@ shared install has to be encrypted, and Wardroom does not start with both. Still
   password goes in a file that `WARDROOM_DATABASE_PASSWORD_FILE` names; one in the address is refused. A server on another machine has to prove
   who it is (`sslmode=verify-full`) unless the address says otherwise. Not through a pooler that shares sessions, such as PgBouncer in
   transaction mode. An existing SQLite database is not moved, and backups are the server's: `./wardroom restore` says so and does nothing.
+* *A working copy.* Wardroom does not ask the server while it works. The tables are an SQLite file here as well, `copy/wardroom.db` in the data
+  folder, and `saving.py` writes what changes to the server, in batches of whole transactions, up to 50 times a second. It is made from the server
+  at the start, or used again if nobody has worked with the database since and it is not behind. Never the `wardroom.db` of a local install.
+* *Saved before done.* A tool runs, and a request that changes something is answered, only when everything up to then is on the server. While
+  the server is away agents wait there, and go on when it is back.
+* *One at a time.* A lock on the server keeps a second Wardroom away. If the connection that has it is lost and another one starts, each batch of
+  the first is refused, and it stops itself, also when it has nothing to save.
 * *One wording.* Queries are written for SQLite, and `translate` puts them in Postgres's words. Where the two would differ in silence, Postgres
   is made to do as SQLite does: text sorts by its characters' numbers, whole numbers have 64 bits, `LIKE` does not look at the case, rows of the
   same moment stay in the order they were written (`rowid`). A NUL character, which Postgres cannot keep in a text, becomes `␀`.
-* *Who sees what.* The rules of `viewer.py` are row-level security. The API reads as the role `wardroom_reader`, which can only read and to which
+* *Who sees what.* The API reads from the working copy, by the same rules as in a local install. For readers that will ask the server itself
+  (SCALE.md, step 6), the rules of `viewer.py` are row-level security there. The API reads as the role `wardroom_reader`, which can only read and to which
   the server shows what the present person may see, however a query names a table. Without a person it shows nothing. Wardroom makes the role if
   it may, and otherwise says what an administrator has to run. It refuses a role that could sign in or go past the rules.
-* *When something fails.* A lost connection fails what was being done and is made again with the next statement, never in the middle of a
+* *When something fails.* On a connection that queries are asked over, a lost connection fails what was being done and is made again with the next statement, never in the middle of a
   transaction. A transaction in which a statement failed is reported as not written, where Postgres itself would say that all is well.
-* *Tests.* `WARDROOM_TEST_POSTGRES=<address of a server, as a superuser>` runs the core tests over it, each with databases of its own. Tests of
+* *Tests.* `WARDROOM_TEST_POSTGRES=<address of a server, as a superuser>` runs the core tests over it, each with databases of its own. With
+  `WARDROOM_TEST_COPIES=1` the applications work as described here, and after each test every row on the server is compared with the copy. Tests of
   SQLite's file are marked `sqlite_only`.
 
 ### Encryption

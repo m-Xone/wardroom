@@ -132,6 +132,15 @@ def create_app(cfg: Config) -> FastAPI:
         response.headers.setdefault("Referrer-Policy", "same-origin")
         return response
 
+    if core.copy:
+        @api.middleware("http")
+        async def saved_before_it_is_said(request: Request, call_next):
+            """What somebody is told was done has to be there also if this worker's machine is not (saving.py)."""
+            response = await call_next(request)
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                await core.copy.saved()
+            return response
+
     if cfg.oidc:
         shared.mount(api, core, access)
 

@@ -65,6 +65,7 @@ jobs:
       - run: python -m pytest core/tests -q -o faulthandler_timeout=240 --durations=25
         env:
           WARDROOM_TEST_POSTGRES: postgresql://tests:tests@localhost/postgres
+          WARDROOM_TEST_COPIES: "1"
 
   web:
     name: Web app syntax
