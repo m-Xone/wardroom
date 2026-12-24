@@ -923,6 +923,7 @@ core/wardroom/          the control plane
   watchdog.py           holds, spending ceilings, missions that have gone quiet
   orch_common.py        what those five share (they are mixins of one Orchestrator class)
   runtime.py            supervisor loop and agent turns
+  engine.py             the only way in to it for the web routes and what they call: poke, interrupt, retry, end turns
   sandbox.py            sandbox records and lifecycle
   sandbox_detect.py     which isolation tier this machine gets (gvisor | container | process | basic | off)
   sandbox_backends.py   the mechanics of each tier: docker/podman, bubblewrap, none

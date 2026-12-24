@@ -145,7 +145,7 @@ class ReviewsMixin:
         for other in self.db.all(f"SELECT * FROM tasks WHERE review_of=? AND id != ? AND {OPEN_TASK}", target["id"], review["id"]):
             self.store.set_task(other["id"], status="cancelled")
             if other["assignee_agent_id"]:
-                self.app.runtime.interrupt(other["assignee_agent_id"])
+                self.app.engine.interrupt(other["assignee_agent_id"])
         label = prompts.role_label(review["role"])
         data = {**task_data(target), "rejected_by": review["id"]}
         data.pop("rereview", None)

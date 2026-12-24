@@ -272,7 +272,7 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.post("/threads/{thread_id}/interrupt", MEMBER)
     async def interrupt_thread(thread_id: str, v: Viewer = Depends(routes.viewer)):
         for a in v.db.all("SELECT id FROM agents WHERE thread_id=?", thread_id):
-            core.runtime.user_stop(a["id"])
+            core.engine.user_stop(a["id"])
         return {"ok": True}
 
     @routes.get("/threads/{thread_id}/todos", MEMBER)
@@ -421,7 +421,7 @@ def create_app(cfg: Config) -> FastAPI:
         else:
             core.orch.user_message_to_agent(agent_id, content, v.feed.check_reply(body.get("reply_to"), agent["thread_id"]),
                                             core.writer(agent["thread_id"], v.id))
-            core.runtime.poke()
+            core.engine.poke()
         return {"ok": True}
 
     # ---------------------------------------------------------------- the feed
@@ -444,7 +444,7 @@ def create_app(cfg: Config) -> FastAPI:
     @routes.post("/agents/{agent_id}/interrupt", MEMBER)
     async def interrupt_agent(agent_id: str, v: Viewer = Depends(routes.viewer)):
         v.store.agent_row(agent_id)
-        core.runtime.user_stop(agent_id)
+        core.engine.user_stop(agent_id)
         return {"ok": True}
 
     @routes.get("/agents/{agent_id}/traffic", MEMBER)
@@ -909,7 +909,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     async def credentials_changed(user: dict) -> dict:
         core.events.emit("settings.changed", {}, to=EVERYONE)
-        core.runtime.resume_errors(lambda owner: core.keys.whose(owner) == ORGANIZATION)         # agents that stopped for lack of credentials get another go
+        core.engine.retry(ORGANIZATION)         # agents that stopped for lack of credentials get another go
         return await settings_obj(user)
 
     @routes.put("/settings/api-key", ADMIN)

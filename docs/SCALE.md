@@ -262,14 +262,16 @@ egress proxy runs per node, and its log, which the core reads today, goes into P
 different workers copies through the database or the storage, not the local disk.
 
 **Stoa** is already a separate service reached over HTTP with a token. One Stoa, or one per node behind the same name, serves
-every worker. It still needs app owners before a shared install can host apps (SHARED.md).
+every worker.
 
 **The order.** Each step leaves a local install as it is:
 
 1. Measure the real SDK against a stand-in for the API (done: `--sdk`, above). It halved the headroom.
 2. The cheaper steps above, which raise the ceiling of every install.
-3. Split the roles inside one process: the web tier reaches the runtime only through the database and one small interface
-   (post, interrupt, subscribe). Still one process and SQLite; a test proves no route touches `Runtime` directly.
+3. Split the roles inside one process (done): the web tier, and what it calls, reaches the runtime only through the database
+   and `engine.py`, whose calls carry ids and plain values (poke, interrupt, a person's stop, retry, end turns). Still one
+   process and SQLite. `test_engine.py` proves that nothing else touches `Runtime`, and runs every route on a thread's records
+   with the runtime taken away. Still used directly by routes, and to be parted in step 8: the sandboxes, and hosted apps.
 4. `DB` on Postgres as well as SQLite: dialect, connection pool, the views as row-level security, CI on both. Plain installs only.
 5. Encryption on Postgres: decrypting after the fetch, searching content in the process, the key store in tables.
 6. Events through `LISTEN/NOTIFY`, deltas from workers. With one worker and several web processes this already gives a web
