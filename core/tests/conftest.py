@@ -6,6 +6,7 @@ for the next one. Both are made true here, for every test, rather than left to e
 """
 from __future__ import annotations
 
+import socket
 import sys
 from pathlib import Path
 
@@ -14,6 +15,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import api, procenv  # noqa: E402
+
+# The app host looks up the name of its machine at every trial of its walls (stoa/walls.py). Where no name server knows that
+# name, as on GitHub's Macs, it takes 35 seconds each time, and the tests of hosted apps half an hour.
+socket.gethostname = lambda: "localhost"
 
 
 @pytest.fixture(scope="session")
