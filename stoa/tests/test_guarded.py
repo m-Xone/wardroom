@@ -51,6 +51,11 @@ async def tick(stoa: Harness, times: int = 6) -> None:
         await stoa.app[MONITOR].tick()
 
 
+async def waking(stoa: Harness) -> None:
+    """Until what a visit began has ended, however slow the machine. A visit during it begins nothing (its page tries again by itself)."""
+    await asyncio.gather(*list(stoa.app[MONITOR]._manager._waking.values()))
+
+
 async def test_an_app_gets_its_share_and_no_more(tmp_path: Path) -> None:
     async with guarded(tmp_path) as stoa:
         assert await stoa.api("PUT", "/api/limits", json={**LIMITS, "memory_mb": 300, "disk_mb": 100, "idle_minutes": 5}) == (200, {**LIMITS, "memory_mb": 300, "disk_mb": 100, "idle_minutes": 5})
@@ -80,7 +85,7 @@ async def test_an_app_nobody_uses_sleeps_and_the_next_visit_wakes_it(tmp_path: P
         runs = len([c for c in stoa.docker.calls if c[0] == "run"])
         for status, _, body in await asyncio.gather(*(stoa.get(HOST, headers=COOKIE) for _ in range(5))):
             assert status == 503 and b"This app is starting" in body and APP.encode() not in body
-        await asyncio.sleep(0.05)
+        await waking(stoa)
         assert len([c for c in stoa.docker.calls if c[0] == "run"]) == runs + 1 and not record["asleep"]
         await tick(stoa)
         assert record["status"] == "running" and time.time() - record["used_at"] < 5
@@ -134,7 +139,7 @@ async def test_no_way_to_start_an_app_goes_past_its_disk_limit(tmp_path: Path) -
         assert (record["release"], record["desired"]) == (2, "stopped")
         record.update(desired="running", asleep=True, status="asleep")
         await stoa.get(HOST, headers=COOKIE)
-        await asyncio.sleep(0.05)
+        await waking(stoa)
         assert record["asleep"] and "far more disk" in record["status_detail"]
         record["asleep"] = False
         stoa.docker.containers.clear()
@@ -236,16 +241,13 @@ async def test_apps_stop_when_the_firewall_goes_and_come_back_with_it(tmp_path: 
         assert "10.87.16.1:22" in record["status_detail"] and not [c for c in stoa.docker.containers.values() if c.running]
         for _ in range(2):
             assert b"cannot be started now" in (await stoa.get(HOST, headers=COOKIE))[2]
-            await asyncio.sleep(0.05)
+            await waking(stoa)
         assert record["asleep"] and not [c for c in stoa.docker.containers.values() if c.running]
         stoa.docker.answers = {}
         walls._found = None
         await stoa.get(HOST, headers=COOKIE)
-        for _ in range(200):                   # a visit starts it; a slow machine takes its time to get there
-            await asyncio.sleep(0.05)
-            await tick(stoa)
-            if record["status"] != "starting":
-                break
+        await waking(stoa)
+        await tick(stoa)
         assert record["status"] == "running" and record["status_detail"] == ""
 
 
@@ -458,8 +460,12 @@ async def test_only_so_much_is_open_for_a_visitor_and_an_app(tmp_path: Path, mon
         assert held[-1].status == 200 and (await get("b")).status == 503
         for r in held:
             r.close()
-        await asyncio.sleep(0.3)
-        after = await get("a")
+        for _ in range(100):  # the places are free again once the gate has noticed
+            after = await get("a")
+            if after.status == 200:
+                break
+            after.close()
+            await asyncio.sleep(0.05)
         assert after.status == 200
         after.close()
         for _ in range(100):
