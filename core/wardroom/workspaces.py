@@ -23,11 +23,13 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .crypto import CryptoError
 from .db import dumps, new_id, now
 from .history import Files
 from .merge import MID, OURS, THEIRS, merge3
 from .orch_common import task_data
 from .safefs import Tree
+from .sealing import on_disk
 from .stoa_client import SKIP_DIRS
 
 if TYPE_CHECKING:
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
 
 MAX_FILE = 25_000_000          # larger files are not copied, merged or kept: agents reach them in the workspace itself
 MAX_TEXT = 2_000_000           # larger text is not merged by lines
+ROOM_AFTER = 0.8               # how full a history is after it was over its limit, so that not every landing has to make room
 SKIP = set(SKIP_DIRS) | {".cache", ".mypy_cache", ".next", ".gradle"}
 Manifest = dict[str, list]     # path -> [name of the content (history.py), permission bits]
 
@@ -51,6 +54,7 @@ class Workspaces:
         self.db = app.db
         self._locks: dict[str, threading.RLock] = {}
         self._async: dict[str, asyncio.Lock] = {}
+        self._sizes: dict[str, int] = {}                  # thread -> bytes of its history, once that was measured (make_room)
         self.seen: dict[tuple[str, str], str] = {}        # (agent id, file) -> digest of what it last read or wrote
 
     # ================================================================== where an agent works
@@ -85,6 +89,7 @@ class Workspaces:
             async with self._async.setdefault(agent["thread_id"], asyncio.Lock()):
                 t = self.db.one("SELECT * FROM tasks WHERE id=?", agent["task_id"])
                 await asyncio.to_thread(self._take, t)
+                self.make_room(t["thread_id"])
         return prefix
 
     # ================================================================== files and manifests
@@ -95,7 +100,11 @@ class Workspaces:
         return self._locks.setdefault(thread_id, threading.RLock())
 
     def _put(self, thread_id: str, data: bytes) -> str:
-        return self._history(thread_id).put(data)
+        files = self._history(thread_id)
+        name = files.put(data)
+        if thread_id in self._sizes:
+            self._sizes[thread_id] += files.written
+        return name
 
     def _get(self, thread_id: str, name: str) -> bytes:
         return self._history(thread_id).get(name)
@@ -230,6 +239,7 @@ class Workspaces:
             return
         async with self._async.setdefault(t["thread_id"], asyncio.Lock()):
             paths = await asyncio.to_thread(self._hand_in, t)
+            self.make_room(t["thread_id"])
         if paths:
             known = task_data(self.db.one("SELECT * FROM tasks WHERE id=?", t["id"]))
             known["conflicts"] = sorted(set(known.get("conflicts") or []) | set(p.removesuffix(".theirs") for p in paths))
@@ -278,6 +288,7 @@ class Workspaces:
                         after.pop(p, None)
                 self._version(tid, after, f"{t['key']}: {t['title']}", t)
             self.drop(t)
+            self.make_room(tid)
             return []
 
     def drop(self, t: dict) -> None:
@@ -299,13 +310,55 @@ class Workspaces:
         self.db.insert("workspace_versions", row)
         return row["id"]
 
+    def make_room(self, tid: str) -> None:
+        """Agents decide what is in a workspace and how often it changes, so its history has a limit (`workspace_history_mb`). Over it, what
+        no version needs goes first (from tasks that never landed), then the oldest versions. The latest stays, and so does what unfinished
+        tasks are compared with. If anything there cannot be read, nothing is deleted, because what it needs is not known."""
+        limit = self.app.store.shared_limits()["workspace_history_mb"] * 1_048_576
+        if not limit or self.db.conn.in_transaction:               # which might be taken back, and the files would not come back with it
+            return
+        with self._lock(tid):
+            if self._sizes.get(tid, limit + 1) <= limit:           # looking at thousands of files takes a while, so once has to do
+                return
+            files = self._history(tid)
+            blobs = files.blobs()
+            self._sizes[tid] = sum(size for _, size in blobs.values())
+            if self._sizes[tid] <= limit:
+                return
+            rows = self.db.all("SELECT id, manifest FROM workspace_versions WHERE thread_id=? ORDER BY rowid DESC", tid)
+            try:
+                keep, old = files.in_bases(), []
+                for n, r in enumerate(rows):
+                    more = keep | files.in_use(r["manifest"])
+                    if old or n and sum(blobs[b][1] for b in more if b in blobs) > limit * ROOM_AFTER:
+                        old.append(r["id"])
+                    else:
+                        keep = more
+            except (CryptoError, OSError, ValueError) as e:
+                self.app.log.warning("the history of the workspace of %s is over its limit, and stays as it is: a version cannot be read (%s)", tid, type(e).__name__)
+                return
+            with on_disk(self.db.conn), self.db.tx():              # the files go last: a version that is listed can be read
+                for version in old:
+                    self.db.run("DELETE FROM workspace_versions WHERE id=?", version)
+            for name in blobs.keys() - keep:
+                blobs[name][0].unlink(missing_ok=True)
+            self._sizes[tid] = sum(blobs[name][1] for name in blobs.keys() & keep)
+            self.app.log.info("the history of the workspace of %s was over its limit: the oldest %d of %d versions were deleted", tid, len(old), len(rows))
+
     def history(self, tid: str, path: str | None, limit: int = 40) -> list[dict]:
+        with self._lock(tid):                                      # so that none is deleted meanwhile
+            return self._history_of(tid, path, limit)
+
+    def _history_of(self, tid: str, path: str | None, limit: int) -> list[dict]:
         rows = self.db.all("SELECT * FROM workspace_versions WHERE thread_id=? ORDER BY rowid DESC LIMIT 400", tid)
         out, newer = [], None
         for r in rows:
             entry = {"version": r["id"], "at": r["created_at"], "what": r["label"]}
             if path:
-                m = json.loads(self._get(tid, r["manifest"])).get(path)
+                try:
+                    m = json.loads(self._get(tid, r["manifest"])).get(path)
+                except FileNotFoundError:          # an older copy of the database was put back, and knows of some that were deleted since
+                    break
                 if newer is not None and newer[0] == m:
                     out[-1].update(entry)      # unchanged between the two: name the older one
                     continue
@@ -319,11 +372,15 @@ class Workspaces:
     def read_version(self, tid: str, version: str, path: str) -> tuple[bytes, int]:
         row = self.db.one("SELECT * FROM workspace_versions WHERE id=? AND thread_id=?", version, tid)
         if not row:
-            raise ValueError(f"there is no version '{version}' of this workspace")
-        entry = json.loads(self._get(tid, row["manifest"])).get(path)
-        if not entry:
-            raise ValueError(f"'{path}' is not in that version")
-        return self._get(tid, entry[0]), entry[1]
+            raise ValueError(f"there is no version '{version}' of this workspace. The oldest are deleted when the history is over its limit; workspace_history lists those there are.")
+        try:
+            with self._lock(tid):
+                entry = json.loads(self._get(tid, row["manifest"])).get(path)
+                if entry:
+                    return self._get(tid, entry[0]), entry[1]
+        except FileNotFoundError:
+            raise ValueError(f"the files of version '{version}' are not there any more") from None
+        raise ValueError(f"'{path}' is not in that version")
 
     # ================================================================== not writing over what somebody else wrote
     @staticmethod

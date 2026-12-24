@@ -266,7 +266,8 @@ starts, and can call a goal off. A goal has at most 24 parts, and a thread doing
   overruns. Crew agents may set one-off wake-ups.
 * **Working copies** (workspaces.py, merge.py, safefs.py). A planned task is done in a copy under
   `.wardroom/work`, reviewed as a pinned copy under `.wardroom/reviews`, and merged three-way when done. Conflicts go
-  back to the author. Each landing is a version, stored outside the workspace. The host runs no version-control program
+  back to the author. Each landing is a version, stored outside the workspace; over a limit per thread (`workspace_history_mb`, 5 GB)
+  the oldest are deleted, never the latest. The host runs no version-control program
   on files agents can write, and reaches them without following links.
 * **Workstreams** (workstreams.py). A task that is a mission: own director, crew, optional cap, and an inspector, so
   each is a milestone. Nested at most twice. What it spends counts against the missions above it.

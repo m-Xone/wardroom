@@ -269,7 +269,7 @@ OWNED = {"threads": ("owner_id", "namespace_id"), "memory": ("namespace_id",), "
 
 # The limits that are about the machine or the organization rather than about one user's work.
 APP_LIMITS = ("max_apps_per_namespace", "max_apps_per_user", "max_apps", "max_apps_running", "app_memory_mb", "app_disk_mb", "app_idle_minutes")         # hosted apps of a shared install
-SHARED_LIMITS = ("max_concurrent_agents", "max_concurrent_missions", "max_agents_per_user", "daily_budget_per_user_usd", *APP_LIMITS)
+SHARED_LIMITS = ("max_concurrent_agents", "max_concurrent_missions", "max_agents_per_user", "daily_budget_per_user_usd", "workspace_history_mb", *APP_LIMITS)
 
 
 def drop_thread(conn: sqlite3.Connection, thread_id: str) -> None:

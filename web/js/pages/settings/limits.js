@@ -19,6 +19,7 @@ const LIMITS = [
   ['app_memory_mb', 'Memory per app (MB)', 'Counts from the app’s next start'],
   ['app_disk_mb', 'Disk per app (MB)', 'Its releases and its data. An app that goes over it is stopped'],
   ['app_idle_minutes', 'Unused apps stop after (minutes)', 'The next visit starts them again. 0 for never'],
+  ['workspace_history_mb', 'File history per thread (MB)', 'Earlier versions of a thread’s files. Over this, the oldest are deleted for good. 0 for no limit'],
   ['max_review_rounds', 'Review rounds', 'Maximum number of reviews per task'],
   ['mission_budget_usd', 'Mission budget ($)', 'A mission that has spent this much pauses until you raise its budget. 0 for no limit'],
   ['long_mission_budget_usd', 'Long mission budget ($)', 'For missions the lead marks as taking days. 0 to use the mission budget'],
@@ -29,7 +30,7 @@ const LIMITS = [
 ];
 // Spending ceilings are dollar amounts (estimated at list prices) and may be 0; the rest are counts of at least 1.
 const MONEY = ['mission_budget_usd', 'long_mission_budget_usd', 'goal_budget_usd', 'daily_budget_usd', 'daily_budget_per_user_usd'];
-const ZERO_OK = [...MONEY, 'question_reminder_minutes', 'max_agents_per_user', 'max_apps_per_namespace', 'max_apps_per_user', 'max_apps', 'max_apps_running', 'app_idle_minutes'];
+const ZERO_OK = [...MONEY, 'question_reminder_minutes', 'max_agents_per_user', 'max_apps_per_namespace', 'max_apps_per_user', 'max_apps', 'max_apps_running', 'app_idle_minutes', 'workspace_history_mb'];
 // These have a section of their own (below).
 const LINEAGE = ['compact_at_tokens', 'rest_compact_at_tokens', 'keep_recent_tokens', 'compactions_before_handover', 'lifespan_tokens', 'estate_size', 'legacy_reflection'];
 // 0 | 1 limits are switches, not number fields.

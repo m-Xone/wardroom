@@ -45,7 +45,9 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   "max_agents_per_user": 0, "daily_budget_per_user_usd": 0.0,
                   # Hosted apps where people sign in: how many a namespace may have, and one user's threads may make in all of
                   # them, and there may be on this machine, and be running at a time (0 = no limit); what each may use; and after how long without a visitor it stops (0 = never)
-                  "max_apps_per_namespace": 20, "max_apps_per_user": 10, "max_apps": 200, "max_apps_running": 40, "app_memory_mb": 512, "app_disk_mb": 2048, "app_idle_minutes": 240}
+                  "max_apps_per_namespace": 20, "max_apps_per_user": 10, "max_apps": 200, "max_apps_running": 40, "app_memory_mb": 512, "app_disk_mb": 2048, "app_idle_minutes": 240,
+                  # how much of the disk the history of one thread's workspace may take (workspaces.py); 0 = no limit
+                  "workspace_history_mb": 5120}
 
 FAIR_SHARE = {"max_agents_per_user": 6, "daily_budget_per_user_usd": 500.0}        # the two above, where people sign in
 AWAY_DAYS = 30

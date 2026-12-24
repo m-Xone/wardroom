@@ -468,6 +468,7 @@ over the direction, the nonce, the time and the path (or the path and the status
                 "max_agents_per_user": 0, "daily_budget_per_user_usd": 0,
                 // with hosted apps on a shared install:
                 "max_apps_per_namespace": 20, "max_apps_per_user": 10, "max_apps": 200, "max_apps_running": 40, "app_memory_mb": 512, "app_disk_mb": 2048, "app_idle_minutes": 240,
+                "workspace_history_mb": 5120,  // 0..1048576; disk for the earlier versions of one thread's workspace: over it the oldest are deleted; 0 = no limit
                 "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
                                                //   before it is delivered (`Mission.acceptance`); read when the report is handed in
   "sandbox":  { "available": true,              // false = no code can be run on this machine (mode "off")
