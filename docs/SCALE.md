@@ -6,11 +6,12 @@ which runs elsewhere. What it costs the process is the work around each model ca
 back, running the tools, telling the browsers. That work is done on one thread, one CPU core, with one SQLite connection. (The second process, Stoa,
 hosts apps and has no part in it.)
 
-Measured on a laptop with `ops/loadtest.py` (below): **one core process keeps up with about 90 model calls a second encrypted
-and 150 plain before it runs out of its one CPU core.** With the real API's 2 to 20 seconds a call, that is several hundred
-agents at work at the same moment, before costs this test does not include (the SDK, TLS, sandboxes; see the end). A person,
-a team, or tens of people with the default limit of 6 agents each fit. An organization of hundreds of people whose agents work
-at once does not, and needs several worker processes and Postgres: see [Several worker processes](#several-worker-processes).
+Measured on a laptop with `ops/loadtest.py` (below), with the real Claude SDK talking to a stand-in for the API: **one core process
+makes at most about 65 model calls a second plain and 55 encrypted; it is comfortable at 45.** How many agents that is depends on how long
+a call takes. At the 4 seconds a call of this test it is about 200 agents at work at the same moment; with longer calls it is more.
+Sandboxes and crews are not in that number (see the end). A person, a team, or tens of people with the default limit of 6 agents each
+fit. An organization of hundreds of people whose agents work at once does not, and needs several worker processes and Postgres: see
+[Several worker processes](#several-worker-processes).
 
 ## Method
 
@@ -43,6 +44,7 @@ makes many small Python calls (recall). Where they disagreed, the question was s
 (recall, below) or by exact timing (SQLite by call site).
 
 ```
+python ops/loadtest.py --sdk --configs local,local-enc --steps 100,200,400 --step-seconds 20 --delay 2-6
 python ops/loadtest.py --configs local --steps 0,100,200,400,800 --step-seconds 30 --delay 2-6
 python ops/loadtest.py --configs local-enc --steps 0,100,200,400 --step-seconds 30 --delay 2-6
 python ops/loadtest.py --configs shared-enc:8 --steps 0,100,200,400 --step-seconds 30 --delay 2-6 --cprofile
@@ -51,6 +53,30 @@ python ops/loadtest.py --configs shared-enc:8 --steps 0,100,200,400 --step-secon
 Machine: Apple M3 (8 cores), 16 GB, macOS 26.3.1, Python 3.13.12, SQLite 3.50.4, on mains power while the battery charged. It is
 a shared laptop with other work on it, and two runs of the same step differed by up to 10% in CPU. Every number includes the
 instruments themselves: with no agent at work the process used 7-10% of a core.
+
+## With the real SDK
+
+With `--sdk` the calls go through the provider of a real install: the SDK builds, copies and encodes the request, sends it over TLS, and
+parses every event of the streamed answer. The stand-in for the API is a process of its own, so what it costs is not counted. Both ways
+on the same code, one after the other, 20 seconds a step, calls of 2-6 s. "Between calls" is the median from the end of one model call of
+a turn to the start of the next.
+
+| install | agents at work | calls/s (of) | CPU scripted | CPU with the SDK | loop lag p99, scripted / SDK | between calls, scripted / SDK |
+|---|---|---|---|---|---|---|
+| plain | 100 | 24 (25) | 34% | 44% | 42 / 41 ms | 8 / 9 ms |
+| plain | 200 | 47 (50) | 50% | 79% | 40 / 63 ms | 8 / 20 ms |
+| plain | 400 | 65 (100) | 87% | 99% | 112 / 1,010 ms | 28 / 1,153 ms |
+| encrypted | 100 | 24 (25) | 38% | 50% | 44 / 55 ms | 11 / 13 ms |
+| encrypted | 200 | 46 (50) | 63% | 90% | 57 / 114 ms | 14 / 54 ms |
+| encrypted | 400 | 55 (100) | 98% | 99% | 154 / 1,162 ms | 99 / 1,558 ms |
+
+(calls/s: with the SDK.) At 400 agents the process is out of room: nothing fails, but everything waits, and the thread list takes 1.5 to 3
+seconds. Memory is about 200 MB more at 400 agents. The SDK's share is about a third of the loop's time there: copying the request, encoding
+it to JSON, and parsing and accumulating events. It grows with the length of the conversation, which is sent whole with every call.
+
+**The rest of this document was measured with the scripted model**, and before hosted apps and the security watch were part of the core. Read its
+numbers as what Wardroom itself costs, not as how many agents fit. The watch (`watch_signals`) is new in the comparison above: it looks
+through everything an agent writes with some ten patterns, about 8% of a core at 150 agents that each write an 8 KB file every turn.
 
 ## Numbers
 
@@ -172,6 +198,9 @@ In order of what they would save, from the measurements:
 5. **Remember for a moment that a user's keys exist** (`keystore.user`), with the destruction of keys clearing it. Needs care:
    another process may destroy them.
 
+6. **The watch's patterns** (`watch_signals._acts`, `in_text`): several case-insensitive searches over each text. A cheap first look for
+   words without which no pattern can match would save most of it. It must find exactly what it finds now, which needs tests of its own.
+
 Together these might raise the ceiling by a third. They do not change its nature: one core, and everybody stops when the process does.
 
 ## Several worker processes
@@ -235,8 +264,7 @@ every worker. It still needs app owners before a shared install can host apps (S
 
 **The order.** Each step leaves a local install as it is:
 
-1. Measure the real SDK: give `ops/loadtest.py` a stand-in Messages API on loopback, so that the live provider, httpx, TLS and
-   the SDK's parsing of the stream are counted. That decides how much headroom is real.
+1. Measure the real SDK against a stand-in for the API (done: `--sdk`, above). It halved the headroom.
 2. The cheaper steps above, which raise the ceiling of every install.
 3. Split the roles inside one process: the web tier reaches the runtime only through the database and one small interface
    (post, interrupt, subscribe). Still one process and SQLite; a test proves no route touches `Runtime` directly.
@@ -250,9 +278,8 @@ every worker. It still needs app owners before a shared install can host apps (S
 
 ## What was not measured
 
-* **The real API and its SDK.** Only the serialisation of the request to JSON stands in for it. Not counted: the SDK's
-  building of the request and parsing of every streamed event, httpx, TLS, retries, real thinking blocks, and the sizes of
-  real prompts and answers. These run on the same loop and may well cost as much per call as the core does.
+* **The real API.** The SDK and TLS are measured, with a stand-in that answers as this test needs: no thinking blocks, retries, rate
+  limits or prompt sizes of real work.
 * **Sandboxes, jobs and the egress proxy** (no Docker on this machine), and **Stoa**.
 * **Missions and crews:** directors, specialists, reviews, workspace copies and landings, goals. Only leads were at work;
   the orchestrator's rounds ran with no missions.

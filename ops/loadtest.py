@@ -23,6 +23,10 @@ made, time spent in SQLite and where the loop's time goes (a sampling profiler o
 measures a recall search over the long history and the big thread's pages, then kills the process and times how long a
 restart takes to have everybody at work again.
 
+With --sdk the calls are real ones: the provider that talks to the Claude API, with the SDK, its HTTP client and TLS, to a stand-in
+for the API in a process of its own on this machine, which says what the scripted model would have said. It has a certificate made
+for the run (needs the `openssl` command), and a key that is not one. A call that would go anywhere else ends the run.
+
 Only the standard library and what ops/requirements.txt has (aiohttp for the parent's requests).
 """
 from __future__ import annotations
@@ -32,6 +36,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -314,6 +319,11 @@ class Child:
             buf = io.StringIO()
             pstats.Stats(prof, stream=buf).strip_dirs().sort_stats(key).print_stats(30)
             out[key] = buf.getvalue()
+        buf = io.StringIO()                 # and who called the ten that cost the most
+        stats = pstats.Stats(prof, stream=buf).sort_stats("tottime")
+        for func in stats.fcn_list[:10]:
+            stats.print_callers(re.escape(pstats.func_std_string(func)))
+        out["callers"] = buf.getvalue()
         return out
 
     # ------------------------------------------------------------------ making the install
@@ -345,7 +355,7 @@ class Child:
         self.count_writes()
         self.api = api_module.create_app(cfg)
         self.core = self.api.state.core
-        self.core.provider = LoadModel(self.spec, self)
+        self.core.provider = make_sdk_model()(cfg, self.core.endpoint, self.spec, self) if self.spec.get("api") else LoadModel(self.spec, self)
         if fake:
             self.core.db.run("UPDATE users SET issuer=? WHERE issuer LIKE 'http://127.0.0.1:%'", fake.issuer)      # its port is new each time
         self.asks = text_pool(self.rand, 40, 300)
@@ -491,6 +501,48 @@ class Asgi:
         return head["status"], heads, parsed
 
 
+class Script:
+    """What the model says at each step of a turn."""
+
+    def __init__(self, spec: dict):
+        self.calls, self.recall_every = spec["calls"], spec.get("recall_every", 5)
+        self.rand = random.Random(spec.get("seed", 7) + 1)
+        self.files = text_pool(self.rand, 30, spec["result_kb"] * 1024)
+        self.answers = text_pool(self.rand, 30, spec["answer_chars"])
+
+    def plan(self, aid: str, step: int, turn: int) -> tuple[list, str]:
+        last = self.calls - 1
+        path = f"notes/turn{turn}.md"
+        if step >= last:
+            return [], self.rand.choice(self.answers)
+        if step == 0:
+            return [("fs_write", {"path": path, "content": self.rand.choice(self.files), "overwrite": True})], "Writing that down first."
+        if step == 1:
+            return [("fs_read", {"path": path}), ("memory_search", {"query": " ".join(self.rand.sample(WORDS, 3))})], ""
+        if self.recall_every and turn % self.recall_every == 0 and step == 2:
+            return [("recall", {"query": " ".join(self.rand.sample(WORDS, 3))})], ""
+        if turn % 3 == 0 and step == 2:
+            return [("memory_save", {"kind": "memory", "scope": "thread", "title": f"Turn {turn} of {aid[-6:]}",
+                                     "content": self.rand.choice(self.answers)[:600]})], ""
+        return [("fs_list", {"path": "notes", "depth": 1})], ""
+
+    def parts(self, aid: str, step: int, turn: int) -> tuple[list, str, list[tuple[int, str, str, str | None]]]:
+        """The tool calls, the text, and both in the pieces they are streamed in."""
+        calls, text = self.plan(aid, step, turn)
+        parts: list = []
+        if text:
+            parts += [(0, "text", text[i:i + 40], None) for i in range(0, len(text), 40)]
+        for index, (name, args) in enumerate(calls, 1 if text else 0):
+            raw = json.dumps(args)
+            parts += [(index, "tool_input", raw[i:i + 200], name) for i in range(0, len(raw), 200)]
+        return calls, text, parts
+
+
+def usage_of(prompt_chars: int, parts: list) -> dict:
+    return {"input_tokens": 50, "output_tokens": max(1, sum(len(p[2]) for p in parts) // 4),
+            "cache_read_input_tokens": max(0, prompt_chars // 4 - 2000), "cache_creation_input_tokens": 1950}
+
+
 def make_load_model():
     from wardroom.llm import LLMResult, MockProvider
 
@@ -500,12 +552,9 @@ def make_load_model():
         def __init__(self, spec: dict, child: Child):
             super().__init__(0.0)
             self.lo, self.hi = spec["delay"]
-            self.calls = spec["calls"]
-            self.recall_every = spec.get("recall_every", 5)
             self.child = child
-            self.rand = random.Random(spec.get("seed", 7) + 1)
-            self.files = text_pool(self.rand, 30, spec["result_kb"] * 1024)
-            self.answers = text_pool(self.rand, 30, spec["answer_chars"])
+            self.rand = random.Random(spec.get("seed", 7) + 2)
+            self.script = Script(spec)
             self.step: dict[str, int] = {}
             self.turn: Counter = Counter()
             self.ended: dict[str, float] = {}
@@ -539,49 +588,134 @@ def make_load_model():
                 if step == 0:
                     self.turn[aid] += 1
                 turn = self.turn[aid]
-                calls, text = self.plan(aid, step, turn)
-                parts: list = []
-                index = 0
-                if text:
-                    parts += [(index, "text", text[i:i + 40], None) for i in range(0, len(text), 40)]
-                    index += 1
-                for name, args in calls:
-                    raw = json.dumps(args)
-                    parts += [(index, "tool_input", raw[i:i + 200], name) for i in range(0, len(raw), 200)]
-                    index += 1
+                calls, text, parts = self.script.parts(aid, step, turn)
                 await self.stream(on_delta, seconds, parts)
                 content = ([{"type": "text", "text": text}] if text else []) + [
                     {"type": "tool_use", "id": f"toolu_load_{aid[-6:]}_{turn}_{step}_{i}", "name": n, "input": a} for i, (n, a) in enumerate(calls)]
-                prompt = len(sent) // 4
-                usage = {"input_tokens": 50, "output_tokens": max(1, sum(len(p[2]) for p in parts) // 4),
-                         "cache_read_input_tokens": max(0, prompt - 2000), "cache_creation_input_tokens": 1950}
+                usage = usage_of(len(sent), parts)
                 return LLMResult(content, "tool_use" if calls else "end_turn", usage, req.model)
             finally:
                 self.ended[aid] = time.monotonic()
                 child.calls_done += 1
-
-        def plan(self, aid: str, step: int, turn: int) -> tuple[list, str]:
-            last = self.calls - 1
-            path = f"notes/turn{turn}.md"
-            if step >= last:
-                return [], self.rand.choice(self.answers)
-            if step == 0:
-                return [("fs_write", {"path": path, "content": self.rand.choice(self.files), "overwrite": True})], "Writing that down first."
-            if step == 1:
-                return [("fs_read", {"path": path}), ("memory_search", {"query": " ".join(self.rand.sample(WORDS, 3))})], ""
-            if self.recall_every and turn % self.recall_every == 0 and step == 2:
-                return [("recall", {"query": " ".join(self.rand.sample(WORDS, 3))})], ""
-            if turn % 3 == 0 and step == 2:
-                return [("memory_save", {"kind": "memory", "scope": "thread", "title": f"Turn {turn} of {aid[-6:]}",
-                                         "content": self.rand.choice(self.answers)[:600]})], ""
-            return [("fs_list", {"path": "notes", "depth": 1})], ""
     return LoadModel
+
+
+# ---------------------------------------------------------------------- with --sdk: the real client, and a stand-in for the API
+def make_sdk_model():
+    from wardroom.llm import LiveProvider
+
+    class SdkModel(LiveProvider):
+        """The provider of a real install. What it does for a call is not touched; which step of the script is due goes with the
+        request in a header, so that the stand-in need not read the conversation."""
+
+        def __init__(self, cfg, endpoint, spec: dict, child: Child):
+            super().__init__(cfg, endpoint)
+            self.lo, self.hi = spec["delay"]
+            self.child, self.rand = child, random.Random(spec.get("seed", 7) + 2)
+            self.step: dict[str, int] = {}
+            self.turn: Counter = Counter()
+            self.ended: dict[str, float] = {}
+
+        def _kwargs(self, req, feats, as_text=False):
+            due = {"id": req.session, "step": self.step.get(req.session, 0), "turn": self.turn[req.session], "seconds": self.rand.uniform(self.lo, self.hi)}
+            return {**super()._kwargs(req, feats, as_text), "extra_headers": {"x-load": json.dumps(due)}}
+
+        async def complete(self, req, on_delta):
+            child, aid = self.child, req.session
+            if self._get_client().base_url.host != "127.0.0.1":
+                child.core.log.error("the model endpoint is not this machine: %s", self._get_client().base_url.host)
+                os._exit(3)
+            if req.compact:
+                raise RuntimeError("the histories of this test are not meant to need a summary")
+            began = time.monotonic()
+            if req.hints.get("tool_results") and aid in self.ended:
+                child.gaps.append(round((began - self.ended[aid]) * 1000, 1))
+            child.calls_started += 1
+            self.step[aid] = 0 if not req.hints.get("tool_results") else self.step.get(aid, 0) + 1
+            if self.step[aid] == 0:
+                self.turn[aid] += 1
+            try:
+                return await super().complete(req, on_delta)
+            finally:
+                self.ended[aid] = time.monotonic()
+                child.calls_done += 1
+    return SdkModel
+
+
+async def serve_api(spec: dict) -> None:
+    """The Messages API as far as a load test needs it: every request is answered with the step its header names, streamed over
+    the time it names. Ends with the process that started it."""
+    import ssl
+
+    from aiohttp import web
+    script, n = Script(spec), 0
+
+    async def messages(request):
+        nonlocal n
+        n += 1
+        size, due, number = len(await request.read()), json.loads(request.headers["x-load"]), n
+        calls, text, parts = script.parts(due["id"], due["step"], due["turn"])
+        usage = usage_of(size, parts)
+        response = web.StreamResponse(headers={"content-type": "text/event-stream", "request-id": f"req_load_{number}"})
+
+        async def say(kind: str, **data) -> None:
+            await response.write(f"event: {kind}\ndata: {json.dumps({'type': kind, **data})}\n\n".encode())
+        await asyncio.sleep(due["seconds"] * 0.3)
+        await response.prepare(request)
+        await say("message_start", message={"id": f"msg_load_{number}", "type": "message", "role": "assistant", "model": due.get("model", "claude-load"),
+                                            "content": [], "stop_reason": None, "stop_sequence": None, "usage": {**usage, "output_tokens": 1}})
+        pause, at = due["seconds"] * 0.7 / max(1, len(parts)), -1
+        for index, kind, piece, name in parts:
+            if index != at:
+                if at >= 0:
+                    await say("content_block_stop", index=at)
+                at = index
+                await say("content_block_start", index=index, content_block={"type": "text", "text": ""} if kind == "text" else
+                          {"type": "tool_use", "id": f"toolu_load_{number}_{index}", "name": name, "input": {}})
+            await say("content_block_delta", index=index, delta={"type": "text_delta", "text": piece} if kind == "text" else
+                      {"type": "input_json_delta", "partial_json": piece})
+            await asyncio.sleep(pause)
+        await say("content_block_stop", index=at)
+        await say("message_delta", delta={"stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None}, usage={"output_tokens": usage["output_tokens"]})
+        await say("message_stop")
+        return response
+
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(spec["cert"], spec["cert_key"])
+    app = web.Application(client_max_size=64 * 1024 * 1024)
+    app.router.add_post("/v1/messages", messages)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=tls)
+    await site.start()
+    print(runner.addresses[0][1], flush=True)
+    await asyncio.get_running_loop().run_in_executor(None, sys.stdin.read)          # until whoever started it is gone
+    os._exit(0)
+
+
+def start_api(spec: dict, work: Path) -> subprocess.Popen:
+    """The stand-in in a process of its own, so that what it costs is not taken for the core's; its address goes into `spec`."""
+    spec.update(cert=str(work / "api.pem"), cert_key=str(work / "api.key"))
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", spec["cert_key"], "-out", spec["cert"]], check=True, capture_output=True)
+    path = work / "api.json"
+    path.write_text(json.dumps(spec))
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--api", str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(work / "api.err", "ab"))
+    port = proc.stdout.readline().strip()
+    if not port:
+        raise RuntimeError(f"the stand-in for the API did not start; see {work / 'api.err'}")
+    spec["api"] = f"https://127.0.0.1:{int(port)}"
+    return proc
 
 
 def child_main(spec_path: str) -> None:
     spec = json.loads(Path(spec_path).read_text())
     os.environ.update({"WARDROOM_HOME": spec["home"], "WARDROOM_LLM": "mock", "WARDROOM_DOCKER": "docker-not-used", "STOA_URL": "http://127.0.0.1:1",
                        "WARDROOM_SANDBOX_MODE": "off", "CLAUDE_CONFIG_DIR": str(Path(spec["home"]).parent / "no-claude-config")})
+    if spec.get("api"):
+        for name in [n for n in os.environ if n.startswith("ANTHROPIC_") or n.lower() in ("http_proxy", "https_proxy", "all_proxy")]:
+            del os.environ[name]
+        os.environ.update({"ANTHROPIC_BASE_URL": spec["api"], "ANTHROPIC_API_KEY": "not-a-key", "SSL_CERT_FILE": spec["cert"]})
     os.environ.pop("WARDROOM_ENCRYPTION", None)
     os.environ.pop("WARDROOM_OIDC_ISSUER", None)
     Path(os.environ["CLAUDE_CONFIG_DIR"]).mkdir(parents=True, exist_ok=True)
@@ -785,8 +919,9 @@ async def run_config(name: str, args, work: Path) -> dict:
     spec = {"home": str(home), "port": args.port, "users": users, "encrypt": encrypt, "threads": max(steps), "delay": [lo, hi],
             "calls": args.calls, "result_kb": args.result_kb, "answer_chars": args.answer_chars, "history_kb": args.history_kb, "big_mb": args.big_mb, "recall_every": args.recall_every}
     print(f"\n== {name}: {users} user(s), {'encrypted' if encrypt else 'plain'}, steps {steps}, {args.step_seconds} s each, model {lo}-{hi} s per call", flush=True)
+    api = start_api(spec, home.parent) if args.sdk else None
     core = Core(spec, home.parent)
-    out: dict = {"config": name, "users": users, "encrypted": encrypt, "steps": []}
+    out: dict = {"config": name, "users": users, "encrypted": encrypt, "sdk": bool(api), "steps": []}
     try:
         ready = await core.up(1800)
         print(f"    ready after {time.time() - core.started:.1f} s", flush=True)
@@ -862,6 +997,9 @@ async def run_config(name: str, args, work: Path) -> dict:
         if core.proc.poll() is None:
             core.proc.kill()
             core.proc.wait()
+        if api:
+            api.kill()
+            api.wait()
     out["machine"] = machine()
     return out
 
@@ -898,6 +1036,9 @@ def main() -> None:
     if len(sys.argv) == 3 and sys.argv[1] == "--serve":
         child_main(sys.argv[2])
         return
+    if len(sys.argv) == 3 and sys.argv[1] == "--api":
+        asyncio.run(serve_api(json.loads(Path(sys.argv[2]).read_text())))
+        return
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--configs", default="local,local-enc", help="local | local-enc | shared-enc:N, comma separated (default: local,local-enc)")
     p.add_argument("--steps", default="10,25,50", help="agents at work in each step (default 10,25,50)")
@@ -909,6 +1050,7 @@ def main() -> None:
     p.add_argument("--history-kb", type=int, default=150, help="transcript every agent starts with (default 150)")
     p.add_argument("--big-mb", type=float, default=3, help="transcript of the big thread's lead (default 3)")
     p.add_argument("--recall-every", type=int, default=5, help="every how many turns an agent searches its history with recall (default 5; 0: never)")
+    p.add_argument("--sdk", action="store_true", help="real calls through the Claude SDK and TLS, to a stand-in for the API on this machine")
     p.add_argument("--port", type=int, default=7791)
     p.add_argument("--cprofile", action="store_true", help="also run cProfile for a while at the top step")
     p.add_argument("--work", help="folder for the throwaway data folders and results.json (default: <temp>/wardroom-loadtest)")
