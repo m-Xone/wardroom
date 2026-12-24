@@ -218,10 +218,13 @@ CREATE INDEX IF NOT EXISTS usage_thread ON usage_log (thread_id, ts);
 """
 
 
-# Before every model call the engine looks up an agent's latest summary (store.last_summary), which without this reads every row of its
-# transcript: at 800 agents at work, an eighth of the event loop's time (docs/SCALE.md). Only an index, which an older Wardroom reads
-# and writes past as well, so it is made on every open, and not in `_migrate`, whose new version would shut an older one out.
-SUMMARIES = "CREATE INDEX IF NOT EXISTS transcript_summaries ON transcript (agent_id, seq) WHERE role='compaction'"
+# What the engine asks for all the time, and without these would read a whole table for (docs/SCALE.md): an agent's latest summary, before every
+# model call; the tasks of a mission and of an agent; the missions that are running; what a mission has asked other crews for. Only indexes,
+# which an older Wardroom reads and writes past as well, so they are made on every open, and not in `_migrate`, whose new version would
+# shut an older one out.
+LOOKUPS = {"transcript_summaries": "transcript (agent_id, seq) WHERE role='compaction'",
+           "tasks_mission": "tasks (mission_id)", "tasks_assignee": "tasks (assignee_agent_id) WHERE assignee_agent_id IS NOT NULL",
+           "missions_status": "missions (status)", "requests_mission": "requests (from_mission_id) WHERE from_mission_id IS NOT NULL"}
 
 
 class NotFound(Exception):
@@ -307,7 +310,8 @@ class DB:
             for pragma in ("busy_timeout=5000", "journal_mode=WAL", "synchronous=NORMAL", "temp_store=MEMORY"):
                 self.conn.execute(f"PRAGMA {pragma}")
             upgrade.bring_up_to_date(self.conn, path, self._migrate)
-            self.conn.execute(SUMMARIES)
+            for name, spec in LOOKUPS.items():
+                self.conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {spec}")
         except BaseException:
             self.conn.close()
             raise
