@@ -31,8 +31,8 @@ class Thread:
         """The workspace has changed: a build of so many MB, and notes that stay as they are."""
         ws = self.w.shared(self.tid)
         (ws / "build.bin").write_bytes(os.urandom(int(mb * MB)))
-        (ws / "notes.md").write_text("The same in every version\n", encoding="utf-8")
-        (ws / "log.txt").write_text(f"build {n}\n", encoding="utf-8")
+        (ws / "notes.md").write_text("The same in every version\n", encoding="utf-8", newline="\n")
+        (ws / "log.txt").write_text(f"build {n}\n", encoding="utf-8", newline="\n")
         return self.w._version(self.tid, self.w.scan(self.tid), f"build {n}", None)
 
     def size(self) -> float:
@@ -63,7 +63,7 @@ class _once:
 def test_the_oldest_versions_make_room_and_the_rest_can_be_read(tmp_path, encryption):
     t = Thread(tmp_path, encryption)
     other = t.app.store.create_thread("Another")["id"]
-    (t.w.shared(other) / "a.txt").write_text("another thread\n", encoding="utf-8")
+    (t.w.shared(other) / "a.txt").write_text("another thread\n", encoding="utf-8", newline="\n")
     theirs = t.w._version(other, t.w.scan(other), "theirs", None)
     made = [t.version(n) for n in range(4)]
     t.w.make_room(t.tid)
