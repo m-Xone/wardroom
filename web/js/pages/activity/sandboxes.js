@@ -14,19 +14,26 @@ import { BlockedRows, EgressLog, useThreadRefusals } from '../settings/blocked.j
 
 const NONE = [];
 
+/** What people call a sandbox: a reviewer's own is named after the agent's id, one for checks after nothing they know. */
+function titleOf(sb, creator) {
+  if (!sb.read_only || !/^review-/.test(sb.name || '')) return sb.name || sb.id;
+  return sb.name.startsWith('review-check-') ? 'Checks by the system' : `Review by ${creator ? creator.name : 'an agent'}`;
+}
+
 function Terminal({ sandbox }) {
   const runs = useStore((s) => s.sbOutput[sandbox.id]) || NONE;
   const agents = useStore((s) => s.agents);
+  const title = titleOf(sandbox, agents[sandbox.created_by]);
   const size = runs.reduce((n, r) => n + r.text.length, 0);
   const lastDone = runs.length ? runs[runs.length - 1].done : false;
   const { ref, onScroll, atBottom, toBottom } = useStickyScroll(`${runs.length}:${size}:${lastDone}`, sandbox.id);
   return html`<div class="term-wrap">
     <div class="term-bar">
       <${Icon} name="terminal" size=${14} />
-      <span class="term-title truncate">${sandbox.name} <span class="term-dim">· ${sandbox.image || 'sandbox'}</span></span>
+      <span class="term-title truncate">${title} <span class="term-dim">· ${sandbox.image || 'sandbox'}</span></span>
       <span class="term-dim">live output</span>
     </div>
-    <div class="term" ref=${ref} onScroll=${onScroll} role="log" aria-label=${`Output of sandbox ${sandbox.name}`} tabindex="0">
+    <div class="term" ref=${ref} onScroll=${onScroll} role="log" aria-label=${`Output of sandbox ${title}`} tabindex="0">
       ${!runs.length ? html`<div class="term-empty">Output appears here while agents run commands in this sandbox.
         Earlier output is not shown.</div>` : null}
       ${runs.map((r) => {
@@ -66,7 +73,7 @@ function SandboxRow({ sandbox: sb, selected, onSelect, now, refusals, policyMode
   const act = async (kind) => {
     if (kind === 'destroy') {
       const ok = await confirmDialog({
-        title: `Destroy sandbox “${sb.name}”?`, danger: true, confirmLabel: 'Destroy sandbox',
+        title: `Destroy sandbox “${titleOf(sb, creator)}”?`, danger: true, confirmLabel: 'Destroy sandbox',
         body: html`<p>The container, and everything in it outside the thread workspace, will be removed. Commands from any agent still using it will fail. This cannot be undone.</p>`,
       });
       if (!ok) return;
@@ -81,7 +88,7 @@ function SandboxRow({ sandbox: sb, selected, onSelect, now, refusals, policyMode
     <button type="button" class="sb-main" onClick=${() => onSelect(sb.id)} aria-pressed=${String(selected)}>
       <span class="row">
         <${Icon} name="box" size=${15} />
-        <span class="sb-name truncate">${sb.name || sb.id}</span>
+        <span class="sb-name truncate" title=${sb.name}>${titleOf(sb, creator)}</span>
         ${hasOutput ? html`<span class="status-dot tone-live is-pulsing" title="Command running"></span>` : null}
         <span class="grow"></span>
         <${StatusPill} status=${sb.status} />
@@ -89,8 +96,8 @@ function SandboxRow({ sandbox: sb, selected, onSelect, now, refusals, policyMode
       <span class="sb-meta sb-words" title=${[sb.runtime && `runtime ${sb.runtime}`, sb.image && `image ${sb.image}`].filter(Boolean).join(' · ') || null}>
         ${tierWords(sb.mode, sb.runtime)} · ${routeWords(sb, policyMode)}
       </span>
-      ${sb.read_only ? html`<span class="sb-meta sb-readonly"><${Icon} name="lock" size=${12} class="inline-icon" /> Read-only: reviewers and inspectors run their
-        commands here. It can read the thread’s files but not change them.</span>` : null}
+      ${sb.read_only ? html`<span class="sb-meta sb-readonly"><${Icon} name="lock" size=${12} class="inline-icon" /> Read-only: only for judging the work, and
+        removed when that is done. It can read the thread’s files but not change them.</span>` : null}
       <span class="sb-foot muted truncate">
         ${creator ? `by ${creator.name} · ` : ''}${sb.last_used_at ? `used ${ago(sb.last_used_at, now)}` : `created ${ago(sb.created_at, now)}`}
       </span>

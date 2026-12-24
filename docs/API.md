@@ -152,7 +152,7 @@ exist. `403` means that only an administrator may do this: everything under `/ap
                               //   proxy (only the allowlist proxy is reachable) | none (no network)
   "status": "running",        // creating | running | stopped | destroyed | error
   "read_only": false,         // true: the thread workspace is mounted read-only in it and it writes to /scratch only. The
-                              // sandbox named "review", which the review roles and the inspector run in, always is
+                              // sandboxes named "review-…", one for each reviewer and each run of checks, always are
   "created_by": "ag_…", "created_at": "…", "last_used_at": "…",
   "previews": [ { "port": 3000, "url": "http://p-ab12cd.localhost:7800/" } ] }
 
@@ -513,7 +513,7 @@ then the retired `planner` and `creator`.
 | `kind` | roles | meaning |
 |---|---|---|
 | `working` | researcher, analyst, architect, engineer, designer, writer, tester (and the retired planner, creator) | does the work; a director can give it tasks, and a solo order can name it (not the retired ones) |
-| `review` | reviewer, challenger, fact_checker, inspector | judges work and cannot change it: no file writes, no sandbox management, no deploys, and its commands run in the read-only `review` sandbox. A director can ask for the first three as a task's `reviewers`; `inspector` is staffed by the system only, for a mission's independent check |
+| `review` | reviewer, challenger, fact_checker, inspector | judges work and cannot change it: no file writes, no sandbox management, no deploys, and its commands run in a read-only sandbox of its own. A director can ask for the first three as a task's `reviewers`; `inspector` is staffed by the system only, for a mission's independent check |
 | `system` | lead, director | staffed by the system: one lead per thread, one director per crew mission |
 
 `legacy: true` (`planner`, `creator`): no new agent gets the role, a plan or a solo order that names it is refused with the

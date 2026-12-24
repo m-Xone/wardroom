@@ -1,15 +1,16 @@
 """Checks a task or a mission has to pass, run by the system rather than claimed by an agent.
 
-Whoever defines the work gives the commands; whoever does it can neither change nor skip them. They run in the
-review sandbox, on a throwaway copy of what is being handed in, with the workspace read-only.
+Whoever defines the work gives the commands; whoever does it can neither change nor skip them. They run in a read-only
+sandbox made for this one run and removed after it, on a throwaway copy of what is being handed in.
 """
 from __future__ import annotations
 
+import asyncio
 import secrets
 import shlex
 from typing import TYPE_CHECKING
 
-from .sandbox import REVIEW_SANDBOX, SandboxError, clip
+from .sandbox import SandboxError, clip, review_sandbox
 
 if TYPE_CHECKING:
     from .app import App
@@ -23,9 +24,19 @@ async def run_checks(app: "App", thread_id: str, commands: list[str], prefix: st
     if not commands:
         return True, ""
     try:
-        sb = await app.sandboxes.ensure(thread_id, REVIEW_SANDBOX, read_only=True)
+        sb = await app.sandboxes.ensure(thread_id, review_sandbox(f"check-{secrets.token_hex(6)}"), read_only=True)
     except SandboxError as e:
         return True, "\n\n## Checks\nThe required checks could NOT be run: " + " ".join(str(e).split())[:400]
+    try:
+        return await _run(app, sb, commands, prefix)
+    finally:
+        try:
+            await asyncio.shield(app.sandboxes.destroy(sb["id"]))
+        except Exception:
+            app.log.exception("the sandbox of a run of checks could not be removed")      # the sweep takes it (Sandboxes.reap_idle)
+
+
+async def _run(app: "App", sb: dict, commands: list[str], prefix: str) -> tuple[bool, str]:
     work = f"/scratch/check-{secrets.token_hex(4)}"
     source = f"/workspace/{prefix}" if prefix else "/workspace"
     lines, ok = [], True

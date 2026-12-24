@@ -306,7 +306,13 @@ const handlers = {
   'goal.deleted': (d) => { if (state.goals) removeKey('goals', d.id); },
   // Somebody joined or left: what you can see may have changed with it.
   'namespaces.changed': () => { actions.loadNamespaces(); actions.loadThreads(state.archivedLoaded); touchAttention(); },
-  'sandbox.updated': (d) => upsert('sandboxes', d.sandbox),
+  'sandbox.updated': (d) => {
+    upsert('sandboxes', d.sandbox);
+    if (d.sandbox.status === 'destroyed' && state.sbOutput[d.sandbox.id]) {      // nobody can look at it any more
+      const { [d.sandbox.id]: gone, ...rest } = state.sbOutput;
+      set({ sbOutput: rest });
+    }
+  },
   'sandbox.output': (d) => appendSandboxOutput(d),
   'memory.changed': () => set({ memoryVersion: state.memoryVersion + 1 }),
   'lineage.changed': () => set({ lineageVersion: state.lineageVersion + 1 }),

@@ -184,9 +184,10 @@ existing database keep their prompts, their lineage and their work.
 | manage sandboxes | `sandbox_create`, `sandbox_destroy`, `sandbox_expose` | director, engineer, designer, tester, analyst |
 | deploy | `deploy_app` | director, engineer, designer |
 
-Review roles and the inspector are read-and-run only, and not by convention: their commands always run in a sandbox
-of their own, named `review`, in which the thread workspace is mounted read-only and `/scratch` is the only place
-to write (§7.1). They cannot choose another sandbox, and the working roles cannot use, replace or destroy that one.
+Review roles and the inspector are read-and-run only, and not by convention: the commands of each always run in a
+sandbox that is its own, named `review-<agent id>`, in which the thread workspace is mounted read-only and `/scratch`
+is the only place to write (§7.1). They cannot choose another sandbox, and the working roles cannot use, replace or
+destroy one of these.
 A role that may not manage sandboxes runs in `main` or in one that already exists. A retired role has the rights of
 the role that replaced it (planner: architect; creator: designer). The lead is not a crew agent and keeps its own
 list unrestricted.
@@ -271,8 +272,8 @@ starts, and can call a goal off. A goal has at most 24 parts, and a thread doing
   on files agents can write, and reaches them without following links.
 * **Workstreams** (workstreams.py). A task that is a mission: own director, crew, optional cap, and an inspector, so
   each is a milestone. Nested at most twice. What it spends counts against the missions above it.
-* **Checks** (checks.py). Commands given with a task or mission, run by the system in the read-only review sandbox on a
-  copy of what is handed in. A check that cannot be run is reported as not run, never as passed.
+* **Checks** (checks.py). Commands given with a task or mission, run by the system on a copy of what is
+  handed in, in a read-only sandbox made for that run and removed after it. A check that cannot be run is reported as not run, never as passed.
 
 ## 4. Memory, lineage and succession
 
@@ -507,10 +508,12 @@ and per thread in conversation ("switch to Fable", "use Sonnet for researchers")
 
 Sandboxes belong to a thread. `sandbox_exec` creates the default one, `main`, on first use; additional ones are
 created by the roles that may manage sandboxes (§3). A sandbox is where agent code runs, with the thread workspace
-at `/workspace`. One sandbox per thread is different: `review`, which the review roles and the inspector run in. In
-it the workspace is mounted read-only and `/scratch` is the only writable path that outlasts a command, so that
-whoever judges the work can run it but cannot change it. Whatever asks for a sandbox of that name gets a read-only
-one; a writable one found under it is replaced, never reused. Two things about it vary from machine to
+at `/workspace`. The review roles and the inspector run elsewhere: each of them has a sandbox `review-<agent id>`, and
+each run of the checks a new one. In it the workspace is mounted read-only and `/scratch` is the only writable path
+that outlasts a command, so that whoever judges the work can run it but cannot change it, and two judges cannot reach
+what the other runs or notes. Whatever asks for a sandbox of such a name gets a read-only one; a writable one found
+under it is replaced, never reused. A reviewer's sandbox is removed when it has not been at work for ten minutes and
+has no background job to keep; one that is woken again gets a new one. Two things about it vary from machine to
 machine, and both are always reported as they are, to you (Settings, `GET /api/settings`) and to the agents (one
 line in each session's context): **how it is isolated**, and **what it can reach on the network**.
 

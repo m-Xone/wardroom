@@ -26,7 +26,7 @@ from .db import now
 from .llm import SILENT, LLMError, LLMRequest, LLMResult
 from .orch_common import finish_tool
 from .own_keys import ORGANIZATION
-from .sandbox import REVIEW_SANDBOX
+from .sandbox import review_sandbox
 from .store import DEFAULT_PROFILE
 from .watch import RESUMED
 from .waits import event_or_time
@@ -446,8 +446,9 @@ class Runtime:
                  f"Local time at session start: {local_stamp()}."]
         lines.append(self.app.sandboxes.context_line(agent["thread_id"]))      # the sandbox tier and network policy here
         if prompts.is_review_role(tools.rights_role(agent["role"])):
-            lines.append(f"Your role reads and runs but does not change the work: your commands run in this thread's "
-                         f"`{REVIEW_SANDBOX}` sandbox, where /workspace is mounted read-only and /scratch is yours to write in.")
+            lines.append(f"Your role reads and runs but does not change the work: your commands run in a sandbox of "
+                         f"your own, `{review_sandbox(agent['id'])}`, where /workspace is mounted read-only and /scratch is yours to write in. It is "
+                         "removed some time after you finish.")
         if shared:
             lines += ["", *self._company(agent["thread_id"], namespace)]
         if agent["role"] == "lead":
