@@ -26,6 +26,8 @@ from helpers_lineage import crew  # noqa: E402
 from helpers_oidc import provider, sync  # noqa: E402
 from test_sealing import FILE, cfg_at, close, holds, lived_in, told  # noqa: E402
 
+pytestmark = pytest.mark.sqlite_only          # a database on a server cannot be encrypted yet
+
 
 @pytest.fixture(autouse=True)
 def own_temporary_folder(tmp_path_factory, monkeypatch):

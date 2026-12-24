@@ -899,6 +899,7 @@ ops/                    for the provisioned-Linux tier: provision.sh (root, once
                         egress/proxy.py (the allowlist proxy sandboxes go through; standard library only)
 core/wardroom/          the control plane
   app.py                service wiring; settings changes; thread deletion
+  postgres.py           the same tables and queries on a PostgreSQL server
   db.py, store.py       SQLite schema; domain layer (every mutation persists and emits an event)
   memory.py             the memory half of the store: four levels, lessons, track records, history
   lineage.py            the estate shown at birth, the legacy request, bequests, consult_ancestors
@@ -985,6 +986,31 @@ and raise `upgrade.VERSION`.
 No query looks inside a JSON column for engine state. What queries need is copied into columns by `DB.insert` and
 `DB.update` (`state_columns.py`), so code sets the JSON and never those columns. Searching content (memory, transcripts)
 is the one use of `LIKE`.
+
+The rows of agents and settings are remembered until they change (`db.KEPT`), because they are asked for many times for each model call.
+`DB.insert`, `DB.update` and `DB.run` keep that true; code that writes to those tables on the bare connection has to call `DB.forget`. In the
+tests each remembered row is compared with the table whenever it is used. Nothing encrypted is remembered.
+
+#### On a PostgreSQL server
+
+`WARDROOM_DATABASE_URL=postgresql://user@host/database` keeps the tables there instead (`postgres.py`). It is the first part of running several
+worker processes ([SCALE.md](SCALE.md)), and **not yet of use to a shared install**: what Wardroom keeps on a server it cannot encrypt yet, a
+shared install has to be encrypted, and Wardroom does not start with both. Still one Wardroom to a database, which a lock on the server sees to.
+
+* *Setting it up.* PostgreSQL 16 or newer, `pip install -r ops/requirements-postgres.txt`, and an empty database that its user owns. The
+  password goes in a file that `WARDROOM_DATABASE_PASSWORD_FILE` names; one in the address is refused. A server on another machine has to prove
+  who it is (`sslmode=verify-full`) unless the address says otherwise. Not through a pooler that shares sessions, such as PgBouncer in
+  transaction mode. An existing SQLite database is not moved, and backups are the server's: `./wardroom restore` says so and does nothing.
+* *One wording.* Queries are written for SQLite, and `translate` puts them in Postgres's words. Where the two would differ in silence, Postgres
+  is made to do as SQLite does: text sorts by its characters' numbers, whole numbers have 64 bits, `LIKE` does not look at the case, rows of the
+  same moment stay in the order they were written (`rowid`). A NUL character, which Postgres cannot keep in a text, becomes `␀`.
+* *Who sees what.* The rules of `viewer.py` are row-level security. The API reads as the role `wardroom_reader`, which can only read and to which
+  the server shows what the present person may see, however a query names a table. Without a person it shows nothing. Wardroom makes the role if
+  it may, and otherwise says what an administrator has to run. It refuses a role that could sign in or go past the rules.
+* *When something fails.* A lost connection fails what was being done and is made again with the next statement, never in the middle of a
+  transaction. A transaction in which a statement failed is reported as not written, where Postgres itself would say that all is well.
+* *Tests.* `WARDROOM_TEST_POSTGRES=<address of a server, as a superuser>` runs the core tests over it, each with databases of its own. Tests of
+  SQLite's file are marked `sqlite_only`.
 
 ### Encryption
 
@@ -1111,6 +1137,5 @@ platform-specific is around them, and each piece degrades instead of refusing:
 
 * File and image attachments in threads (the model and workspace support them; the upload path is not built).
 * Browser automation inside sandboxes (no Chromium in the image, to keep it small).
-* Postgres, and several worker processes. SQLite in WAL mode is the right store for one machine. How far one process
-  goes, and what several workers would need (the views of `viewer.py` and the decryption in `sealing.py` as well as
-  `db.py`), is measured and proposed in [SCALE.md](SCALE.md).
+* Several worker processes. SQLite in WAL mode is the right store for one machine. How far one process goes, and what several workers need, is
+  measured and proposed in [SCALE.md](SCALE.md). The first part is there: a plain database [on a PostgreSQL server](#on-a-postgresql-server).

@@ -193,9 +193,8 @@ In order of what they would save, from the measurements:
 2. **The thread list and global activity in a few queries** (done, `store.THREAD_LINES` and `store.agent_objs`). They held the loop longest when
    people open the app. The list was eight queries for each thread: 400 threads take 11 ms instead of 25 plain, 20 instead of 36 encrypted.
    Of 400 agents at work, activity takes 8 ms instead of 24 plain, 9 instead of 27 encrypted.
-3. **Fewer kept events.** `agent.updated` is written as a row each time an agent's activity line changes ("thinking", "calling
-   fs_write", ...), several times a call. Keeping only the last per agent, or sending activity as an ephemeral event, would take
-   most of `events.emit`'s 3-6%.
+3. **Fewer kept events** (done, `store.PASSING`). `agent.updated` was written as a row each time an agent's activity line changed ("thinking",
+   "calling fs_write", ...), several times a call. That is only sent now. A change of its status is kept, and carries the whole agent.
 4. **The pages that read whole tables** (done, `db.LOOKUPS`). Nothing found the tasks of a mission, or of an agent, by an index, which the engine asks
    for all the time and the pages once for each mission. With 158 crews (1,000 tasks) activity takes 15 ms instead of 113, the feed 26 instead of 82,
    and neither grows with the tasks of others any more. The slowest page is now the feed, at 26 ms plain and 44 encrypted. Reading in a worker
@@ -272,13 +271,38 @@ every worker.
    and `engine.py`, whose calls carry ids and plain values (poke, interrupt, a person's stop, retry, end turns). Still one
    process and SQLite. `test_engine.py` proves that nothing else touches `Runtime`, and runs every route on a thread's records
    with the runtime taken away. Still used directly by routes, and to be parted in step 8: the sandboxes, and hosted apps.
-4. `DB` on Postgres as well as SQLite: dialect, connection pool, the views as row-level security, CI on both. Plain installs only.
+4. `DB` on Postgres as well as SQLite (done: `postgres.py`): dialect, the views as row-level security, CI on both. Plain installs only. Not a
+   pool but two connections, the engine's and one that all readers take turns on: everything still asks from one thread.
 5. Encryption on Postgres: decrypting after the fetch, searching content in the process, the key store in tables.
 6. Events through `LISTEN/NOTIFY`, deltas from workers. With one worker and several web processes this already gives a web
    tier that can restart without stopping agents.
 7. Leases, fencing and global limits: several workers.
 8. Workspaces on volumes that follow the lease, sandboxes per node or as pods, the egress log in Postgres. Then the
    Kubernetes manifests.
+
+## On a PostgreSQL server
+
+The same load on SQLite and on PostgreSQL 17 on the same Mac, reached through a socket, neither waiting for the disk at a commit; plain, one
+person, calls of 2-6 s, 15 s a step, one run each:
+
+| Agents | | Calls, of what was possible | Time in the database | Loop delay p99 | Worst |
+|---|---|---|---|---|---|
+| 100 | SQLite | 98% | 8% | 12 ms | 24 ms |
+| 100 | Postgres | 99% | 24% | 49 ms | 60 ms |
+| 200 | SQLite | 96% | 9% | 13 ms | 36 ms |
+| 200 | Postgres | 95% | 30% | 48 ms | 64 ms |
+
+**One process gains nothing from a server; what it is for is several.** And the server has to be near. Wardroom asks many small things of its
+database for each model call, one after the other on the event loop: 97 in the runs above. Most were the same ones again: an agent's own row
+was read 24 times and the settings 20, because nothing is cheaper than asking SQLite. The database now remembers those rows until they change
+(`db.KEPT`), and what an agent is doing at the moment is told to whoever is looking and not written down. That leaves 52 for each call at 200
+agents, 2,600 a second. The cheapest went first, so on the same machine it saves little: on Postgres 25% of the time in the database instead of
+30%, on SQLite nothing that can be told from chance. Over a network with a round trip of 0.5 ms (calculated, not measured) it is 1.3 s of waiting
+in every second instead of 2.4, so the loop would be full at about 150 agents and not at 80. Before a server on another machine is recommended,
+there have to be fewer still, or several workers.
+
+An encrypted install does not gain from it yet: nothing decrypted is remembered, or it would outlive its key. When decrypting moves out of
+SQLite (step 5 above), the encrypted rows can be remembered instead.
 
 ## What was not measured
 

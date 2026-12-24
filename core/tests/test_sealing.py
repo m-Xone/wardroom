@@ -27,6 +27,8 @@ from helpers_lineage import call, crew, http, settled  # noqa: E402
 from test_owners import records  # noqa: E402
 from test_pipeline import until  # noqa: E402
 
+pytestmark = pytest.mark.sqlite_only          # a database on a server cannot be encrypted yet
+
 FILE = sealing.Encryption("file")
 WORD = "zebrafinch"
 # Text columns that are left readable, and hold nothing anybody wrote: ids, times, states, models, names the system gives.
@@ -84,7 +86,8 @@ def told(app: App) -> dict:
 
 def close(app: App) -> None:
     asyncio.run(app.stoa.close())
-    app.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    if not app.db.server:
+        app.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     app.db.conn.close()
     if app.db.seal:
         app.db.seal.ring.release()

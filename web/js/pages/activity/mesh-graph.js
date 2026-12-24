@@ -85,6 +85,7 @@ export function MeshGraph({ model, bus, selected, onSelect, label }) {
       <path class="mesh-hit" d=${p.line} />
       <path class="mesh-line" d=${p.line} />
       <path class="mesh-head" d=${p.head} />
+      ${e.quiet ? null : html`<path class="mesh-flow" d=${p.line} />`}
       ${pulses[e.key] ? html`<path class="mesh-pulse" key=${pulses[e.key]} d=${p.line} />` : null}
     </g>`;
   };

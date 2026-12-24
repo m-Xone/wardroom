@@ -27,6 +27,8 @@ from test_sealing import FILE  # noqa: E402
 from test_shared import BOB, PUBLIC, ROOT, Browser, Install  # noqa: E402
 from test_unlock_parts import Collector, FakeSMTP  # noqa: E402
 
+pytestmark = pytest.mark.sqlite_only          # a database on a server cannot be encrypted yet
+
 RITA = {"sub": "rita-1", "email": "rita@example.com", "name": "Rita", "groups": ["wardroom-admins"]}
 SAM = {"sub": "sam-1", "email": "sam@example.com", "name": "Sam", "groups": ["wardroom-admins"]}
 UNLOCK = "https://unlock.example"            # the unlock service's own origin: not Wardroom's (PUBLIC)

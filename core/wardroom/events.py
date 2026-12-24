@@ -51,14 +51,14 @@ class Events:
         self._members.pop(namespace_id, None)
 
     def emit(self, type: str, data: dict[str, Any], thread_id: str | None = None, agent_id: str | None = None,
-             to: str | None = None) -> None:
+             to: str | None = None, keep: bool = True) -> None:
         """An event of a thread goes to everybody in the thread's namespace. Any other has to say who it is for: `to` is the
-        id of a user or a namespace, `db.EVERYONE` or `db.ADMINS`. (An event whose thread is gone reaches nobody.)"""
+        id of a user or a namespace, `db.EVERYONE` or `db.ADMINS`. `keep=False`: only for whoever is looking now. (An event whose thread is gone reaches nobody.)"""
         if to is None and thread_id is None:
             raise ValueError(f"the event '{type}' belongs to no thread and does not say who it is for")
         event = {"id": None, "ts": now(), "thread_id": thread_id, "agent_id": agent_id, "type": type, "data": data,
                  "owner_id": to or self._namespace(thread_id or "")}
-        if type not in EPHEMERAL:
+        if keep and type not in EPHEMERAL:
             event["id"] = self.db.insert("events", {"ts": event["ts"], "thread_id": thread_id, "agent_id": agent_id, "type": type,
                                                     "data": dumps(data), "owner_id": event["owner_id"]})
             self._since_prune += 1

@@ -17,6 +17,7 @@ const plain = (s) => String(s || '').replace(/[`*_#>]+/g, '').replace(/\s+/g, ' 
 export function AllHandsPage({ onExit }) {
   const agents = useStore((s) => s.agents);
   const threads = useStore((s) => s.threads);
+  const missions = useStore((s) => s.missions);
   const epoch = useStore((s) => s.epoch);
   const threadsLoaded = useStore((s) => s.threadsLoaded);
   const reduced = useMediaQuery('(prefers-reduced-motion: reduce)');
@@ -41,7 +42,7 @@ export function AllHandsPage({ onExit }) {
   useEffect(() => { load(); }, [epoch]);
 
   const everyone = useMemo(() => (index ? roster(index, agents, threads) : []), [index, agents, threads]);
-  const room = useMemo(() => buildRoom(everyone, threads), [everyone, threads]);
+  const room = useMemo(() => buildRoom(everyone, threads, missions), [everyone, threads, missions]);
   const latest = useRef({});
   latest.current = { everyone, room };
 

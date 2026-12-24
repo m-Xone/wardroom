@@ -53,7 +53,7 @@
 .conv-inner { max-width: 820px; margin: 0 auto; padding: 20px 24px 12px; display: flex; flex-direction: column; gap: 18px; }
 .conv-bottom { flex: none; position: relative; padding: 0 24px 10px; }
 
-.day-sep { display: flex; align-items: center; gap: 12px; color: var(--text-3); font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.day-sep { display: flex; align-items: center; gap: 12px; color: var(--text-3); font-size: var(--fs-xs); font-weight: 600; }
 .day-sep::before, .day-sep::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 
 .msg { display: flex; flex-direction: column; min-width: 0; font-size: var(--fs-md); }
@@ -96,7 +96,7 @@
 .notice-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
 .notice-line { display: flex; align-items: center; gap: 8px; }
 .notice-line .time { margin-left: auto; }
-.notice-kicker { font-size: var(--fs-xs); font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); }
+.notice-kicker { font-size: var(--fs-sm); font-weight: 600; color: var(--text-3); }
 .notice-title { font-weight: 600; font-size: var(--fs-md); overflow-wrap: anywhere; }.notice-report { margin-top: 4px; padding-top: 9px; border-top: 1px solid var(--border); }
 .notice-detail { padding: 7px 9px; border-radius: var(--r-sm); background: var(--surface-2); max-height: 180px; overflow: auto; }
 
@@ -129,9 +129,11 @@
 .composer-stop:hover:not(:disabled) { background: var(--err-soft); }
 .composer-hint { margin-top: 5px; text-align: center; color: var(--text-3); font-size: var(--fs-xs); }
 
-.new-thread { flex: 1; min-height: 0; overflow-y: auto; display: grid; place-items: center; padding: 24px; }
+.new-thread { flex: 1; min-height: 0; overflow-y: auto; display: grid; place-items: center; padding: 24px; background:
+  radial-gradient(ellipse 60% 34% at 50% 106%, color-mix(in srgb, var(--lamp) var(--dusk), transparent), transparent 72%),
+  radial-gradient(ellipse 90% 60% at 50% 118%, color-mix(in srgb, var(--accent) 20%, transparent), transparent 75%), var(--bg); }          /* a light on the water */
 .new-thread-inner { width: 100%; max-width: 680px; display: flex; flex-direction: column; gap: 12px; margin-bottom: 8vh; }
-.new-thread-title { font-size: 26px; font-weight: 650; letter-spacing: -0.02em; }
+.new-thread-title { font-size: 34px; font-weight: 600; letter-spacing: -0.02em; }
 .new-thread-sub { color: var(--text-2); font-size: var(--fs-md); line-height: 1.55; margin-bottom: 8px; max-width: 60ch; }
 .new-thread-warn { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 8px 11px; border-radius: var(--r); background: var(--warn-soft); color: var(--warn); font-weight: 500; }
 

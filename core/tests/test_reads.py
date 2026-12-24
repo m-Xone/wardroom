@@ -7,6 +7,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom.app import App  # noqa: E402
@@ -126,6 +128,7 @@ def back_to_8(app, unread_of: dict[str, int]) -> None:
     conn.close()
 
 
+@pytest.mark.sqlite_only
 def test_what_was_unread_before_the_upgrade_still_is(tmp_path):
     app = make_app(tmp_path)
     app.store.add_user("ann", "Ann")

@@ -5,7 +5,9 @@ import { sortAgents } from '../../lib/format.js';
 export const YOU = 'you';
 export const MAX_AGENTS = 400;
 
-const SEAT_GAP = 2.1;              // room per seat along a table's edge
+export const DECK = 2.1;           // how far a deck goes beyond its table
+
+const SEAT_GAP = 1.9;              // room per seat along a table's edge
 const GOLDEN = Math.PI * (3 - Math.sqrt(5));
 const ACTIVE = { running: 0, queued: 1, waiting: 1, error: 2 };
 
@@ -25,7 +27,7 @@ export function roster(index, storeAgents, threads) {
  * Where everyone is. You stand in the middle; each thread is a round table, the oldest nearest you, with its lead at
  * the side facing you and its crew around the rest, mission by mission.
  */
-export function buildRoom(agents, threads) {
+export function buildRoom(agents, threads, missions = {}) {
   let shown = agents;
   if (agents.length > MAX_AGENTS) {
     const rank = (a) => (a.status in ACTIVE ? ACTIVE[a.status] : a.role === 'lead' ? 3 : 4);
@@ -40,27 +42,45 @@ export function buildRoom(agents, threads) {
     .sort((x, y) => byCreated(x.thread, y.thread));
   const radius = list.map((g) => tableRadius(g.members.length));
   const widest = Math.max(2.6, ...radius);
-  const step = (widest + 2.2) * 1.28;
+  const step = (widest + DECK) * 1.5;
 
   const tables = [];
   const seats = [];
+  const latest = new Map();                         // thread -> the mission it is at, or was at last
+  for (const m of Object.values(missions)) {
+    const have = latest.get(m.thread_id);
+    if (!m.parent_mission_id && (!have || byCreated(have, m) < 0)) latest.set(m.thread_id, m);
+  }
   list.forEach((g, i) => {
     const far = step * Math.sqrt(i + 1.3);
     const angle = i * GOLDEN + Math.PI / 2;
     const x = Math.cos(angle) * far;
     const z = Math.sin(angle) * far;
-    tables.push({ id: g.id, title: g.thread.title || 'Untitled thread', x, z, r: radius[i], lead: g.thread.lead_agent_id || null });
+    tables.push({ id: g.id, title: g.thread.title || 'Untitled thread', x, z, r: radius[i], lead: g.thread.lead_agent_id || null,
+      busy: g.members.some((a) => a.status === 'running'), ...chartOf(latest.get(g.id)) });
     const leads = sortAgents(g.members.filter((a) => a.role === 'lead'));
     const crew = sortAgents(g.members.filter((a) => a.role !== 'lead'))
       .sort((a, b) => String(a.mission_id || '').localeCompare(String(b.mission_id || '')));
     const around = leads.concat(crew);
     around.forEach((agent, n) => {
       const t = angle + Math.PI + (n / around.length) * Math.PI * 2;
-      seats.push({ id: agent.id, agent, table: g.id, x: x + Math.cos(t) * (radius[i] + 0.9), z: z + Math.sin(t) * (radius[i] + 0.9), face: Math.atan2(-Math.cos(t), -Math.sin(t)) });
+      seats.push({ id: agent.id, agent, table: g.id, x: x + Math.cos(t) * (radius[i] + 0.95), z: z + Math.sin(t) * (radius[i] + 0.95), face: Math.atan2(-Math.cos(t), -Math.sin(t)) });
     });
   });
-  const extent = list.length ? Math.max(...tables.map((t) => Math.hypot(t.x, t.z) + t.r + 2)) : 8;
-  return { tables, seats, extent, hidden: agents.length - shown.length };
+  const extent = list.length ? Math.max(...tables.map((t) => Math.hypot(t.x, t.z) + t.r + DECK)) : 8;
+  // what has to be in the picture: every deck, and yours
+  const span = (k) => [Math.min(-2, ...tables.map((t) => t[k] - t.r - DECK)), Math.max(2, ...tables.map((t) => t[k] + t.r + DECK))];
+  const [[left, right], [back, front]] = [span('x'), span('z')];
+  return { tables, seats, extent, hidden: agents.length - shown.length, middle: { x: (left + right) / 2, z: (back + front) / 2 }, across: Math.max(right - left, front - back, 12) / 2 };
+}
+
+/** What a table top shows of a mission: a part for each task, the finished ones first, and how many are. */
+export function chartOf(mission) {
+  const c = (mission && mission.counts) || {};
+  const n = (k) => Math.max(0, Number(c[k]) || 0);
+  const parts = [['done', n('done')], ['running', n('running')], ['failed', n('failed')], ['waiting', n('tasks') - n('done') - n('running') - n('failed')]]
+    .flatMap(([look, count]) => Array(Math.max(0, count)).fill(look));
+  return { parts, line: parts.length ? `${n('done')}/${parts.length}` : '' };
 }
 
 /** Follow an heir chain, so a message to an agent that has retired reaches whoever holds its seat. */
@@ -118,12 +138,14 @@ export function passing(env, ctx) {
     const boss = directorOf(t.mission_id) || leadOf(t.thread_id);
     const who = alive(t.assignee_agent_id);
     if (!who) return null;
-    const what = `${t.key ? `${t.key}: ` : ''}${t.title || 'a task'}`;
+    const what = t.title || 'a task';
+    const ready = t.kind === 'acceptance' ? (threads[t.thread_id] || {}).title || 'the result' : '';
+    const about = what.replace(/^[^:]{0,60}review of [^:]+: /, '');            // of a review: what is reviewed
     const took = !before || before.assignee_agent_id !== t.assignee_agent_id;
     const handed = (s) => s === 'done' || s === 'review';
     // A task not seen before is only news if it is being started now; a finished one is an old task that changed.
-    if (took && t.status === 'running') return out(`${t.id}:start:${t.assignee_agent_id}`, 'work', boss, [who], `Assigned ${what}`, t.thread_id);
-    if (before && !handed(before.status) && handed(t.status)) return out(`${t.id}:${t.status}:${env.id || env.ts || ''}`, 'work', who, [boss], `Handed in ${what}`, t.thread_id);
+    if (took && t.status === 'running') return out(`${t.id}:start:${t.assignee_agent_id}`, 'work', boss, [who], ready ? `Last check: ${ready}` : t.kind === 'review' ? `Please review: ${about}` : what, t.thread_id);
+    if (before && !handed(before.status) && handed(t.status)) return out(`${t.id}:${t.status}:${env.id || env.ts || ''}`, 'work', who, [boss], ready ? `Checked: ${ready}` : t.kind === 'review' ? `Reviewed: ${about}` : `Done: ${what}`, t.thread_id);
   }
   return null;
 }

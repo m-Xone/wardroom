@@ -96,7 +96,7 @@ export function Badge({ children, tone = 'neutral', title }) {
 
 export function Progress({ value, max, tone = 'accent', label }) {
   const pct = max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0;
-  return html`<div class=${`progress progress-${tone}`} role="progressbar" aria-valuemin="0" aria-valuemax=${max || 0}
+  return html`<div class=${cx(`progress progress-${tone}`, max > 1 && max <= 40 && 'is-parts')} style=${`--n:${max || 1}`} role="progressbar" aria-valuemin="0" aria-valuemax=${max || 0}
     aria-valuenow=${value || 0} aria-label=${label || 'Progress'}>
     <div class="progress-fill" style=${`width:${pct}%`}></div>
   </div>`;

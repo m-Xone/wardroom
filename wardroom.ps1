@@ -23,7 +23,7 @@
   .\wardroom.ps1 autostart   # start Wardroom automatically when you sign in to Windows (unautostart removes it)
 #>
 param(
-  [Parameter(Position = 0)][ValidateSet('install', 'start', 'stop', 'restart', 'status', 'logs', 'open', 'login', 'auth', 'doctor', 'recovery', 'autostart', 'unautostart')]
+  [Parameter(Position = 0)][ValidateSet('install', 'start', 'stop', 'restart', 'status', 'logs', 'open', 'demo', 'login', 'auth', 'doctor', 'recovery', 'autostart', 'unautostart')]
   [string]$Command = 'status',
   [Parameter(Position = 1)][ValidateSet('create', 'practise', 'restore')][string]$Action,   # with recovery
   [ValidateSet('me', 'others')][string]$For,                                                # with install
@@ -175,6 +175,7 @@ if ($Resolved -eq 'native') {
 
 # ---- wsl mode ----------------------------------------------------------------------------------------------------
 if ($Command -eq 'install' -and $For -eq 'others') { throw "Run this inside $($Distro): ./wardroom install --for others" }
+if ($Command -eq 'demo') { throw "Run this inside $($Distro): ./wardroom demo" }
 if ($Command -eq 'recovery') { throw "Run this inside $($Distro): ./wardroom recovery $Action" }
 switch ($Command) {
   'install' {

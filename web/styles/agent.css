@@ -59,7 +59,7 @@ a.agent-link.role-text, a.agent-link.plan-who, a.agent-link.crew-name, a.agent-l
 .st-row { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 12px; min-width: 0; }
 .st-bare { display: block; }
 .st-when { color: var(--text-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; padding-top: 3px; }
-.st-live-tag { color: var(--accent-text); font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.st-live-tag { color: var(--accent-text); font-size: 10px; font-weight: 600; }
 .st-blocks { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
 .st-blocks .clamp-toggle { font-size: var(--fs-sm); }
 .st-text { min-width: 0; }
@@ -209,8 +209,9 @@ button.st-thought-head:hover { color: var(--text); }
 .mesh-controls .select { width: 220px; max-width: 60vw; }
 .mesh-body { min-width: 0; }
 .mesh-pic { position: relative; width: 100%; margin: 0 auto; }
-.mesh-svg { display: block; width: 100%; height: auto; overflow: visible; }
-.mesh-label { font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; fill: var(--text-3); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
+.mesh-pic::before { content: ""; position: absolute; inset: -6% -30%; z-index: 0; pointer-events: none; opacity: 0.55; background: repeating-radial-gradient(ellipse 62% 78% at 50% 42%, transparent 0 46px, color-mix(in srgb, var(--accent) 20%, transparent) 46.5px 47.5px); -webkit-mask: radial-gradient(ellipse 50% 52% at 50% 45%, #000 20%, transparent 78%); mask: radial-gradient(ellipse 50% 52% at 50% 45%, #000 20%, transparent 78%); }        /* depth lines, as on a chart */
+.mesh-svg { position: relative; z-index: 1; display: block; width: 100%; height: auto; overflow: visible; }
+.mesh-label { font-size: 10.5px; font-weight: 600; fill: var(--text-3); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
 
 .mesh-node, .mesh-edge { outline: none; transition: opacity 0.12s; }
 .mesh-node { cursor: pointer; text-decoration: none; }
@@ -234,6 +235,8 @@ g.mesh-node { cursor: default; }
 .mesh-line { fill: none; stroke: currentColor; stroke-width: var(--w, 1px); stroke-linecap: round; }
 .mesh-edge.is-quiet .mesh-line { stroke-width: 1px; }
 .mesh-head { fill: currentColor; stroke: none; }
+.mesh-flow { fill: none; stroke: color-mix(in srgb, currentColor 25%, #fff); stroke-width: calc(var(--w, 1px) * 0.75); stroke-linecap: round; stroke-dasharray: 1 46; pointer-events: none; animation: mesh-flow 2.6s linear infinite; }      /* what was said, on its way */
+@keyframes mesh-flow { from { stroke-dashoffset: 47; } to { stroke-dashoffset: 0; } }
 .mesh-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; }
 .mesh-edge:hover, .mesh-edge:focus-visible, .mesh-edge.is-selected { color: var(--accent); }
 .mesh-edge.is-selected .mesh-line, .mesh-edge:focus-visible .mesh-line { stroke-width: calc(var(--w, 1px) + 1.2px); }
@@ -243,6 +246,7 @@ g.mesh-node { cursor: default; }
 @keyframes mesh-ring { 0% { transform: scale(0.86); opacity: 0.9; } 70%, 100% { transform: scale(1.28); opacity: 0; } }
 @keyframes mesh-pulse { 0% { stroke-width: 9px; opacity: 0.85; } 100% { stroke-width: 1px; opacity: 0; } }
 @media (prefers-reduced-motion: reduce) {
+  .mesh-flow { display: none; }
   .mesh-ring { animation: none; opacity: 0.85; }
   .mesh-pulse { display: none; }
 }
@@ -272,7 +276,7 @@ g.mesh-node { cursor: default; }
 .mesh-table-wrap { overflow-x: auto; }
 .mesh-table { width: 100%; border-collapse: collapse; }
 .mesh-caption { caption-side: top; padding-bottom: 4px; text-align: left; font-size: var(--fs-md); font-weight: 600; }
-.mesh-table th { padding: 6px 12px 6px 0; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; color: var(--text-3); font-size: var(--fs-xs); font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.mesh-table th { padding: 6px 12px 6px 0; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; color: var(--text-3); font-size: var(--fs-sm); font-weight: 600; }
 .mesh-table td { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--border); vertical-align: baseline; }
 .mesh-table .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mesh-table td:nth-child(3) { color: var(--text-2); }

@@ -391,6 +391,7 @@ class Departures:
                 return
             self.db.seal.ring.destroy_user(user_id)
             threads, memory = clear(self.db.conn, user_id)
+            self.db.forget()
         self.app.provider.forget_sessions(agents)
         self._forget(user_id)
         log.warning("the private data of %s, who left, was destroyed: its key, %d threads and %d items of memory. What they did in shared namespaces stays", user_id, threads, memory)
@@ -417,6 +418,7 @@ class Departures:
                            "UNION ALL SELECT 1 FROM main.apps WHERE namespace_id=?1 AND gone_at IS NULL", user_id):
                 with self.db.tx():
                     clear(self.db.conn, user_id)
+                    self.db.forget()
                 self._forget(user_id)
                 log.info("the rest of the private data of %s, whose keys were destroyed, is deleted", user_id)
         for r in self.db.all("SELECT id FROM main.users WHERE data_destroyed_at IS NOT NULL AND status='disabled' AND id != ?", LOCAL):

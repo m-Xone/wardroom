@@ -101,12 +101,19 @@ function gist(result) {
   return text.length > 150 ? text.slice(0, 149).replace(/\s+\S*$/, '') + '…' : text;
 }
 
+/** Whether somebody can make something of this. What tools say to agents ({"note": …}) and the word for having nothing to say are not for people. */
+const telling = (src) => {
+  const text = String((src && src.text) || '').trim();
+  if (!text || '[[silent]]'.startsWith(text)) return false;
+  return !(src.kind.startsWith('tool') && (/^[[{]/.test(text) || /^wrote \d/i.test(text)));
+};
+
 function LiveLines({ agentId, lines = 3 }) {
   const live = useStore((s) => s.live[agentId]);
   const last = useStore((s) => s.tail[agentId]);
   const blocks = (live && live.blocks) || [];
-  const src = blocks.length ? blocks[blocks.length - 1] : last;
-  if (!src || !src.text) return null;
+  const src = [...blocks].reverse().find(telling) || (telling(last) ? last : null);
+  if (!src) return null;
   const label = src.kind === 'thinking' ? 'thinking' : src.kind === 'tool_input' ? (src.name || 'tool')
     : src.kind === 'tool_result' ? 'result' : src.kind === 'tool_error' ? 'tool error' : '';
   const text = src.text.length > 360 ? '…' + src.text.slice(-360) : src.text;
@@ -294,7 +301,8 @@ function CrewRow({ agent: a, task, onOpen, selected }) {
   const active = a.status === 'running' || a.status === 'queued';
   const state = a.status === 'error' ? 'stopped: needs attention' : a.status === 'queued' ? 'queued'
     : a.status === 'waiting' ? 'waiting' : a.status === 'retired' ? 'retired' : '';
-  const what = a.status === 'running' ? (a.activity || 'working')
+  const busy = a.activity && a.activity !== 'thinking' ? a.activity : (task && !TERMINAL.includes(task.status) ? task.title : a.activity) || 'working';
+  const what = a.status === 'running' ? busy
     : (task && !TERMINAL.includes(task.status) && a.status !== 'retired' ? task.title : '');
   const more = what || (a.status === 'error' && a.error) || a.status === 'running';
   return html`<li class=${cx('crew-row', `is-${a.status}`, selected && 'is-selected')}>

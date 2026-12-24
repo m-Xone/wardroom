@@ -131,6 +131,7 @@ button.tag:hover { border-color: var(--border-strong); color: var(--text); }
 }
 
 /* ---- progress ---- */
+.progress.is-parts { height: 6px; background: var(--surface-3); -webkit-mask: repeating-linear-gradient(90deg, #000 0 calc(100% / var(--n) - 3px), transparent 0 calc(100% / var(--n))); mask: repeating-linear-gradient(90deg, #000 0 calc(100% / var(--n) - 3px), transparent 0 calc(100% / var(--n))); }   /* a part for each task */
 .progress { height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; min-width: 40px; }
 .progress-fill { height: 100%; border-radius: 2px; background: var(--accent); transition: width 0.4s ease; }
 .progress-ok .progress-fill { background: var(--ok); }
@@ -188,7 +189,7 @@ button.tag:hover { border-color: var(--border-strong); color: var(--text); }
 /* ---- misc ---- */
 .time { color: var(--text-3); font-size: var(--fs-sm); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .usage { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.usage-k { color: var(--text-3); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.04em; }
+.usage-k { color: var(--text-3); font-size: var(--fs-xs); }
 .usage-cost { color: var(--text); font-weight: 600; }
 
 .pre {
@@ -202,7 +203,7 @@ button.tag:hover { border-color: var(--border-strong); color: var(--text); }
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); box-shadow: var(--shadow-1);
 }
 .section-title {
-  font-size: var(--fs-xs); font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; color: var(--text-3);
+  font-size: var(--fs-sm); font-weight: 600; color: var(--text-3);
 }
 
 /* ---- markdown ---- */

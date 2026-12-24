@@ -30,6 +30,7 @@ def plan(app: App, sql: str, *params) -> str:
     return " ".join(r[3] for r in app.db.conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall())
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("encryption", [None, FILE], ids=["plain", "encrypted"])
 def test_the_latest_summary_is_found_by_an_index(tmp_path, encryption):
     app = App(cfg_at(tmp_path, encryption))
@@ -52,6 +53,7 @@ def test_the_latest_summary_is_found_by_an_index(tmp_path, encryption):
     close(again)
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("encryption", [None, FILE], ids=["plain", "encrypted"])
 def test_what_is_asked_all_the_time_reads_no_whole_table(tmp_path, encryption):
     app = App(cfg_at(tmp_path, encryption))

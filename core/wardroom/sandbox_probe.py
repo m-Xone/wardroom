@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import basic, config
+from . import basic, config, postgres
 from .egress import Egress
 from .sandbox_detect import detect, no_sandbox, report
 
@@ -22,10 +22,15 @@ from .sandbox_detect import detect, no_sandbox, report
 class _SavedSettings:
     """Read-only access to the settings table of an existing database; every failure reads as 'not set'."""
 
-    def __init__(self, path: Path):
-        self.path = path
+    def __init__(self, path: Path, url: str = "", password_file: str = ""):
+        self.path, self.server = path, (url, password_file)
 
     def get_setting(self, key: str, default=None):
+        if self.server[0]:
+            try:
+                return next((json.loads(v) for v in postgres.setting(*self.server, key)), default)
+            except Exception:         # the driver's own errors, and a server that is not there
+                return default
         if not self.path.is_file():
             return default
         try:
@@ -40,7 +45,7 @@ class _SavedSettings:
 
 
 async def probe(cfg: config.Config) -> dict:
-    saved = _SavedSettings(cfg.db_path)
+    saved = _SavedSettings(cfg.db_path, cfg.database_url, cfg.database_password_file)
     d = await detect(cfg, basic_on=cfg.oidc is None and saved.get_setting(basic.SETTING, False) is True)
     egress = Egress(SimpleNamespace(cfg=cfg, db=saved), SimpleNamespace(cached=lambda: d))
     return report(d, cfg.sandbox_image, egress.facts(d))

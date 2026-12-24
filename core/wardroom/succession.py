@@ -88,7 +88,7 @@ class SuccessionMixin:
     def after_turn(self, agent_id: str, stop: str) -> None:
         """Called by the runtime once a turn has ended and the agent is at rest. An agent past its lifespan becomes
         an elder and is asked to hand over; an elder that does not is succeeded by the system."""
-        agent = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
+        agent = self.db.agent(agent_id)
         if not agent or agent["status"] == "retired" or stop != "end_turn":
             return
         state = self.store.agent_state(agent_id)
@@ -127,7 +127,7 @@ class SuccessionMixin:
         to hand over now rather than when the turn ends, while it still has everything in context; one that was asked
         and works on is reminded, and in the end succeeded by the system. A judge is not succeeded (its verdict is its
         own), so it is told to write down what it has found before its context is summarised."""
-        agent = self.db.one("SELECT * FROM agents WHERE id=?", agent_id)
+        agent = self.db.agent(agent_id)
         if not agent or agent["status"] == "retired":
             return
         state = self.store.agent_state(agent_id)

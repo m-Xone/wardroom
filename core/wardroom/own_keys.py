@@ -127,6 +127,9 @@ class OwnKeys:
     def _erasing(self) -> Iterator[None]:
         """What is let go of meanwhile is written over, in the file and in the log beside it, encrypted as it is: its owner's
         other things are under the same key. Every change to the table needs it, since a changed row leaves its old form behind."""
+        if self.db.server is not None:          # which writes over nothing, and gives no say in it
+            yield
+            return
         before = self.db.conn.execute("PRAGMA secure_delete").fetchone()[0]
         self.db.conn.execute("PRAGMA secure_delete=ON").fetchall()
         try:
@@ -139,7 +142,7 @@ class OwnKeys:
     def tidy(self) -> None:
         """Clear the log beside the database, if there may be something in it that was let go of. While somebody reads that is not
         possible; it is tried again with every round of the watchdog."""
-        if not self._unclear or not self.app.store.shared:
+        if not self._unclear or not self.app.store.shared or self.db.server is not None:
             return
         before = self.db.conn.execute("PRAGMA busy_timeout").fetchone()[0]
         self.db.conn.execute(f"PRAGMA busy_timeout={BUSY_MS}").fetchall()

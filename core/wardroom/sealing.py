@@ -383,7 +383,10 @@ def _set_state(conn: sqlite3.Connection, state: dict | None) -> None:
 @contextmanager
 def on_disk(conn: sqlite3.Connection) -> Iterator[None]:
     """What is committed in here is on the disk when the commit returns, and not a little later as usual. The key store and the files
-    that change along with it always are, and must not get ahead of the database if the power goes."""
+    that change along with it always are, and must not get ahead of the database if the power goes. A server always does this."""
+    if not isinstance(conn, sqlite3.Connection):
+        yield
+        return
     def certain(yes: bool) -> None:
         conn.execute(f"PRAGMA fullfsync={'ON' if yes else 'OFF'}").fetchall()
         conn.execute(f"PRAGMA synchronous={'FULL' if yes else 'NORMAL'}").fetchall()

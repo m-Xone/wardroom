@@ -44,6 +44,8 @@ class Config:
     sandbox_mode: str = "auto"         # auto | gvisor | container | process | off (see sandbox_backends.detect)
     egress_direct: bool | None = None  # WARDROOM_EGRESS_DIRECT: is the firewalled bridge there? None = find out
     sandbox_images: tuple[str, ...] = ()       # besides the default, on a shared install
+    database_url: str = ""             # of a database on a PostgreSQL server (postgres.py). "": SQLite, in `home`
+    database_password_file: str = ""
     encryption: Any = None                     # sealing.Encryption, or None: content is stored as it is
     leave_shared: bool = False                 # make a local install of what was a shared one (App)
     public_url: str = ""        # of a shared install (shared.py): the address browsers use
@@ -87,6 +89,10 @@ def load() -> Config:
         apps_url = apps_address(os.environ, shared[0])
     from .sealing import from_environment as encryption_from
     encryption = encryption_from(os.environ, shared=shared is not None)
+    from .postgres import address
+    database_url, database_password_file = address(os.environ)
+    if database_url and encryption:
+        raise ValueError("Wardroom cannot encrypt what it keeps on a PostgreSQL server yet. Unset WARDROOM_DATABASE_URL to use the encrypted database in the data folder.")
     stoa_url = env("STOA_URL", "http://127.0.0.1:7800").rstrip("/")
     return Config(
         home=home,
@@ -105,6 +111,8 @@ def load() -> Config:
         sandbox_mode=env("WARDROOM_SANDBOX_MODE", "auto").strip().lower() or "auto",
         egress_direct=_flag(env("WARDROOM_EGRESS_DIRECT", "")),
         encryption=encryption,
+        database_url=database_url,
+        database_password_file=database_password_file,
         leave_shared=bool(_flag(env("WARDROOM_LEAVE_SHARED", ""))),
         sandbox_images=tuple(env("WARDROOM_SANDBOX_IMAGES", "").replace(",", " ").split()),
         public_url=shared[0] if shared else "",

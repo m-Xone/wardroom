@@ -19,11 +19,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from . import postgres
 from .crypto import CryptoError, KMSUnavailable
 from .db import ADMINS, EVERYONE, LOCAL, user_setting
 
 if TYPE_CHECKING:
     from .app import App
+    from .db import DB
     from .sealing import Seal
 
 USER_ID = re.compile(r"[a-z0-9_]{1,64}")
@@ -40,7 +42,7 @@ RULES: dict[str, str] = {
     **{t: OF_THREAD for t in ("messages", "agents", "inbox", "missions", "tasks", "sandboxes", "egress_log", "schedules",
                               "decisions", "workspace_versions", "jobs", "usage_log", "watch_signals", "watch_findings", "watch_log")},
     "bus": f"EXISTS (SELECT 1 FROM {THREAD} WHERE o.id IN ({{table}}.thread_id, {{table}}.other_thread_id))",
-    "transcript": f"EXISTS (SELECT 1 FROM main.agents a JOIN {THREAD} WHERE o.id=a.thread_id AND a.id={{table}}.agent_id)",
+    "transcript": f"EXISTS (SELECT 1 FROM main.agents a CROSS JOIN {THREAD} WHERE o.id=a.thread_id AND a.id={{table}}.agent_id)",
     "memory": IN_NAMESPACE, "memory_log": IN_NAMESPACE, "requests": IN_NAMESPACE, "goals": IN_NAMESPACE, "goal_parts": IN_NAMESPACE, "members": IN_NAMESPACE,
     "apps": f"(gone_at IS NULL AND {IN_NAMESPACE})",
     "app_people": "EXISTS (SELECT 1 FROM main.apps o JOIN main.members n ON n.user_id='{me}' AND n.namespace_id=o.namespace_id WHERE o.id={table}.app_id)",
@@ -89,6 +91,9 @@ class ReadDB:
             self.conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {seal.columns(table, have, rule) if seal else 'rowid AS rowid, *'} FROM main.{table} WHERE {rule}")
         self.conn.execute("PRAGMA query_only=ON")
 
+    def close(self) -> None:
+        self.conn.close()
+
     @staticmethod
     def _dict(row: sqlite3.Row) -> dict:
         out = dict(row)
@@ -112,12 +117,25 @@ class ReadDB:
         row = self._ask(sql, params, "fetchone")
         return row[0] if row else None
 
+    def agent(self, agent_id: str) -> dict | None:
+        """As `db.DB.agent`. Nothing is remembered here: a reader is not told of changes."""
+        return self.one("SELECT * FROM agents WHERE id=?", agent_id)
+
     def get_setting(self, key: str, default: Any = None) -> Any:
         raw = self.val("SELECT value FROM settings WHERE key=?", key)
         return json.loads(raw) if raw is not None else default
 
     def get_user_setting(self, user_id: str | None, key: str, default: Any = None) -> Any:
         return user_setting(self, user_id, key, default)
+
+
+class ServerReadDB(postgres.ReadDB, ReadDB):
+    """The same over a PostgreSQL server, which keeps what people may see apart itself (postgres.py)."""
+
+
+def reading(db: "DB", path: Path, user: dict) -> ReadDB:
+    """What `user` may read of the engine's database `db`, which on SQLite is the file at `path`."""
+    return ServerReadDB(db.server, user) if db.server else ReadDB(path, user, db.seal)
 
 
 class Viewer:
@@ -129,7 +147,7 @@ class Viewer:
         from .store import Store
         self.user = user
         self.id = user["id"]
-        self.db = ReadDB(core.cfg.db_path, user, core.db.seal)
+        self.db = reading(core.db, core.cfg.db_path, user)
         self.store = Store(self.db, None)
         self.store.shared = core.store.shared
         self.store.reader = user["id"]
@@ -145,7 +163,7 @@ class Viewer:
         self.feed = Feed(self)
 
     def close(self) -> None:
-        self.db.conn.close()
+        self.db.close()
 
 
 class Viewers:

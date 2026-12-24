@@ -211,9 +211,9 @@ class Child:
             sent += 1
 
     def time_db(self) -> None:
-        """Time spent in SQLite, from the engine's handle and from the readers' (viewer.py), fetching included. Busy and
+        """Time spent in the database, from the engine's handle and from the readers' (viewer.py), fetching included. Busy and
         locked errors are counted: with one writing connection in the process there should be none."""
-        from wardroom import db as dbm, viewer
+        from wardroom import db as dbm, postgres, viewer
         me = self
 
         def timed(fn):
@@ -235,8 +235,8 @@ class Child:
                     if f is not None:
                         me.db_sites[f"{Path(f.f_code.co_filename).stem}.{f.f_code.co_name}"] += took
             return wrapper
-        plumbing = {dbm.__file__, viewer.__file__}
-        for cls, names in ((dbm.DB, ("_execute", "insert", "update")), (viewer.ReadDB, ("_ask",))):
+        plumbing = {dbm.__file__, viewer.__file__, postgres.__file__}
+        for cls, names in ((dbm.DB, ("_execute", "insert", "update")), (viewer.ReadDB, ("_ask",)), (postgres.ReadDB, ("_ask",))):
             for name in names:
                 setattr(cls, name, timed(getattr(cls, name)))
 
@@ -271,8 +271,8 @@ class Child:
         store.claim_inbox = claim_inbox
         emit = self.core.events.emit
 
-        def watching(type, data, thread_id=None, agent_id=None, to=None):
-            emit(type, data, thread_id, agent_id, to)
+        def watching(type, data, thread_id=None, agent_id=None, to=None, **more):
+            emit(type, data, thread_id, agent_id, to, **more)
             if type == "agent.turn_started" and thread_id in me.leads:
                 me.turns_started += 1
                 me.back.add(thread_id)

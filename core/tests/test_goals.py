@@ -284,6 +284,7 @@ def test_the_budget_is_the_users_and_a_paused_goal_is_not_prompted(tmp_path):
     assert app.db.val("SELECT budget_usd FROM goals WHERE thread_id=?", u["id"]) == 0
 
 
+@pytest.mark.sqlite_only
 def test_the_goals_of_an_older_install_are_added_up(tmp_path):
     import sqlite3
 

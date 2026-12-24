@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -181,7 +182,8 @@ def test_the_launcher_sees_what_the_service_does(tmp_path, monkeypatch, windows)
     real = sandbox_probe.detect
     monkeypatch.setattr(sandbox_probe, "detect", lambda cfg, **k: real(cfg, host="win32", which=lambda name: None, **k))
     app = make_app(tmp_path, monkeypatch, host="win32")
-    assert asyncio.run(sandbox_probe.probe(app.cfg))["mode"] == "off"
+    cfg = replace(app.cfg, database_url=app.db.server.url) if app.db.server else app.cfg
+    assert asyncio.run(sandbox_probe.probe(cfg))["mode"] == "off"
     app.db.set_setting(basic.SETTING, True)
-    assert asyncio.run(sandbox_probe.probe(app.cfg))["mode"] == "basic"
-    assert json.dumps(asyncio.run(sandbox_probe.probe(app.cfg)))
+    assert asyncio.run(sandbox_probe.probe(cfg))["mode"] == "basic"
+    assert json.dumps(asyncio.run(sandbox_probe.probe(cfg)))

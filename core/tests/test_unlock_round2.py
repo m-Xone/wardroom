@@ -15,6 +15,8 @@ from helpers_oidc import sync  # noqa: E402
 from test_unlock import UnlockBrowser, begin, beside, key, setup  # noqa: E402
 from test_unlock_review import Stop, disable, two_keys  # noqa: E402
 
+pytestmark = pytest.mark.sqlite_only          # a database on a server cannot be encrypted yet
+
 
 def me(s, name: str) -> dict:
     """Who somebody is to the service itself, for steps days later, when a session of the page would have ended."""

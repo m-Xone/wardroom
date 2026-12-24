@@ -253,7 +253,7 @@ class Runtime:
             if agent_id in self.at_rest:       # somebody wants something of it: that comes first, and it goes on in the cache
                 self.turns[agent_id].cancel()
                 continue
-            agent = self.app.db.one("SELECT id, thread_id, mission_id, role FROM agents WHERE id=?", agent_id) if agent_id not in self.turns else None
+            agent = self.app.db.agent(agent_id) if agent_id not in self.turns else None
             if agent:
                 waiting.setdefault(self.store.owner_of(agent["thread_id"]), deque()).append(agent)
         while waiting:
@@ -336,7 +336,7 @@ class Runtime:
     def _fire_schedules(self) -> None:
         ts = now()
         for s in self.app.db.all("SELECT * FROM schedules WHERE enabled=1 AND next_run_at <= ?", ts):
-            owner = self.app.db.one("SELECT * FROM agents WHERE id=?", s["agent_id"])
+            owner = self.app.db.agent(s["agent_id"])
             if not owner or (owner["role"] != "lead" and not self.app.lineage.has_future(owner)):      # gone, or its work is over
                 self.app.db.run("DELETE FROM schedules WHERE id=?", s["id"])
                 continue
@@ -359,7 +359,7 @@ class Runtime:
                 self.store.push(a["id"], "notice", "The system restarted while you were mid-turn. Review where you were "
                                                    "and continue from there.")
         for a in self.app.db.all("SELECT DISTINCT agent_id FROM inbox WHERE delivered_at IS NULL AND wake=1"):
-            row = self.app.db.one("SELECT status FROM agents WHERE id=?", a["agent_id"])
+            row = self.app.db.agent(a["agent_id"])
             if row and row["status"] in ("idle", "waiting"):
                 self.app.db.update("agents", a["agent_id"], status="queued")
 
@@ -838,7 +838,7 @@ class Runtime:
             self.app.orch.abandon_task(agent, why)
 
     def _retired(self, agent_id: str) -> bool:
-        return self.app.db.val("SELECT status FROM agents WHERE id=?", agent_id) == "retired"
+        return (self.app.db.agent(agent_id) or {}).get("status") == "retired"
 
     def _model_failed(self, agent: dict, e: LLMError, payer: str = ORGANIZATION) -> None:
         if self._retired(agent["id"]):
