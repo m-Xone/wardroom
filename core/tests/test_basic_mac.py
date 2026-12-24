@@ -681,9 +681,9 @@ def test_a_program_in_no_sandbox_never_counts_as_one_of_ours():
 
 @on_mac
 def test_a_process_that_keeps_leaving_is_ended_too(box):
-    box.run("rm -f beat")
+    box.run(": > beat")
     code, _ = box.run("python3 - <<'E'\nimport os, time\nif os.fork(): os._exit(0)\nos.setsid(); end = time.time() + 15\nwhile time.time() < end:\n    try:\n"
-                      "        if os.fork(): os._exit(0)\n        open('beat', 'a').write('.')\n    except OSError: pass\nE\nsleep 0.3")
+                      "        if os.fork(): os._exit(0)\n        open('beat', 'a').write('.')\n    except OSError: pass\nE\nwhile [ $(wc -c < beat) -le 20 ]; do sleep 0.05; done")          # however slow the machine is
     beat = (box.workspace / "beat").stat().st_size
     assert code == 0 and beat > 20
     time.sleep(0.5)
