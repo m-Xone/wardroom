@@ -589,8 +589,8 @@ all the same because parts of macOS and many programs rest on the same mechanism
 * *Limits*, kept by a guard outside the sandbox (`basic_mac_guard.py`): the time, 256 processes, and 8 GB of memory or
   half of what the Mac has, for all processes of a command together. The guard looks ten times a second, so a command can be
   over a limit for a moment. macOS counts processes for the whole account, so a command can start no more once the
-  account has 512 more than when it began, whoever started them: with many large builds side by side one may fail with
-  "Resource temporarily unavailable". Two kinds of memory are not counted: files that a program maps, and memory that several
+  account has 1,024 more than when it began, whoever started them. That is room for four commands at their limit side by side;
+  with more than that, one may fail with "Resource temporarily unavailable". Two kinds of memory are not counted: files that a program maps, and memory that several
   processes share once the one that filled it has ended. When a command ends, everything it started is ended with it, also
   what tried to get away; a Mac has no container that could be closed, so the processes are found by a mark in their rules
   that they cannot take off. The guard ends the command too if Wardroom is gone, and what a crash of the guard itself leaves
