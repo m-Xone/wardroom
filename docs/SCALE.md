@@ -273,10 +273,13 @@ every worker.
    with the runtime taken away. Still used directly by routes, and to be parted in step 8: the sandboxes, and hosted apps.
 4. `DB` on Postgres as well as SQLite (done: `postgres.py`): dialect, the views as row-level security, CI on both. Plain installs only. Not a
    pool but two connections, the engine's and one that all readers take turns on: everything still asks from one thread.
-5. Encryption on Postgres: decrypting after the fetch, searching content in the process, the key store in tables.
+5. **A working copy, saved in batches** (tried out, see below; being built). A worker keeps the tables in an SQLite file beside it and works on
+   them as a local install does. What changes is saved to Postgres in the background. First for one worker that has everything. That already
+   lets a shared install use Postgres, since what is encrypted is saved as it is, encrypted. The key store goes to the server as well.
 6. Events through `LISTEN/NOTIFY`, deltas from workers. With one worker and several web processes this already gives a web
-   tier that can restart without stopping agents.
-7. Leases, fencing and global limits: several workers.
+   tier that can restart without stopping agents. Web processes read the server, or a copy of their own that follows it.
+7. Several workers: the fence of step 5 for each thread and not for the whole database, which is the lease described above, and a worker loads
+   the threads it holds. What several of them change goes to the server directly: budgets, limits, shared memory, requests between crews.
 8. Workspaces on volumes that follow the lease, sandboxes per node or as pods, the egress log in Postgres. Then the
    Kubernetes manifests.
 
@@ -301,8 +304,37 @@ agents, 2,600 a second. The cheapest went first, so on the same machine it saves
 in every second instead of 2.4, so the loop would be full at about 150 agents and not at 80. Before a server on another machine is recommended,
 there have to be fewer still, or several workers.
 
-An encrypted install does not gain from it yet: nothing decrypted is remembered, or it would outlive its key. When decrypting moves out of
-SQLite (step 5 above), the encrypted rows can be remembered instead.
+An encrypted install does not gain from it: nothing decrypted is remembered, or it would outlive its key.
+
+### A working copy beside the worker
+
+Asking less often only goes so far, so step 5 stops asking the server at all. The tables are an SQLite file on the worker's own disk, and all
+queries run there unchanged. Triggers note which rows were changed; a thread of its own reads their present form in one snapshot and writes it to
+Postgres in one transaction. Many changes of one row become one write, and everybody at work shares a batch.
+
+What has to hold:
+
+* **Saved before done.** A tool runs only when the decision to run it is on the server. After a crash an agent may repeat its last model call, and
+  does not repeat something that a successor cannot know of.
+* **One writer.** Every batch checks in its own transaction that no other worker has taken over. One that was thought dead and is not is refused.
+* **Whole transactions.** A batch never has half of one.
+* **Encrypted stays encrypted**, in the file and on the server.
+
+Tried out with 200 agents, plain unless it says otherwise, one person, calls of 2-6 s, 15 s, one run each, on one Mac. The round trip to the server is
+simulated: a pause for each query, or for each batch.
+
+| | Round trip | Calls, of what was possible | Loop delay p50 | p99 | Waiting for a save before a tool, p50 / p99 |
+|---|---|---|---|---|---|
+| Postgres directly | 0.5 ms | 30% | 579 ms | 1,311 ms | |
+| Working copy | 0.5 ms | 99% | 0.4 ms | 10 ms | 2.4 / 16 ms |
+| Working copy | 5 ms | 99% | 0.5 ms | 11 ms | 10 / 24 ms |
+| Working copy, encrypted | 0.5 ms | 99% | 0.4 ms | 12 ms | 2.2 / 19 ms |
+
+That is about 1.3 batches for each model call instead of 52 queries. (That a server 0.5 ms away stops at 30% also shows the calculation above, 150
+agents, to be too hopeful: a loop that is nearly full is already slow.) In another test 92 workers were killed at any moment, each succeeded by one that
+loaded from the server: of 26,185 transactions that had been confirmed none was lost, and none was there by half.
+
+Not shown yet: several workers, what they share, web pages that read from the server, and how long a large install takes to load.
 
 ## What was not measured
 
