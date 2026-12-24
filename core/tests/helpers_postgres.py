@@ -13,6 +13,7 @@ import pytest
 
 URL = os.environ.get("WARDROOM_TEST_POSTGRES", "")
 USER = "wardroom_test"
+REAL_SERVER = None                 # postgres.Server.__init__ as it is
 COPIES = os.environ.get("WARDROOM_TEST_COPIES") == "1"       # the application works on a copy and saves it there (saving.py), as it does where people use it
 
 
@@ -50,6 +51,15 @@ class Databases:
             if not self.templated:
                 self._fill_template(path)
             self.admin.execute(f"CREATE DATABASE {name} OWNER {USER} TEMPLATE {self.template}")
+            self.made[key] = name
+        return self.address(self.made[key])
+
+    def empty(self, path: Path) -> str:
+        """A database with nothing in it, for the keys that would be in this file."""
+        key = f"{path.resolve()} "
+        if key not in self.made:
+            name = self.prefix + "k" + hashlib.sha256(key.encode()).hexdigest()[:16]
+            self.admin.execute(f"CREATE DATABASE {name} OWNER {USER} TEMPLATE template0")
             self.made[key] = name
         return self.address(self.made[key])
 
@@ -121,6 +131,7 @@ def take_over(databases: Databases) -> None:
         return
     DB.plain_init = DB.__init__
     server = postgres.Server.__init__
+    globals()["REAL_SERVER"] = server
 
     def init(self, path: Path, url: str = "", password_file: str = "") -> None:
         DB.plain_init(self, path, url or databases.of(path), password_file)
@@ -152,8 +163,15 @@ def work_on_copies(databases: Databases) -> None:
     app = App.__init__
 
     def saved_app(self, cfg) -> None:
-        if cfg.encryption:
-            pytest.skip("encrypted, which a database on a server cannot be yet")
+        if cfg.encryption and not cfg.encryption.key_database:
+            cfg = replace(cfg, encryption=replace(cfg.encryption, key_database=(databases.empty(cfg.encryption.store_path(cfg.home)), "")))
         app(self, cfg if cfg.database_url else replace(cfg, database_url=databases.of(cfg.home)))
         databases.apps.append(self)
     App.__init__ = saved_app
+
+
+def key_store(databases: Databases):
+    """`KeyStore(path)` over a database of its own, for the tests of the keys."""
+    from wardroom.crypto.keyserver import ServerKeyStore
+    from wardroom.postgres import Server
+    return lambda path, create=True: ServerKeyStore(Server(databases.empty(path)), path, create=create)

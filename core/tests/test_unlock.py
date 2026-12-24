@@ -17,7 +17,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import api as api_module, config, mail  # noqa: E402
-from wardroom.crypto import Keyring, KeyStore, Mode  # noqa: E402
+from wardroom.crypto import Keyring, Mode  # noqa: E402
 from wardroom.unlock import outlog, service, web  # noqa: E402
 from wardroom.unlock.store import Store  # noqa: E402
 
@@ -26,8 +26,6 @@ from helpers_webauthn import SoftKey  # noqa: E402
 from test_sealing import FILE  # noqa: E402
 from test_shared import BOB, PUBLIC, ROOT, Browser, Install  # noqa: E402
 from test_unlock_parts import Collector, FakeSMTP  # noqa: E402
-
-pytestmark = pytest.mark.sqlite_only          # a database on a server cannot be encrypted yet
 
 RITA = {"sub": "rita-1", "email": "rita@example.com", "name": "Rita", "groups": ["wardroom-admins"]}
 SAM = {"sub": "sam-1", "email": "sam@example.com", "name": "Sam", "groups": ["wardroom-admins"]}
@@ -113,7 +111,7 @@ class Setup:
 
 def beside(cfg, folder: Path, log_url: str, sender, clock):
     """The unlock service for this install, in this process but with its own data, its own keyring and its own connections: (unlock, app, keyring)."""
-    ring = Keyring(Mode.REQUIRED, KeyStore(cfg.encryption.store_path(cfg.home), create=False), cfg.encryption.kms(cfg.home))
+    ring = Keyring(Mode.REQUIRED, cfg.encryption.store(cfg.home, create=False), cfg.encryption.kms(cfg.home))
     unlock = service.Unlock(cfg.db_path, Store(folder / "unlock.db"), ring, outlog.from_setting(log_url), service.Place(UNLOCK, "unlock.example"),
                             sender, PUBLIC, clock)
     return unlock, web.create(unlock, UNLOCK, cfg.web_dir, ticking=False), ring
@@ -127,6 +125,7 @@ async def setup(tmp_path, *, mailer: bool = True):
         cfg = replace(config.load(), home=tmp_path / "home", llm_mode="mock", docker="none", stoa_url="http://127.0.0.1:1", sandbox_mode="off",
                       public_url=PUBLIC, oidc=oidc, encryption=FILE, unlock_url=UNLOCK)
         api = api_module.create_app(cfg)
+        cfg = api.state.core.cfg                                # over PostgreSQL (helpers_postgres.py) with the addresses
         s.cfg, s.core, it = cfg, api.state.core, Install(api, fake)
         s.b = {n: await it.sign_in(p) for n, p in (("root", ROOT), ("rita", RITA), ("bob", BOB), ("ann", ANN), ("sam", SAM))}
         s.ids = {n: (await b.get("/api/settings"))[1]["user"]["id"] for n, b in s.b.items()}

@@ -46,16 +46,20 @@ class App:
         self.started = time.time()
         cfg.home.mkdir(parents=True, exist_ok=True)
         cfg.threads_dir.mkdir(parents=True, exist_ok=True)
-        if cfg.encryption and cfg.database_url:         # config.py says so first; nothing is ever written there that somebody believes to be encrypted
-            raise DatabaseError("Wardroom cannot encrypt what it keeps on a PostgreSQL server yet.")
+        if cfg.encryption and cfg.database_url and not cfg.encryption.key_database:          # config.py says so first
+            raise DatabaseError("The keys of data on a server have to be on one as well.")
         self.copy = Copy(cfg.db_path, cfg.database_url, cfg.database_password_file) if cfg.database_url else None         # of what is on a server
         self.db = DB(cfg.db_path)
         try:
             if self.copy:
-                self.copy.begin(self.db)
+                self.copy.begin(self.db, cfg.encryption is not None)
             seal = None if self.db.server else open_seal(self.db.conn, cfg.home, cfg.encryption)
+            if self.copy:
+                self.copy.start()
         except BaseException:
             self.db.close()
+            if self.copy:
+                self.copy.give_up()
             raise
         if seal:
             self.db.use(seal)

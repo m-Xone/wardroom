@@ -422,29 +422,29 @@ class ReadDB:
 
 # ====================================================================== the settings
 
-def address(env: Any) -> tuple[str, str]:
-    """WARDROOM_DATABASE_URL and the file with the password, checked; "" and "" for SQLite. Raises ValueError with what to do."""
-    url, password_file = (env.get("WARDROOM_DATABASE_URL") or "").strip(), (env.get("WARDROOM_DATABASE_PASSWORD_FILE") or "").strip()
+def address(env: Any, name: str = "WARDROOM_DATABASE") -> tuple[str, str]:
+    """WARDROOM_DATABASE_URL and the file with the password, checked; "" and "" for SQLite. Raises ValueError with what to do. `name`: of others like them."""
+    url, password_file = (env.get(f"{name}_URL") or "").strip(), (env.get(f"{name}_PASSWORD_FILE") or "").strip()
     if not url:
         if password_file:
-            raise ValueError("WARDROOM_DATABASE_PASSWORD_FILE is set and WARDROOM_DATABASE_URL is not.")
+            raise ValueError(f"{name}_PASSWORD_FILE is set and {name}_URL is not.")
         return "", ""
     if not url.startswith(("postgresql://", "postgres://")):
-        raise ValueError("WARDROOM_DATABASE_URL has to begin with postgresql://")
+        raise ValueError(f"{name}_URL has to begin with postgresql://")
     try:
         from psycopg import ProgrammingError
         from psycopg.conninfo import conninfo_to_dict, make_conninfo
     except ImportError:
-        raise ValueError("WARDROOM_DATABASE_URL is set, and the Python package for PostgreSQL is not installed: pip install -r ops/requirements-postgres.txt") from None
+        raise ValueError(f"{name}_URL is set, and the Python package for PostgreSQL is not installed: pip install -r ops/requirements-postgres.txt") from None
     try:
         parts = conninfo_to_dict(url)
     except ProgrammingError:
-        raise ValueError("WARDROOM_DATABASE_URL cannot be read as an address of a PostgreSQL database.") from None        # what it says is not repeated
+        raise ValueError(f"{name}_URL cannot be read as an address of a PostgreSQL database.") from None        # what it says is not repeated
     if parts.get("password"):
-        raise ValueError("WARDROOM_DATABASE_URL has a password in it, which other programs could read there. Put it in a file, and that file's name in "
-                         "WARDROOM_DATABASE_PASSWORD_FILE.")
+        raise ValueError(f"{name}_URL has a password in it, which other programs could read there. Put it in a file, and that file's name in "
+                         f"{name}_PASSWORD_FILE.")
     if not parts.get("dbname"):
-        raise ValueError("WARDROOM_DATABASE_URL does not name a database: postgresql://user@host/database")
+        raise ValueError(f"{name}_URL does not name a database: postgresql://user@host/database")
     hosts = str(parts.get("hostaddr") or parts.get("host") or "").split(",")
     if not all(h in LOCAL_HOSTS or h.startswith(("/", "@")) for h in hosts) and "sslmode" not in parts:
         parts["sslmode"] = "verify-full"          # libpq's own choice would go on without encryption if the server, or somebody between, says so

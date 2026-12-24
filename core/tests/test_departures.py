@@ -92,6 +92,8 @@ def files(office):
 
 
 def copy(office, *names) -> dict:
+    if office.app.copy:
+        pytest.skip("about files that are put back, and these are on a server (test_saving.py, test_key_server.py)")
     office.app.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     return {name: shutil.copy(files(office)[name], office.tmp / f"{time.time_ns()}.copy") for name in names or ("wardroom.db", "keys/keys.db")}
 
@@ -640,6 +642,7 @@ def test_after_a_backup_administrators_are_told_although_nobody_is_near_their_da
     assert not told()
 
 
+@pytest.mark.sqlite_only
 def test_the_record_can_be_encrypted_and_decrypted(tmp_path, monkeypatch):
     app = App(cfg_at(tmp_path, None))
     app.store.add_user("ann", "Ann")
@@ -859,6 +862,7 @@ async def test_what_administrators_see_and_do(tmp_path, monkeypatch):
         assert [x["title"] for x in (await again.get("/api/threads"))[1]] == ["anew"]
 
 
+@pytest.mark.sqlite_only
 def test_a_backup_brings_it_back_and_leaves_time_to_keep_it(office):
     """Of everything, from just before: what SHARED.md says to do about a mistake."""
     due(office)

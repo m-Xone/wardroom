@@ -89,6 +89,8 @@ _READING = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
 def _only_notices(action: int, arg1: Any, arg2: Any, dbname: Any, source: Any) -> int:
     if action in _READING or (action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE) and arg1 == "access_notices"):
         return sqlite3.SQLITE_OK
+    if (action, arg1) == (sqlite3.SQLITE_INSERT, "wr_changed") and source in ("wr_access_notices_insert", "wr_access_notices_update"):
+        return sqlite3.SQLITE_OK           # on an install that keeps its data on a server, the note that this row is to be saved there (saving.py)
     return sqlite3.SQLITE_DENY
 
 

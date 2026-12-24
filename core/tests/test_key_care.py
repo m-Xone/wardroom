@@ -30,7 +30,7 @@ from test_crypto_keyring import CORE, CRASH, check, fill, rig  # noqa: E402, F40
 from test_recovery_kit import kit, own_temporary_folder, run  # noqa: E402, F401
 from test_sealing import FILE, cfg_at, close, files_of, lived_in, raw, told as told_all, two  # noqa: E402, F401
 
-pytestmark = pytest.mark.sqlite_only          # a database on a server cannot be encrypted yet
+pytestmark = pytest.mark.sqlite_only          # about the files; on a server: test_key_server.py
 
 
 class Versions(CountingKMS):

@@ -264,6 +264,46 @@ def load(server: postgres.Server, conn: sqlite3.Connection) -> None:
         there.close()
 
 
+def still_good(path: Path, there: Any) -> bool:
+    """Whether the file is what this worker left, nobody has worked since, and it has all that the server has. After a power cut the file
+    can be the older one of the two."""
+    if not path.exists():
+        return False
+    name, worker, saved = there.execute("SELECT name, worker, saved FROM main.wr_worker").fetchone()
+    try:
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            mine = conn.execute("SELECT name, worker FROM wr_copy").fetchone()
+            latest = conn.execute("SELECT COALESCE(MAX(n), 0) FROM wr_changed").fetchone()[0]
+            noted = conn.execute("SELECT COUNT(*) FROM wr_changed WHERE n > ?", (saved,)).fetchone()[0]
+            if upgrade.version_of(conn) != upgrade.VERSION or conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                return False
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    if mine != (name, worker) and latest:
+        log.warning("another worker has used the database since: the working copy is made again")
+    # Not all noted: the server is older than what it had confirmed, because a backup was put back there. What it has counts.
+    return mine == (name, worker) and latest >= saved and noted == latest - saved
+
+
+def stopped(cfg, copy: bool = True) -> Any:
+    """For commands that need Wardroom not to run: keeps every other one away from the server until it is closed. None if nothing is on a server.
+    `copy`: the command works on the copy here, so that has to be the present one; what it changes is saved at the next start."""
+    if not cfg.database_url:
+        return None
+    server = postgres.Server(cfg.database_url, cfg.database_password_file)
+    try:
+        there = server._engine()
+    except upgrade.DatabaseError:
+        raise upgrade.DatabaseError("Wardroom is running. Stop it first.") from None
+    if copy and not still_good(cfg.db_path, there):
+        there.close()
+        raise upgrade.DatabaseError("The copy of the database here is not the present one. Start Wardroom on this machine and stop it again, then repeat this.")
+    return there
+
+
 class Copy:
     """The working copy of one process: made or found again at the start, saved while it runs."""
 
@@ -271,6 +311,7 @@ class Copy:
         import psycopg
         self.path, self.server = path, postgres.Server(url, password_file)
         self.saver: Saver | None = None
+        self._new = self._started = False
         prepare(self.server)
         try:
             self._there = self.server._engine()
@@ -283,27 +324,10 @@ class Copy:
                 path.with_name(path.name + end).unlink(missing_ok=True)
 
     def _still_good(self) -> bool:
-        """Whether the file is what this worker left, nobody has worked since, and it has all that the server has. After a power cut the file
-        can be the older one of the two."""
-        if not self.path.exists():
-            return False
-        name, worker, saved = self._there.execute("SELECT name, worker, saved FROM main.wr_worker").fetchone()
-        try:
-            conn = sqlite3.connect(self.path, isolation_level=None)
-            try:
-                mine = conn.execute("SELECT name, worker FROM wr_copy").fetchone()
-                latest = conn.execute("SELECT COALESCE(MAX(n), 0) FROM wr_changed").fetchone()[0]
-                if upgrade.version_of(conn) != upgrade.VERSION or conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                    return False
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            return False
-        if mine != (name, worker) and latest:
-            log.warning("another worker has used the database since: the working copy is made again")
-        return mine == (name, worker) and latest >= saved
+        return still_good(self.path, self._there)
 
-    def begin(self, db: "DB") -> None:
+    def begin(self, db: "DB", encrypted: bool = False) -> None:
+        """Fill the copy. Saving begins with `start`, so that a new install is encrypted before anything of it leaves this machine."""
         conn, there = db.conn, self._there
         name, saved = there.execute("SELECT name, saved FROM main.wr_worker").fetchone()
         worker, filled = take_over(there)
@@ -312,13 +336,28 @@ class Copy:
             load(self.server, conn)
             db.forget()
             log.info("the working copy was made in %.1f s", time.monotonic() - began)
-        take_note(conn, not filled)
+        if filled and encrypted and not conn.execute("SELECT 1 FROM main.settings WHERE key='encryption'").fetchone():
+            raise upgrade.DatabaseError("What is in this database on the server is not encrypted, and it cannot be made so afterwards: it would stay readable in the server's "
+                                        "own logs and backups. Give Wardroom an empty database, or unset WARDROOM_ENCRYPTION.")
+        take_note(conn, False)
+        self._new = not filled
         conn.execute("CREATE TABLE IF NOT EXISTS main.wr_copy (only_one INTEGER PRIMARY KEY CHECK (only_one = 1), name TEXT NOT NULL, worker INTEGER NOT NULL)")
         conn.execute("INSERT INTO main.wr_copy VALUES (1, ?, ?) ON CONFLICT (only_one) DO UPDATE SET name=excluded.name, worker=excluded.worker", (name, worker))
         done = saved if self._again else 0
         there.execute("UPDATE main.wr_worker SET saved=%s WHERE worker=%s", (done, worker))
         self.saver = Saver(conn, self.path, self.server, worker, there, done)
+
+    def start(self) -> None:
+        if self._new:
+            note_all(self.saver.conn)
         self.saver.start()
+        self._started = True
+
+    def give_up(self) -> None:
+        """The start failed. The lock on the server goes, for whoever tries next."""
+        if self._started:
+            self.saver.stop()
+        self._there.close()
 
     async def saved(self) -> None:
         await self.saver.saved()

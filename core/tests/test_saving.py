@@ -177,6 +177,7 @@ path, r = Path(sys.argv[2]), random.Random(int(sys.argv[3]))
 copy = saving.Copy(path, sys.argv[1])
 db = DB(path)
 copy.begin(db)
+copy.start()
 saver = copy.saver
 if db.get_setting("k") is None:
     for i in range(10):
@@ -290,6 +291,25 @@ def test_a_file_that_is_older_than_the_server_is_not_used(made, tmp_path):
     assert made("one").db.get_setting("k") == "kept"
 
 
+def test_a_backup_that_was_put_back_on_the_server_counts(made):
+    """The file here has the same name and number and more changes than the server knows of, but not the changes in between."""
+    first = made("one")
+    first.db.set_setting("k", "early")
+    asyncio.run(first.copy.saved())
+    conn = first.copy.server._open()
+    early = conn.execute("SELECT worker, saved FROM wr_worker").fetchone()
+    for i in range(5):
+        first.db.set_setting("k", f"late {i}")
+    asyncio.run(first.copy.saved())
+    first.copy.saver.tidy()
+    first.copy.end()
+    first.db.close()
+    conn.execute("UPDATE wr_worker SET worker=%s, saved=%s", tuple(early))
+    conn.execute("UPDATE settings SET value='\"early\"' WHERE key='k'")
+    conn.close()
+    assert made("one").db.get_setting("k") == "early"
+
+
 def test_a_tool_and_an_answer_wait_until_it_is_saved(made, monkeypatch):
     from wardroom import tools
     app = made()
@@ -353,3 +373,22 @@ def test_an_answer_over_the_web_waits_as_well(made, monkeypatch):
     assert there(app.copy.server, "SELECT COUNT(*) FROM threads WHERE title='New'") == [(1,)]
     app.copy.end()
     app.db.close()
+
+
+def test_the_unlock_service_can_write_its_notices_and_nothing_else(made):
+    """It has a connection of its own, which may change one table. That a notice is to be saved is noted by that table's trigger alone."""
+    import sqlite3
+
+    from wardroom.unlock.service import _only_notices
+    app = made()
+    conn = sqlite3.connect(app.cfg.db_path, isolation_level=None)
+    conn.set_authorizer(_only_notices)
+    names = [r[1] for r in app.db.conn.execute("PRAGMA table_info(access_notices)") if r[3] or r[5]]
+    conn.execute(f"INSERT INTO access_notices ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})", ["x"] * len(names))
+    conn.execute("UPDATE access_notices SET kind='closed' WHERE id='x'")
+    for sql in ("INSERT INTO wr_changed (t, r) VALUES ('users', 1)", "DELETE FROM wr_changed", "UPDATE users SET role='admin'", "DELETE FROM access_notices"):
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            conn.execute(sql)
+    conn.close()
+    asyncio.run(app.copy.saved())
+    assert there(app.copy.server, "SELECT id, kind FROM access_notices") == [("x", "closed")]

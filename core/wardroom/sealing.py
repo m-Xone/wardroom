@@ -2,6 +2,7 @@
 
     WARDROOM_ENCRYPTION         file | vault; without it nothing here is used, and a shared install does not start
     WARDROOM_KEY_STORE          the wrapped keys (default <home>/keys/keys.db)
+    WARDROOM_KEY_DATABASE_URL   ... or a database of their own on a PostgreSQL server, which data on a server needs (crypto/keyserver.py)
     WARDROOM_KEY_FILE           file: the organization key (default <home>/keys/organization.json)
     WARDROOM_VAULT_URL, WARDROOM_VAULT_KEY, WARDROOM_VAULT_TOKEN_FILE            vault: a Transit key (crypto/vault.py)
     WARDROOM_VAULT_MOUNT, WARDROOM_VAULT_NAMESPACE, WARDROOM_VAULT_CA_FILE       ... and what they need, if anything
@@ -100,6 +101,7 @@ class Encryption:
     vault_ca_file: Path | None = None
     keys_are_lost: str = ""
     recovery_key: bytes | None = None      # the public half (recovery_kit.py)
+    key_database: tuple[str, str] | None = None        # instead of `key_store`: its address on a server, and the file with the password
 
     def kms(self, home: Path):
         if self.kind == "file":
@@ -109,6 +111,15 @@ class Encryption:
 
     def store_path(self, home: Path) -> Path:
         return self.key_store or home / "keys" / "keys.db"
+
+    def store(self, home: Path, *, create: bool) -> KeyStore:
+        if not self.key_database:
+            return KeyStore(self.store_path(home), create=create)
+        from .crypto.keyserver import ServerKeyStore
+        from .postgres import Server
+        path = home / "keys" / "keys.db"
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return ServerKeyStore(Server(*self.key_database), path, create=create)
 
 
 def from_environment(env: Mapping[str, str], shared: bool) -> Encryption | None:
@@ -439,7 +450,7 @@ def _missing(have: dict) -> dict[str, list[str]]:
 def _keyring(home: Path, wanted: Encryption, create: bool) -> Keyring:
     ring = None
     try:
-        ring = Keyring(Mode.REQUIRED, KeyStore(wanted.store_path(home), create=create), wanted.kms(home), recovery_key=wanted.recovery_key)
+        ring = Keyring(Mode.REQUIRED, wanted.store(home, create=create), wanted.kms(home), recovery_key=wanted.recovery_key)
         ring.patience = 30.0                                              # nothing else is waiting yet
         ring.open_now(INSTALL, PERSONAL, INSTALL, create=create)          # asks the KMS once: a wrong key shows now
         tried = older_kit(ring.store, wanted.recovery_key) if wanted.recovery_key else None
@@ -611,7 +622,12 @@ def _convert(conn: sqlite3.Connection, seal: Seal, home: Path, state: dict, goin
 
 def clean(conn: sqlite3.Connection) -> None:
     """What was there is still in pages that are free now, and in the log beside the file."""
+    def numbers() -> list:            # by which a server knows the rows (saving.py). SQLite keeps them, and does not promise to
+        return [tuple(conn.execute(f"SELECT COUNT(*), TOTAL(rowid), MAX(rowid) FROM main.{t}").fetchone()) for t in COLUMNS]
+    before = numbers()
     conn.execute("VACUUM")
+    if numbers() != before and conn.execute("SELECT 1 FROM main.sqlite_master WHERE name='wr_copy'").fetchone():
+        raise sqlite3.OperationalError("the rows have other numbers than on the server now. Delete the folder 'copy' in the data folder, and start again")
     if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
         raise sqlite3.OperationalError("another program has it open")
 
@@ -723,7 +739,7 @@ def some(said: list[str]) -> str:
     return "\n  ".join(said[:20]) + (f"\n  ... and {len(said) - 20} more" if len(said) > 20 else "")
 
 
-def _give_up(seal: Seal, path: Path, namespace_id: str, sure: bool, ask: Callable[[str], str]) -> None:
+def _give_up(seal: Seal, namespace_id: str, sure: bool, ask: Callable[[str], str]) -> None:
     """A namespace whose key is refused for good gets a new one at the next start, and what it has is set aside there."""
     row = seal.ring.store.user(namespace_id)
     if namespace_id == INSTALL or row is None:
@@ -739,7 +755,7 @@ def _give_up(seal: Seal, path: Path, namespace_id: str, sure: bool, ask: Callabl
     with seal.ring.store.moving_keys() as mine:
         if not mine:
             raise DatabaseError("Something else is moving or replacing keys just now. Nothing was changed. Try again when it is done.")
-        before = copy_beside(path, "give-up")
+        before = copy_beside(seal.ring.store, "give-up")
         seal.ring.store.forget_users([namespace_id])
     log.info("The key store as it was is %s", before)
     log.info("The key of %s is forgotten. Start Wardroom: it says how to go on without it. What the namespace had written cannot be read again.", namespace_id)
@@ -757,7 +773,7 @@ def alone(conn: sqlite3.Connection) -> None:
 
 def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
     """`python -m wardroom.sealing decrypt | repair | give-up`, with the service stopped."""
-    from . import config
+    from . import config, saving
     from .db import DB
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if argv not in (["decrypt"], ["repair"]) and not (argv[:1] == ["give-up"] and (len(argv) == 2 or argv[2:] == [SURE])):
@@ -767,8 +783,12 @@ def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
         cfg = config.load()
         if not cfg.db_path.exists() or cfg.encryption is None:
             raise DatabaseError("There is no database here, or WARDROOM_ENCRYPTION is not set as it was.")
+        if cfg.database_url and argv == ["decrypt"]:
+            raise DatabaseError("What is kept on a database server cannot be decrypted: it would stay readable in the server's own logs and backups.")
         db, seal = DB(cfg.db_path), None
+        only = None
         try:
+            only = saving.stopped(cfg)
             alone(db.conn)
             state = state_of(db.conn)
             if state.get("state") not in ("on", "decrypting"):
@@ -778,7 +798,7 @@ def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
             encrypted, reached = (state["todo"], state["done"]) if state["state"] == "decrypting" else (state["columns"], {})
             _has_its_keys(db.conn, seal, cfg.home, cfg.encryption, encrypted, reached)       # with an older key store, good content looks damaged
             if argv[0] == "give-up":
-                _give_up(seal, cfg.encryption.store_path(cfg.home), argv[1], len(argv) == 3, ask)
+                _give_up(seal, argv[1], len(argv) == 3, ask)
                 return 0
             if argv == ["repair"]:
                 if not repair(db.conn, seal, cfg.home, encrypted, reached):
@@ -791,6 +811,8 @@ def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
             _convert(db.conn, seal, cfg.home, state, "decrypting", encrypted)
         finally:
             db.conn.close()
+            if only:
+                only.close()
             if seal:
                 seal.ring.release()
     except (DatabaseError, CryptoError, ValueError) as e:

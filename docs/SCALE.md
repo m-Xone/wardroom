@@ -273,7 +273,7 @@ every worker.
    with the runtime taken away. Still used directly by routes, and to be parted in step 8: the sandboxes, and hosted apps.
 4. `DB` on Postgres as well as SQLite (done: `postgres.py`): dialect, the views as row-level security, CI on both. Plain installs only. Not a
    pool but two connections, the engine's and one that all readers take turns on: everything still asks from one thread.
-5. **A working copy, saved in batches** (done for plain installs: `saving.py`; the key store is still to come). A worker keeps the tables in an SQLite file beside it and works on
+5. **A working copy, saved in batches** (done: `saving.py`, `crypto/keyserver.py`). A worker keeps the tables in an SQLite file beside it and works on
    them as a local install does. What changes is saved to Postgres in the background. First for one worker that has everything. That already
    lets a shared install use Postgres, since what is encrypted is saved as it is, encrypted. The key store goes to the server as well.
 6. Events through `LISTEN/NOTIFY`, deltas from workers. With one worker and several web processes this already gives a web

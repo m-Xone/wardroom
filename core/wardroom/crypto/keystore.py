@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -105,6 +105,12 @@ class KeyStore:
     def _rows(self, sql: str, *params) -> list[sqlite3.Row]:
         with self._lock:
             return self._conn.execute(sql, params).fetchall()
+
+    def copy_to(self, target: Path) -> None:
+        """A whole and consistent copy, closed to others from the beginning."""
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True)) as a, closing(sqlite3.connect(target)) as b:
+            a.backup(b)
 
     # -- users -------------------------------------------------------------------------------------------------------
     def user(self, user_id: str) -> sqlite3.Row | None:
@@ -200,7 +206,7 @@ class KeyStore:
             self._conn.execute(
                 "INSERT INTO users (user_id, state, created_at, destroyed_at) VALUES (?, 'destroyed', ?, ?) ON CONFLICT (user_id) DO UPDATE "
                 "SET state='destroyed', key_id=NULL, wrapped=NULL, recovery=NULL, wrapped_at=NULL, "
-                "destroyed_at=coalesce(destroyed_at, excluded.destroyed_at)", (user_id, now, now))
+                "destroyed_at=coalesce(users.destroyed_at, excluded.destroyed_at)", (user_id, now, now))
 
     def destroyed_users(self) -> list[str]:
         return [r["user_id"] for r in self._rows("SELECT user_id FROM users WHERE state='destroyed' ORDER BY user_id")]

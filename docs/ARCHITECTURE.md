@@ -994,8 +994,7 @@ tests each remembered row is compared with the table whenever it is used. Nothin
 #### On a PostgreSQL server
 
 `WARDROOM_DATABASE_URL=postgresql://user@host/database` keeps the tables there instead (`postgres.py`). It is the first part of running several
-worker processes ([SCALE.md](SCALE.md)), and **not yet of use to a shared install**: what Wardroom keeps on a server it cannot encrypt yet, a
-shared install has to be encrypted, and Wardroom does not start with both. Still one Wardroom to a database, which a lock on the server sees to.
+worker processes ([SCALE.md](SCALE.md)). Still one Wardroom to a database, which a lock on the server sees to.
 
 * *Setting it up.* PostgreSQL 16 or newer, `pip install -r ops/requirements-postgres.txt`, and an empty database that its user owns. The
   password goes in a file that `WARDROOM_DATABASE_PASSWORD_FILE` names; one in the address is refused. A server on another machine has to prove
@@ -1006,6 +1005,9 @@ shared install has to be encrypted, and Wardroom does not start with both. Still
   at the start, or used again if nobody has worked with the database since and it is not behind. Never the `wardroom.db` of a local install.
 * *Saved before done.* A tool runs, and a request that changes something is answered, only when everything up to then is on the server. While
   the server is away agents wait there, and go on when it is back.
+* *Encrypted* installs need a second database, for the keys alone: `WARDROOM_KEY_DATABASE_URL` (`crypto/keyserver.py`). What is encrypted leaves this
+  machine encrypted. The keys are not in the database with the data, because a backup of that, put back, must not bring destroyed keys back, and
+  Wardroom refuses one database for both. What is on a server unencrypted cannot be encrypted afterwards: it would stay in the server's logs.
 * *One at a time.* A lock on the server keeps a second Wardroom away. If the connection that has it is lost and another one starts, each batch of
   the first is refused, and it stops itself, also when it has nothing to save.
 * *One wording.* Queries are written for SQLite, and `translate` puts them in Postgres's words. Where the two would differ in silence, Postgres

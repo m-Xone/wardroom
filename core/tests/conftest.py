@@ -98,7 +98,10 @@ def _databases():
 
 
 @pytest.fixture(autouse=True)
-def _own_databases(_databases):
+def _own_databases(_databases, request, monkeypatch):
+    if helpers_postgres.COPIES and _databases is not None and request.module.__name__ in ("test_crypto_keyring", "test_crypto_values"):
+        monkeypatch.setattr(request.module, "KeyStore", helpers_postgres.key_store(_databases))          # the keys on the server as well
+        monkeypatch.setattr(request.module, "KEYS_AT", _databases.empty, raising=False)
     yield
     if _databases is not None:
         _databases.forget()

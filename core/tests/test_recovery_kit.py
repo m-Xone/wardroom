@@ -26,7 +26,7 @@ from helpers_lineage import crew  # noqa: E402
 from helpers_oidc import provider, sync  # noqa: E402
 from test_sealing import FILE, cfg_at, close, holds, lived_in, told  # noqa: E402
 
-pytestmark = pytest.mark.sqlite_only          # a database on a server cannot be encrypted yet
+pytestmark = pytest.mark.sqlite_only          # about the files; on a server: test_key_server.py
 
 
 @pytest.fixture(autouse=True)
