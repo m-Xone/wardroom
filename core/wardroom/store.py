@@ -517,14 +517,34 @@ class Store(MemoryMixin):
         row = self.db.one("SELECT seq, content, meta FROM transcript WHERE agent_id=? AND role='compaction' ORDER BY seq DESC LIMIT 1", agent_id)
         return {"seq": row["seq"], "content": json.loads(row["content"]), **json.loads(row["meta"])} if row else None
 
-    def transcript_messages(self, agent_id: str, before: int | None = None) -> list[dict]:
+    def transcript_messages(self, agent_id: str, before: int | None = None, kept: list[tuple[int, str, str]] | None = None) -> list[dict]:
         """What the model is sent: the latest summary, if there is one, and every row after what it covers. The same rows give
-        the same messages every time, which the prompt cache and the thinking in them depend on. `before`: only rows up to there."""
+        the same messages every time, which the prompt cache and the thinking in them depend on. `before`: only rows up to there. `kept`: what this gave for the last call of
+        the same turn, which is brought up to date, so that a long history is not decrypted again for every call."""
+        had = list(kept or ())
+        if kept is not None:
+            kept.clear()                        # whatever fails from here on, nothing old is left
         summary = self.last_summary(agent_id)
+        if kept is not None and before is None:
+            kept += self._go_on(agent_id, summary["through"] if summary else 0, had)
+            head = [{"role": "assistant", "content": summary["content"]}] if summary else []
+            return head + [{"role": role, "content": json.loads(text)} for _, role, text in kept]
         rows = self.db.all("SELECT role, content FROM transcript WHERE agent_id=? AND seq > ? AND seq < ? AND role != 'compaction' ORDER BY seq",
                            agent_id, summary["through"] if summary else 0, before if before is not None else 1 << 62)
         head = [{"role": "assistant", "content": summary["content"]}] if summary else []
         return head + [{"role": r["role"], "content": json.loads(r["content"])} for r in rows]
+
+    def _go_on(self, agent_id: str, after: int, had: list[tuple[int, str, str]]) -> list[tuple[int, str, str]]:
+        """The rows (seq, role, content) after `after`, of which `had` are known. Rows are only ever added while an agent is at work. If that is not all
+        that happened, or there is no new row, which would show that its key is still there, all are read again."""
+        def read(since: int) -> list[tuple[int, str, str]]:
+            return [(r["seq"], r["role"], r["content"]) for r in self.db.all(
+                "SELECT seq, role, content FROM transcript WHERE agent_id=? AND seq > ? AND role != 'compaction' ORDER BY seq", agent_id, since)]
+        old = [r for r in had if r[0] > after]
+        new = read(old[-1][0]) if old else []
+        there = self.db.val("SELECT (SELECT COUNT(*) FROM main.transcript WHERE agent_id=?1 AND seq > ?2) "
+                            "- (SELECT COUNT(*) FROM main.transcript WHERE agent_id=?1 AND seq > ?2 AND role='compaction')", agent_id, after)
+        return old + new if new and len(old) + len(new) == there else read(after)
 
     # ------------------------------------------------------------------ missions / tasks / bus
     def mission_row(self, mission_id: str) -> dict:

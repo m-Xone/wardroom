@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import api as api_module  # noqa: E402
 from wardroom.app import App  # noqa: E402
+from wardroom.crypto import CryptoError  # noqa: E402
 from wardroom.db import LOCAL, SUMMARIES  # noqa: E402
 from wardroom.viewer import Viewer  # noqa: E402
 
@@ -138,3 +139,71 @@ def test_the_list_of_threads_is_for_everybody_what_each_thread_says_for_itself(t
             assert not any(word in str(seen) for other, word in MARKS.items() if other != user and not (user in ("ann", "bob") and other != "dan"))
     finally:
         close(app)
+
+
+def test_a_history_is_decrypted_once_in_a_turn_and_always_the_same(tmp_path):
+    app = App(cfg_at(tmp_path, FILE))
+    lead, kept, read = app.store.create_thread("Long")["lead_agent_id"], [], []
+    seal, store = app.db.seal, app.store
+
+    def say(n):
+        store.append_transcript(lead, "user" if n % 2 == 0 else "assistant", [{"type": "text", "text": f"turn {n}"}])
+    opened = seal.read
+
+    def counted(table, column, *rest):
+        read.append((table, column))
+        return opened(table, column, *rest)
+    app.db.conn.create_function("wr_open", -1, counted)
+
+    def same() -> int:
+        """What is kept says what the database says; how many rows were decrypted for it."""
+        read.clear()
+        got = store.transcript_messages(lead, kept=kept)
+        n = read.count(("transcript", "content"))
+        assert got == store.transcript_messages(lead)
+        got[-1]["content"][0]["text"] = "changed by whoever sends it"          # which must not come back with the next call
+        return n
+    for n in range(40):
+        say(n)
+    assert same() == 40
+    say(40)
+    say(41)
+    assert same() == 2
+    assert same() == 42                                                        # nothing new, which proves nothing: read again
+    store.append_transcript(lead, "compaction", [{"type": "compaction", "content": "until 30"}], {"through": 30, "kept": 12})
+    say(43)
+    assert same() == 2 and len(kept) == 13                                     # the summary, and the new row
+    app.db.run("DELETE FROM transcript WHERE agent_id=? AND seq=35", lead)
+    say(44)
+    assert same() > 10 and 35 not in [r[0] for r in kept]                      # what was deleted is not sent any more
+    say(45)
+    app.db.seal.ring.destroy_thread(LOCAL, app.db.val("SELECT thread_id FROM agents WHERE id=?", lead))
+    with pytest.raises(CryptoError):
+        store.transcript_messages(lead, kept=kept)
+    assert kept == []                                                          # its key is destroyed: nothing is given out, or kept
+    close(app)
+
+
+@pytest.mark.parametrize("encryption", [None, FILE], ids=["plain", "encrypted"])
+def test_nothing_of_a_turn_is_kept_after_it(tmp_path, encryption):
+    async def scenario(app: App):
+        thread = app.store.create_thread("Chat")
+        lead, sizes = thread["lead_agent_id"], []
+        ask = app.runtime.ask
+
+        async def watched(agent, req, turn):
+            sizes.append(len(app.runtime._kept.get(lead, [])))
+            return await ask(agent, req, turn)
+        app.runtime.ask = watched
+        app.post_user_message(thread["id"], "hello there")
+        await until(lambda: app.db.val("SELECT COUNT(*) FROM messages WHERE thread_id=? AND role='agent'", thread["id"]) and lead not in app.runtime.turns, what="an answer")
+        assert sizes and sizes[0] == (1 if app.db.seal else 0) and not app.runtime._kept
+
+    async def main():
+        app = App(cfg_at(tmp_path, encryption))
+        await app.start()
+        try:
+            await scenario(app)
+        finally:
+            await app.stop()
+    asyncio.run(main())
