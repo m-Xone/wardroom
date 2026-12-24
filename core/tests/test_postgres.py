@@ -18,6 +18,14 @@ from wardroom.app import App  # noqa: E402
 from wardroom.db import DB, now  # noqa: E402
 
 on_a_server = pytest.mark.skipif(not helpers_postgres.URL, reason="WARDROOM_TEST_POSTGRES says where a server is")
+
+
+@pytest.fixture(autouse=True)
+def _asks_the_server(monkeypatch):
+    if helpers_postgres.URL:
+        monkeypatch.setattr(DB, "__init__", DB.on_the_server)
+
+
 ANN, BOB, ROOT = ({"id": "ann", "role": "member"}, {"id": "bob", "role": "member"}, {"id": "root", "role": "admin"})
 
 

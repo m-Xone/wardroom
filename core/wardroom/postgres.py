@@ -351,7 +351,7 @@ class Server:
 
     @staticmethod
     def tables(conn: Connection) -> list[str]:
-        return [r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname='main' AND tablename != 'wardroom_facts' ORDER BY 1").fetchall()]
+        return [r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname='main' AND tablename NOT IN ('wardroom_facts', 'wr_worker') ORDER BY 1").fetchall()]
 
     @staticmethod
     def _make_reader(conn: Connection) -> None:

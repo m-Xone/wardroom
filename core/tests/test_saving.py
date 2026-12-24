@@ -84,6 +84,14 @@ def test_a_new_worker_has_all_that_was_saved(server, worker, tmp_path):
     second.end()
 
 
+def test_a_later_start_changes_nothing_on_the_server(server, monkeypatch):
+    """Neither the tables nor the rules, which would stop whoever is saving at that moment."""
+    made = []
+    monkeypatch.setattr(postgres.Server, "_make_reader", staticmethod(lambda conn: made.append(1)))
+    saving.prepare(server)
+    assert made == [] and "wr_worker" not in [r[0] for r in there(server, "SELECT tablename FROM pg_policies")]
+
+
 def test_a_change_that_is_taken_back_is_not_saved(server, worker):
     worker.agent("ag_1")
     worker.save()
