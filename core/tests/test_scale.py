@@ -207,3 +207,40 @@ def test_nothing_of_a_turn_is_kept_after_it(tmp_path, encryption):
         finally:
             await app.stop()
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("encryption", [None, FILE], ids=["plain", "encrypted"])
+def test_agents_asked_for_at_once_are_what_each_is_alone(tmp_path, monkeypatch, encryption):
+    app = App(cfg_at(tmp_path, encryption))
+    store, db = app.store, app.db
+    monkeypatch.setattr(test_owners, "MARK", MARKS)
+    for user in ("ann", "bob", "dan"):
+        test_owners.records(app, user)
+    team = app.namespaces.create("ann", "Team")["id"]
+    app.namespaces.set_member(team, "bob")
+    db.set_user_setting("bob", "limits", {"compact_at_tokens": 120_000, "lifespan_tokens": 500_000})      # each owner's own count for theirs
+    for n, owner in enumerate(["ann", "bob"] * 3):
+        lead = store.create_thread(f"{MARKS[owner]} for all {n}", owner, team)["lead_agent_id"]
+        for _ in range(n):
+            store.push(lead, "notice", "Look at this")
+        if n % 2:
+            store.claim_inbox(lead)
+            store.push(lead, "notice", "And at this")
+        store.patch_agent_state(lead, **({"prompt": 1000 * n} if n > 2 else {}), compactions=n, elder=n == 4)
+        db.run("UPDATE agents SET status=? WHERE id=?", ("running", "queued", "waiting")[n % 3], lead)
+    db.insert("usage_log", {"ts": "2026-12-23T10:00:00.000Z", "thread_id": db.val("SELECT thread_id FROM agents WHERE id=?", lead), "agent_id": lead, "model": "m",
+                            "input_tokens": 70, "output_tokens": 5, "cache_read_tokens": 600, "cache_write_tokens": 7, "cost_usd": 0.1})
+    try:
+        for user in ("ann", "bob", "dan"):
+            v = Viewer(app, {"id": user, "role": "member"})
+            rows = v.db.all("SELECT * FROM agents ORDER BY created_at, rowid")
+            got = v.store.agent_objs(rows)
+            assert got == [v.store.agent_obj(r["id"]) for r in rows] and v.store.agent_objs([]) == []
+            theirs = [a for a in got if a["thread_id"] in {t["id"] for t in v.store.thread_lines()}]
+            assert len(theirs) == len(got) and not any(MARKS["dan"] in str(a) for a in got if user != "dan")
+            if user == "bob":                                        # who sees his own limits; ann's are the usual ones to him
+                assert {a["session"]["compact_at"] for a in got} == {120_000, 900_000}
+            if user == "ann":
+                assert {a["pending_inbox"] for a in got} >= {1, 2, 4} and any(a["elder"] for a in got)
+    finally:
+        close(app)

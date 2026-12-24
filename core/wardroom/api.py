@@ -331,7 +331,7 @@ def create_app(cfg: Config) -> FastAPI:
                      "ORDER BY created_at, rid", thread_id)
         return {
             "thread": thread,
-            "agents": [v.store.agent_obj(a) for a in db.all("SELECT * FROM agents WHERE thread_id=? ORDER BY created_at, rowid", thread_id)],
+            "agents": v.store.agent_objs(db.all("SELECT * FROM agents WHERE thread_id=? ORDER BY created_at, rowid", thread_id)),
             "missions": [v.store.mission_obj(m) for m in db.all("SELECT * FROM missions WHERE thread_id=? ORDER BY created_at", thread_id)],
             "tasks": [v.store.task_obj(t) for t in db.all("SELECT * FROM tasks WHERE thread_id=? AND kind != 'todo' ORDER BY created_at, rowid", thread_id)],
             "bus": [v.store.bus_obj(b) for b in bus],
@@ -363,11 +363,11 @@ def create_app(cfg: Config) -> FastAPI:
         db = v.db
         agents = db.all("SELECT * FROM agents WHERE status IN ('running','queued','waiting') ORDER BY last_active_at DESC")
         missions = db.all("SELECT * FROM missions WHERE status IN ('queued','running') ORDER BY created_at")
-        thread_ids = {a["thread_id"] for a in agents} | {m["thread_id"] for m in missions}
         return {
-            "agents": [v.store.agent_obj(a) for a in agents],
+            "agents": v.store.agent_objs(agents),
             "missions": [v.store.mission_obj(m) for m in missions],
-            "threads": [{"id": t["id"], "title": t["title"]} for t in db.all("SELECT id, title FROM threads") if t["id"] in thread_ids],
+            "threads": db.all("SELECT id, title FROM threads WHERE id IN (SELECT thread_id FROM agents WHERE status IN ('running','queued','waiting') "
+                              "UNION SELECT thread_id FROM missions WHERE status IN ('queued','running')) ORDER BY rowid"),
             # The cost is what counts against the daily limit, with that of threads deleted since.
             "usage_today": {**v.store.usage_sum(since=day_start()), "cost_usd": v.store.spent_today(v.id)},
             "queue_depth": db.val("SELECT COUNT(*) FROM inbox WHERE delivered_at IS NULL")
