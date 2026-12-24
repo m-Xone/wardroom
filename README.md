@@ -1,21 +1,71 @@
-# Wardroom
+<p align="center"><img src="web/logo.svg" width="76" alt=""></p>
+<h1 align="center">Wardroom</h1>
+<p align="center"><b>Give a crew of agents something ambitious, and watch them get it done.</b><br>
+It runs on your own computer: Windows, macOS or Linux.</p>
 
-A personal multi-agent system that runs on your own computer: Windows, macOS, or Debian/Ubuntu Linux.
+<p align="center"><img src="docs/media/demo.webp" width="1000" alt="Somebody asks for a flood-warning map. A crew forms, works side by side, reviews each other, and hands in the result."></p>
 
-* **Threads.** Each conversation thread has its own permanent agent, with its own memory and task list, on top of
-  shared memory and notes about you.
-* **Crews.** Ask for real work and it goes onto a work queue; an always-on director staffs researchers, engineers,
-  architects, planners, analysts, writers, creators, reviewers, challengers and fact-checkers, who work a shared
-  task queue and talk to each other.
-* **Live activity.** Watch every agent in a thread work in real time; open any transcript; message or interrupt
-  any agent.
-* **Sandboxes.** Agents run code and experiments in sandboxes (Python, Node, build tools), isolated as strongly as
-  the machine allows: gVisor containers at best, with weaker tiers as fallbacks (see [Isolation](#isolation)).
-* **A security watch.** Looks for agents that behave as if they were trying to get out of what they are allowed to do, and pauses them until
-  you decide. It does not replace the sandbox.
-* **Stoa.** A hosting service alongside, where agents deploy the web apps they build: `http://<app>.localhost:7800`.
+You ask for something in a sentence. A director makes a plan and staffs it with researchers, engineers, analysts, writers and whoever else it needs.
+They work side by side, talk to each other, and send work back until it is good. An inspector who took no part in it checks the result against
+what you asked. Then you get an answer, not a transcript.
 
-Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Service contracts: [docs/API.md](docs/API.md).
+**See it for yourself in a minute, without an API key or any cost:**
+
+```sh
+./wardroom install && ./wardroom demo        # Windows: .\wardroom.ps1 install, then .\wardroom.ps1 demo
+```
+
+The demo is three invented projects played by a scripted model. Everything but the words is the real thing, and the pictures on this page come from it.
+
+## Everybody in one room
+
+<p align="center"><img src="docs/media/all-hands.webp" width="900" alt="The All Hands view: three crews on lamplit decks at sea, with messages passing between them"></p>
+
+**All Hands** shows every agent you have, live. Each crew has a deck of its own, tied to yours. The table in the middle is a chart of their work, with a
+part for each task: glass is done, lamplight is being worked on. A spark between two people is a message, and you can read it. Click anybody to see what
+they are doing, or to talk to them.
+
+It is made for swarms. This is the most the room shows, 400 agents (with test data):
+
+<p align="center"><img src="docs/media/fleet.webp" width="900" alt="Thirty-one crews with 400 agents, spread over dark water"></p>
+
+## See the work, not just the result
+
+<table>
+<tr>
+<td width="50%"><img src="docs/media/mission-control.webp" alt="Mission control: the crew's timeline, the plan, and who is doing what"></td>
+<td width="50%"><img src="docs/media/mesh.webp" alt="The mesh: who talked with whom"></td>
+</tr>
+<tr>
+<td><b>Mission control.</b> Who did what and when, the plan as it fills, what it has cost, and what each agent is doing now.</td>
+<td><b>The mesh.</b> Who talks with whom. Select a line to read what was said.</td>
+</tr>
+</table>
+
+## What it can do
+
+* **Threads that remember.** Each conversation has a permanent agent of its own, with its own memory and task list, on top of what all of them know about you.
+* **Crews.** Real work goes to an always-on director, who staffs it, and has it reviewed, challenged and fact-checked. Several crews can work towards one goal.
+* **Agents that learn.** What a crew found out the hard way is passed on to the next agents in the same role.
+* **You stay in charge.** Open any transcript, message or interrupt anybody, and set budgets that hold.
+* **Sandboxes.** Agents run code in the strongest isolation your machine offers: gVisor containers at best, with weaker tiers as fallbacks ([Isolation](#isolation)).
+* **A security watch.** It looks for agents that behave as if they were trying to get out of what they are allowed to do, and pauses them until you decide.
+  It does not replace the sandbox.
+* **Apps.** Stoa, a hosting service alongside, runs the web apps that agents build: `http://<app>.localhost:7800`.
+
+```mermaid
+flowchart LR
+  You([You]) -- ask --> Lead
+  Lead -- work order --> Director
+  Director -- plans and staffs --> Crew["Researchers, engineers,<br>analysts, writers…"]
+  Crew -- hand in --> Review["Reviewers, challengers,<br>fact-checkers"]
+  Review -- send back --> Crew
+  Review --> Inspector["An independent inspector"]
+  Inspector -- accepted --> Lead
+  Lead -- answer --> You
+```
+
+How it is built, and why: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The services' contracts: [docs/API.md](docs/API.md).
 
 ## Quick start
 
@@ -26,7 +76,10 @@ Wardroom is two Python services (the core on port 7700, Stoa on 7800) and a web 
 **Python 3.11 or newer**. One launcher does everything on every OS: `.\wardroom.ps1` in PowerShell on Windows,
 `./wardroom` on macOS and Linux. Both take the same commands.
 
-### Windows with WSL2 (strongest isolation)
+Open the part for your system:
+
+<details>
+<summary><b>Windows with WSL2 (strongest isolation)</b></summary>
 
 Everything runs inside a WSL2 distro, where Docker Engine, gVisor and a sandbox firewall can be installed; Windows
 only needs a browser. Install the distro first (`wsl --install -d Ubuntu-24.04`), then run
@@ -40,7 +93,10 @@ this from PowerShell in this folder:
 After that, every command uses the WSL install automatically: `-Mode auto`, the default, picks `wsl` when Wardroom is
 installed in the distro, and each command prints the mode it chose. Use `-Distro <name>` for another distro.
 
-### Windows, native (no WSL)
+</details>
+
+<details>
+<summary><b>Windows, native (no WSL)</b></summary>
 
 ```powershell
 .\wardroom.ps1 install             # Python environment and data in %LOCALAPPDATA%\Wardroom; nothing needs administrator rights
@@ -52,7 +108,10 @@ or Podman running, sandboxes are ordinary containers; without either, there is n
 `.\wardroom.ps1 doctor` to see which you have and how to improve it. If you also have a WSL install, add `-Mode native`
 to use this one.
 
-### macOS
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
 
 ```sh
 ./wardroom install                 # Python environment and data in ~/Library/Application Support/Wardroom
@@ -71,7 +130,10 @@ nothing if that works
 ([details](docs/ARCHITECTURE.md#71-isolation-tiers)).
 `./wardroom doctor` reports what it found.
 
-### Debian and Ubuntu
+</details>
+
+<details>
+<summary><b>Debian and Ubuntu</b></summary>
 
 For the strongest tier (Debian 12 or newer, Ubuntu 22.04 or newer; bare metal, a VM, or WSL):
 
@@ -90,6 +152,8 @@ with bubblewrap, otherwise none):
 
 Ubuntu 22.04 ships Python 3.10; install a newer Python beside it first. Other distributions are not provisioned by
 `ops/provision.sh`, but `./wardroom install` works on them the same way.
+
+</details>
 
 ### Sign in
 
@@ -113,7 +177,8 @@ a credential, agents stop with a notice and resume once you add one.
 
 `status`, `stop`, `restart`, `logs`, `open`, `doctor`. `start --no-browser` (PowerShell: `start -NoBrowser`) skips
 opening a tab; `./wardroom start --foreground` stays attached to the terminal.
-`start --mock` (PowerShell: `start -Mock`) runs with a scripted offline model, so you can explore the UI and the
+`demo` opens a sample workspace with three invented projects, in a data folder of its own.
+`start --mock` (PowerShell: `start -Mock`) runs your own install with a scripted offline model, so you can explore the UI and the
 whole queue → director → crew → review → report pipeline without spending anything.
 `./wardroom restore` lists the copies of the database that are made before each upgrade and kept for 30 days, and
 `./wardroom restore <name>` goes back to one (Windows: `python ops\wardroomctl.py restore`; with WSL, run `./wardroom

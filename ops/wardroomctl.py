@@ -1353,6 +1353,18 @@ def cmd_restore(ctx: Context, name: str | None = None) -> int:
     return 0
 
 
+def cmd_demo(ctx: Context) -> int:
+    """Invented projects, a scripted model and a data folder of its own: nothing of this install is read or changed."""
+    if not ctx.python.is_file():
+        raise LauncherError(f"Wardroom is not installed yet. Run this first:  {ctx.cli} install")
+    env = {k: v for k, v in ctx.outside.items() if not k.startswith(("WARDROOM_", "STOA_", "ANTHROPIC_")) or k.startswith("WARDROOM_DEMO_")}
+    say("Opening a sample workspace, played by a scripted model. It costs nothing and touches nothing of yours. Ctrl+C ends it.")
+    try:
+        return subprocess.call([str(ctx.python), str(REPO / "ops" / "demo.py")], cwd=REPO, env={"WARDROOM_DEMO_OPEN": "1", **env})
+    except KeyboardInterrupt:
+        return 0
+
+
 def cmd_open(ctx: Context) -> int:
     open_browser(ctx)
     return 0
@@ -1451,6 +1463,7 @@ def build_parser() -> argparse.ArgumentParser:
     restore = commands.add_parser("restore", help="go back to a copy of the database made before an upgrade; without a name, list them")
     restore.add_argument("name", nargs="?")
     commands.add_parser("open", help="open the web app in a browser")
+    commands.add_parser("demo", help="look around in a sample workspace, without an API key")
     commands.add_parser("doctor", help="check this machine; exit 0 when Wardroom can run")
     commands.add_parser("login", help="sign in to the Claude API with Anthropic's ant CLI")
     commands.add_parser("auth", help="show who is signed in and what Wardroom is using")
@@ -1493,7 +1506,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_logs(ctx, args.lines)
         if command == "restore":
             return cmd_restore(ctx, args.name)
-        simple = {"stop": cmd_stop, "status": cmd_status, "open": cmd_open, "doctor": cmd_doctor,
+        simple = {"stop": cmd_stop, "status": cmd_status, "open": cmd_open, "demo": cmd_demo, "doctor": cmd_doctor,
                   "login": cmd_login, "auth": cmd_auth}
         return simple[command](ctx)
     except LauncherError as exc:
