@@ -23,6 +23,7 @@ from test_launcher import ctl
 REPO = Path(__file__).resolve().parents[2]
 PS1 = REPO / "wardroom.ps1"
 DISTRO = "Ubuntu-24.04"
+COMMANDS = {"install", "start", "stop", "restart", "status", "logs", "open", "demo", "login", "auth", "doctor", "recovery", "autostart", "unautostart"}
 
 FAKE_WSL = r'''
 import json, sys
@@ -160,8 +161,7 @@ def test_powershell_script_parses_and_keeps_every_command(shell: str) -> None:
     result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", check], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
     commands, modes = result.stdout.split()[-2:]
-    assert set(commands.split(",")) == {"install", "start", "stop", "restart", "status", "logs", "open", "login", "auth",
-                                        "doctor", "recovery", "autostart", "unautostart"}
+    assert set(commands.split(",")) == COMMANDS
     assert modes == "auto,wsl,native"
     assert PS1.read_bytes().isascii()        # Windows PowerShell 5.1 reads a file without a BOM as ANSI
 
@@ -170,6 +170,7 @@ def test_the_windows_script_knows_the_commands_of_the_launcher() -> None:
     """Read as text, so that a command added to one of them is missed on every system and not only on Windows."""
     known = re.search(r"\[ValidateSet\(([^)]*)\)\]\s*\[string\]\$Command", PS1.read_text(encoding="ascii"))
     of_script = set(re.findall(r"'([a-z]+)'", known[1]))
+    assert of_script == COMMANDS             # what PowerShell itself is asked for above, where there is one
     of_launcher = set(next(a for a in ctl.build_parser()._actions if a.dest == "command").choices)
     assert "recovery" in of_launcher and of_launcher - of_script <= {"supervise", "restore"}         # started by the launcher itself; named only by a message
     assert of_script - of_launcher == {"autostart", "unautostart"}
