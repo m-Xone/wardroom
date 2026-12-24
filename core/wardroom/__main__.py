@@ -10,6 +10,7 @@ import uvicorn
 from . import config
 from .api import create_app
 from .upgrade import DatabaseError
+from .web import create_web
 
 
 def main() -> None:
@@ -24,7 +25,7 @@ def main() -> None:
         logging.getLogger("wardroom").info("shared install at %s, signing in with %s%s", cfg.public_url, cfg.oidc.issuer,
                                            "" if cfg.oidc.admin_group else "; no administrators' group is set, so nobody is an administrator")
     try:
-        app = create_app(cfg)
+        app = create_web(cfg) if cfg.worker_url else create_app(cfg)
     except DatabaseError as e:         # says what is wrong and what to do; a traceback would only bury it
         logging.getLogger("wardroom").error("%s", e)
         sys.exit(4)

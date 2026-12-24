@@ -13,6 +13,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,6 +30,7 @@ class Follower:
         self.path, self.server, self._changed = path, server, changed
         self.batch, self.mark = -1, ""
         self.loads = 0
+        self.seen = float("-inf")          # when the server was last asked with success (time.monotonic): up to then nothing is missing here
         self._waiting: list[tuple[int, asyncio.AbstractEventLoop, asyncio.Future]] = []
         self._lock, self._stop = threading.Lock(), threading.Event()
         self._thread = threading.Thread(target=self._run, name="follower", daemon=True)
@@ -82,17 +84,21 @@ class Follower:
                 conn.close()
 
     def _load(self) -> None:
+        began = time.monotonic()
         self.batch, self.mark = saving.load(self.server, self._mine, everything=True)
         self.loads += 1
         self._tell(None)
+        self.seen = began
 
     def _step(self, there: Any) -> None:
+        began = time.monotonic()
         there.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         try:
             feed = there.execute("SELECT batch, mark, changed FROM main.wr_feed WHERE batch >= %s ORDER BY batch", (self.batch,)).fetchall()
             known = bool(feed) and (feed[0][0], feed[0][1]) == (self.batch, self.mark)
             new = feed[1:]
             if known and not new:
+                self.seen = began
                 return
             again = not known or any(changed is None for _, _, changed in new)
             rows: dict[str, tuple[list[int], list[tuple]]] = {}
@@ -114,6 +120,7 @@ class Follower:
         self._write(rows)
         self.batch, self.mark = new[-1][0], new[-1][1]
         self._tell(set(rows))
+        self.seen = began
 
     def _write(self, rows: dict[str, tuple[list[int], list[tuple]]]) -> None:
         self._mine.execute("BEGIN IMMEDIATE")

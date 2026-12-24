@@ -49,6 +49,7 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 MAX_TEXT = 400_000
 STREAM_CHECK = 5               # seconds between looks at whether a live stream's reader is still signed in
+BATCH = "x-wardroom-batch"     # the number of the last batch (saving.py) that an answer rests on
 STREAM_BATCH = 500             # events of a live stream sent in one write at most
 AUTH_REQUIRED = True           # always, outside the test-suite: no setting and no variable turns it off
 
@@ -72,13 +73,14 @@ def identify(request: Request, access: Access) -> dict | None:
     return LOCAL_USER if allowed else None
 
 
-def create_app(cfg: Config) -> FastAPI:
-    core = App(cfg)
+def create_app(cfg: Config, core: Any = None) -> FastAPI:
+    """`core`: what stands for the application in a process without agents (web.py)."""
+    core = core or App(cfg)
     if cfg.oidc:
         from . import shared
         from .sessions import SessionStore
         from .signin import SignIn
-        core.hosting.sessions = SessionStore(core.db.conn, joined=core.db.private_namespace)
+        core.hosting.sessions = core.sessions if core.reads_only else SessionStore(core.db.conn, joined=core.db.private_namespace)
         access: Any = shared.SharedAccess(cfg.public_url, SignIn(cfg.oidc, core.hosting.sessions))
     else:
         access = Access(cfg.home / "secrets" / "api_token")
@@ -139,6 +141,7 @@ def create_app(cfg: Config) -> FastAPI:
             response = await call_next(request)
             if request.method not in ("GET", "HEAD", "OPTIONS"):
                 await core.copy.saved()
+                response.headers[BATCH] = str(core.copy.saver.batch)          # for a web process, which waits until it can read it
             return response
 
     if cfg.oidc:
