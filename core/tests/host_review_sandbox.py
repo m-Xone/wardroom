@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import config  # noqa: E402
 from wardroom.app import App  # noqa: E402
-from wardroom.sandbox import REVIEW_SANDBOX  # noqa: E402
+from wardroom.sandbox import review_sandbox  # noqa: E402
 
 from host_egress_lib import Host, Report  # noqa: E402
 
@@ -38,7 +38,7 @@ async def one_tier(app: App, h: Host, report: Report, label: str, expect_mode: s
     (workspace / "work.txt").write_text("the work under review\n", encoding="utf-8")
 
     main = await sb.ensure(thread, "main")
-    review = await sb.ensure(thread, REVIEW_SANDBOX)
+    review = await sb.ensure(thread, review_sandbox("one"))
     check(f"{label}: the review sandbox is a separate, read-only one in the {expect_mode} tier",
           (review["id"] != main["id"], sb.obj(review)["read_only"], sb.obj(main)["read_only"], sb.obj(review)["mode"])
           == (True, True, False, expect_mode),
@@ -78,7 +78,12 @@ async def one_tier(app: App, h: Host, report: Report, label: str, expect_mode: s
     report.info(f"{label}: what the ordinary sandbox sees at /scratch (it should not see the reviewer's notes)", r)
     check(f"{label}: the reviewer's scratch is not visible from the ordinary sandbox", not r.has("notes.txt"), r)
 
-    again = await sb.ensure(thread, REVIEW_SANDBOX)
+    other = await sb.ensure(thread, review_sandbox("two"))
+    r = await h.sh(other, "ls -A /scratch")
+    check(f"{label}: another reviewer has a sandbox of its own, and does not see the first one's notes",
+          other["id"] != review["id"] and not r.has("notes.txt"), r)
+
+    again = await sb.ensure(thread, review_sandbox("one"))
     check(f"{label}: asking again returns the same review sandbox", again["id"] == review["id"], again["id"])
 
 

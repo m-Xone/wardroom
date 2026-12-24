@@ -172,7 +172,7 @@ after on the same machine within minutes:
 | before | 71.3% | 89.3% | 2,690 | 1,963 | 129 ms |
 | after | 65.0% | 83.8% | 1,019 | 497 | 77 ms |
 
-* **The latest summary by index** (`db.SUMMARIES`). `store.last_summary` runs before every model call, two or three times, and
+* **The latest summary by index** (in `db.LOOKUPS`). `store.last_summary` runs before every model call, two or three times, and
   read every row of the agent's transcript to find the latest `compaction` row. A partial index on `(agent_id, seq) WHERE
   role='compaction'` makes it one lookup: from 0.48 s of SQLite in 30 s at 400 agents (13% of the loop's samples at 800) to too
   little to rank. It is only an index, so it is made on every open: an older Wardroom opens and writes the file as before, and
@@ -190,15 +190,16 @@ In order of what they would save, from the measurements:
 1. **A turn's transcript is kept between its calls** (done, `store._go_on`): on an encrypted install the second and later calls of a turn decrypt
    only the new rows. Kept for one turn at most, and dropped when a row is gone or a key is. At 200 agents with the SDK, CPU went from 80% to
    73%; 300 agents are too many (98%, and a third of a second between calls).
-2. **Global activity in a few queries**, as the thread list is since these measurements (`store.THREAD_LINES`: one query for all, where it was
-   eight for each thread; 400 threads take 11 ms instead of 25 plain, 20 instead of 36 encrypted). These hold the loop longest when
-   people open the app.
+2. **The thread list and global activity in a few queries** (done, `store.THREAD_LINES` and `store.agent_objs`). They held the loop longest when
+   people open the app. The list was eight queries for each thread: 400 threads take 11 ms instead of 25 plain, 20 instead of 36 encrypted.
+   Of 400 agents at work, activity takes 8 ms instead of 24 plain, 9 instead of 27 encrypted.
 3. **Fewer kept events.** `agent.updated` is written as a row each time an agent's activity line changes ("thinking", "calling
    fs_write", ...), several times a call. Keeping only the last per agent, or sending activity as an ephemeral event, would take
    most of `events.emit`'s 3-6%.
-4. **Read the heavy pages off the loop.** Each person's read connection (`viewer.ReadDB`) is already made for use from another
-   thread, and SQLite lets go of the GIL while it reads; the thread list, activity and the big pages could run in a worker thread.
-   On an encrypted install decryption is Python and holds the GIL, so it helps less there.
+4. **The pages that read whole tables** (done, `db.LOOKUPS`). Nothing found the tasks of a mission, or of an agent, by an index, which the engine asks
+   for all the time and the pages once for each mission. With 158 crews (1,000 tasks) activity takes 15 ms instead of 113, the feed 26 instead of 82,
+   and neither grows with the tasks of others any more. The slowest page is now the feed, at 26 ms plain and 44 encrypted. Reading in a worker
+   thread, which was planned here, is not worth what it risks for that: decryption is Python and holds the GIL.
 5. **Remember for a moment that a user's keys exist** (`keystore.user`), with the destruction of keys clearing it. Needs care:
    another process may destroy them.
 

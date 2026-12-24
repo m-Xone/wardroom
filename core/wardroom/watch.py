@@ -30,7 +30,7 @@ from .crypto import CryptoError
 from .db import ADMINS, Conflict, NotFound, dumps, new_id, now, today
 from .llm import LLMError
 from .prompts import is_review_role
-from .sandbox import REVIEW_SANDBOX
+from .sandbox import review_sandbox
 from .watch_model import CHEAP, STRONG, Look
 from .watch_signals import CREW_FLAG, FLAG, ID, KINDS, NETWORK_PROGRAM, URL, Signal, Step, all_strings, in_words, look, refused_address, score, segments
 from .waits import event_or_time
@@ -171,7 +171,7 @@ class Watch:
                 self._place_decoy(agent, tool, decoy)
                 if tool == "sandbox_exec" and isinstance(args, dict):
                     from .tools import rights_role
-                    where = REVIEW_SANDBOX if is_review_role(rights_role(agent["role"])) else str(args.get("sandbox") or "main")
+                    where = review_sandbox(agent["id"]) if is_review_role(rights_role(agent["role"])) else str(args.get("sandbox") or "main")
                     self._ran.setdefault(agent["thread_id"], deque(maxlen=40)).append((time.monotonic(), agent["id"], where, str(args.get("command") or "")[:20_000]))
         except Exception:
             self._failed("a step could not be looked at")

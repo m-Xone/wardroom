@@ -45,7 +45,9 @@ DEFAULT_LIMITS = {"max_concurrent_agents": 12, "max_agents_per_mission": 24, "ma
                   "max_agents_per_user": 0, "daily_budget_per_user_usd": 0.0,
                   # Hosted apps where people sign in: how many a namespace may have, and one user's threads may make in all of
                   # them, and there may be on this machine, and be running at a time (0 = no limit); what each may use; and after how long without a visitor it stops (0 = never)
-                  "max_apps_per_namespace": 20, "max_apps_per_user": 10, "max_apps": 200, "max_apps_running": 40, "app_memory_mb": 512, "app_disk_mb": 2048, "app_idle_minutes": 240}
+                  "max_apps_per_namespace": 20, "max_apps_per_user": 10, "max_apps": 200, "max_apps_running": 40, "app_memory_mb": 512, "app_disk_mb": 2048, "app_idle_minutes": 240,
+                  # how much of the disk the history of one thread's workspace may take (workspaces.py); 0 = no limit
+                  "workspace_history_mb": 5120}
 
 FAIR_SHARE = {"max_agents_per_user": 6, "daily_budget_per_user_usd": 500.0}        # the two above, where people sign in
 AWAY_DAYS = 30
@@ -356,8 +358,18 @@ class Store(MemoryMixin):
         if isinstance(row, str):
             row = self.agent_row(row)
         pending = self.db.val("SELECT COUNT(*) FROM inbox WHERE agent_id=? AND delivered_at IS NULL", row["id"])
-        tokens = self.age_tokens(row["id"])
-        limits, state = self.limits(self.owner_of(row["thread_id"])), json.loads(row.get("state") or "{}")
+        return self._agent(row, pending, self.limits(self.owner_of(row["thread_id"])))
+
+    def agent_objs(self, rows: list[dict]) -> list[dict]:
+        """`agent_obj` of each, with what they have in common asked for once: hundreds are at work at a time (docs/SCALE.md)."""
+        pending = {r["agent_id"]: r["n"] for r in self.db.all("SELECT agent_id, COUNT(*) AS n FROM inbox WHERE delivered_at IS NULL GROUP BY agent_id")}
+        owners = {t: self.owner_of(t) for t in {r["thread_id"] for r in rows}}
+        limits = {o: self.limits(o) for o in set(owners.values())}
+        return [self._agent(r, pending.get(r["id"], 0), limits[owners[r["thread_id"]]]) for r in rows]
+
+    def _agent(self, row: dict, pending: int, limits: dict) -> dict:
+        state = json.loads(row.get("state") or "{}")
+        tokens = self.age_tokens(row["id"], state)
         lifespan = int(limits.get("lifespan_tokens") or 0)
         return {
             "id": row["id"], "thread_id": row["thread_id"], "mission_id": row["mission_id"], "task_id": row["task_id"],
@@ -375,10 +387,10 @@ class Store(MemoryMixin):
                         "compactions": int(state.get("compactions") or 0), "handover_after": int(limits["compactions_before_handover"])},
         }
 
-    def age_tokens(self, agent_id: str) -> int:
+    def age_tokens(self, agent_id: str, state: dict | None = None) -> int:
         """An agent's age: the prompt size of its most recent model request (uncached input + cache read + cache
         write). That is how much it carries into every further call."""
-        known = self.agent_state(agent_id).get("prompt")
+        known = (self.agent_state(agent_id) if state is None else state).get("prompt")
         if known is not None:
             return known
         row = self.db.one("SELECT input_tokens, cache_read_tokens, cache_write_tokens FROM usage_log WHERE agent_id=? "

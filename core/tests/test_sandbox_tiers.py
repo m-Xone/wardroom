@@ -752,3 +752,20 @@ def test_sandbox_probe_command_prints_json_and_exits_zero(tmp_path):
                           env={**env, "WARDROOM_SANDBOX_MODE": "gvisor", "WARDROOM_DOCKER": str(tmp_path / "missing")})
     info = json.loads(done.stdout)
     assert done.returncode == 0 and (info["available"], info["mode"], info["configured"]) == (False, "off", "gvisor")
+
+
+def test_the_stand_in_keeps_up_with_commands_at_the_same_time(tmp_path):
+    """Two sandboxes at once are two programs at once. A real engine answers both, so the one these tests rely on has to as well."""
+    engine = FakeEngine(tmp_path, **GVISOR)
+    names = [f"wardroom-sbx-{i:012x}" for i in range(12)]
+
+    async def all_at_once(*args):
+        started = [await asyncio.create_subprocess_exec(sys.executable, str(FAKE), str(engine.dir), *args, name, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.PIPE) for name in names]
+        done = [(await p.communicate(), p.returncode) for p in started]
+        assert not [err for (_, err), code in done if code or err]
+
+    asyncio.run(all_at_once("run", "-d", "--name"))
+    assert sorted(engine.containers()) == names
+    asyncio.run(all_at_once("rm", "-f"))
+    assert not engine.containers() and sorted(call[-1] for call in engine.calls("rm")) == names

@@ -13,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import prompts, tools  # noqa: E402
 from wardroom.app import App  # noqa: E402
-from wardroom.sandbox import REVIEW_SANDBOX  # noqa: E402
+from wardroom.checks import run_checks  # noqa: E402
+from wardroom.db import now  # noqa: E402
+from wardroom.sandbox import review_sandbox  # noqa: E402
 from wardroom.sandbox_backends import BWRAP_ENV, SCRATCH_TMPFS, RunSpec, background_script, bwrap_args, run_args  # noqa: E402
 
 from test_sandbox_tiers import BASE, GVISOR, HARDENING, IMAGE, FakeEngine, base_run, fake_bwrap, make_app  # noqa: E402
@@ -118,7 +120,7 @@ def test_each_role_can_do_exactly_what_the_table_says_through_the_tools(tmp_path
     wrote = (workspace / "notes" / "a.txt").is_file() and (workspace / "seed.txt").read_text(encoding="utf-8") == "SEED"
     assert wrote == (rights in TABLE["write"][1])                  # a refused write wrote nothing
     names = {r["name"] for r in app.db.all("SELECT name FROM sandboxes WHERE thread_id=?", agent["thread_id"])}
-    assert names == ({REVIEW_SANDBOX} if rights in REVIEW else {"main", "extra"} if rights in TABLE["manage_sandboxes"][1] else {"main"})
+    assert names == ({review_sandbox(agent["id"])} if rights in REVIEW else {"main", "extra"} if rights in TABLE["manage_sandboxes"][1] else {"main"})
 
 
 async def _deployed(name: str) -> dict:
@@ -169,7 +171,7 @@ def test_review_roles_always_run_in_the_read_only_review_sandbox(tmp_path, monke
 
     out, is_error = run_tool(app, reviewer, "sandbox_exec", command="pytest -q")
     assert not is_error and out.startswith("exit_code: 0")
-    row = app.db.one("SELECT * FROM sandboxes WHERE thread_id=? AND name=?", tid, REVIEW_SANDBOX)
+    row = app.db.one("SELECT * FROM sandboxes WHERE thread_id=? AND name=?", tid, review_sandbox(reviewer["id"]))
     assert app.sandboxes.obj(row)["read_only"] is True and row["created_by"] == reviewer["id"]
     resolv = app.cfg.home / "resolv.conf"
     expected = base_run(row, workspace, "runsc")
@@ -178,14 +180,16 @@ def test_review_roles_always_run_in_the_read_only_review_sandbox(tmp_path, monke
     assert engine.calls("run") == [expected + ["--network", "wardroom-sbx", "-v", f"{resolv}:/etc/resolv.conf:ro", IMAGE, "sleep", "infinity"]]
     assert engine.calls("exec")[-1][:4] == ["exec", "-w", "/workspace", row["container"]]
 
-    # They cannot choose another sandbox: whatever they name, the command runs in the review sandbox, and says so.
-    for agent, asked in ((reviewer, "main"), (inspector, "clean"), (inspector, None)):
-        out, is_error = run_tool(app, agent, "sandbox_exec", command="ls", **({"sandbox": asked} if asked else {}))
-        assert not is_error and engine.calls("exec")[-1][3] == row["container"], (agent["role"], asked)
-        assert out.startswith(f"[Ran in the 'review' sandbox, not '{asked}'") == bool(asked)
-    assert len(engine.calls("run")) == 1                           # one review sandbox for the thread, shared by its reviewers
+    # They cannot choose another sandbox, that of another reviewer included: the command runs in their own, and says so.
+    own, theirs = review_sandbox(inspector["id"]), row["name"]
+    for asked in ("main", "clean", theirs, own, "review", None):
+        out, is_error = run_tool(app, inspector, "sandbox_exec", command="ls", **({"sandbox": asked} if asked else {}))
+        mine = app.db.one("SELECT * FROM sandboxes WHERE thread_id=? AND name=?", tid, own)
+        assert not is_error and mine["container"] != row["container"] and engine.calls("exec")[-1][3] == mine["container"], asked
+        assert out.startswith(f"[Ran in '{own}', your own sandbox, not '{asked}'") == (asked in ("main", "clean", theirs)), asked
+    assert len(engine.calls("run")) == 2                           # one for each reviewer
     listed, _ = run_tool(app, reviewer, "sandbox_list")
-    assert {s["name"]: s["read_only"] for s in listed} == {"main": False, "clean": False, "review": True}
+    assert {s["name"]: s["read_only"] for s in listed} == {"main": False, "clean": False, theirs: True, own: True}
     # They are told so before they start, in the session context; the working roles are not told it.
     assert "/workspace is mounted read-only and /scratch is yours" in app.runtime._context(inspector)
     assert "mounted read-only" not in app.runtime._context(engineer)
@@ -194,24 +198,77 @@ def test_review_roles_always_run_in_the_read_only_review_sandbox(tmp_path, monke
     assert "> /scratch/.wardroom/jobs/" in engine.calls("exec")[-1][-1] and "/workspace/.wardroom" not in engine.calls("exec")[-1][-1]
 
     # The working roles are kept out of it, so that nothing they do can reach what the reviewers run in.
-    for name, args in (("sandbox_exec", {"command": "ls", "sandbox": "review"}), ("sandbox_create", {"name": "review"}),
-                       ("sandbox_destroy", {"name": "review"}), ("sandbox_expose", {"port": 80, "sandbox": "review"})):
+    for name, args in (("sandbox_exec", {"command": "ls", "sandbox": theirs}), ("sandbox_create", {"name": "review-mine"}), ("sandbox_create", {"name": "review"}),
+                       ("sandbox_destroy", {"name": theirs}), ("sandbox_expose", {"port": 80, "sandbox": theirs})):
         out, is_error = run_tool(app, engineer, name, **args)
-        assert is_error and "read-only sandbox the review roles run in" in out, name
+        assert is_error and "read-only sandboxes the review roles run in" in out, name
     assert app.sandboxes.row(row["id"])["status"] == "running"
     # A role that may not create sandboxes runs in `main` or in one that exists, and cannot conjure a new one.
     assert not run_tool(app, researcher, "sandbox_exec", command="ls")[1]
     assert not run_tool(app, researcher, "sandbox_exec", command="ls", sandbox="clean")[1]
     out, is_error = run_tool(app, researcher, "sandbox_exec", command="ls", sandbox="mine")
     assert is_error and "no sandbox named 'mine'" in out and "may not create one" in out
-    assert {r["name"] for r in app.sandboxes.list(tid)} == {"main", "clean", "review"}
+    assert {r["name"] for r in app.sandboxes.list(tid)} == {"main", "clean", theirs, own}
 
     # Whatever is found under the reserved name, a reviewer gets a read-only one: a writable impostor is replaced.
     app.db.update("sandboxes", row["id"], ro=0)
-    assert not run_tool(app, inspector, "sandbox_exec", command="ls")[1]
-    fresh = app.db.one("SELECT * FROM sandboxes WHERE thread_id=? AND name=? AND status='running'", tid, REVIEW_SANDBOX)
+    assert not run_tool(app, reviewer, "sandbox_exec", command="ls")[1]
+    fresh = app.db.one("SELECT * FROM sandboxes WHERE thread_id=? AND name=? AND status='running'", tid, theirs)
     assert fresh["id"] != row["id"] and fresh["ro"] == 1 and app.sandboxes.row(row["id"])["status"] == "destroyed"
     assert f"{workspace}:/workspace:ro" in engine.calls("run")[-1] and "--tmpfs" in engine.calls("run")[-1]
+
+
+def test_each_run_of_the_checks_has_a_sandbox_of_its_own_that_goes_after_it(tmp_path, monkeypatch):
+    engine = FakeEngine(tmp_path, **GVISOR)
+    app = make_app(tmp_path, monkeypatch, engine)
+    reviewer = crew_agent(app, "reviewer")
+    tid = reviewer["thread_id"]
+    assert not run_tool(app, reviewer, "sandbox_exec", command="ls")[1]
+    engine.clear()
+
+    async def two_at_once():
+        return await asyncio.gather(run_checks(app, tid, ["pytest -q", "ruff check ."]), run_checks(app, tid, ["npm test"]))
+
+    first, second = asyncio.run(two_at_once())
+    assert first[0] and second[0] and "`ruff check .`" in first[1] and "`npm test`" in second[1]
+    rows = app.db.all("SELECT * FROM sandboxes WHERE name LIKE 'review-check-%'")
+    assert len(rows) == 2 and all(r["ro"] == 1 and r["status"] == "destroyed" for r in rows)
+    used = {next(a for a in call if "wardroom-sbx-" in a): 0 for call in engine.calls("exec")}
+    assert set(used) == {r["container"] for r in rows}                                     # and none ran where the reviewer works
+    assert {call[-1] for call in engine.calls("rm")} == set(used)
+    assert [r["name"] for r in app.sandboxes.list(tid)] == [review_sandbox(reviewer["id"])]
+
+    async def broken(*a, **k):
+        raise RuntimeError("the engine went away")
+
+    monkeypatch.setattr(app.sandboxes, "exec", broken)
+    with pytest.raises(RuntimeError):
+        asyncio.run(run_checks(app, tid, ["pytest -q"]))
+    assert len(app.sandboxes.list(tid)) == 1                                               # removed then as well
+
+
+def test_the_sandbox_of_a_reviewer_that_is_not_at_work_is_removed(tmp_path, monkeypatch):
+    engine = FakeEngine(tmp_path, **GVISOR)
+    app = make_app(tmp_path, monkeypatch, engine)
+    engineer = crew_agent(app, "engineer")
+    tid = engineer["thread_id"]
+    crew = {k: crew_agent(app, "reviewer", tid) for k in ("done", "working", "recent", "job", "busy")}
+    for agent in (engineer, *crew.values()):
+        assert not run_tool(app, agent, "sandbox_exec", command="ls")[1]
+        app.db.update("agents", agent["id"], status="idle")
+    row = {k: app.db.one("SELECT * FROM sandboxes WHERE created_by=?", a["id"]) for k, a in {**crew, "engineer": engineer}.items()}
+    for k, r in row.items():
+        if k != "recent":
+            app.db.update("sandboxes", r["id"], last_used_at=now(-3600))
+    app.db.update("agents", crew["working"]["id"], status="running")
+    app.sandboxes._busy[row["busy"]["id"]] = 1
+    monkeypatch.setattr(app.jobs, "keeps_alive", lambda sandbox_id: sandbox_id == row["job"]["id"])
+    asyncio.run(app.sandboxes.reap_idle())
+    assert {k: app.sandboxes.row(r["id"])["status"] for k, r in row.items()} == {
+        "done": "destroyed", "working": "running", "recent": "running", "job": "running", "busy": "running", "engineer": "running"}
+    assert row["done"]["container"] in engine.calls("rm")[-1]
+    assert not run_tool(app, crew["done"], "sandbox_exec", command="ls")[1]                 # woken again, it gets a new one
+    assert app.db.val("SELECT COUNT(*) FROM sandboxes WHERE created_by=? AND status='running'", crew["done"]["id"]) == 1
 
 
 def test_the_review_sandbox_in_the_process_tier(tmp_path, monkeypatch):
@@ -220,7 +277,7 @@ def test_the_review_sandbox_in_the_process_tier(tmp_path, monkeypatch):
     reviewer = crew_agent(app, "challenger")
     tid = reviewer["thread_id"]
     asyncio.run(app.sandboxes.detection())
-    row = asyncio.run(app.sandboxes.ensure(tid, REVIEW_SANDBOX, reviewer["id"]))          # read-only by its name alone
+    row = asyncio.run(app.sandboxes.ensure(tid, review_sandbox(reviewer["id"]), reviewer["id"]))          # read-only by its name alone
     assert (row["mode"], row["ro"], row["network"]) == ("process", 1, "none")
     workspace, scratch = app.cfg.workspace(tid), app.cfg.threads_dir / tid / "scratch" / row["id"]
     argv, env = app.sandboxes._backend(app.sandboxes.cached()).exec_argv(row, "pytest -q", 60, "/workspace", "bash")

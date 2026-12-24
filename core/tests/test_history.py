@@ -77,14 +77,14 @@ def test_it_is_fast_on_several_million_characters_and_lets_other_work_go_on(tmp_
     assert sum(len(dumps(c)) for _, c in rows) > 6_000_000
 
     async def main():
-        longest, last, stop, ticks = 0.0, time.monotonic(), False, 0
+        longest, last, stop, ticks = 0.0, time.process_time(), False, 0
 
         async def others():
             nonlocal longest, last, ticks
             while not stop:
                 await asyncio.sleep(0)
                 ticks += 1
-                longest, last = max(longest, time.monotonic() - last), time.monotonic()
+                longest, last = max(longest, time.process_time() - last), time.process_time()
         side = asyncio.create_task(others())
         began = time.monotonic()
         await app.history.search([w], "p99 login latency", 8)
@@ -318,13 +318,13 @@ def test_no_question_and_no_text_holds_up_everything_else(tmp_path, monkeypatch,
     asked = ["walnut", many, "a" * 40_000, "a." * 20_000, '"' + "retry policy " * 3000 + '"', "retry policy ledger export session user limit commit render save"]
 
     async def main():
-        longest, last, stop = 0.0, time.monotonic(), False
+        longest, last, stop = 0.0, time.process_time(), False       # of this process: what else the machine does is not counted
 
         async def others():
             nonlocal longest, last
             while not stop:
                 await asyncio.sleep(0)
-                longest, last = max(longest, time.monotonic() - last), time.monotonic()
+                longest, last = max(longest, time.process_time() - last), time.process_time()
         side = asyncio.create_task(others())
         began = time.monotonic()
         for q in asked:

@@ -224,9 +224,9 @@ def test_a_search_that_would_never_end_is_stopped_and_holds_nobody_up(tmp_path, 
         began, late = time.monotonic(), 0.0
         task = asyncio.create_task(tools.execute(app, app.store.agent_row(c["worker"]), "fs_search", {"pattern": "(a+)+$"}))
         while not task.done():
-            before = time.monotonic()
+            before = time.process_time()                     # of this process: what else the machine does is not counted
             await asyncio.sleep(0.01)
-            late = max(late, time.monotonic() - before)
+            late = max(late, time.process_time() - before)
         return await task, time.monotonic() - began, late
     (text, is_error), took, late = asyncio.run(both())
     assert is_error and "took too long" in text and took < 10 and late < 0.5

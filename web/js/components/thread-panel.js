@@ -1,4 +1,4 @@
-// Right panel of a thread: Tasks (to-dos), Memory, Settings, Schedule.
+// Right panel of a thread: Tasks (to-dos), Memory, Decisions, Settings, Schedule.
 import { html, useEffect, useMemo, useState } from '../lib/preact.js';
 import { useStored } from '../lib/hooks.js';
 import { plainSnippet } from '../lib/markdown.js';
@@ -6,11 +6,13 @@ import { api } from '../api.js';
 import { actions, useStore } from '../store.js';
 import { Badge, Button, Empty, ErrorBox, IconButton, Loading, Tabs, cx } from './ui.js';
 import { attempt, confirmDialog, openMenu } from './overlays.js';
+import { PanelDecisions } from './thread-decisions.js';
 import { PanelMemory, PanelSchedule, PanelSettings } from './thread-panel-tabs.js';
 
 const TABS = [
   { id: 'tasks', label: 'Tasks' },
   { id: 'memory', label: 'Memory' },
+  { id: 'decisions', label: 'Decisions' },
   { id: 'settings', label: 'Settings' },
   { id: 'schedule', label: 'Schedule' },
 ];
@@ -139,6 +141,7 @@ export function ThreadPanel({ thread, onClose }) {
     <div class="tpanel-body" role="tabpanel">
       ${active === 'tasks' ? html`<${PanelTodos} threadId=${thread.id} />` : null}
       ${active === 'memory' ? html`<${PanelMemory} threadId=${thread.id} />` : null}
+      ${active === 'decisions' ? html`<${PanelDecisions} threadId=${thread.id} />` : null}
       ${active === 'settings' ? html`<${PanelSettings} thread=${thread} />` : null}
       ${active === 'schedule' ? html`<${PanelSchedule} threadId=${thread.id} />` : null}
     </div>

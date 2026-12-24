@@ -18,12 +18,20 @@ to Wardroom as a single executable path.
 
 Every invocation is appended to ``record.jsonl`` (one JSON list of arguments per line). Containers and networks
 that the calls create are kept in ``state.json``, so that `inspect` gives answers consistent with what was done.
+Calls at the same time take turns, as they do at a real engine.
 """
 from __future__ import annotations
 
 import json
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:          # Windows
+    import msvcrt
 
 VALUE_FLAGS = {"--name", "--hostname", "--runtime", "--cap-drop", "--security-opt", "--pids-limit", "--memory",
                "--cpus", "--user", "-v", "-w", "--label", "--network", "--ip", "--dns", "-e", "--restart", "--tmpfs"}
@@ -31,6 +39,28 @@ VALUE_FLAGS = {"--name", "--hostname", "--runtime", "--cap-drop", "--security-op
 
 def load(path: Path, default):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else default
+
+
+@contextmanager
+def turn(home: Path):
+    """One invocation at a time. The system lets go of the lock if the program is killed."""
+    with open(home / "lock", "a+b") as fh:
+        if "fcntl" in globals():
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.01)
+        try:
+            yield
+        finally:
+            if "fcntl" not in globals():
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def parse_run(args: list[str]) -> dict:
@@ -65,11 +95,12 @@ def main() -> int:
     args = sys.argv[2:]
     scenario = load(home / "scenario.json", {})
     state_path = home / "state.json"
-    state = load(state_path, {"containers": {}, "networks": dict(scenario.get("networks") or {})})
-    with open(home / "record.jsonl", "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(args) + "\n")
-    out, err, code = run(args, scenario, state)
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    with turn(home):
+        state = load(state_path, {"containers": {}, "networks": dict(scenario.get("networks") or {})})
+        with open(home / "record.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(args) + "\n")
+        out, err, code = run(args, scenario, state)
+        state_path.write_text(json.dumps(state), encoding="utf-8")
     sys.stdout.write(out)
     sys.stderr.write(err)
     return code

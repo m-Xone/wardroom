@@ -351,7 +351,7 @@ async def test_somebody_reading_holds_nothing_up_and_it_is_cleared_later(here):
     reader.execute("SELECT COUNT(*) FROM users").fetchone()
     began = time.monotonic()
     core.keys.remove(here.ids["ann"])
-    assert time.monotonic() - began < 1.5 and holds(core.cfg.home, sealed)
+    assert time.monotonic() - began < 4 and holds(core.cfg.home, sealed)        # it did not wait the 5 s for the reader
     assert core.db.val("PRAGMA busy_timeout") == 5000
     reader.execute("COMMIT")
     core.runtime._last_watchdog = 0

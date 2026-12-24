@@ -140,6 +140,8 @@ export const api = {
   patchTask: (id, body) => patch(`/tasks/${enc(id)}`, body),
   deleteTask: (id) => del(`/tasks/${enc(id)}`),
   schedules: (id) => get(`/threads/${enc(id)}/schedules`),
+  decisions: (id) => get(`/threads/${enc(id)}/decisions`),
+  patchDecision: (id, body) => patch(`/decisions/${enc(id)}`, body),
   deleteSchedule: (id) => del(`/schedules/${enc(id)}`),
 
   // activity

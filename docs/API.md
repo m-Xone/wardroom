@@ -152,7 +152,7 @@ exist. `403` means that only an administrator may do this: everything under `/ap
                               //   proxy (only the allowlist proxy is reachable) | none (no network)
   "status": "running",        // creating | running | stopped | destroyed | error
   "read_only": false,         // true: the thread workspace is mounted read-only in it and it writes to /scratch only. The
-                              // sandbox named "review", which the review roles and the inspector run in, always is
+                              // sandboxes named "review-…", one for each reviewer and each run of checks, always are
   "created_by": "ag_…", "created_at": "…", "last_used_at": "…",
   "previews": [ { "port": 3000, "url": "http://p-ab12cd.localhost:7800/" } ] }
 
@@ -225,6 +225,8 @@ exist. `403` means that only an administrator may do this: everything under `/ap
 | `DELETE /tasks/{id}` | | `{ok:true}` (todos only) |
 | `GET /threads/{id}/schedules` | | `Schedule[]` |
 | `DELETE /schedules/{id}` | | `{ok:true}` |
+| `GET /threads/{id}/decisions` | | `Decision[]`, the latest first: `{id, kind: decision \| interface \| constraint, title, content, status: active \| superseded \| withdrawn, mission_id, author, supersedes, superseded_by, created_at}` |
+| `PATCH /decisions/{id}` | `{in_force}` | `Decision`. `false` withdraws it: agents are not shown it any more, and those of the thread are told. `true` puts back what was withdrawn or superseded; 409 if another with the same title is in force |
 
 ### 1.3 Activity (Interface 2)
 
@@ -468,6 +470,7 @@ over the direction, the nonce, the time and the path (or the path and the status
                 "max_agents_per_user": 0, "daily_budget_per_user_usd": 0,
                 // with hosted apps on a shared install:
                 "max_apps_per_namespace": 20, "max_apps_per_user": 10, "max_apps": 200, "max_apps_running": 40, "app_memory_mb": 512, "app_disk_mb": 2048, "app_idle_minutes": 240,
+                "workspace_history_mb": 5120,  // 0..1048576; disk for the earlier versions of one thread's workspace: over it the oldest are deleted; 0 = no limit
                 "acceptance": 1 },             // 0 | 1; 1 = a crew mission's report is checked by an independent inspector
                                                //   before it is delivered (`Mission.acceptance`); read when the report is handed in
   "sandbox":  { "available": true,              // false = no code can be run on this machine (mode "off")
@@ -510,7 +513,7 @@ then the retired `planner` and `creator`.
 | `kind` | roles | meaning |
 |---|---|---|
 | `working` | researcher, analyst, architect, engineer, designer, writer, tester (and the retired planner, creator) | does the work; a director can give it tasks, and a solo order can name it (not the retired ones) |
-| `review` | reviewer, challenger, fact_checker, inspector | judges work and cannot change it: no file writes, no sandbox management, no deploys, and its commands run in the read-only `review` sandbox. A director can ask for the first three as a task's `reviewers`; `inspector` is staffed by the system only, for a mission's independent check |
+| `review` | reviewer, challenger, fact_checker, inspector | judges work and cannot change it: no file writes, no sandbox management, no deploys, and its commands run in a read-only sandbox of its own. A director can ask for the first three as a task's `reviewers`; `inspector` is staffed by the system only, for a mission's independent check |
 | `system` | lead, director | staffed by the system: one lead per thread, one director per crew mission |
 
 `legacy: true` (`planner`, `creator`): no new agent gets the role, a plan or a solo order that names it is refused with the
@@ -924,6 +927,7 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `watch.changed` | `{id}` | something about a finding changed (§1.12); refetch `/watch`. For administrators `id` is null |
 | `namespaces.changed` | `{id}` | a namespace was created or renamed, or its members changed; refetch `/namespaces` and `/threads` |
 | `schedule.changed` | `{thread_id}` | refetch schedules |
+| `decision.changed` | `{thread_id}` | refetch decisions |
 | `app.changed` | `{name}` | refetch apps |
 | `settings.changed` | `{}` | refetch settings (also sent when the egress policy, a thread's `egress_allow` or the model endpoint and environment change; the payload is always empty) |
 | `egress.event` | `{thread_id, sandbox_id, host, port, action: "deny", reason, ts}` | the egress proxy refused a request from a sandbox (§1.7). Sent for denials only, at most once per distinct host, port and reason in each second or so of log; `thread_id` is null when the caller was not recognised |

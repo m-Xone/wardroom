@@ -35,6 +35,7 @@ class Files:
         """`durable`: what is written is on the disk before anything else happens, because something is deleted next."""
         self.thread_id, self.seal, self.durable = thread_id, seal, durable
         self.root = folder / "sealed" if seal else folder
+        self.written = 0            # bytes of new content
 
     def _blob(self, name: str) -> Path:
         return self.root / "blobs" / name[:2] / name
@@ -58,6 +59,7 @@ class Files:
         path = self._blob(name)
         if not path.exists():
             self._write(path, name, data)
+            self.written += len(data)
         return name
 
     def get(self, name: str) -> bytes:
@@ -74,6 +76,26 @@ class Files:
             return json.loads(self._read(self.root / RENAMED, RENAMED)) if self.seal else {}
         except FileNotFoundError:
             return {}
+
+    def blobs(self) -> dict[str, tuple[Path, int]]:
+        """Every content that is kept: name -> (file, bytes on the disk)."""
+        out = {}
+        for path in (self.root / "blobs").glob("*/*"):
+            try:
+                out[path.name] = path, path.stat().st_size
+            except FileNotFoundError:
+                pass
+        return out
+
+    def in_use(self, manifest: str) -> set[str]:
+        """The contents that a version needs: its manifest, and every file in that."""
+        names = {manifest, *(entry[0] for entry in json.loads(self.get(manifest)).values())}
+        earlier = self.renamed()
+        return names | {earlier[n] for n in names if n in earlier}
+
+    def in_bases(self) -> set[str]:
+        """Those that the copies of unfinished tasks are compared with."""
+        return {entry[0] for p in self.root.glob("base-*.json") for entry in json.loads(self._read(p, p.name)).values()}
 
     def base(self, task_id: str) -> dict:
         name = f"base-{task_id}.json"

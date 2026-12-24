@@ -41,6 +41,7 @@ export const state = {
   appsVersion: 0,
   watchVersion: 0,                // bumps on watch.changed → the Watch page refetches
   schedVersion: {},               // threadId → n
+  decisionVersion: {},            // threadId → n
   attention: null,                // last GET /attention: {items, count, threads: {threadId → n}}; null until first loaded
 };
 
@@ -305,7 +306,13 @@ const handlers = {
   'goal.deleted': (d) => { if (state.goals) removeKey('goals', d.id); },
   // Somebody joined or left: what you can see may have changed with it.
   'namespaces.changed': () => { actions.loadNamespaces(); actions.loadThreads(state.archivedLoaded); touchAttention(); },
-  'sandbox.updated': (d) => upsert('sandboxes', d.sandbox),
+  'sandbox.updated': (d) => {
+    upsert('sandboxes', d.sandbox);
+    if (d.sandbox.status === 'destroyed' && state.sbOutput[d.sandbox.id]) {      // nobody can look at it any more
+      const { [d.sandbox.id]: gone, ...rest } = state.sbOutput;
+      set({ sbOutput: rest });
+    }
+  },
   'sandbox.output': (d) => appendSandboxOutput(d),
   'memory.changed': () => set({ memoryVersion: state.memoryVersion + 1 }),
   'lineage.changed': () => set({ lineageVersion: state.lineageVersion + 1 }),
@@ -315,6 +322,7 @@ const handlers = {
     const tid = (d && d.thread_id) || env.thread_id;
     if (tid) set({ schedVersion: { ...state.schedVersion, [tid]: (state.schedVersion[tid] || 0) + 1 } });
   },
+  'decision.changed': (d) => set({ decisionVersion: { ...state.decisionVersion, [d.thread_id]: (state.decisionVersion[d.thread_id] || 0) + 1 } }),
   'app.changed': () => set({ appsVersion: state.appsVersion + 1 }),
   'settings.changed': () => { actions.loadSettings(); touchAttention(); },     // an allowed site, a raised daily limit
 };

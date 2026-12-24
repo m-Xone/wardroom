@@ -14,10 +14,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wardroom import api as api_module  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.crypto import CryptoError  # noqa: E402
-from wardroom.db import LOCAL, SUMMARIES  # noqa: E402
+from wardroom.db import LOCAL, LOOKUPS  # noqa: E402
 from wardroom.viewer import Viewer  # noqa: E402
 
 import test_owners  # noqa: E402
+from helpers_lineage import crew  # noqa: E402
 from test_pipeline import run, until  # noqa: E402
 from test_sealing import FILE, cfg_at, close  # noqa: E402
 
@@ -51,9 +52,23 @@ def test_the_latest_summary_is_found_by_an_index(tmp_path, encryption):
     close(again)
 
 
-def test_the_index_is_only_an_index():
-    """Not a change of layout: no table, column or trigger, so an older Wardroom opens and writes the file as before."""
-    assert SUMMARIES.startswith("CREATE INDEX IF NOT EXISTS ") and " ON transcript " in SUMMARIES
+@pytest.mark.parametrize("encryption", [None, FILE], ids=["plain", "encrypted"])
+def test_what_is_asked_all_the_time_reads_no_whole_table(tmp_path, encryption):
+    app = App(cfg_at(tmp_path, encryption))
+    c = crew(app, workers=3)
+    for sql, index in (("SELECT status, COUNT(*) AS n FROM tasks WHERE mission_id=? GROUP BY status", "tasks_mission"), ("SELECT * FROM tasks WHERE mission_id=? AND kind='acceptance'", "tasks_mission"),
+                       ("SELECT * FROM tasks WHERE assignee_agent_id=? AND status IN ('running','review')", "tasks_assignee"),
+                       ("SELECT id FROM requests WHERE from_mission_id=? AND status='open'", "requests_mission")):
+        found = plan(app, sql, c["mid"])
+        assert index in found and "SCAN" not in found, (sql, found)
+    assert "missions_status" in plan(app, "SELECT * FROM missions WHERE status=?", "running")
+    assert app.store.mission_obj(c["mid"])["counts"]["running"] == 3
+    for name in LOOKUPS:                                              # and a database from before them gets them when it is opened
+        app.db.conn.execute(f"DROP INDEX main.{name}")
+    close(app)
+    again = App(cfg_at(tmp_path, encryption))
+    assert set(LOOKUPS) <= {r["name"] for r in again.db.all("SELECT name FROM main.sqlite_master WHERE type='index'")}
+    close(again)
 
 
 def test_only_the_first_turn_of_an_agent_begins_with_its_context(tmp_path):
@@ -207,3 +222,40 @@ def test_nothing_of_a_turn_is_kept_after_it(tmp_path, encryption):
         finally:
             await app.stop()
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("encryption", [None, FILE], ids=["plain", "encrypted"])
+def test_agents_asked_for_at_once_are_what_each_is_alone(tmp_path, monkeypatch, encryption):
+    app = App(cfg_at(tmp_path, encryption))
+    store, db = app.store, app.db
+    monkeypatch.setattr(test_owners, "MARK", MARKS)
+    for user in ("ann", "bob", "dan"):
+        test_owners.records(app, user)
+    team = app.namespaces.create("ann", "Team")["id"]
+    app.namespaces.set_member(team, "bob")
+    db.set_user_setting("bob", "limits", {"compact_at_tokens": 120_000, "lifespan_tokens": 500_000})      # each owner's own count for theirs
+    for n, owner in enumerate(["ann", "bob"] * 3):
+        lead = store.create_thread(f"{MARKS[owner]} for all {n}", owner, team)["lead_agent_id"]
+        for _ in range(n):
+            store.push(lead, "notice", "Look at this")
+        if n % 2:
+            store.claim_inbox(lead)
+            store.push(lead, "notice", "And at this")
+        store.patch_agent_state(lead, **({"prompt": 1000 * n} if n > 2 else {}), compactions=n, elder=n == 4)
+        db.run("UPDATE agents SET status=? WHERE id=?", ("running", "queued", "waiting")[n % 3], lead)
+    db.insert("usage_log", {"ts": "2026-12-23T10:00:00.000Z", "thread_id": db.val("SELECT thread_id FROM agents WHERE id=?", lead), "agent_id": lead, "model": "m",
+                            "input_tokens": 70, "output_tokens": 5, "cache_read_tokens": 600, "cache_write_tokens": 7, "cost_usd": 0.1})
+    try:
+        for user in ("ann", "bob", "dan"):
+            v = Viewer(app, {"id": user, "role": "member"})
+            rows = v.db.all("SELECT * FROM agents ORDER BY created_at, rowid")
+            got = v.store.agent_objs(rows)
+            assert got == [v.store.agent_obj(r["id"]) for r in rows] and v.store.agent_objs([]) == []
+            theirs = [a for a in got if a["thread_id"] in {t["id"] for t in v.store.thread_lines()}]
+            assert len(theirs) == len(got) and not any(MARKS["dan"] in str(a) for a in got if user != "dan")
+            if user == "bob":                                        # who sees his own limits; ann's are the usual ones to him
+                assert {a["session"]["compact_at"] for a in got} == {120_000, 900_000}
+            if user == "ann":
+                assert {a["pending_inbox"] for a in got} >= {1, 2, 4} and any(a["elder"] for a in got)
+    finally:
+        close(app)

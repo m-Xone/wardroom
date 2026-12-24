@@ -24,7 +24,7 @@ from .decisions import DecisionError, working
 from .lineage import LineageError
 from .orchestrator import OrchestrationError, excerpt
 from .recall import KINDS, matches
-from .sandbox import REVIEW_SANDBOX, SandboxError, clip, confine
+from .sandbox import REVIEW_SANDBOX, SandboxError, clip, confine, is_review_sandbox, review_sandbox
 from .safefs import Tree
 from .search import LIMIT, search
 from .stoa_client import SKIP_DIRS, StoaError
@@ -541,25 +541,25 @@ async def sandbox_exec(ctx: Ctx, a: dict):
     return told + head + (clip(r["output"]) if r["output"] else "(no output)")
 
 
-RESERVED_SANDBOX = (f"'{REVIEW_SANDBOX}' is the read-only sandbox the review roles run in; it is kept apart from the "
-                    "sandboxes the work is done in. Use 'main' or another name.")
+RESERVED_SANDBOX = (f"'{REVIEW_SANDBOX}', and names that start with '{REVIEW_SANDBOX}-', are for the read-only sandboxes the review roles run in; "
+                    "they are kept apart from the sandboxes the work is done in. Use 'main' or another name.")
 
 
 def _not_reserved(name: str) -> str:
-    if name == REVIEW_SANDBOX:
+    if is_review_sandbox(name):
         raise ToolError(RESERVED_SANDBOX)
     return name
 
 
 async def _sandbox_for(ctx: Ctx, asked: str | None) -> tuple[dict, str]:
     """The sandbox an agent's command runs in, and a line to put in front of the output when that is not the one
-    it asked for. Review roles always get the thread's read-only review sandbox and cannot choose another; a role
+    it asked for. A reviewer always gets the read-only sandbox that is its own and cannot choose another; a role
     that may not create sandboxes runs in 'main' or in one that already exists."""
     role, sandboxes = ctx.agent["role"], ctx.app.sandboxes
     if prompts.is_review_role(rights_role(role)):
-        sb = await sandboxes.ensure(ctx.thread_id, REVIEW_SANDBOX, ctx.agent["id"], read_only=True)
-        told = "" if (asked or REVIEW_SANDBOX) == REVIEW_SANDBOX else (
-            f"[Ran in the '{REVIEW_SANDBOX}' sandbox, not '{asked}': your role always runs there. /workspace is "
+        sb = await sandboxes.ensure(ctx.thread_id, own := review_sandbox(ctx.agent["id"]), ctx.agent["id"], read_only=True)
+        told = "" if (asked or own) in (own, REVIEW_SANDBOX) else (
+            f"[Ran in '{own}', your own sandbox, not '{asked}': your role always runs there. /workspace is "
             "read-only; write to /scratch.]\n")
         return sb, told
     name = _not_reserved(asked or "main")

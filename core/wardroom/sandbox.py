@@ -38,9 +38,20 @@ if TYPE_CHECKING:
 OUTPUT_KEEP = 400_000        # characters of command output kept in memory (head + tail)
 RESULT_LIMIT = 24_000        # characters returned to the model
 IDLE_STOP_SECONDS = 2 * 3600
-# The sandbox that review roles run in. Whatever asks for a sandbox of this name gets a read-only one: the thread
-# workspace mounted read-only, and /scratch to write in.
+REVIEW_IDLE_SECONDS = 600     # how long the sandbox of a reviewer that is not at work is kept
+# Every agent of a review role has a sandbox of its own, and so has every run of the system's checks, so that nothing one
+# of them leaves in /scratch or running can reach the verdict of another. Whatever asks for a sandbox with one of these names gets a
+# read-only one: the thread workspace mounted read-only, and /scratch to write in.
 REVIEW_SANDBOX = "review"
+
+
+def review_sandbox(owner: str) -> str:
+    """The name of the sandbox of one reviewer, by its agent id, or of one run of the checks."""
+    return f"{REVIEW_SANDBOX}-{owner}"
+
+
+def is_review_sandbox(name: str) -> bool:
+    return name == REVIEW_SANDBOX or name.startswith(f"{REVIEW_SANDBOX}-")
 
 
 def clip(text: str, limit: int = RESULT_LIMIT) -> str:
@@ -57,6 +68,7 @@ class Sandboxes:
         self._probe: tuple[float, Detection] | None = None
         self._probe_lock = asyncio.Lock()
         self._locks: dict[str, asyncio.Lock] = {}
+        self._busy: dict[str, int] = {}       # sandbox -> commands it is running to completion now
         self._process: ProcessBackend | None = None
         self._basic: tuple[basic.Ready, object] | None = None
         self.egress = Egress(app, self)
@@ -259,9 +271,9 @@ class Sandboxes:
     async def ensure(self, thread_id: str, name: str = "main", created_by: str | None = None,
                      image: str | None = None, network: str = "egress", read_only: bool = False) -> dict:
         """Return a running sandbox with this name for the thread, creating, restarting or replacing it as needed.
-        `read_only` asks for one that cannot change the workspace. The name reserved for reviewers always gets one,
+        `read_only` asks for one that cannot change the workspace. The names reserved for reviewers always get one,
         and a sandbox of the other kind found under a name is replaced, never reused."""
-        read_only = read_only or name == REVIEW_SANDBOX
+        read_only = read_only or is_review_sandbox(name)
         if not name.replace("-", "").replace("_", "").isalnum() or len(name) > 40:
             raise SandboxError("sandbox name must be 1-40 characters of letters, digits, '-' or '_'")
         if image:
@@ -404,9 +416,25 @@ class Sandboxes:
     async def reap_idle(self) -> None:
         cutoff = time.time() - IDLE_STOP_SECONDS
         for row in self.app.db.all("SELECT * FROM sandboxes WHERE status='running'"):
-            if parse_ts(row["last_used_at"]).timestamp() < cutoff and not self.app.jobs.keeps_alive(row["id"]):
+            if parse_ts(row["last_used_at"]).timestamp() < cutoff and row["id"] not in self._busy and not self.app.jobs.keeps_alive(row["id"]):
                 await self.stop(row["id"])
+        await self._reap_reviews()
         await self.reconcile()
+
+    async def _reap_reviews(self) -> None:
+        """Remove the sandboxes of reviewers that are not at work. There is one for each, and a reviewer woken again gets a new one."""
+        cutoff, d = time.time() - REVIEW_IDLE_SECONDS, await self.detection()
+        for row in self.app.db.all("SELECT s.* FROM sandboxes s LEFT JOIN agents a ON a.id=s.created_by WHERE s.ro=1 "
+                                   "AND s.status IN ('running','stopped') AND (a.id IS NULL OR a.status NOT IN ('running','queued'))"):
+            if not is_review_sandbox(row["name"]) or parse_ts(row["last_used_at"]).timestamp() >= cutoff:
+                continue
+            async with self._locks.setdefault(f"{row['thread_id']}/{row['name']}", asyncio.Lock()):
+                fresh = self.app.db.one("SELECT * FROM sandboxes WHERE id=? AND status IN ('running','stopped')", row["id"])
+                if fresh and fresh["last_used_at"] == row["last_used_at"] and row["id"] not in self._busy and not self.app.jobs.keeps_alive(row["id"]):
+                    try:
+                        await self._retire(fresh, d, "destroyed")
+                    except Exception:
+                        self.app.log.exception("the sandbox %s of a reviewer could not be removed", row["id"])      # tried again at the next sweep
 
     async def reconcile(self) -> None:
         """Take down sandboxes that are wired for a network route the policy no longer calls for. Runs when the
@@ -440,6 +468,15 @@ class Sandboxes:
     async def exec(self, row: dict, command: str, timeout: int = 180, workdir: str | None = None,
                    agent_id: str | None = None) -> dict:
         """Run a shell command to completion, streaming combined output to the live view."""
+        self._busy[row["id"]] = self._busy.get(row["id"], 0) + 1
+        try:
+            return await self._exec(row, command, timeout, workdir, agent_id)
+        finally:
+            self._busy[row["id"]] -= 1
+            if not self._busy[row["id"]]:
+                del self._busy[row["id"]]
+
+    async def _exec(self, row: dict, command: str, timeout: int, workdir: str | None, agent_id: str | None) -> dict:
         timeout = max(1, min(int(timeout), 3600))
         exec_id = secrets.token_hex(4)
         shell = "bash" if row["image"] == self.cfg.sandbox_image else "sh"
