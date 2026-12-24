@@ -214,6 +214,7 @@ class Saver:
     def _send(self, there: Any, noted: dict, found: dict, top: int) -> None:
         with there.pipeline(), there.transaction():
             batch = there.execute("UPDATE wr_worker SET saved=%s, filled=1, batch=batch+1 WHERE worker=%s RETURNING batch", (top, self.worker))         # taking over waits for this transaction
+            there.execute("SELECT 1 / (SELECT COUNT(*) FROM wr_worker WHERE worker=%s)", (self.worker,))        # fails, and the whole batch with it, if another had taken over before
             told = None if self._whole or sum(map(len, noted.values())) > TOLD else json.dumps({t: list(numbers) for t, numbers in noted.items()})
             there.execute("INSERT INTO wr_feed (batch, changed) SELECT batch, %s FROM wr_worker WHERE worker=%s", (told, self.worker))
             there.execute("DELETE FROM wr_feed WHERE batch <= (SELECT batch FROM wr_worker) - %s", (FEED,))
@@ -231,7 +232,6 @@ class Saver:
                     change = (f" ON CONFLICT ({self._number(t)}) DO UPDATE SET {', '.join(f'{c}=excluded.{c}' for c in ONLY_ADDED_TO[t])}" if t in ONLY_ADDED_TO else "")
                     there.cursor().executemany(f"INSERT INTO {t} ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}){change}",
                                                [tuple(postgres._value(v) for v in row) for row in rows])
-            there.execute("SELECT 1 / (SELECT COUNT(*) FROM wr_worker WHERE worker=%s)", (self.worker,))        # fails, and the whole batch with it, if another has taken over
         self.batch = batch.fetchone()[0]
 
     def _answer(self, top: int, e: Exception | None) -> None:

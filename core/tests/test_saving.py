@@ -148,6 +148,18 @@ def test_whoever_was_before_is_refused(server, worker, tmp_path):
     second.end()
 
 
+def test_whoever_was_before_is_told_so_also_when_their_rows_clash(server, worker, tmp_path):
+    second = Worker(server, tmp_path / "two.db")
+    second.agent("ag_1")
+    second.agent("ag_2")
+    second.save()
+    worker.agent("ag_2")               # here it is the first row, and there the second
+    with pytest.raises(saving.Fenced):
+        worker.save()
+    assert there(server, "SELECT id FROM agents ORDER BY rowid") == [("ag_1",), ("ag_2",)]
+    second.end()
+
+
 def test_a_server_that_goes_away_is_waited_for(server, worker, _databases):
     worker.agent("ag_1")
     worker.save()
