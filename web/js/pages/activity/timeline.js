@@ -5,6 +5,7 @@
 import { html, useEffect, useMemo, useState } from '../../lib/preact.js';
 import { useNow } from '../../lib/hooks.js';
 import { api } from '../../api.js';
+import { roleHue } from '../../lib/format.js';
 import { AgentLink, cx } from '../../components/ui.js';
 
 const MANY_LANES = 16;
@@ -38,7 +39,7 @@ function Lane({ lane, t0, total, now, onOpen }) {
     ? `${lane.name}: active ${span(busy)}, ${tools} tool ${tools === 1 ? 'run' : 'runs'}${lane.status === 'running' ? ', working now' : ''}${held.length > 1 ? `, ${held.length} tasks in a row` : ''}`
     : `${lane.name}: has not started`;
   const what = held.length > 1 ? `${held.length} tasks in a row: ${held.join(', then ')}` : (held[0] || lane.task || null);
-  return html`<div class="tl-lane" title=${what}>
+  return html`<div class=${cx('tl-lane', lane.status === 'running' && 'is-working')} style=${`--rh:${roleHue(lane.role)}`} title=${what}>
     <${AgentLink} id=${lane.agent_id} name=${lane.name} agent=${{ id: lane.agent_id, name: lane.name, role: lane.role }} class="tl-name truncate" />
     <button type="button" class="tl-track" onClick=${() => onOpen(lane.agent_id)} aria-label=${`${summary}. Quick look.`}>${bars}</button>
     <span class="tl-busy">${lane.spans.length ? span(busy) : ''}</span>
