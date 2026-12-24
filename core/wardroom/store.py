@@ -80,6 +80,22 @@ def data_object(raw: Any, what: str) -> dict:
     return {}
 
 
+# Every line of the list of threads, for one reader. `threads` is what they may see (viewer.py), and what is counted in `main` belongs to such
+# a thread: the rule for those tables is that of their thread, and need not be gone through again for every message. What has a text or a name in
+# it is read through the reader's own views.
+THREAD_LINES = """
+SELECT t.*, u.name AS owner_name,
+  NOT EXISTS (SELECT 1 FROM members m JOIN users o ON o.id=m.user_id AND o.status='active' WHERE m.namespace_id=t.namespace_id AND m.user_id=t.owner_id) AS owner_left,
+  (SELECT COUNT(*) FROM main.agents a WHERE a.thread_id=t.id AND a.status IN ('running','queued')) AS active_agents,
+  (SELECT COUNT(*) FROM main.missions i WHERE i.thread_id=t.id AND i.status IN ('queued','running')) AS open_missions,
+  (SELECT COUNT(*) FROM main.messages q WHERE q.thread_id=t.id AND q.role='agent' AND q.question_status='open') AS open_questions,
+  (SELECT COUNT(*) FROM main.messages n WHERE n.thread_id=t.id AND n.role='agent' AND n.seq > COALESCE((SELECT r.seq FROM thread_reads r WHERE r.user_id=?1 AND r.thread_id=t.id), 0)) AS unread,
+  l.role AS last_role, l.content AS last_content, l.created_at AS last_at
+FROM threads t LEFT JOIN users u ON u.id=t.owner_id
+LEFT JOIN messages l ON l.id=(SELECT x.id FROM main.messages x WHERE x.thread_id=t.id AND x.role != 'notice' ORDER BY x.seq DESC LIMIT 1)
+WHERE t.archived=?2 ORDER BY t.updated_at DESC"""
+
+
 class Store(MemoryMixin):
     def __init__(self, db: DB, events: Events):
         self.db = db
@@ -200,6 +216,17 @@ class Store(MemoryMixin):
             raise NotFound(f"thread {thread_id} not found")
         return row
 
+    def thread_lines(self, archived: bool = False) -> list[dict]:
+        """The list of threads as its reader sees it, the latest first: `thread_obj` of each, asked for all at once. Eight questions for each
+        thread held everybody else up for a tenth of a second at a few hundred threads (docs/SCALE.md)."""
+        try:
+            rows = self.db.all(THREAD_LINES, self.reader, int(archived))
+        except KMSUnavailable:
+            raise
+        except CryptoError:                 # one of them is damaged: which, only asking for each can tell
+            return [self.thread_line(r["id"]) for r in self.db.all("SELECT id FROM threads WHERE archived=? ORDER BY updated_at DESC", int(archived))]
+        return [self._thread(r, r, {"role": r["last_role"], "content": r["last_content"], "created_at": r["last_at"]} if r["last_role"] else None) for r in rows]
+
     def thread_line(self, thread_id: str) -> dict:
         """`thread_obj` for the list of threads, which one that is damaged must not take from everybody."""
         try:
@@ -220,15 +247,23 @@ class Store(MemoryMixin):
         open_missions = self.db.val("SELECT COUNT(*) FROM missions WHERE thread_id=? AND status IN ('queued','running')", tid)
         last = self.db.one("SELECT role, content, created_at FROM messages WHERE thread_id=? AND role != 'notice' "
                            "ORDER BY seq DESC LIMIT 1", tid)
+        return self._thread(row, {
+            "owner_name": self.db.val("SELECT name FROM users WHERE id=?", row["owner_id"]), "owner_left": self.ownerless(tid), "active_agents": active,
+            "open_missions": open_missions, "open_questions": len(self.open_questions(tid)), **self._unread(tid)}, last)
+
+    @staticmethod
+    def _thread(row: dict, about: dict, last: dict | None) -> dict:
+        """`about`: what is counted for it; `unread` only where there is a reader."""
+        active, open_missions = about["active_agents"], about["open_missions"]
         return {
-            "id": tid, "namespace_id": row["namespace_id"],
-            "owner": {"id": row["owner_id"], "name": self.db.val("SELECT name FROM users WHERE id=?", row["owner_id"]), "left": self.ownerless(tid)},
+            "id": row["id"], "namespace_id": row["namespace_id"],
+            "owner": {"id": row["owner_id"], "name": about["owner_name"], "left": bool(about["owner_left"])},
             "title": row["title"], "created_at": row["created_at"], "updated_at": row["updated_at"],
             "archived": bool(row["archived"]), "lead_agent_id": row["lead_agent_id"],
             "settings": json.loads(row["settings"]),
             "state": "working" if active else ("waiting" if open_missions else "idle"),
-            **self._unread(tid), "open_missions": open_missions, "active_agents": active,
-            "open_questions": len(self.open_questions(tid)),      # questions from the lead that the user has not answered
+            **({"unread": about["unread"]} if "unread" in about else {}), "open_missions": open_missions, "active_agents": active,
+            "open_questions": about["open_questions"],      # questions from the lead that the user has not answered
             "last_message": {"role": last["role"], "preview": " ".join(last["content"].split())[:160],
                              "created_at": last["created_at"]} if last else None,
         }
@@ -482,14 +517,34 @@ class Store(MemoryMixin):
         row = self.db.one("SELECT seq, content, meta FROM transcript WHERE agent_id=? AND role='compaction' ORDER BY seq DESC LIMIT 1", agent_id)
         return {"seq": row["seq"], "content": json.loads(row["content"]), **json.loads(row["meta"])} if row else None
 
-    def transcript_messages(self, agent_id: str, before: int | None = None) -> list[dict]:
+    def transcript_messages(self, agent_id: str, before: int | None = None, kept: list[tuple[int, str, str]] | None = None) -> list[dict]:
         """What the model is sent: the latest summary, if there is one, and every row after what it covers. The same rows give
-        the same messages every time, which the prompt cache and the thinking in them depend on. `before`: only rows up to there."""
+        the same messages every time, which the prompt cache and the thinking in them depend on. `before`: only rows up to there. `kept`: what this gave for the last call of
+        the same turn, which is brought up to date, so that a long history is not decrypted again for every call."""
+        had = list(kept or ())
+        if kept is not None:
+            kept.clear()                        # whatever fails from here on, nothing old is left
         summary = self.last_summary(agent_id)
+        if kept is not None and before is None:
+            kept += self._go_on(agent_id, summary["through"] if summary else 0, had)
+            head = [{"role": "assistant", "content": summary["content"]}] if summary else []
+            return head + [{"role": role, "content": json.loads(text)} for _, role, text in kept]
         rows = self.db.all("SELECT role, content FROM transcript WHERE agent_id=? AND seq > ? AND seq < ? AND role != 'compaction' ORDER BY seq",
                            agent_id, summary["through"] if summary else 0, before if before is not None else 1 << 62)
         head = [{"role": "assistant", "content": summary["content"]}] if summary else []
         return head + [{"role": r["role"], "content": json.loads(r["content"])} for r in rows]
+
+    def _go_on(self, agent_id: str, after: int, had: list[tuple[int, str, str]]) -> list[tuple[int, str, str]]:
+        """The rows (seq, role, content) after `after`, of which `had` are known. Rows are only ever added while an agent is at work. If that is not all
+        that happened, or there is no new row, which would show that its key is still there, all are read again."""
+        def read(since: int) -> list[tuple[int, str, str]]:
+            return [(r["seq"], r["role"], r["content"]) for r in self.db.all(
+                "SELECT seq, role, content FROM transcript WHERE agent_id=? AND seq > ? AND role != 'compaction' ORDER BY seq", agent_id, since)]
+        old = [r for r in had if r[0] > after]
+        new = read(old[-1][0]) if old else []
+        there = self.db.val("SELECT (SELECT COUNT(*) FROM main.transcript WHERE agent_id=?1 AND seq > ?2) "
+                            "- (SELECT COUNT(*) FROM main.transcript WHERE agent_id=?1 AND seq > ?2 AND role='compaction')", agent_id, after)
+        return old + new if new and len(old) + len(new) == there else read(after)
 
     # ------------------------------------------------------------------ missions / tasks / bus
     def mission_row(self, mission_id: str) -> dict:

@@ -187,12 +187,12 @@ after on the same machine within minutes:
 
 In order of what they would save, from the measurements:
 
-1. **Keep a turn's transcript in memory between its calls** (encrypted: up to 13% of wall time). The rows of a turn only grow
-   while it runs, so the second and later calls need to read and decrypt only the new rows. Not done here because what is
-   kept has to be dropped wherever rows are deleted or the namespace is set aside (`sealing.py`, `rekey.py`, deleting a
-   thread), which deserves its own change and tests.
-2. **The thread list in a few queries** instead of eight per thread, and global activity likewise: what holds the loop longest
-   when people open the app.
+1. **A turn's transcript is kept between its calls** (done, `store._go_on`): on an encrypted install the second and later calls of a turn decrypt
+   only the new rows. Kept for one turn at most, and dropped when a row is gone or a key is. At 200 agents with the SDK, CPU went from 80% to
+   73%; 300 agents are too many (98%, and a third of a second between calls).
+2. **Global activity in a few queries**, as the thread list is since these measurements (`store.THREAD_LINES`: one query for all, where it was
+   eight for each thread; 400 threads take 11 ms instead of 25 plain, 20 instead of 36 encrypted). These hold the loop longest when
+   people open the app.
 3. **Fewer kept events.** `agent.updated` is written as a row each time an agent's activity line changes ("thinking", "calling
    fs_write", ...), several times a call. Keeping only the last per agent, or sending activity as an ephemeral event, would take
    most of `events.emit`'s 3-6%.

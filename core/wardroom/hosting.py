@@ -78,9 +78,12 @@ class Hosting:
     # ------------------------------------------------------------------ whether there is any
     async def why_not(self) -> str:
         """Why nothing can be hosted here, or ""."""
+        return self.why(await self.app.stoa.health()) if self.cfg.apps_url or not self.shared else NO_ADDRESS
+
+    def why(self, health: dict | None) -> str:
+        """The same, for who has asked the app host already. Where it is not running, Windows takes two seconds to say so."""
         if self.shared and not self.cfg.apps_url:
             return NO_ADDRESS
-        health = await self.app.stoa.health()
         if not health:
             return "The app host (Stoa) is not running."
         if self.shared and health.get("apps_url") != self.cfg.apps_url:

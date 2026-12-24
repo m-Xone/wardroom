@@ -112,6 +112,7 @@ class Runtime:
         self.locked: str | None = None          # why nothing can be decrypted at the moment
         self.at_rest: set[str] = set()          # agents in `turns` whose session is only being summarised
         self.claimed: dict[str, list[int]] = {}         # what an agent took from its queue and has not written down yet
+        self._kept: dict[str, list[tuple[int, str, str]]] = {}     # agent -> what store.transcript_messages keeps for its turn; only where it is encrypted
         self.turn_seats: dict[str, tuple[str, str | None]] = {}          # role and user of each agent in `turns`
         # Of each credential (own_keys.py: a user's id, or ORGANIZATION), so that what is wrong with one stops nobody who uses another.
         self.outages: dict[str, dict] = {}      # {kind, detail, since, probes, next_probe} while the model API is down for it
@@ -397,6 +398,7 @@ class Runtime:
             if self.app.db.seal:
                 thread = self.app.db.val("SELECT thread_id FROM agents WHERE id=?", agent_id)
                 await self.app.db.seal.warm([self.store.namespace_of(thread), *filter(None, [self.app.keys.whose(self.store.owner_of(thread))])] if thread else [])
+                self._kept[agent_id] = []          # its history, decrypted, until the turn is over
             await (work or self._turn)(agent_id)
         except asyncio.CancelledError:
             if self._resting(agent_id):
@@ -418,6 +420,8 @@ class Runtime:
             except Exception:
                 pass
             self._give_up_task(agent_id, f"an internal error stopped this agent: {e}")
+        finally:
+            self._kept.pop(agent_id, None)
 
     def _repair(self, agent_id: str) -> None:
         last = self.app.db.one("SELECT role, content FROM transcript WHERE agent_id=? ORDER BY seq DESC LIMIT 1", agent_id)
@@ -532,7 +536,7 @@ class Runtime:
             model=agent["model"], effort=agent["effort"],
             system=prompts.system_blocks(agent["role"]),
             tools=self._tool_lists["lead" if agent["role"] == "lead" else "crew"],
-            messages=self.store.transcript_messages(agent["id"]),
+            messages=self.store.transcript_messages(agent["id"], kept=self._kept.get(agent["id"])),
             tail_ttl=self.tail_ttl(agent["role"]),
             kept=(self.store.last_summary(agent["id"]) or {}).get("kept", 0),
             credential=self.app.keys.credential(self.store.owner_of(agent["thread_id"])),
