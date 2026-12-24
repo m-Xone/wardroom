@@ -34,7 +34,7 @@ class Office:
     """An install that people share, with a clock."""
 
     def __init__(self, tmp_path):
-        self.tmp, self.time = tmp_path, time.time()
+        self.tmp, self.time = tmp_path, int(time.time()) + 0.0005       # what is written down is cut to the millisecond: three hours are then always a little more
         self.app = self.open()
 
     def open(self) -> App:
