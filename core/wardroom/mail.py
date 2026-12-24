@@ -12,12 +12,13 @@ it never has the password in it.
 from __future__ import annotations
 
 import ipaddress
+import re
 import smtplib
 import socket
 import ssl
 from dataclasses import dataclass
 from email.message import EmailMessage
-from email.utils import formatdate, make_msgid
+from email.utils import formatdate, make_msgid, parseaddr
 from pathlib import Path
 from typing import Mapping
 
@@ -35,20 +36,27 @@ class Mailer:
     ca_file: Path | None = None
     timeout: float = 20.0
 
+    @property
+    def domain(self) -> str:
+        """What Wardroom calls itself to the server. Left to itself the library looks up this machine's full name for every mail,
+        which takes half a minute where no name server knows it."""
+        domain = parseaddr(self.sender)[1].rpartition("@")[2]
+        return domain if re.fullmatch(r"[A-Za-z0-9.-]+", domain) else "localhost"
+
     def send(self, to: str, subject: str, text: str) -> None:
         """Raises MailFailed with what to tell people."""
         if not to or "\n" in to or "\r" in to or "@" not in to:
             raise MailFailed("there is no usable email address for this person")
         msg = EmailMessage()
         msg["From"], msg["To"], msg["Subject"] = self.sender, to, subject
-        msg["Date"], msg["Message-ID"] = formatdate(localtime=False), make_msgid(domain=self.sender.rpartition("@")[2] or None)
+        msg["Date"], msg["Message-ID"] = formatdate(localtime=False), make_msgid(domain=self.domain)
         msg.set_content(text)
         context = ssl.create_default_context(cafile=str(self.ca_file) if self.ca_file else None)
         try:
             if self.security == "tls":
-                server: smtplib.SMTP = smtplib.SMTP_SSL(self.host, self.port, timeout=self.timeout, context=context)
+                server: smtplib.SMTP = smtplib.SMTP_SSL(self.host, self.port, self.domain, timeout=self.timeout, context=context)
             else:
-                server = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
+                server = smtplib.SMTP(self.host, self.port, self.domain, timeout=self.timeout)
             with server:
                 if self.security == "starttls":
                     server.starttls(context=context)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import socket
 import sys
 from pathlib import Path
 
@@ -11,6 +12,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# The app host looks up the name of its machine at every trial of its walls (stoa/walls.py). Where no name server knows that
+# name, as on GitHub's Macs, it takes 35 seconds each time, and the tests of hosted apps half an hour.
+socket.gethostname = lambda: "localhost"
 
 
 @pytest.hookimpl(tryfirst=True)

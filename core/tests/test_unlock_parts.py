@@ -158,7 +158,7 @@ class FakeSMTP(socketserver.ThreadingTCPServer):
     allow_reuse_address, daemon_threads = True, True
 
     def __init__(self):
-        self.mails, self.refuse = [], False
+        self.mails, self.refuse, self.hello = [], False, []
         super().__init__(("127.0.0.1", 0), self.Handler)
 
     class Handler(socketserver.StreamRequestHandler):
@@ -177,6 +177,7 @@ class FakeSMTP(socketserver.ThreadingTCPServer):
                     continue
                 verb = line[:4].upper()
                 if verb == "EHLO":
+                    server.hello.append(line[5:])
                     self.wfile.write(b"250-fake\r\n250 8BITMIME\r\n")
                 elif verb == "RCPT" and server.refuse:
                     self.wfile.write(b"550 no such person\r\n")
@@ -202,11 +203,16 @@ def smtp():
     server.server_close()
 
 
-def test_mail_goes_out_and_a_failure_is_a_sentence(smtp):
+def test_mail_goes_out_and_a_failure_is_a_sentence(smtp, monkeypatch):
+    def look_up(*_):
+        raise AssertionError("the name of this machine was looked up, which takes half a minute where no name server knows it")
+    monkeypatch.setattr(socket, "getfqdn", look_up)
     sender = mail.from_environment({"WARDROOM_SMTP_HOST": "127.0.0.1", "WARDROOM_SMTP_PORT": str(smtp.server_address[1]), "WARDROOM_SMTP_SECURITY": "none",
                                     "WARDROOM_SMTP_FROM": "wardroom@example.org"})
     sender.send("ann@example.org", "Hello", "What was read: nothing.")
     assert len(smtp.mails) == 1 and "ann@example.org" in smtp.mails[0]["to"][0] and "What was read" in smtp.mails[0]["data"]
+    assert smtp.hello == ["example.org"]
+    assert [mail.Mailer("h", s).domain for s in ("Wardroom <w@mail.example.org>", "w@bücher.example")] == ["mail.example.org", "localhost"]
     smtp.refuse = True
     with pytest.raises(mail.MailFailed, match="refused the address ann@example.org"):
         sender.send("ann@example.org", "Hello", "x")
