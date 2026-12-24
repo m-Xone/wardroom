@@ -841,7 +841,7 @@ def create_app(cfg: Config) -> FastAPI:
     # ---------------------------------------------------------------- settings & system
     async def settings_obj(user: dict) -> dict:
         health = await core.stoa.health()
-        why = await core.hosting.why_not() if cfg.oidc else ""
+        why = core.hosting.why(health) if cfg.oidc else ""
         limits, admin = core.store.limits(user["id"]), user["role"] == "admin"
         shared = core.store.several_users()
         if not shared:             # rules between users mean nothing to the only one

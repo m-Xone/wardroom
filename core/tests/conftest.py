@@ -6,6 +6,8 @@ for the next one. Both are made true here, for every test, rather than left to e
 """
 from __future__ import annotations
 
+import asyncio.proactor_events
+import asyncio.selector_events
 import socket
 import sys
 from pathlib import Path
@@ -19,6 +21,22 @@ from wardroom import api, procenv  # noqa: E402
 # The app host looks up the name of its machine at every trial of its walls (stoa/walls.py). Where no name server knows that
 # name, as on GitHub's Macs, it takes 35 seconds each time, and the tests of hosted apps half an hour.
 socket.gethostname = lambda: "localhost"
+
+
+def _refuse_at_once(loop: type) -> None:
+    """Most tests say that the app host is at port 1, where nothing listens. Windows tries again for two seconds before it says that a
+    connection is refused, 700 times in all of them. test_hosting.py has a host that is stopped, at a port that was in use."""
+    connect = loop.sock_connect
+
+    async def sock_connect(self, sock, address):
+        if address[:2] == ("127.0.0.1", 1):
+            raise ConnectionRefusedError("nothing listens at port 1")
+        return await connect(self, sock, address)
+    loop.sock_connect = sock_connect
+
+
+_refuse_at_once(asyncio.selector_events.BaseSelectorEventLoop)
+_refuse_at_once(asyncio.proactor_events.BaseProactorEventLoop)
 
 
 @pytest.fixture(scope="session")
