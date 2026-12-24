@@ -45,11 +45,13 @@ class App:
         self.started = time.time()
         cfg.home.mkdir(parents=True, exist_ok=True)
         cfg.threads_dir.mkdir(parents=True, exist_ok=True)
-        self.db = DB(cfg.db_path)
+        if cfg.encryption and cfg.database_url:         # config.py says so first; nothing is ever written there that somebody believes to be encrypted
+            raise DatabaseError("Wardroom cannot encrypt what it keeps on a PostgreSQL server yet.")
+        self.db = DB(cfg.db_path, cfg.database_url, cfg.database_password_file)
         try:
-            seal = open_seal(self.db.conn, cfg.home, cfg.encryption)
+            seal = None if self.db.server else open_seal(self.db.conn, cfg.home, cfg.encryption)
         except BaseException:
-            self.db.conn.close()
+            self.db.close()
             raise
         if seal:
             self.db.use(seal)
@@ -95,7 +97,7 @@ class App:
             self.db.run("UPDATE users SET status='active' WHERE status='aside'")
         elif self.db.get_setting("shared"):
             if not self.cfg.leave_shared:
-                self.db.conn.close()
+                self.db.close()
                 raise DatabaseError("This is the database of a shared install, and WARDROOM_OIDC_ISSUER is not set. Set it as it was. To use the "
                                     "database for a local install from now on, start once with WARDROOM_LEAVE_SHARED=1: everybody's threads but "
                                     "the local user's are set aside.")

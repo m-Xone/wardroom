@@ -264,6 +264,7 @@ def test_on_an_encrypted_install_nothing_readable_reaches_the_disk_and_the_index
     ring.release()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("found", [8, 11])
 @pytest.mark.parametrize("encrypted", [False, True], ids=["plain", "encrypted"])
 def test_a_database_with_summaries_is_not_opened_by_an_older_version(tmp_path, monkeypatch, found, encrypted):

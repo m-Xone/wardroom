@@ -71,7 +71,8 @@ class Namespaces:
             raise ValueError("a namespace keeps at least one manager: make somebody else one first")
         with self.db.tx():
             if not self._role(namespace_id, user_id):          # what was said before they came is not news to them
-                self.db.run("INSERT OR REPLACE INTO thread_reads (user_id, thread_id, seq) SELECT ?, id, msg_seq FROM main.threads WHERE namespace_id=?", user_id, namespace_id)
+                self.db.run("INSERT INTO thread_reads (user_id, thread_id, seq) SELECT ?, id, msg_seq FROM main.threads WHERE namespace_id=? "
+                            "ON CONFLICT (user_id, thread_id) DO UPDATE SET seq=excluded.seq", user_id, namespace_id)
             self.db.run("INSERT INTO members (namespace_id, user_id, role, added_at) VALUES (?, ?, ?, ?) "
                         "ON CONFLICT(namespace_id, user_id) DO UPDATE SET role=excluded.role", namespace_id, user_id, role, now())
         self._changed(namespace_id)

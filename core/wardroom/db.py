@@ -1,4 +1,5 @@
-"""SQLite store. One connection, WAL, used only from the event-loop thread.
+"""The store. SQLite with one connection, WAL, used only from the event-loop thread; or a PostgreSQL server, which postgres.py makes
+understand what is written here for SQLite.
 
 Everything durable lives here: threads, the human-visible conversation, every agent's private transcript
 (append-only, replayed verbatim to the model so prompt caches and thinking blocks stay valid), every
@@ -15,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
-from . import state_columns, upgrade, watch_tables
+from . import postgres, state_columns, upgrade, watch_tables
 
 if TYPE_CHECKING:
     from .sealing import Seal
@@ -300,9 +301,15 @@ WRITES = re.compile(r"\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\
 
 
 class DB:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, url: str = "", password_file: str = ""):
+        """`url`: of a database on a PostgreSQL server, instead of the file (config.py)."""
         self.seal: Seal | None = None
+        self.server: postgres.Server | None = None
+        self._depth = 0
         path.parent.mkdir(parents=True, exist_ok=True)
+        if url:
+            self._open_server(url, password_file)
+            return
         self.conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         try:
@@ -316,7 +323,32 @@ class DB:
             self.conn.close()
             raise
         upgrade.forget_old_copies(path)
-        self._depth = 0
+
+    def _open_server(self, url: str, password_file: str) -> None:
+        self.server = postgres.Server(url, password_file)
+        self.conn = self.server.engine()
+        try:
+            self.server.bring_up_to_date(self.conn, self._migrate, upgrade.VERSION)
+            for name, spec in LOOKUPS.items():
+                self.conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {spec}")
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self.conn.close()
+        if self.server is not None:
+            self.server.close()
+
+    def tables(self) -> list[str]:
+        if self.server is not None:
+            return self.server.tables(self.conn)
+        return [r[0] for r in self.conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'").fetchall() if not r[0].startswith("sqlite_")]
+
+    def _columns(self, table: str) -> set[str]:
+        if self.server is not None:
+            return postgres.columns(self.conn, table)
+        return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
     def use(self, seal: "Seal") -> None:
         """From here on content is encrypted in the database, and nobody above this class sees that (sealing.py)."""
@@ -346,6 +378,10 @@ class DB:
                 self.conn.execute(statement)
                 statement = ""
         self._add_columns()
+        if self.server is not None and found == 0:         # there is nothing from before: no older Wardroom used a server
+            self._give_everything_to_the_local_user()
+            self._give_everyone_a_namespace()
+            return
         if found < 1:
             self._fill_state_columns()
         if found < 2:
@@ -396,7 +432,7 @@ class DB:
 
     def _make_unread_personal(self) -> None:
         """How much of a thread is unread was the thread's. Everybody in its namespace starts with what that was."""
-        if "unread" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(threads)").fetchall()}:
+        if "unread" not in self._columns("threads"):
             return
         for t in self.all("SELECT id, namespace_id, unread FROM threads"):
             read_to = self.val("SELECT seq FROM messages WHERE thread_id=? AND role='agent' ORDER BY seq DESC LIMIT 1 OFFSET ?", t["id"], t["unread"])
@@ -406,7 +442,7 @@ class DB:
 
     def _say_who_paid(self) -> None:
         """Until now it was always the organization's credential. A primary key is changed by making the table again."""
-        if "paid_by" in {r["name"] for r in self.conn.execute("PRAGMA table_info(usage_daily)").fetchall()}:
+        if "paid_by" in self._columns("usage_daily"):
             return
         self.run("ALTER TABLE usage_daily RENAME TO usage_daily_before")
         self.run(re.search(r"CREATE TABLE IF NOT EXISTS usage_daily .*?\)\);", SCHEMA, re.DOTALL)[0])
@@ -439,8 +475,7 @@ class DB:
 
     def _add_columns(self) -> None:
         """Additions to tables that already exist in older databases."""
-        def columns(table: str) -> set[str]:
-            return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        columns = self._columns
         if "data" not in columns("missions"):      # budget and hold state
             self.conn.execute("ALTER TABLE missions ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")
         # The memory hierarchy and family lineage (see lineage.py). Rows written before these columns existed
@@ -521,8 +556,8 @@ class DB:
 
     def _dict(self, row: sqlite3.Row) -> dict:
         out = dict(row)
-        if self.seal is not None:
-            out.pop("rowid", None)          # there only because of the view
+        if self.seal is not None or self.server is not None:
+            out.pop("rowid", None)          # there only because of the view, or because a server has none of its own
         return out
 
     def all(self, sql: str, *params: Any) -> list[dict]:
@@ -565,7 +600,10 @@ class DB:
             row = self.seal.close(table, row)
         cols = ", ".join(row)
         marks = ", ".join("?" for _ in row)
-        return self.conn.execute(f"INSERT INTO main.{table} ({cols}) VALUES ({marks})", tuple(row.values())).lastrowid or 0
+        sql = f"INSERT INTO main.{table} ({cols}) VALUES ({marks})"
+        if self.server is not None:
+            return self.conn.execute(f"{sql} RETURNING rowid", tuple(row.values())).fetchone()[0]
+        return self.conn.execute(sql, tuple(row.values())).lastrowid or 0
 
     def update(self, table: str, row_id: str, **fields: Any) -> None:
         if not fields:
@@ -600,5 +638,5 @@ class DB:
         """One model request, added to the user's day. `paid_by`: whose own API key it was made with, if any."""
         columns = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd")
         self.run(f"INSERT INTO usage_daily (user_id, day, model, paid_by, requests, {', '.join(columns)}) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?) "
-                 "ON CONFLICT(user_id, day, model, paid_by) DO UPDATE SET requests = requests + 1, "
-                 + ", ".join(f"{c} = {c} + excluded.{c}" for c in columns), user_id, today(), model, paid_by, *(used[c] for c in columns))
+                 "ON CONFLICT(user_id, day, model, paid_by) DO UPDATE SET requests = usage_daily.requests + 1, "
+                 + ", ".join(f"{c} = usage_daily.{c} + excluded.{c}" for c in columns), user_id, today(), model, paid_by, *(used[c] for c in columns))

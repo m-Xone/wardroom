@@ -78,6 +78,7 @@ def busy(tmp_path):
 
 
 # ------------------------------------------------------------------ the upgrade
+@pytest.mark.sqlite_only
 def test_an_old_database_is_copied_upgraded_and_reads_the_same(tmp_path, monkeypatch):
     monkeypatch.setenv("WARDROOM_ENCRYPTION", "off")                  # it compares what is in the file; test_sealing.py has the other case
     app, _ = busy(tmp_path)
@@ -99,6 +100,7 @@ def test_an_old_database_is_copied_upgraded_and_reads_the_same(tmp_path, monkeyp
     assert len(list((path.parent / "backups").iterdir())) == 1
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("encrypted", [False, True])
 def test_a_database_from_before_hosted_apps_gets_room_for_them(tmp_path, encrypted):
     from wardroom import config, sealing
@@ -131,12 +133,14 @@ def test_a_database_from_before_hosted_apps_gets_room_for_them(tmp_path, encrypt
     close(app)
 
 
+@pytest.mark.sqlite_only
 def test_a_new_database_is_at_the_present_version_and_needs_no_copy(tmp_path):
     db = DB(tmp_path / "wardroom.db")
     assert upgrade.version_of(db.conn) == upgrade.VERSION and not (tmp_path / "backups").exists()
     db.conn.close()
 
 
+@pytest.mark.sqlite_only
 def test_a_database_of_version_12_gets_the_notices_of_supervised_access_directly(tmp_path):
     """Versions 13 and 14 are other branches' (upgrade.py). Whichever comes first, a database from before them all goes straight to this one."""
     path = tmp_path / "wardroom.db"
@@ -152,6 +156,7 @@ def test_a_database_of_version_12_gets_the_notices_of_supervised_access_directly
     db.conn.close()
 
 
+@pytest.mark.sqlite_only
 def test_a_failed_upgrade_leaves_everything_as_it_was(tmp_path, monkeypatch):
     app, _ = busy(tmp_path)
     path = app.cfg.db_path
@@ -170,6 +175,7 @@ def test_a_failed_upgrade_leaves_everything_as_it_was(tmp_path, monkeypatch):
     assert upgrade.version_of(sqlite3.connect(path)) == upgrade.VERSION
 
 
+@pytest.mark.sqlite_only
 def test_without_room_for_a_copy_nothing_is_touched(tmp_path, monkeypatch):
     app, _ = busy(tmp_path)
     path = app.cfg.db_path
@@ -185,6 +191,7 @@ def test_without_room_for_a_copy_nothing_is_touched(tmp_path, monkeypatch):
     assert dump(path) == old
 
 
+@pytest.mark.sqlite_only
 def test_a_newer_database_is_refused_untouched(tmp_path):
     path = tmp_path / "wardroom.db"
     DB(path).conn.close()
@@ -209,6 +216,7 @@ def test_the_service_says_so_without_a_traceback(tmp_path):
     assert done.returncode == 4 and "newer Wardroom" in done.stderr and "Traceback" not in done.stderr
 
 
+@pytest.mark.sqlite_only
 def test_copies_go_after_thirty_days(tmp_path):
     path = tmp_path / "wardroom.db"
     folder = tmp_path / "backups"
@@ -221,6 +229,7 @@ def test_copies_go_after_thirty_days(tmp_path):
 
 
 # ------------------------------------------------------------------ going back
+@pytest.mark.sqlite_only
 def test_restore_brings_a_copy_back_and_keeps_what_was_there(tmp_path, capsys):
     app, c = busy(tmp_path)
     path = app.cfg.db_path
@@ -232,6 +241,8 @@ def test_restore_brings_a_copy_back_and_keeps_what_was_there(tmp_path, capsys):
     app.db.conn.close()
     ctx = context(tmp_path, WARDROOM_HOME=str(path.parent), WARDROOM_PORT="1")
     since = dump(path)
+    with pytest.raises(ctl.LauncherError, match="PostgreSQL server"):
+        ctl.cmd_restore(replace(ctx, env={**ctx.env, "WARDROOM_DATABASE_URL": "postgresql://w@localhost/w"}))
     assert ctl.cmd_restore(ctx) == 0
     name = re.search(r"wardroom-v0-\S+\.db", capsys.readouterr().out)[0]
     with pytest.raises(ctl.LauncherError, match="no copy named"):
@@ -248,6 +259,7 @@ def test_restore_brings_a_copy_back_and_keeps_what_was_there(tmp_path, capsys):
     assert ctl.cmd_restore(ctx, kept[0].name) == 0 and dump(path) == since          # and so it can be undone
 
 
+@pytest.mark.sqlite_only
 def test_restore_over_a_damaged_database_sets_it_aside(tmp_path):
     app, _ = busy(tmp_path)
     path = app.cfg.db_path
@@ -306,7 +318,7 @@ def test_text_that_looks_like_state_is_not_taken_for_it(tmp_path):
 
 def test_no_query_looks_for_state_inside_json():
     """`LIKE` is for searching what people and agents wrote; one-time upgrade code apart, nothing else may use it."""
-    allowed = {("memory.py", "m.content LIKE"), ("recall.py", "content LIKE"), ("db.py", "UPDATE transcript SET opens_turn")}
+    allowed = {("memory.py", "m.content LIKE"), ("recall.py", "content LIKE"), ("db.py", "UPDATE transcript SET opens_turn"), ("postgres.py", "ILIKE")}
     for path in CORE.glob("*.py"):
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if re.search(r"\bLIKE\b|json_extract|json_each|\bGLOB\b", line):

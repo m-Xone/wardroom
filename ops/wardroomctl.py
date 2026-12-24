@@ -1306,6 +1306,8 @@ def copy_database(source: Path, target: Path) -> None:
 
 
 def cmd_restore(ctx: Context, name: str | None = None) -> int:
+    if ctx.env.get("WARDROOM_DATABASE_URL"):         # the file here is not what Wardroom uses
+        raise LauncherError("Wardroom's database is on a PostgreSQL server (WARDROOM_DATABASE_URL). Nothing here was changed: go back to a backup of that server, with its own tools.")
     copies = database_copies(ctx)
     if not name:
         if not copies:

@@ -8,6 +8,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom.store import DEFAULT_LIMITS  # noqa: E402
@@ -311,6 +313,7 @@ def test_usage_is_added_up_by_user_day_and_model(tmp_path):
 
 
 # ------------------------------------------------------------------ installs from before
+@pytest.mark.sqlite_only
 def test_the_settings_and_usage_of_an_older_install_become_the_local_users(tmp_path):
     path = tmp_path / "wardroom.db"
     db = DB(path)

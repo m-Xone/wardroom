@@ -1130,6 +1130,7 @@ def test_when_somebodys_data_is_destroyed_what_was_found_goes_too(tmp_path):
     close(app)
 
 
+@pytest.mark.sqlite_only
 def test_a_database_of_version_11_gets_the_tables(tmp_path):
     app = make_app(tmp_path)
     c = crew(app)

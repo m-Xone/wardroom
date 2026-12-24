@@ -508,8 +508,8 @@ class Store(MemoryMixin):
 
     def wakeable_agents(self) -> list[str]:
         return [r["agent_id"] for r in self.db.all(
-            "SELECT DISTINCT i.agent_id FROM inbox i JOIN agents a ON a.id = i.agent_id WHERE i.delivered_at IS NULL "
-            "AND i.wake=1 AND i.available_at <= ? AND a.status != 'retired' ORDER BY i.id", now())]
+            "SELECT i.agent_id FROM inbox i JOIN agents a ON a.id = i.agent_id WHERE i.delivered_at IS NULL "
+            "AND i.wake=1 AND i.available_at <= ? AND a.status != 'retired' GROUP BY i.agent_id ORDER BY MIN(i.id)", now())]
 
     # ------------------------------------------------------------------ transcripts
     def append_transcript(self, agent_id: str, role: str, content: Any, meta: dict | None = None) -> dict:

@@ -113,6 +113,7 @@ def test_an_edit_must_leave_a_valid_item(tmp_path):
     assert (plain["kind"], plain["role"]) == ("memory", None)
 
 
+@pytest.mark.sqlite_only
 def test_a_database_from_the_previous_schema_is_migrated(tmp_path):
     path = tmp_path / "old" / "wardroom.db"
     path.parent.mkdir()

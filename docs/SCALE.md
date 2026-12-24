@@ -272,13 +272,31 @@ every worker.
    and `engine.py`, whose calls carry ids and plain values (poke, interrupt, a person's stop, retry, end turns). Still one
    process and SQLite. `test_engine.py` proves that nothing else touches `Runtime`, and runs every route on a thread's records
    with the runtime taken away. Still used directly by routes, and to be parted in step 8: the sandboxes, and hosted apps.
-4. `DB` on Postgres as well as SQLite: dialect, connection pool, the views as row-level security, CI on both. Plain installs only.
+4. `DB` on Postgres as well as SQLite (done: `postgres.py`): dialect, the views as row-level security, CI on both. Plain installs only. Not a
+   pool but two connections, the engine's and one that all readers take turns on: everything still asks from one thread.
 5. Encryption on Postgres: decrypting after the fetch, searching content in the process, the key store in tables.
 6. Events through `LISTEN/NOTIFY`, deltas from workers. With one worker and several web processes this already gives a web
    tier that can restart without stopping agents.
 7. Leases, fencing and global limits: several workers.
 8. Workspaces on volumes that follow the lease, sandboxes per node or as pods, the egress log in Postgres. Then the
    Kubernetes manifests.
+
+## On a PostgreSQL server
+
+The same load on SQLite and on PostgreSQL 17 on the same Mac, reached through a socket, neither waiting for the disk at a commit; plain, one
+person, calls of 2-6 s, 15 s a step, one run each:
+
+| Agents | | Calls, of what was possible | Time in the database | Loop delay p99 | Worst |
+|---|---|---|---|---|---|
+| 100 | SQLite | 98% | 8% | 12 ms | 24 ms |
+| 100 | Postgres | 99% | 24% | 49 ms | 60 ms |
+| 200 | SQLite | 96% | 9% | 13 ms | 36 ms |
+| 200 | Postgres | 95% | 30% | 48 ms | 64 ms |
+
+**One process gains nothing from a server; what it is for is several.** And the server has to be near: Wardroom asks about 97 small things of its
+database for each model call, 4,650 a second at 200 agents, one after the other on the event loop. On the same machine each takes 0.06 ms. Over
+a network with a round trip of 0.5 ms (calculated, not measured) that would be 2.3 s of waiting in every second, so the loop would be full at
+fewer than 100 agents. Before a server on another machine is recommended, there have to be fewer questions for each call, or several workers.
 
 ## What was not measured
 

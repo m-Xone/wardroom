@@ -16,6 +16,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import helpers_postgres  # noqa: E402
 from wardroom import api, procenv  # noqa: E402
 
 # The app host looks up the name of its machine at every trial of its walls (stoa/walls.py). Where no name server knows that
@@ -52,3 +55,34 @@ def _own_environment(monkeypatch, _no_claude_config):
     monkeypatch.setattr(api, "AUTH_REQUIRED", False)       # test_access.py turns it back on
     yield
     procenv.restore_all()       # runs before monkeypatch puts its own changes back
+
+
+# ---------------------------------------------------------------------------------------------- over a PostgreSQL server
+
+def pytest_configure(config) -> None:
+    config.addinivalue_line("markers", "sqlite_only: about the file that SQLite keeps, or something that needs it; not run over PostgreSQL")
+
+
+def pytest_collection_modifyitems(items) -> None:
+    if helpers_postgres.URL:
+        for item in items:
+            if item.get_closest_marker("sqlite_only"):
+                item.add_marker(pytest.mark.skip(reason="about SQLite"))
+
+
+@pytest.fixture(scope="session")
+def _databases():
+    if not helpers_postgres.URL:
+        yield None
+        return
+    databases = helpers_postgres.Databases()
+    helpers_postgres.take_over(databases)
+    yield databases
+    databases.end()
+
+
+@pytest.fixture(autouse=True)
+def _own_databases(_databases):
+    yield
+    if _databases is not None:
+        _databases.forget()

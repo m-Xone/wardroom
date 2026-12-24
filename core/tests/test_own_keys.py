@@ -669,6 +669,7 @@ async def test_usage_says_by_name_whose_credential_paid(here, tmp_path, caplog):
     assert {c["name"]: c["requests"] for c in fleet["by_credential"]} == {"Ann": 1, "The organization": 2}      # what was paid stays paid by whoever did
 
 
+@pytest.mark.sqlite_only
 def test_what_was_used_before_the_upgrade_was_the_organizations(tmp_path, monkeypatch):
     monkeypatch.setenv("WARDROOM_ENCRYPTION", "off")
     app = make_app(tmp_path)

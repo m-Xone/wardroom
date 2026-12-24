@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 import sys
 from contextlib import suppress
 from dataclasses import replace
@@ -15,7 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import api as api_module, config, routes as routes_module, viewer  # noqa: E402
-from wardroom.db import ADMINS, EVERYONE, LOCAL, now  # noqa: E402
+from wardroom.db import ADMINS, DB, EVERYONE, LOCAL, now  # noqa: E402
 from wardroom.routes import ADMIN, MEMBER, PUBLIC, RECORDS, STEWARD, USER  # noqa: E402
 
 from helpers_lineage import crew, http  # noqa: E402
@@ -126,11 +127,14 @@ class World:
         status, answer = self.loop.run_until_complete(go())
         return status, json.dumps(answer)
 
+    def reading(self, user: dict) -> viewer.ReadDB:
+        return viewer.reading(self.app.db, self.app.cfg.db_path, user)
+
     def rows(self, user: str) -> dict:
         """Everything of one user's in the database, asked of the database itself and not through the views."""
         tid, out = self.ids[user]["thread_id"], {}
-        for (table,) in self.app.db.conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'").fetchall():
-            columns = {r[1] for r in self.app.db.conn.execute(f"PRAGMA main.table_info({table})")}
+        for table in self.app.db.tables():
+            columns = self.app.db._columns(table)
             where = ("namespace_id=?1" if "namespace_id" in columns else "id=?1" if table == "namespaces" else "owner_id=?1" if "owner_id" in columns else "thread_id=?2" if "thread_id" in columns else
                      "agent_id IN (SELECT id FROM agents WHERE thread_id=?2)" if table == "transcript" else
                      "memory_id IN (SELECT id FROM memory WHERE namespace_id=?1)" if table == "memory_events" else
@@ -371,17 +375,20 @@ def test_an_event_has_to_say_who_it_is_for(world):
 
 # ------------------------------------------------------------------ what keeps it that way
 def test_every_table_has_a_rule_and_one_without_reads_as_empty(world):
-    tables = {r[0] for r in world.app.db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'") if not r[0].startswith("sqlite_")}
-    assert tables == set(viewer.RULES), "say in viewer.py whose rows these are"
+    assert set(world.app.db.tables()) == set(viewer.RULES), "say in viewer.py whose rows these are"
     world.app.db.conn.execute("CREATE TABLE later (id TEXT)")
     world.app.db.conn.execute("INSERT INTO later VALUES ('x')")
-    assert viewer.ReadDB(world.app.cfg.db_path, ANN).all("SELECT * FROM later") == []
+    if world.app.db.server:            # which gives nothing of a table it has not been told about, and learns of it when Wardroom starts
+        with pytest.raises(sqlite3.Error, match="permission denied"):
+            world.reading(ANN).all("SELECT * FROM later")
+        DB(world.app.cfg.db_path)
+    assert world.reading(ANN).all("SELECT * FROM later") == []
 
 
 def test_each_table_as_a_user_sees_it_holds_exactly_their_rows(world):
     """The views on their own, without the guard in front of them."""
     for user in (ANN, BOB):
-        db, rows = viewer.ReadDB(world.app.cfg.db_path, user, world.app.db.seal), world.rows(user["id"])
+        db, rows = world.reading(user), world.rows(user["id"])
         for table in rows:
             hidden = table in ("own_keys", "legal_holds", "unlock_tickets", "watch_decoys")              # which not even the one they are about sees this way
             assert rows[table] and sorted(map(str, db.all(f"SELECT * FROM {table}"))) == sorted(map(str, [] if hidden else rows[table])), table
@@ -394,13 +401,12 @@ def test_a_row_without_an_owner_is_nobodys(world):
 
 
 def test_a_users_connection_cannot_write(world):
-    import sqlite3
-    db = viewer.ReadDB(world.app.cfg.db_path, ANN)
+    db = world.reading(ANN)
     for sql in ("UPDATE main.threads SET title='x'", "DELETE FROM main.memory", "INSERT INTO main.settings VALUES ('a','1')", "DELETE FROM threads"):
         with pytest.raises(sqlite3.Error):
             db.all(sql)
     with pytest.raises(ValueError):
-        viewer.ReadDB(world.app.cfg.db_path, {"id": "x' OR '1'='1", "role": "admin"})
+        world.reading({"id": "x' OR '1'='1", "role": "admin"})
 
 
 def test_a_route_that_does_not_say_who_may_call_it_stops_the_service(world):

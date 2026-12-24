@@ -10,6 +10,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardroom import db as dbmod  # noqa: E402
@@ -282,6 +284,7 @@ def test_a_fault_in_the_feed_never_stops_the_work(tmp_path, monkeypatch):
     assert (row["status"], row["result"], row["attempt"], row["data"]) == ("failed", "And when the record itself breaks.", 2, before)
 
 
+@pytest.mark.sqlite_only
 def test_an_older_database_gains_the_columns(tmp_path):
     path = tmp_path / "old.db"
     conn = sqlite3.connect(path)

@@ -403,6 +403,7 @@ def test_two_peoples_threads_do_a_piece_of_work_together(tmp_path):
 
 
 # ------------------------------------------------------------------ installs from before
+@pytest.mark.sqlite_only
 def test_an_install_from_before_has_everything_in_the_private_namespace(tmp_path):
     app = make_app(tmp_path)
     c = crew(app)

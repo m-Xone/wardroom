@@ -21,6 +21,8 @@ from helpers_oidc import sync  # noqa: E402
 from test_shared import Browser  # noqa: E402
 from test_unlock import UNLOCK, UnlockBrowser, begin, beside, key, opened, setup  # noqa: E402
 
+pytestmark = pytest.mark.sqlite_only          # a database on a server cannot be encrypted yet
+
 WEB = Path(__file__).resolve().parents[2] / "web" / "js"
 
 
