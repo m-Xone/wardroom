@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +55,8 @@ class Config:
 
     @property
     def db_path(self) -> Path:
-        return self.home / "wardroom.db"
+        """With a database on a server: this worker's working copy of it (saving.py), and never the file of a local install."""
+        return self.home / "copy" / "wardroom.db" if self.database_url else self.home / "wardroom.db"
 
     @property
     def threads_dir(self) -> Path:
@@ -91,8 +92,14 @@ def load() -> Config:
     encryption = encryption_from(os.environ, shared=shared is not None)
     from .postgres import address
     database_url, database_password_file = address(os.environ)
+    key_database = address(os.environ, "WARDROOM_KEY_DATABASE")
+    if key_database[0] and not (database_url and encryption):
+        raise ValueError("WARDROOM_KEY_DATABASE_URL is for an encrypted install whose data is on a server: it also needs WARDROOM_DATABASE_URL and WARDROOM_ENCRYPTION.")
     if database_url and encryption:
-        raise ValueError("Wardroom cannot encrypt what it keeps on a PostgreSQL server yet. Unset WARDROOM_DATABASE_URL to use the encrypted database in the data folder.")
+        if not key_database[0]:
+            raise ValueError("With WARDROOM_DATABASE_URL and WARDROOM_ENCRYPTION, the keys belong on a server too, in a database of their own: set WARDROOM_KEY_DATABASE_URL. "
+                             "Without them nothing in the other database can be read.")
+        encryption = replace(encryption, key_database=key_database)
     stoa_url = env("STOA_URL", "http://127.0.0.1:7800").rstrip("/")
     return Config(
         home=home,

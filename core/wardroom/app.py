@@ -30,6 +30,7 @@ from .sandbox import Sandboxes
 from .stoa_client import Stoa
 from .sealing import open_seal
 from .store import Store
+from .saving import Copy
 from .upgrade import DatabaseError
 from .watch import SETTING as WATCH, Watch
 from .workspaces import Workspaces
@@ -45,13 +46,20 @@ class App:
         self.started = time.time()
         cfg.home.mkdir(parents=True, exist_ok=True)
         cfg.threads_dir.mkdir(parents=True, exist_ok=True)
-        if cfg.encryption and cfg.database_url:         # config.py says so first; nothing is ever written there that somebody believes to be encrypted
-            raise DatabaseError("Wardroom cannot encrypt what it keeps on a PostgreSQL server yet.")
-        self.db = DB(cfg.db_path, cfg.database_url, cfg.database_password_file)
+        if cfg.encryption and cfg.database_url and not cfg.encryption.key_database:          # config.py says so first
+            raise DatabaseError("The keys of data on a server have to be on one as well.")
+        self.copy = Copy(cfg.db_path, cfg.database_url, cfg.database_password_file) if cfg.database_url else None         # of what is on a server
+        self.db = DB(cfg.db_path)
         try:
+            if self.copy:
+                self.copy.begin(self.db, cfg.encryption is not None)
             seal = None if self.db.server else open_seal(self.db.conn, cfg.home, cfg.encryption)
+            if self.copy:
+                self.copy.start()
         except BaseException:
             self.db.close()
+            if self.copy:
+                self.copy.give_up()
             raise
         if seal:
             self.db.use(seal)
@@ -88,6 +96,7 @@ class App:
         self._runner: asyncio.Task | None = None
         self._host: asyncio.Task | None = None
         self._carer: asyncio.Task | None = None
+        self._copier: asyncio.Task | None = None
 
     def _same_kind_of_install(self) -> None:
         """A setting that got lost must not quietly turn a shared install into a local one, where agents of everybody go
@@ -105,6 +114,8 @@ class App:
             self.db.run("DELETE FROM settings WHERE key='shared'")
 
     async def start(self) -> None:
+        if self.copy:
+            self._copier = asyncio.create_task(self.copy.watch())
         self.endpoint.ensure()             # the user's variables are in the process before the first model call
         await self.sandboxes.start()       # know the sandbox tier before the first agent is told about it
         self._runner = asyncio.create_task(self.runtime.run())
@@ -128,6 +139,11 @@ class App:
             self._host.cancel()
             await asyncio.gather(self._host, return_exceptions=True)
         await self.stoa.close()
+        if self.copy:
+            if self._copier:
+                self._copier.cancel()
+                await asyncio.gather(self._copier, return_exceptions=True)
+            await asyncio.to_thread(self.copy.end)
         self.endpoint.close()              # the process environment is as the service was started
 
     # ------------------------------------------------------------------ conversation entry point
@@ -453,13 +469,15 @@ class App:
                 tell(thread_id)
             except (CryptoError, NotFound) as e:
                 self.log.error("deleting %s, whoever waited for it could not be told: %s", thread_id, e)
+        if self.db.seal:                 # first, and while the key database is away not at all: cut off after this, the next start deletes the rest
+            self.db.seal.forget_thread(namespace, thread_id)
         with self.db.tx():
             drop_thread(self.db.conn, thread_id)
             self.db.forget()
         self.history.forget(agent_ids)
         self.provider.forget_sessions(agent_ids)
         if self.db.seal:                 # at once: whatever is still said about it belongs to nobody, and is under no key of its own
-            self.db.seal.forget_thread(namespace, thread_id)
+            self.db.seal._namespaces.pop(thread_id, None)
             self.db.run("DELETE FROM events WHERE thread_id=?", thread_id)
         await asyncio.to_thread(shutil.rmtree, self.cfg.threads_dir / thread_id, True)
         self.events.emit("thread.deleted", {"thread_id": thread_id}, to=namespace)

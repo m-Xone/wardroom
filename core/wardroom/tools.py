@@ -208,6 +208,8 @@ async def execute(app: "App", agent: dict, name: str, args: Any) -> tuple[str, b
     paused = app.watch.before(agent, name, args)
     if paused:
         return paused, True
+    if app.copy:
+        await app.copy.saved()          # nothing is done before the decision to do it is where a successor finds it
     text, is_error = await _execute(app, agent, name, args)
     app.watch.after(agent, name, args, text, is_error)
     return text, is_error

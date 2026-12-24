@@ -24,9 +24,9 @@ import sqlite3
 import sys
 import tempfile
 import time
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
@@ -144,12 +144,12 @@ def _new_install_key(private: bytes, wrap: Callable[[bytes, str], str]) -> tuple
             {**data_key, "user_key_id": key_id, "wrapped": values.seal(values.AESGCM(raw), os.urandom(32), data_key_aad(data_key, key_id)), "current": 1, "created_at": now})
 
 
-def try_out(home: Path, store_path: Path, private: bytes, without: frozenset[str] = frozenset()) -> int:
+def try_out(cfg, source: KeyStore, private: bytes, without: frozenset[str] = frozenset()) -> int:
     """A recovery from beginning to end: the keys are brought back in a copy of the key store, and every value of the database
     and the history is opened with them. The organization key of the copy is in memory only, so if this is killed, what is
     left behind opens nothing. `without` are namespaces that do not open now either. Returns how many there are besides."""
     from . import sealing
-    with tempfile.TemporaryDirectory(prefix=FOLDER) as folder, closing(_open(home / "wardroom.db")) as conn:
+    with tempfile.TemporaryDirectory(prefix=FOLDER) as folder, closing(_open(cfg.db_path)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         for again in (False, True):
@@ -159,13 +159,13 @@ def try_out(home: Path, store_path: Path, private: bytes, without: frozenset[str
                 if state.get("state") != "on":
                     raise DatabaseError("The database is not encrypted yet. Start Wardroom once before practising.")
                 copy = Path(folder) / f"keys-{int(again)}.db"
-                _copy(store_path, copy)
+                source.copy_to(copy)
                 with closing(KeyStore(copy, create=False)) as store:
                     kms, theirs = InMemory(), {k["key_id"] for who in without for k in store.all_data_keys(who)}
                     count = recover(store, private, kms, len(without))
                     ring = Keyring(Mode.REQUIRED, store, kms)
                     try:
-                        _, _, said = sealing.damaged(conn, sealing.Seal(conn, ring), home, state["columns"], {}, apart=theirs)
+                        _, _, said = sealing.damaged(conn, sealing.Seal(conn, ring), cfg.home, state["columns"], {}, apart=theirs)
                     finally:
                         ring.close()
             finally:
@@ -176,9 +176,10 @@ def try_out(home: Path, store_path: Path, private: bytes, without: frozenset[str
                             "sets it aside. Then practise again. It would not stop a restore.")
 
 
-def copy_beside(path: Path, doing: str) -> Path:
+def copy_beside(store: KeyStore, doing: str) -> Path:
+    path = store.path
     before = path.with_name(f"{path.name}.before-{doing}-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}")
-    _copy(path, before)
+    store.copy_to(before)
     return before
 
 
@@ -187,13 +188,6 @@ def _open(path: Path) -> sqlite3.Connection:
     if not path.exists():
         raise DatabaseError(f"There is no database at {path}. Put its newest copy there first.")
     return sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, isolation_level=None, timeout=1)
-
-
-def _copy(source: Path, target: Path) -> None:
-    """A whole and consistent copy of a database that may be in use, closed to others from the beginning."""
-    os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as a, closing(sqlite3.connect(target)) as b:
-        a.backup(b)
 
 
 # ---------------------------------------------------------------------- with people
@@ -250,7 +244,7 @@ def main(argv: list[str], ask: Callable[[str], str] = input, say: Callable[[str]
         if wanted is None or wanted.recovery_key is None:
             raise DatabaseError("WARDROOM_ENCRYPTION and WARDROOM_RECOVERY_KEY have to be set as they are for Wardroom.")
         path = wanted.store_path(cfg.home)
-        if not path.exists():
+        if not wanted.key_database and not path.exists():
             raise DatabaseError(f"There is no key store at {path}. If it was lost, put its newest backup there: the kit opens it, and does not replace it. "
                                 "If this is a new install, start Wardroom once first.")
         for left in Path(tempfile.gettempdir()).glob(f"{FOLDER}*"):
@@ -259,13 +253,13 @@ def main(argv: list[str], ask: Callable[[str], str] = input, say: Callable[[str]
                     shutil.rmtree(left, ignore_errors=True)
         private = gather(wanted.recovery_key, ask, say)
         if argv == ["practise"]:
-            _practise(cfg, path, private, ask, say)
+            _practise(cfg, private, ask, say)
         else:
-            was = _wrapping(path)
+            was = _wrapping(cfg)
             try:
-                _restore(cfg, path, private, ask, say)
+                _restore(cfg, private, ask, say)
             finally:
-                changed = _wrapping(path) != was
+                changed = _wrapping(cfg) != was
     except (CryptoError, DatabaseError, ValueError, sqlite3.Error, OSError) as e:
         log.error("%s%s", e, " (The keys had been restored by then, and are under the organization key that is configured now.)" if changed else "")
         return 1
@@ -275,9 +269,9 @@ def main(argv: list[str], ask: Callable[[str], str] = input, say: Callable[[str]
     return 0
 
 
-def _practise(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: Callable[[str], None]) -> None:
+def _practise(cfg, private: bytes, ask: Callable[[str], str], say: Callable[[str], None]) -> None:
     wanted = cfg.encryption
-    with closing(KeyStore(path, create=False)) as store:
+    with closing(wanted.store(cfg.home, create=False)) as store:
         ring = Keyring(Mode.REQUIRED, store, wanted.kms(cfg.home), recovery_key=wanted.recovery_key)
         ring.patience = 30.0
         try:
@@ -289,7 +283,7 @@ def _practise(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: C
                 if typed.strip() != str(len(apart)):
                     raise DatabaseError("Nothing was changed. See whether Vault still has every version of the key. If it is lost for good, `python -m wardroom.sealing give-up "
                                         "<namespace>` gives one a new key.")
-            count = try_out(cfg.home, path, private, frozenset(apart))
+            count = try_out(cfg, store, private, frozenset(apart))
             mine = PRACTISED + recovery.fingerprint(wanted.recovery_key)
             store.set_fact(mine, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), instead_of=practised(store, wanted.recovery_key))
             try:
@@ -308,14 +302,9 @@ def _practise(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: C
         f"{' but what those have that you left out' if apart else ''}. Nothing in use was changed. Practise again in a year, or when a holder changes.")
 
 
-def _restore(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: Callable[[str], None]) -> None:
+def _restore(cfg, private: bytes, ask: Callable[[str], str], say: Callable[[str], None]) -> None:
     """What is in the database is not looked at: whatever state it is in, the keys are what is needed first."""
-    with closing(KeyStore(path, create=False)) as store, closing(_open(cfg.db_path)) as conn:
-        try:
-            conn.execute("PRAGMA locking_mode=EXCLUSIVE")
-            conn.execute("BEGIN EXCLUSIVE")
-        except sqlite3.OperationalError:
-            raise DatabaseError("Wardroom is running. Stop it first.") from None
+    with closing(cfg.encryption.store(cfg.home, create=False)) as store, _stopped(cfg):
         found, lost = look(store, private)
         if lost and found:
             say(str(NotAll(lost)))
@@ -325,16 +314,32 @@ def _restore(cfg, path: Path, private: bytes, ask: Callable[[str], str], say: Ca
         with store.moving_keys() as mine:
             if not mine:
                 raise DatabaseError("Something else is moving or replacing keys just now. Nothing was changed. Try again when it is done.")
-            before = copy_beside(path, "restore")
+            before = copy_beside(store, "restore")
             count = recover(store, private, cfg.encryption.kms(cfg.home), len(lost))
-        conn.execute("ROLLBACK")
     say(f"The keys of {count} namespaces are under the organization key that is configured now, and Wardroom can be started. If it finds that keys are missing or something "
         f"cannot be read, it says so and what to do. The key store as it was is {before}: delete it once everything works.\nThree people have now seen that they can open "
         "everything. If that is not wanted for the future, make a new kit.")
 
 
-def _wrapping(path: Path) -> list:
-    with closing(KeyStore(path, create=False)) as store:
+@contextmanager
+def _stopped(cfg) -> Iterator[None]:
+    if cfg.database_url:                  # the data need not be here: the keys are what is needed first
+        from . import saving
+        with closing(saving.stopped(cfg, copy=False)):
+            yield
+        return
+    with closing(_open(cfg.db_path)) as conn:
+        try:
+            conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+            conn.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError:
+            raise DatabaseError("Wardroom is running. Stop it first.") from None
+        yield
+        conn.execute("ROLLBACK")
+
+
+def _wrapping(cfg) -> list:
+    with closing(cfg.encryption.store(cfg.home, create=False)) as store:
         return [store.user(u)["wrapped"] for u in store.users()]
 
 

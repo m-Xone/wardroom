@@ -24,6 +24,19 @@ from helpers_crypto import Clock, CountingKMS  # noqa: E402
 
 PLACE = ("messages", "m1", "content")
 CORE = str(Path(__file__).resolve().parents[1])
+KEYS_AT = None                    # over PostgreSQL (conftest.py): the address of the database that stands for a key file
+STORE = """
+def KeyStore(path):
+    from wardroom import crypto
+    if "KEYS_URL" not in os.environ: return crypto.KeyStore(path)
+    from wardroom.crypto.keyserver import ServerKeyStore
+    from wardroom.postgres import Server
+    return ServerKeyStore(Server(os.environ["KEYS_URL"]), path)
+"""
+
+
+def env_for(tmp_path) -> dict:
+    return {**os.environ, "PYTHONPATH": CORE, **({"KEYS_URL": KEYS_AT(tmp_path / "keys.db")} if KEYS_AT else {})}
 
 
 @pytest.fixture
@@ -217,6 +230,7 @@ def test_missing_keys_and_owners(rig):
     asyncio.run(go())
 
 
+@pytest.mark.sqlite_only
 def test_changed_key_store_is_noticed(rig):
     """Somebody who can write to the key store, but has no organization key, exchanges what is in it."""
     async def go():
@@ -315,7 +329,10 @@ def test_user_key_rotation_fails_halfway(rig):
     async def go():
         ring = rig.ring()
         kept = await fill(ring)
-        before = [tuple(r) for r in rig.store._rows("SELECT * FROM users UNION ALL SELECT seq, key_id, wrapped, user_key_id, 0, 0, 0, 0 FROM data_keys")]
+
+        def there():
+            return [tuple(r) for table in ("users ORDER BY user_id", "data_keys ORDER BY seq") for r in rig.store._rows(f"SELECT * FROM {table}")]
+        before = there()
         real, seen = ring._open_data_key, []
 
         def failing(key, row):
@@ -327,7 +344,7 @@ def test_user_key_rotation_fails_halfway(rig):
         with pytest.raises(RuntimeError):
             await ring.rotate_user_key("u1")
         ring._open_data_key = real
-        assert before == [tuple(r) for r in rig.store._rows("SELECT * FROM users UNION ALL SELECT seq, key_id, wrapped, user_key_id, 0, 0, 0, 0 FROM data_keys")]
+        assert before == there()
         rig.kms.away_after = 1                           # the KMS goes away between the old key and the new
         with pytest.raises(KMSUnavailable):
             await ring.rotate_user_key("u1")
@@ -340,7 +357,8 @@ def test_user_key_rotation_fails_halfway(rig):
 CRASH = """
 import asyncio, os, sys
 from pathlib import Path
-from wardroom.crypto import Keyring, KeyStore, LocalKeyFile, Mode
+from wardroom.crypto import Keyring, LocalKeyFile, Mode
+""" + STORE + """
 home = Path(sys.argv[1])
 store = KeyStore(home / "keys.db")
 ring = Keyring(Mode.REQUIRED, store, LocalKeyFile(home / "org.key"))
@@ -350,7 +368,7 @@ class Conn:                                   # dies without a word before the n
     def execute(self, sql, *args):
         if sql.split()[0] in ("UPDATE", "INSERT", "DELETE", "COMMIT"):
             if left[0] == 0:
-                self.real.execute("PRAGMA cache_spill=1")
+                if "KEYS_URL" not in os.environ: self.real.execute("PRAGMA cache_spill=1")
                 os._exit(9)
             left[0] -= 1
         return self.real.execute(sql, *args)
@@ -370,7 +388,7 @@ def test_killed_at_every_step(tmp_path, what):
     def ring():
         return Keyring(Mode.REQUIRED, KeyStore(tmp_path / "keys.db"), LocalKeyFile(tmp_path / "org.key"))
     kept = asyncio.run(fill(ring(), ("u1", "u2")))
-    env, codes = {**os.environ, "PYTHONPATH": CORE}, []
+    env, codes = env_for(tmp_path), []
     if what == "all":
         LocalKeyFile(tmp_path / "org.key").rotate()
     for step in range(40):
@@ -488,7 +506,7 @@ def test_destroyed_user(rig):
             with pytest.raises(KeysDestroyed):
                 await act
         assert await ring.rewrap_all() == {}
-        content = rig.path.read_bytes()
+        content = rig.path.read_bytes() if rig.path.exists() else str([tuple(r) for t in ("users", "data_keys", "facts") for r in rig.store._rows(f"SELECT * FROM {t}")]).encode()
         assert all(w.encode() not in content for w in (wrapped, *inner))
         ring.destroy_user("never-had-keys")
         with pytest.raises(KeysDestroyed):
@@ -529,6 +547,7 @@ def test_destroyed_thread(rig):
 
 
 # -- the file ----------------------------------------------------------------------------------------------------------
+@pytest.mark.sqlite_only
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 def test_key_store_permissions(tmp_path):
     path = tmp_path / "keys" / "k.db"
@@ -543,6 +562,7 @@ def test_key_store_permissions(tmp_path):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+@pytest.mark.sqlite_only
 def test_not_a_key_store(tmp_path):
     with pytest.raises(KeyStoreError, match="missing"):
         KeyStore(tmp_path / "none.db", create=False)
@@ -567,9 +587,10 @@ def test_not_a_key_store(tmp_path):
 
 
 SHARED = """
-import asyncio, sys
+import asyncio, os, sys
 from pathlib import Path
-from wardroom.crypto import Keyring, KeyStore, LocalKeyFile, Mode
+from wardroom.crypto import Keyring, LocalKeyFile, Mode
+""" + STORE + """
 home, me = Path(sys.argv[1]), sys.argv[2]
 async def go():
     ring = Keyring(Mode.REQUIRED, KeyStore(home / "keys.db"), LocalKeyFile(home / "org.key"))
@@ -587,7 +608,7 @@ asyncio.run(go())
 
 def test_processes_share_a_store(tmp_path):
     """Started together on an empty folder, creating the same keys and replacing them under each other."""
-    env = {**os.environ, "PYTHONPATH": CORE}
+    env = env_for(tmp_path)
     running = [subprocess.Popen([sys.executable, "-c", SHARED, str(tmp_path), str(n)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, env=env) for n in range(4)]
     for p in running:

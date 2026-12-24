@@ -13,11 +13,19 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import helpers_postgres  # noqa: E402
-from wardroom import config, postgres, upgrade, viewer  # noqa: E402
+from wardroom import config, postgres, sealing, upgrade, viewer  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.db import DB, now  # noqa: E402
 
 on_a_server = pytest.mark.skipif(not helpers_postgres.URL, reason="WARDROOM_TEST_POSTGRES says where a server is")
+
+
+@pytest.fixture(autouse=True)
+def _asks_the_server(monkeypatch):
+    if helpers_postgres.URL:
+        monkeypatch.setattr(DB, "__init__", DB.on_the_server)
+
+
 ANN, BOB, ROOT = ({"id": "ann", "role": "member"}, {"id": "bob", "role": "member"}, {"id": "root", "role": "admin"})
 
 
@@ -92,14 +100,14 @@ def test_what_is_to_be_encrypted_does_not_go_to_a_server(monkeypatch, tmp_path):
     pytest.importorskip("psycopg")
     for name, value in (("WARDROOM_HOME", str(tmp_path)), ("WARDROOM_DATABASE_URL", "postgresql://w@localhost/w"), ("WARDROOM_ENCRYPTION", "file")):
         monkeypatch.setenv(name, value)
-    with pytest.raises(ValueError, match="cannot encrypt"):
+    with pytest.raises(ValueError, match="WARDROOM_KEY_DATABASE_URL"):
         config.load()
     monkeypatch.setenv("WARDROOM_ENCRYPTION", "off")
     cfg = config.load()
     assert "localhost" in cfg.database_url
     if not helpers_postgres.URL:
-        with pytest.raises(upgrade.DatabaseError, match="cannot encrypt"):          # however the settings were made
-            App(replace(cfg, encryption=object()))
+        with pytest.raises(upgrade.DatabaseError, match="have to be on one as well"):          # however the settings were made
+            App(replace(cfg, encryption=sealing.Encryption("file")))
 
 
 # ====================================================================== with a server

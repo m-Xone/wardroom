@@ -134,6 +134,21 @@ five shares on paper, of which any three together make it. All commands are run 
   copy of the key store they still would, so delete those copies.
 * An install with `WARDROOM_ENCRYPTION=file` can have a kit as well, and need not.
 
+### Data on a PostgreSQL server
+
+`WARDROOM_DATABASE_URL` and `WARDROOM_KEY_DATABASE_URL` keep the data and the keys in two databases on a server (PostgreSQL 16 or newer, and
+`pip install -r ops/requirements-postgres.txt`). Each belongs to a user of its own if you can, and the passwords go in files that
+`WARDROOM_DATABASE_PASSWORD_FILE` and `WARDROOM_KEY_DATABASE_PASSWORD_FILE` name. Begin with empty databases: an install that keeps its data in files is
+not moved, and what a server has unencrypted cannot be encrypted afterwards.
+
+* **Back them up apart**, and delete backups of the keys after 30 days, as above. Those of the data you can keep as long as you like. Destroying somebody's keys removes
+  them from the database at once, but not from its backups, from the log that the server keeps for restoring to a point in time, or from free space on its disk.
+  Until those are gone, whoever has them *and* the organization key can still open what those keys opened.
+* **Putting a backup of the data back:** stop Wardroom, delete the folder `copy` in its data folder, restore the database, start Wardroom.
+* **The organization key** is where it was: in Vault, or in a file on this machine, which then has to be backed up from here.
+* **The workspaces of threads, with their history, stay on this machine**, and need a backup of their own.
+* The commands for keys and the recovery kit work as before, on the machine where Wardroom last ran.
+
 ## Supervised access
 
 An administrator reads somebody's content only through the unlock service, a second process with its own data and an address of

@@ -70,6 +70,7 @@ class Organization:
             self.cfg = cfg
             api = api_module.create_app(cfg)
             it, self.core = Install(api, fake), api.state.core
+            self.cfg = self.core.cfg                               # over PostgreSQL (helpers_postgres.py) with the addresses
             self.host, host.api = host, api
             self.core.provider.delay = 0.0005
             ask_model, self.sent, self.paid = self.core.runtime._call_model, [], []
@@ -93,6 +94,8 @@ class Organization:
             finally:
                 api.state.routes.viewers.close()                       # each person's own connection, as when the service stops
                 await self.core.stoa.close()
+                if self.core.copy:
+                    self.core.copy.end()
                 self.core.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
                 self.core.db.conn.close()
                 self.core.db.seal.ring.release()

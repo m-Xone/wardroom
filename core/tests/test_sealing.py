@@ -27,7 +27,7 @@ from helpers_lineage import call, crew, http, settled  # noqa: E402
 from test_owners import records  # noqa: E402
 from test_pipeline import until  # noqa: E402
 
-pytestmark = pytest.mark.sqlite_only          # a database on a server cannot be encrypted yet
+pytestmark = pytest.mark.sqlite_only          # about the files; on a server: test_key_server.py
 
 FILE = sealing.Encryption("file")
 WORD = "zebrafinch"

@@ -212,9 +212,9 @@ class Connection:
 # ====================================================================== the server
 
 class Server:
-    def __init__(self, url: str, password_file: str = "", *, alone: bool = True):
-        """`alone`: refuse if another process already runs the agents of this database."""
-        self.url, self.password_file, self.alone = url, password_file, alone
+    def __init__(self, url: str, password_file: str = "", *, alone: bool = True, patience: int = 10):
+        """`alone`: refuse if another process already runs the agents of this database. `patience`: seconds to wait for an answer when connecting."""
+        self.url, self.password_file, self.alone, self.patience = url, password_file, alone, patience
         self._reading: Connection | None = None
         self._reads = threading.Lock()
         self._as: tuple[str, str] | None = None
@@ -226,7 +226,7 @@ class Server:
         more = {"password": _password(self.password_file)} if self.password_file else {}
         # Values are put into the statement by libpq's own quoting (ClientCursor) and not sent beside it: Postgres would have to guess the
         # type of each, and refuses `? IS NULL`.
-        conn = psycopg.connect(self.url, autocommit=True, cursor_factory=psycopg.ClientCursor, row_factory=_rows, connect_timeout=10,
+        conn = psycopg.connect(self.url, autocommit=True, cursor_factory=psycopg.ClientCursor, row_factory=_rows, connect_timeout=self.patience,
                                keepalives_idle=30, keepalives_interval=10, keepalives_count=3, tcp_user_timeout=30_000,
                                application_name="wardroom", **more)
         try:
@@ -245,6 +245,9 @@ class Server:
             conn.execute("SET TIME ZONE 'UTC'")
             conn.execute("SET lock_timeout TO '5s'")
             conn.execute("SET jit TO off")            # it costs more than any query here takes
+            conn.execute("SELECT set_config('synchronous_commit', 'on', false) WHERE current_setting('synchronous_commit') IN ('off', 'local')")
+            for name, seconds in (("idle", 30), ("interval", 10), ("count", 3)):          # or the server keeps a session whose machine is gone, and its lock, for hours
+                conn.execute(f"SET tcp_keepalives_{name} TO {seconds}")
         except BaseException:
             conn.close()
             raise
@@ -257,7 +260,7 @@ class Server:
             if conn.info.server_version < OLDEST * 10_000:
                 raise DatabaseError(f"The PostgreSQL server is version {conn.info.server_version // 10_000}. Wardroom needs {OLDEST} or newer.")
             until = time.monotonic() + WAIT_FOR_LOCK
-            while self.alone and not conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,)).fetchone()[0]:
+            while not self.locked(conn):
                 if time.monotonic() > until:
                     raise DatabaseError("Another Wardroom is using this database. Only one may at a time: stop it first, or give this one a database of its own.")
                 time.sleep(0.25)
@@ -265,6 +268,10 @@ class Server:
             conn.close()
             raise
         return conn
+
+    def locked(self, conn: "psycopg.Connection") -> bool:
+        """Whether this connection has the lock of the one process at work, or need not have it."""
+        return not self.alone or conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,)).fetchone()[0]
 
     def engine(self) -> Connection:
         """For the process itself, which sees everything."""
@@ -351,7 +358,7 @@ class Server:
 
     @staticmethod
     def tables(conn: Connection) -> list[str]:
-        return [r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname='main' AND tablename != 'wardroom_facts' ORDER BY 1").fetchall()]
+        return [r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname='main' AND tablename NOT IN ('wardroom_facts', 'wr_worker') ORDER BY 1").fetchall()]
 
     @staticmethod
     def _make_reader(conn: Connection) -> None:
@@ -422,29 +429,29 @@ class ReadDB:
 
 # ====================================================================== the settings
 
-def address(env: Any) -> tuple[str, str]:
-    """WARDROOM_DATABASE_URL and the file with the password, checked; "" and "" for SQLite. Raises ValueError with what to do."""
-    url, password_file = (env.get("WARDROOM_DATABASE_URL") or "").strip(), (env.get("WARDROOM_DATABASE_PASSWORD_FILE") or "").strip()
+def address(env: Any, name: str = "WARDROOM_DATABASE") -> tuple[str, str]:
+    """WARDROOM_DATABASE_URL and the file with the password, checked; "" and "" for SQLite. Raises ValueError with what to do. `name`: of others like them."""
+    url, password_file = (env.get(f"{name}_URL") or "").strip(), (env.get(f"{name}_PASSWORD_FILE") or "").strip()
     if not url:
         if password_file:
-            raise ValueError("WARDROOM_DATABASE_PASSWORD_FILE is set and WARDROOM_DATABASE_URL is not.")
+            raise ValueError(f"{name}_PASSWORD_FILE is set and {name}_URL is not.")
         return "", ""
     if not url.startswith(("postgresql://", "postgres://")):
-        raise ValueError("WARDROOM_DATABASE_URL has to begin with postgresql://")
+        raise ValueError(f"{name}_URL has to begin with postgresql://")
     try:
         from psycopg import ProgrammingError
         from psycopg.conninfo import conninfo_to_dict, make_conninfo
     except ImportError:
-        raise ValueError("WARDROOM_DATABASE_URL is set, and the Python package for PostgreSQL is not installed: pip install -r ops/requirements-postgres.txt") from None
+        raise ValueError(f"{name}_URL is set, and the Python package for PostgreSQL is not installed: pip install -r ops/requirements-postgres.txt") from None
     try:
         parts = conninfo_to_dict(url)
     except ProgrammingError:
-        raise ValueError("WARDROOM_DATABASE_URL cannot be read as an address of a PostgreSQL database.") from None        # what it says is not repeated
+        raise ValueError(f"{name}_URL cannot be read as an address of a PostgreSQL database.") from None        # what it says is not repeated
     if parts.get("password"):
-        raise ValueError("WARDROOM_DATABASE_URL has a password in it, which other programs could read there. Put it in a file, and that file's name in "
-                         "WARDROOM_DATABASE_PASSWORD_FILE.")
+        raise ValueError(f"{name}_URL has a password in it, which other programs could read there. Put it in a file, and that file's name in "
+                         f"{name}_PASSWORD_FILE.")
     if not parts.get("dbname"):
-        raise ValueError("WARDROOM_DATABASE_URL does not name a database: postgresql://user@host/database")
+        raise ValueError(f"{name}_URL does not name a database: postgresql://user@host/database")
     hosts = str(parts.get("hostaddr") or parts.get("host") or "").split(",")
     if not all(h in LOCAL_HOSTS or h.startswith(("/", "@")) for h in hosts) and "sslmode" not in parts:
         parts["sslmode"] = "verify-full"          # libpq's own choice would go on without encryption if the server, or somebody between, says so

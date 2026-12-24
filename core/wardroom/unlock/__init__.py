@@ -43,7 +43,7 @@ log = logging.getLogger("wardroom")
 def from_environment(env: Mapping[str, str]):
     """(Unlock, public address, web folder). ValueError says what is missing."""
     from .. import config, mail
-    from ..crypto import Keyring, KeyStore, Mode
+    from ..crypto import Keyring, Mode
     from ..sealing import from_environment as encryption_from
     from ..shared import from_environment as shared_from
     from . import outlog
@@ -66,7 +66,7 @@ def from_environment(env: Mapping[str, str]):
     cfg = config.load()
     home = cfg.home
     store = Store(Path(env.get("WARDROOM_UNLOCK_HOME", "").strip() or home / "unlock").expanduser() / "unlock.db")
-    ring = Keyring(Mode.REQUIRED, KeyStore(encryption.store_path(home), create=False), encryption.kms(home))
+    ring = Keyring(Mode.REQUIRED, encryption.store(home, create=False), encryption.kms(home))
     place = Place(unlock_url, urlsplit(unlock_url).hostname or "")
     return Unlock(cfg.db_path, store, ring, sink, place, mail.from_environment(env), public), unlock_url, cfg.web_dir
 

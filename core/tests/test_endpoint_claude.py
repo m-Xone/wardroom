@@ -82,7 +82,7 @@ def test_off_by_default_and_the_file_is_not_opened_at_all(tmp_path, monkeypatch)
     assert patch(api, {"claude_settings": {"path": "", "enabled": False}})[0] == 200
     assert req(api, "POST", "/api/settings/credentials/recheck")[0] == 200 and claude(api)["read_at"] is None
     app.endpoint.close()
-    App(make_cfg(tmp_path, "live"))                                                # a restart, with it still off
+    api, app = make_api(tmp_path, monkeypatch, mode="live")                          # a restart, with it still off
     assert opened == [] and reads == []
     assert all(name not in os.environ for name in ("E_FROM_FILE", "E_FILE_TOKEN", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_BASE_URL"))
 

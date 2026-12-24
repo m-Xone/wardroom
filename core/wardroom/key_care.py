@@ -153,12 +153,13 @@ def alone_with_keys(ring) -> Iterator[None]:
 
 
 def _replace_thread(cfg, thread_id: str) -> int:
-    from . import rekey, sealing
+    from . import rekey, saving, sealing
     from .db import DB
     if not cfg.db_path.exists():
         raise DatabaseError(f"There is no database at {cfg.db_path}.")
-    db, ring = DB(cfg.db_path), None
+    db, ring, only = DB(cfg.db_path), None, None
     try:
+        only = saving.stopped(cfg)
         sealing.alone(db.conn)
         state = sealing.state_of(db.conn)
         if state.get("state") != "on":
@@ -170,6 +171,8 @@ def _replace_thread(cfg, thread_id: str) -> int:
             left = rekey.replace(db.conn, seal, cfg.home, state["columns"], thread_id)
     finally:
         db.conn.close()
+        if only:
+            only.close()
         if ring:
             ring.release()
     if left:

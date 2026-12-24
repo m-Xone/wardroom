@@ -89,6 +89,8 @@ _READING = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
 def _only_notices(action: int, arg1: Any, arg2: Any, dbname: Any, source: Any) -> int:
     if action in _READING or (action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE) and arg1 == "access_notices"):
         return sqlite3.SQLITE_OK
+    if (action, arg1) == (sqlite3.SQLITE_INSERT, "wr_changed") and source in ("wr_access_notices_insert", "wr_access_notices_update"):
+        return sqlite3.SQLITE_OK           # on an install that keeps its data on a server, the note that this row is to be saved there (saving.py)
     return sqlite3.SQLITE_DENY
 
 
@@ -97,22 +99,20 @@ class Unlock:
                  public_url: str, clock: Callable[[], float] = time.time):
         self.db_path, self.store, self.ring, self.sink, self.place, self.mailer = db_path, store, ring, sink, place, mailer
         self.public_url, self.clock = public_url, clock
-        self.main = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, check_same_thread=False)
-        self.main.row_factory = sqlite3.Row
-        self.main.execute("PRAGMA busy_timeout=5000")
-        self.main.execute("PRAGMA query_only=ON")
+        self._views: dict[str, ScopedView] = {}
+        self._main, self._file = None, None
         version = self.main.execute("PRAGMA user_version").fetchone()[0]
         if version < ADMIN_UNLOCK or not self._main_one("SELECT 1 FROM sqlite_master WHERE name='access_notices'"):
             raise RuntimeError("The main database is older than this unlock service. Start Wardroom of the same version once, then this.")
         self._sending = asyncio.Lock()
-        self._views: dict[str, ScopedView] = {}
         self._mailing: set[str] = set()
         self.recover()
 
     def close(self) -> None:
         for v in self._views.values():
             v.close()
-        self.main.close()
+        if self._main:
+            self._main.close()
 
     def recover(self) -> None:
         """After a stop in the middle of opening: a request that never reached the log failed, and a notice written for access
@@ -127,6 +127,27 @@ class Unlock:
                 conn.close()
 
     # ------------------------------------------------------------------ the main database, read-only
+    @property
+    def main(self) -> sqlite3.Connection:
+        """The database as it is now. Where it is a copy of one on a server, Wardroom may have made it again (saving.py), and whoever kept the
+        earlier file open would go by who was an administrator then."""
+        try:
+            at = self.db_path.stat()
+        except FileNotFoundError:
+            raise RuntimeError("The main database is not there. Start Wardroom first.") from None
+        if self._main is None or (at.st_dev, at.st_ino) != self._file:
+            made = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, check_same_thread=False)
+            made.row_factory = sqlite3.Row
+            made.execute("PRAGMA busy_timeout=5000")
+            made.execute("PRAGMA query_only=ON")
+            for view in self._views.values():               # made again, over this file, when next asked for
+                view.close()
+            self._views.clear()
+            if self._main:
+                self._main.close()
+            self._main, self._file = made, (at.st_dev, at.st_ino)
+        return self._main
+
     def _main_all(self, sql: str, *params: Any) -> list[dict]:
         return [dict(r) for r in self.main.execute(sql, params).fetchall()]
 
