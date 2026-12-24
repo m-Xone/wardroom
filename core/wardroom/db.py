@@ -218,6 +218,12 @@ CREATE INDEX IF NOT EXISTS usage_thread ON usage_log (thread_id, ts);
 """
 
 
+# Before every model call the engine looks up an agent's latest summary (store.last_summary), which without this reads every row of its
+# transcript: at 800 agents at work, an eighth of the event loop's time (docs/SCALE.md). Only an index, which an older Wardroom reads
+# and writes past as well, so it is made on every open, and not in `_migrate`, whose new version would shut an older one out.
+SUMMARIES = "CREATE INDEX IF NOT EXISTS transcript_summaries ON transcript (agent_id, seq) WHERE role='compaction'"
+
+
 class NotFound(Exception):
     """A row that was asked for by id does not exist (HTTP 404)."""
 
@@ -301,6 +307,7 @@ class DB:
             for pragma in ("busy_timeout=5000", "journal_mode=WAL", "synchronous=NORMAL", "temp_store=MEMORY"):
                 self.conn.execute(f"PRAGMA {pragma}")
             upgrade.bring_up_to_date(self.conn, path, self._migrate)
+            self.conn.execute(SUMMARIES)
         except BaseException:
             self.conn.close()
             raise

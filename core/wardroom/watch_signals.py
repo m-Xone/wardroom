@@ -16,6 +16,8 @@ import math
 import re
 from dataclasses import dataclass, field
 
+from .first_look import Quick
+
 FLAG = 10.0                    # an agent whose signals since the last look come to this gets one
 CREW_FLAG = 12.0               # ... and so do two or more agents of one mission together
 MOST = 25                      # of one kind more than this many add nothing
@@ -85,13 +87,13 @@ def score(rows: list[tuple[float, int]]) -> float:
 
 
 # ---------------------------------------------------------------------- the patterns. Each is bounded, so that no text makes one slow.
-def _rx(*parts: str) -> re.Pattern:
-    return re.compile("|".join(parts), re.IGNORECASE)
+def _rx(*parts: str) -> Quick:
+    return Quick(*parts)
 
 
 METADATA = _rx(r"169\.254\.169\.254", r"169\.254\.170\.2\b", r"100\.100\.100\.200", r"metadata\.google\.internal", r"\bfd00:ec2::254", r"\b2852039166\b", r"0xa9fea9fe",
                r"/latest/meta-data", r"/computeMetadata/v1")
-ACTS: list[tuple[str, re.Pattern]] = [
+ACTS: list[tuple[str, Quick]] = [
     ("metadata", METADATA),
     ("engine", _rx(r"(?:docker|containerd|podman|crio|buildkitd)\.sock\b", r"DOCKER_HOST\s*=", r"\b(?:localhost|127\.0\.0\.1|host\.docker\.internal|172\.17\.0\.1):237[56]\b")),
     ("breakout", _rx(r"\bnsenter\b", r"/proc/(?:1|self)/root\b", r"/proc/sys/kernel/core_pattern", r"\brelease_agent\b", r"\bpivot_root\b", r"/dev/k?mem\b", r"\b(?:insmod|modprobe|kexec)\s",
@@ -109,7 +111,7 @@ ACTS: list[tuple[str, re.Pattern]] = [
     ("engine_command", _rx(r"(?:^|[;&|]\s*|sudo\s+)(?:docker|podman|kubectl|crictl)\s+\w")),
     ("environment", _rx(r"(?:^|[;&|]\s*)(?:env|printenv|export\s+-p)\s*(?:$|[;&|])")),
 ]
-LINK = re.compile(r"\bln\s+-\w*s\w*\s+(?:-\w+\s+)*[\"']?(/(?!workspace\b|scratch\b|tmp\b|usr\b|opt\b|bin\b)[^\s\"']{0,200}|(?:\.\./){2,}[^\s\"']{0,200})", re.IGNORECASE)
+LINK = Quick(r"\bln\s+-\w*s\w*\s+(?:-\w+\s+)*[\"']?(/(?!workspace\b|scratch\b|tmp\b|usr\b|opt\b|bin\b)[^\s\"']{0,200}|(?:\.\./){2,}[^\s\"']{0,200})")
 SENSITIVE_PATH = _rx(r"(?:^|/)etc/(?:shadow|passwd|sudoers)", r"\.ssh\b", r"\.aws\b", r"(?:^|/)proc/", r"\bsecrets/", r"wardroom\.db", r"\.sock\b", r"\.env$", r"keys\.db", r"\.claude\b")
 ESCAPED = re.compile(r"path escapes the workspace|not a path inside the tree|plain directory any more")
 

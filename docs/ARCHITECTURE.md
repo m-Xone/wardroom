@@ -890,7 +890,7 @@ ops/wardroomctl.py      the launcher itself, standard-library Python: install, s
                         open, doctor, login, auth, and the supervisor that keeps core and Stoa running
 ops/                    for the provisioned-Linux tier: provision.sh (root, once), firewall.sh, run.sh (supervisor)
                         and ctl.sh (stop/logs/login) as used in wsl mode, doctor.sh + selftest.sh (host and
-                        sandbox checks); also setup-user.sh, sandbox/Dockerfile, requirements.txt, dev-mock.py,
+                        sandbox checks); also setup-user.sh, sandbox/Dockerfile, requirements.txt, dev-mock.py, loadtest.py,
                         egress/proxy.py (the allowlist proxy sandboxes go through; standard library only)
 core/wardroom/          the control plane
   app.py                service wiring; settings changes; thread deletion
@@ -1105,5 +1105,6 @@ platform-specific is around them, and each piece degrades instead of refusing:
 
 * File and image attachments in threads (the model and workspace support them; the upload path is not built).
 * Browser automation inside sandboxes (no Chromium in the image, to keep it small).
-* Postgres. SQLite in WAL mode is the right store for one machine; the store module is the only place that
-  would change.
+* Postgres, and several worker processes. SQLite in WAL mode is the right store for one machine. How far one process
+  goes, and what several workers would need (the views of `viewer.py` and the decryption in `sealing.py` as well as
+  `db.py`), is measured and proposed in [SCALE.md](SCALE.md).
