@@ -14,10 +14,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wardroom import api as api_module  # noqa: E402
 from wardroom.app import App  # noqa: E402
 from wardroom.db import LOCAL, SUMMARIES  # noqa: E402
+from wardroom.viewer import Viewer  # noqa: E402
 
+import test_owners  # noqa: E402
 from test_pipeline import run, until  # noqa: E402
 from test_sealing import FILE, cfg_at, close  # noqa: E402
 
+MARKS = {"ann": "zebrafinch", "bob": "quagmarsh", "cat": "yellowhammer", "dan": "woodcock"}
 LATEST = "SELECT seq, content, meta FROM transcript WHERE agent_id=? AND role='compaction' ORDER BY seq DESC LIMIT 1"
 
 
@@ -95,3 +98,43 @@ def test_a_live_stream_sends_what_is_waiting_in_one_write_and_in_order(tmp_path)
     ids = [int(f.split("\n")[0][4:]) for f in frames]
     assert ids == sorted(ids) and len(set(ids)) == 120
     asyncio.run(core.stoa.close())
+
+
+@pytest.mark.parametrize("encryption", [None, FILE], ids=["plain", "encrypted"])
+def test_the_list_of_threads_is_for_everybody_what_each_thread_says_for_itself(tmp_path, monkeypatch, encryption):
+    """Asked for at once (`store.THREAD_LINES`), it says what `thread_line` says of each, and nobody is shown a thread of others."""
+    app = App(cfg_at(tmp_path, encryption))
+    store, db, mine = app.store, app.db, {}
+    monkeypatch.setattr(test_owners, "MARK", MARKS)
+    for user in ("ann", "bob", "cat", "dan"):
+        test_owners.records(app, user)
+        mine[user] = [r["id"] for r in db.all("SELECT id FROM threads WHERE namespace_id=?", user)]
+    team = app.namespaces.create("ann", "Team")["id"]
+    for user in ("bob", "cat"):
+        app.namespaces.set_member(team, user)
+    shared = [store.create_thread(f"{MARKS[o]} for all {n}", o, team) for n, o in enumerate(["ann", "bob", "cat"] * 3)]
+    for n, t in enumerate(shared):
+        for i in range(n):
+            store.add_message(t["id"], ("user", "agent", "notice")[(n + i) % 3], f"line  {i}\n of {n}")
+    store.add_message(shared[4]["id"], "agent", "Which one?", shared[4]["lead_agent_id"], meta={"kind": "question", "status": "open", "options": [], "mission_ids": []})
+    store.mark_read(shared[5]["id"], "bob")
+    db.run("UPDATE agents SET status='running' WHERE id=?", shared[6]["lead_agent_id"])
+    db.run("UPDATE threads SET archived=1 WHERE id IN (?,?)", shared[7]["id"], mine["bob"][0])
+    app.namespaces.remove_member(team, "cat")                 # whose threads there have no owner now
+    try:
+        for user in ("ann", "bob", "cat", "dan"):
+            v = Viewer(app, {"id": user, "role": "member"})
+            seen = []
+            for archived in (False, True):
+                ids = [r["id"] for r in v.db.all("SELECT id FROM threads WHERE archived=? ORDER BY updated_at DESC", int(archived))]
+                lines = v.store.thread_lines(archived)
+                assert lines == [v.store.thread_line(i) for i in ids]
+                seen += lines
+            assert {t["id"] for t in seen} == {*mine[user], *([t["id"] for t in shared] if user in ("ann", "bob") else [])}
+            if user == "bob":
+                by = {t["id"]: t for t in seen}
+                assert by[shared[4]["id"]]["open_questions"] == 1 and by[shared[5]["id"]]["unread"] == 0 and by[shared[8]["id"]]["unread"] > 0
+                assert by[shared[6]["id"]]["state"] == "working" and by[shared[2]["id"]]["owner"]["left"] and not by[shared[3]["id"]]["owner"]["left"]
+            assert not any(word in str(seen) for other, word in MARKS.items() if other != user and not (user in ("ann", "bob") and other != "dan"))
+    finally:
+        close(app)
