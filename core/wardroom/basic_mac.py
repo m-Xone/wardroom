@@ -49,7 +49,8 @@ if TYPE_CHECKING:
 
 TOOL = "/usr/bin/sandbox-exec"
 PROCESSES = 256              # at once, of one command
-ROOM = 512                   # processes of this user that may be added while it runs: what stops a fork bomb between two looks
+ROOM = 4 * PROCESSES         # processes of this user that may be added while it runs, whoever starts them: what stops a fork bomb between two
+                             # looks. Less, and two big commands leave none for a third beside them; more, and a fork bomb takes longer to end
 MEMORY = 8 * 2 ** 30         # of all its processes together, or half of what the machine has
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 JOB_NOTE = ("On this machine a job cannot be signalled from another command: it runs until it exits or until the sandbox is "

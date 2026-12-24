@@ -643,6 +643,36 @@ def test_a_command_may_not_take_the_processes_the_user_needs(box):
 
 
 @on_mac
+def test_big_commands_side_by_side_leave_room_for_another(box):
+    """macOS counts processes for the whole account, so what the neighbours start is taken from the room of a command that is running already."""
+    many = 240
+    assert many < mac.PROCESSES
+    if len(guard._pids(4, os.getuid())) + 2 * many + 150 > guard._most() - guard.SPARE:
+        pytest.skip("this account has too many processes already")
+    running = []
+
+    def start(name, command):
+        argv, env = box.argv(command, box.row(name, thread=f"th_{name}"))
+        running.append(subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+        return running[-1]
+
+    try:
+        build = start("build", "echo ready > ready; while [ ! -e go ]; do sleep 0.05; done; for i in $(seq 100); do sleep 0.5 & done; wait; echo built")
+        folder = box.cfg.workspace("th_build")
+        assert soon(lambda: (folder / "ready").exists())
+        for name in ("one", "two"):
+            start(name, f"for i in $(seq {many}); do sleep 20 & done; wait")
+        assert soon(lambda: all(len(box.inside(box.row(n, thread=f"th_{n}"))) >= many for n in ("one", "two")), 10)
+        (folder / "go").touch()
+        assert (build.communicate(timeout=30)[0], build.returncode) == (b"built\n", 0)
+    finally:
+        for name in ("build", "one", "two"):
+            asyncio.run(box.backend.stop(box.row(name, thread=f"th_{name}")))
+        for p in running:
+            p.communicate(timeout=20)
+
+
+@on_mac
 def test_a_program_in_no_sandbox_never_counts_as_one_of_ours():
     # The system says of it that it may look up any name, so it says so of a mark as well
     assert guard._may(os.getpid(), "wardroom.nobody") == 0 and not guard.belongs(os.getpid(), "wardroom.nobody")
