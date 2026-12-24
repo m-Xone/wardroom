@@ -272,7 +272,7 @@ class Unlock:
 
     # ------------------------------------------------------------------ security keys
     def keys_of(self, user_id: str, state: str | None = None) -> list[dict]:
-        return self.store.all("SELECT credential_id, label, alg, added_at, state, key_hash FROM keys WHERE user_id=? AND state=COALESCE(?, state) ORDER BY added_at",
+        return self.store.all("SELECT credential_id, label, alg, added_at, state, key_hash FROM keys WHERE user_id=? AND state=COALESCE(?, state) ORDER BY added_at, rowid",
                               user_id, state)
 
     def _admin(self, me: dict | None) -> dict:
@@ -576,7 +576,7 @@ class Unlock:
             self._still_open(req)
 
     def _renewal(self, req: dict) -> dict:
-        found = self.store.one("SELECT * FROM requests WHERE kind='renewal' AND of_request=? AND status='waiting' ORDER BY made_at DESC", req["id"])
+        found = self.store.one("SELECT * FROM requests WHERE kind='renewal' AND of_request=? AND status='waiting' ORDER BY made_at DESC, rowid DESC", req["id"])
         if not found:
             raise Refused("There is no renewal of the delay waiting for approval.")
         return json.loads(found["act"]) | {"row": found}
@@ -1092,8 +1092,8 @@ class Unlock:
 
     def requests(self) -> list[dict]:
         self.tick_now()
-        return [self.describe(r) for r in self.store.all("SELECT * FROM requests WHERE kind='access' AND status != 'failed' ORDER BY made_at DESC LIMIT 200")]
+        return [self.describe(r) for r in self.store.all("SELECT * FROM requests WHERE kind='access' AND status != 'failed' ORDER BY made_at DESC, rowid DESC LIMIT 200")]
 
     def waiting_keys(self) -> list[dict]:
         return [{**k, "for": self.person(k["user_id"])} for k in self.store.all(
-            "SELECT credential_id, user_id, label, added_at, key_hash FROM keys WHERE state='pending' ORDER BY added_at")]
+            "SELECT credential_id, user_id, label, added_at, key_hash FROM keys WHERE state='pending' ORDER BY added_at, rowid")]

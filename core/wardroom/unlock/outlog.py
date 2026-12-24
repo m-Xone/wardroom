@@ -112,7 +112,7 @@ class FileLog:
         line = f'{{"seq":{seq},"prev":"{prev}","hash":"{hash_}","entry":{body}}}\n'
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)      # the bytes that were hashed, on Windows too
             try:
                 os.write(fd, line.encode("utf-8"))
                 os.fsync(fd)
