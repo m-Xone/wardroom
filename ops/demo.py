@@ -2,15 +2,17 @@
 
     ./wardroom demo               # or: python ops/demo.py, at http://127.0.0.1:7712
 
-No API key, no cost, no sandbox and nothing of yours: the data folder is made fresh under the system temp directory on every start.
+No API key, no cost, no sandbox and nothing of yours: the data folder is a new temporary one, which goes when it ends.
 Everything but the words is real. The queue, the director's plan, the crew, their messages, the reviews that send work back, the files
 and the memory are the engine's own, and what you write to an agent reaches it. The pictures in the README were made here.
 """
 from __future__ import annotations
 
 import asyncio
+import atexit
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -236,8 +238,8 @@ class Players(MockProvider):
 
 def make(port: str, delay: float):
     """The application over a fresh data folder, with the scripted people."""
-    home = Path(tempfile.gettempdir()) / f"wardroom-demo-{port}"
-    shutil.rmtree(home, ignore_errors=True)
+    home = Path(tempfile.mkdtemp(prefix="wardroom-demo-"))          # a new name that nobody can foresee, for this user alone
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
     os.environ.update({"WARDROOM_HOME": str(home), "WARDROOM_PORT": port, "WARDROOM_LLM": "mock", "WARDROOM_DOCKER": "docker-not-used-by-the-demo",
                        "STOA_URL": "http://127.0.0.1:1", "WARDROOM_SANDBOX_MODE": "off"})
     from wardroom import api, config
@@ -273,6 +275,7 @@ def main() -> None:
     print(f"Open within two minutes:  {address}", flush=True)
     if os.environ.get("WARDROOM_DEMO_OPEN"):
         threading.Timer(1.5, webbrowser.open, (address,)).start()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))          # the server hands it on once it has stopped; leaving this way, the folder goes too
     serve(app, cfg)
 
 
