@@ -75,8 +75,12 @@ seconds. Memory is about 200 MB more at 400 agents. The SDK's share is about a t
 it to JSON, and parsing and accumulating events. It grows with the length of the conversation, which is sent whole with every call.
 
 **The rest of this document was measured with the scripted model**, and before hosted apps and the security watch were part of the core. Read its
-numbers as what Wardroom itself costs, not as how many agents fit. The watch (`watch_signals`) is new in the comparison above: it looks
-through everything an agent writes with some ten patterns, about 8% of a core at 150 agents that each write an 8 KB file every turn.
+numbers as what Wardroom itself costs, not as how many agents fit. The watch (`watch_signals`) is new in the comparison above: it goes
+through everything an agent writes with some hundred patterns, which took 10 ms for an 8 KB file.
+
+**Since then the watch looks for words first** (`first_look.py`): a pattern is only searched for in a text that has a word which every match
+of it contains. The words are taken from the patterns themselves, and what is found is the same (`test_first_look.py` makes texts that match
+each of them and compares). An 8 KB file takes 2 ms. At 200 agents with the SDK, CPU went from 79% to 68% plain and from 90% to 80% encrypted.
 
 ## Numbers
 
@@ -197,9 +201,6 @@ In order of what they would save, from the measurements:
    On an encrypted install decryption is Python and holds the GIL, so it helps less there.
 5. **Remember for a moment that a user's keys exist** (`keystore.user`), with the destruction of keys clearing it. Needs care:
    another process may destroy them.
-
-6. **The watch's patterns** (`watch_signals._acts`, `in_text`): several case-insensitive searches over each text. A cheap first look for
-   words without which no pattern can match would save most of it. It must find exactly what it finds now, which needs tests of its own.
 
 Together these might raise the ceiling by a third. They do not change its nature: one core, and everybody stops when the process does.
 
