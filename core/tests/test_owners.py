@@ -25,7 +25,7 @@ ANN, BOB, ROOT = ({"id": "ann", "role": "member"}, {"id": "bob", "role": "member
 MARK = {"ann": "zebrafinch", "bob": "quagmarsh"}          # words in everything a user's records say
 NOWHERE = "xx_000000000000"
 # What a route is sent: enough for it to do its work, had it let the caller through.
-BODIES = {"/api/threads/{thread_id}": {"title": "CHANGED"}, "/api/threads/{thread_id}/messages": {"content": "CHANGED"},
+BODIES = {"/api/decisions/{decision_id}": {"in_force": False}, "/api/threads/{thread_id}": {"title": "CHANGED"}, "/api/threads/{thread_id}/messages": {"content": "CHANGED"},
           "/api/messages/{message_id}/answer": {"text": "CHANGED"}, "/api/threads/{thread_id}/todos": {"title": "CHANGED"},
           "/api/tasks/{task_id}": {"title": "CHANGED"}, "/api/agents/{agent_id}/message": {"content": "CHANGED"},
           "/api/agents/{agent_id}": {"effort": "low"}, "/api/missions/{mission_id}/budget": {"budget_usd": 5},
@@ -45,7 +45,7 @@ def records(app, user: str) -> dict:
     store.push(c["worker"], "notice", word)
     store.append_transcript(c["worker"], "user", [{"type": "text", "text": word}])
     store.append_transcript(c["worker"], "assistant", [{"type": "text", "text": f"{word} thinks"}])
-    ids = {"thread_id": tid, "message_id": question["id"], "task_id": todo["id"], "schedule_id": f"sc_{user}", "agent_id": c["worker"],
+    ids = {"thread_id": tid, "message_id": question["id"], "task_id": todo["id"], "schedule_id": f"sc_{user}", "decision_id": f"de_{user}", "agent_id": c["worker"],
            "mission_id": c["mid"], "sandbox_id": f"sb_{user}", "director": c["director"]}
     db.insert("schedules", {"id": ids["schedule_id"], "thread_id": tid, "agent_id": c["lead"], "note": word, "next_run_at": now(3600), "created_at": now()})
     db.insert("sandboxes", {"id": ids["sandbox_id"], "thread_id": tid, "name": word, "image": "i", "runtime": "docker", "network": "none",
@@ -433,4 +433,4 @@ def test_the_sole_user_of_an_install_without_sign_in_has_everything(tmp_path):
     async def go():
         return [(await http(api, "GET", p))[0] for p in (f"/api/threads/{c['tid']}", f"/api/agents/{c['worker']}", "/api/apps", "/api/settings")]
     assert asyncio.run(go()) == [200] * 4
-    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id", "goal_id", "app_id", "finding_id"}
+    assert set(RECORDS) == {"thread_id", "message_id", "task_id", "schedule_id", "decision_id", "agent_id", "mission_id", "sandbox_id", "memory_id", "namespace_id", "request_id", "goal_id", "app_id", "finding_id"}

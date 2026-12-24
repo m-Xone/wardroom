@@ -142,7 +142,7 @@
 .tpanel { display: flex; flex-direction: column; min-height: 0; width: 100%; }
 .tpanel-head { display: flex; align-items: flex-end; gap: 4px; padding: 8px 8px 0 8px; border-bottom: 1px solid var(--border); flex: none; min-height: 52px; }
 .tpanel-head .tabs { flex: 1; }
-.tpanel-head .tab { padding: 0 9px; }
+.tpanel-head .tab { padding: 0 5px; }
 .tpanel-close { margin-bottom: 5px; }
 .tpanel-wrap:not(.is-overlay) .tpanel-close { display: none; }
 .tpanel-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
@@ -176,6 +176,12 @@
 .sched-note { font-weight: 600; overflow-wrap: anywhere; }
 .sched-meta { font-size: var(--fs-sm); color: var(--text-2); }
 .sched-when { font-size: var(--fs-xs); }
+
+.decision { display: flex; flex-direction: column; gap: 4px; padding: 9px 10px 6px; border: 1px solid var(--border); border-radius: var(--r); }
+.decision.is-disabled .decision-title, .decision.is-disabled .decision-text { color: var(--text-3); }
+.decision-actions { margin-left: auto; display: flex; gap: 2px; }
+.decision-title { font-weight: 600; overflow-wrap: anywhere; }
+.decision-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-sm); color: var(--text-2); }
 
 /* ---- memory editor (shared with Memory page) ---- */
 .mem-editor { display: flex; flex-direction: column; gap: 12px; min-height: 0; }

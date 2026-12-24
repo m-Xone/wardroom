@@ -3,12 +3,15 @@
 Memory notes are many, small and rank by recency; a decision made on the first day binds work done on the last. So
 decisions have a store of their own. Nothing evicts them, every agent in the thread starts with those in force, in
 every mission, and agents at work are told when one is added or replaced.
+
+What an agent read somewhere can end up in here, and would then steer every later one. So people see the register next to
+the thread, and can withdraw a decision. Agents are not shown it again, and those who may have read it are told.
 """
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .db import new_id, now
+from .db import Conflict, NotFound, new_id, now
 from .recall import matches
 
 if TYPE_CHECKING:
@@ -50,6 +53,8 @@ class Decisions:
             old = self.db.one("SELECT * FROM decisions WHERE id=? AND thread_id=?", supersedes, agent["thread_id"])
             if not old:
                 raise DecisionError(f"there is no decision '{supersedes}' in this thread")
+            if old["status"] == "withdrawn":
+                raise DecisionError(f"the user has withdrawn '{supersedes}'. It is not in force, so there is nothing to supersede")
             if old["status"] != "active":
                 raise DecisionError(f"'{supersedes}' was already superseded by {old['superseded_by']}; supersede that one")
         twin = next((d for d in self.active(agent["thread_id"]) if d["title"].lower() == title.lower() and d["id"] != supersedes), None)
@@ -63,7 +68,35 @@ class Decisions:
             if old:
                 self.db.update("decisions", old["id"], status="superseded", superseded_by=row["id"])
         self._announce(agent, row, old, [str(a) for a in affects or []])
+        self._changed(row["thread_id"])
         return self.obj(row)
+
+    def _changed(self, thread_id: str) -> None:
+        self.app.events.emit("decision.changed", {"thread_id": thread_id}, thread_id)
+
+    def put_in_force(self, decision_id: str, yes: bool, by: dict) -> dict:
+        """A person withdraws a decision, or puts one back that was withdrawn or superseded. `by`: {id, name}"""
+        row = self.db.one("SELECT * FROM decisions WHERE id=?", decision_id)
+        if not row:
+            raise NotFound(f"decision {decision_id} not found")
+        if (row["status"] == "active") == yes:
+            return self.obj(row)
+        twin = yes and next((d for d in self.active(row["thread_id"]) if d["title"].lower() == row["title"].lower()), None)
+        if twin:
+            raise Conflict("Another decision with this title is in force. Withdraw that one first.")
+        with self.db.tx():
+            self.db.update("decisions", decision_id, status="active" if yes else "withdrawn")
+            if yes:
+                body = f"{row['kind'].capitalize()} {row['id']} \"{row['title']}\" is in force again: the user has put it back.\n\n{row['content']}\n\nWork to it from now on."
+            else:
+                body = (f"The user has withdrawn {row['kind']} {row['id']} \"{row['title']}\". It is not in force any more, and nothing it says is to be followed. Do not record "
+                        "it again. If your work was built on it, tell the director, or the user if you are the lead, what that changes.")
+            busy = {a["id"] for a in working(self.db, row["thread_id"])}
+            # Everybody who may have read it, also those at rest, whose sessions go on.
+            for a in self.db.all("SELECT id FROM agents WHERE thread_id=? AND status != 'retired'", row["thread_id"]):
+                self.app.store.push(a["id"], "decision", body, sender="user", data={"decision_id": row["id"], "by": by}, wake=a["id"] in busy)
+        self._changed(row["thread_id"])
+        return self.obj({**row, "status": "active" if yes else "withdrawn"})
 
     def _announce(self, agent: dict, row: dict, old: dict | None, affects: list[str]) -> None:
         """Everyone at work in the thread reads it at its next step; whoever holds a task it affects is woken."""
@@ -96,7 +129,7 @@ class Decisions:
         return lines
 
     def search(self, thread_id: str, query: str, superseded: bool) -> list[dict]:
-        rows = self.db.all("SELECT * FROM decisions WHERE thread_id=? " + ("" if superseded else "AND status='active' ") + "ORDER BY created_at, rowid", thread_id)
+        rows = self.db.all("SELECT * FROM decisions WHERE thread_id=? " + ("AND status != 'withdrawn' " if superseded else "AND status='active' ") + "ORDER BY created_at, rowid", thread_id)
         if (query or "").strip():
             scored = [(matches(query, d["title"], d["content"]), d) for d in rows]
             rows = [d for s, d in sorted(scored, key=lambda x: -x[0]) if s > 0]

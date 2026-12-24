@@ -25,7 +25,7 @@ from .viewer import Viewer, Viewers
 PUBLIC, USER, MEMBER, STEWARD, ADMIN, HOST = "public", "user", "member", "steward", "admin", "host"
 # path parameter -> (table, what the record is called)
 RECORDS = {"thread_id": ("threads", "thread"), "message_id": ("messages", "message"), "task_id": ("tasks", "task"),
-           "schedule_id": ("schedules", "schedule"), "agent_id": ("agents", "agent"), "mission_id": ("missions", "mission"),
+           "schedule_id": ("schedules", "schedule"), "decision_id": ("decisions", "decision"), "agent_id": ("agents", "agent"), "mission_id": ("missions", "mission"),
            "sandbox_id": ("sandboxes", "sandbox"), "memory_id": ("memory", "memory"), "namespace_id": ("namespaces", "namespace"), "request_id": ("requests", "request"), "finding_id": ("watch_findings", "finding"), "goal_id": ("goals", "goal"),
            "app_id": ("apps", "app")}
 # parameters that name no record of a table: the handler looks these up through the caller's view

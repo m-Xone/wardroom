@@ -277,7 +277,8 @@ starts, and can call a goal off. A goal has at most 24 parts, and a thread doing
 ## 4. Memory, lineage and succession
 
 **Decisions** (decisions.py) are a register of their own, per thread: choices, interfaces and constraints, in force
-across missions until superseded, shown to every new agent and announced to those at work. **Recall** (recall.py)
+across missions until superseded, shown to every new agent and announced to those at work. People see them in the
+thread's side panel and can withdraw one, which agents then cannot look up again, or put it back. **Recall** (recall.py)
 finds passages in transcripts, commands and their output included, and reads on from there (§6, Long sessions).
 
 Agents do not live forever, and most live briefly: a specialist exists for one task, or for a few on the same

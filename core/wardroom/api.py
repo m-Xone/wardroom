@@ -313,6 +313,18 @@ def create_app(cfg: Config) -> FastAPI:
         rows = v.db.all("SELECT * FROM schedules WHERE thread_id=? ORDER BY next_run_at", thread_id)
         return [v.store.schedule_obj(row) for row in rows]
 
+    @routes.get("/threads/{thread_id}/decisions", MEMBER)
+    async def decisions(thread_id: str, v: Viewer = Depends(routes.viewer)):
+        """What the agents have decided in this thread, in force or not, the latest first (decisions.py)."""
+        return [core.decisions.obj(row) for row in v.db.all("SELECT * FROM decisions WHERE thread_id=? ORDER BY created_at DESC, rowid DESC", thread_id)]
+
+    @routes.patch("/decisions/{decision_id}", MEMBER)
+    async def patch_decision(decision_id: str, body: dict = Body(...), v: Viewer = Depends(routes.viewer)):
+        """`{in_force: false}` withdraws a decision, `true` puts it back. The agents of the thread are told."""
+        if not isinstance(body.get("in_force"), bool):
+            raise ValueError("in_force must be true or false")
+        return core.decisions.put_in_force(decision_id, body["in_force"], {"id": v.id, "name": v.store.user_name(v.id)})
+
     @routes.delete("/schedules/{schedule_id}", MEMBER)
     async def delete_schedule(schedule_id: str, v: Viewer = Depends(routes.viewer)):
         row = v.db.one("SELECT thread_id FROM schedules WHERE id=?", schedule_id)

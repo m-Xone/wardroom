@@ -225,6 +225,8 @@ exist. `403` means that only an administrator may do this: everything under `/ap
 | `DELETE /tasks/{id}` | | `{ok:true}` (todos only) |
 | `GET /threads/{id}/schedules` | | `Schedule[]` |
 | `DELETE /schedules/{id}` | | `{ok:true}` |
+| `GET /threads/{id}/decisions` | | `Decision[]`, the latest first: `{id, kind: decision \| interface \| constraint, title, content, status: active \| superseded \| withdrawn, mission_id, author, supersedes, superseded_by, created_at}` |
+| `PATCH /decisions/{id}` | `{in_force}` | `Decision`. `false` withdraws it: agents are not shown it any more, and those of the thread are told. `true` puts back what was withdrawn or superseded; 409 if another with the same title is in force |
 
 ### 1.3 Activity (Interface 2)
 
@@ -925,6 +927,7 @@ Ephemeral events (`*.delta`, `sandbox.output`) have no id and are never replayed
 | `watch.changed` | `{id}` | something about a finding changed (§1.12); refetch `/watch`. For administrators `id` is null |
 | `namespaces.changed` | `{id}` | a namespace was created or renamed, or its members changed; refetch `/namespaces` and `/threads` |
 | `schedule.changed` | `{thread_id}` | refetch schedules |
+| `decision.changed` | `{thread_id}` | refetch decisions |
 | `app.changed` | `{name}` | refetch apps |
 | `settings.changed` | `{}` | refetch settings (also sent when the egress policy, a thread's `egress_allow` or the model endpoint and environment change; the payload is always empty) |
 | `egress.event` | `{thread_id, sandbox_id, host, port, action: "deny", reason, ts}` | the egress proxy refused a request from a sandbox (§1.7). Sent for denials only, at most once per distinct host, port and reason in each second or so of log; `thread_id` is null when the caller was not recognised |

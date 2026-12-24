@@ -41,6 +41,7 @@ export const state = {
   appsVersion: 0,
   watchVersion: 0,                // bumps on watch.changed → the Watch page refetches
   schedVersion: {},               // threadId → n
+  decisionVersion: {},            // threadId → n
   attention: null,                // last GET /attention: {items, count, threads: {threadId → n}}; null until first loaded
 };
 
@@ -315,6 +316,7 @@ const handlers = {
     const tid = (d && d.thread_id) || env.thread_id;
     if (tid) set({ schedVersion: { ...state.schedVersion, [tid]: (state.schedVersion[tid] || 0) + 1 } });
   },
+  'decision.changed': (d) => set({ decisionVersion: { ...state.decisionVersion, [d.thread_id]: (state.decisionVersion[d.thread_id] || 0) + 1 } }),
   'app.changed': () => set({ appsVersion: state.appsVersion + 1 }),
   'settings.changed': () => { actions.loadSettings(); touchAttention(); },     // an allowed site, a raised daily limit
 };
