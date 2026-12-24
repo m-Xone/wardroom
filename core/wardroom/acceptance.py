@@ -94,7 +94,7 @@ class AcceptanceMixin:
         if still_open:
             for t in still_open:
                 if t["assignee_agent_id"]:
-                    self.app.runtime.interrupt(t["assignee_agent_id"])
+                    self.app.engine.interrupt(t["assignee_agent_id"])
             self._close_tasks(m["id"])
             abandoned = list(self.store.mission_data(m["id"]).get("abandoned_tasks") or []) + [t["key"] for t in still_open]
             self.store.patch_mission_data(m["id"], emit=False, abandoned_tasks=abandoned)
@@ -191,7 +191,7 @@ class AcceptanceMixin:
         for t in self.db.all(f"SELECT id, assignee_agent_id FROM tasks WHERE mission_id=? AND kind='acceptance' AND {OPEN_TASK}", m["id"]):
             self.store.set_task(t["id"], status="failed", result=f"The check could not be carried out: {why}")
             if t["assignee_agent_id"]:
-                self.app.runtime.interrupt(t["assignee_agent_id"])
+                self.app.engine.interrupt(t["assignee_agent_id"])
         self._deliver(m, check.get("report") or "", unavailable=why)
 
     # ================================================================== delivery

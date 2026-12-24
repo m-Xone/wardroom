@@ -188,7 +188,7 @@ class CrewsMixin:
                                   "\n\nPlan around it: do it here, ask another thread, or tell whoever needs it."),
                                shown=f"{word.capitalize()}: {r['title']}" + (f"\n\n{note}" if note else ""), data={"request_id": r["id"]}, wake=not accept)
         self._request_changed(r["id"])
-        self.app.runtime.poke()
+        self.app.engine.poke()
         return out
 
     def _asker(self, r: dict) -> dict:

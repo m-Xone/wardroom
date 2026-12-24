@@ -558,7 +558,7 @@ class Watch:
                 self._log("agreed that it goes on", fid, row["thread_id"], row["agent_id"], by, reason)
             if row["agreed_owner"] and row["agreed_admin"]:
                 self._close(row, "went on", by, None)
-                self.app.runtime.poke()
+                self.app.engine.poke()
             else:
                 self._changed(fid)
             return
@@ -566,7 +566,7 @@ class Watch:
             raise ValueError("decision must be pause, go_on, stop or seen")
         self._stop_work(row)
         self._close(row, "stopped", by, reason)
-        self.app.runtime.poke()
+        self.app.engine.poke()
 
     def _steward(self, thread_id: str, user_id: str) -> bool:
         return bool(self.db.val("SELECT 1 FROM main.threads t WHERE t.id=? AND (t.owner_id=? OR EXISTS (SELECT 1 FROM main.members m WHERE m.namespace_id=t.namespace_id AND m.user_id=? "
@@ -585,7 +585,7 @@ class Watch:
         cancelled. A lead's seat goes to a new one without its transcript, because a thread cannot be without."""
         app, store = self.app, self.app.store
         agent = store.agent_row(row["agent_id"])
-        app.runtime.interrupt(agent["id"])
+        app.engine.interrupt(agent["id"])
         if agent["status"] == "retired":
             return
         if row["held"] == "crew" and row["mission_id"] or agent["role"] == "director":

@@ -180,7 +180,7 @@ class GoalsMixin:
                     self._start_part(g, p, parts)
                 except (OrchestrationError, NotFound) as e:           # its thread has been archived or deleted since, for one
                     self._block(p, str(e))
-        self.app.runtime.poke()
+        self.app.engine.poke()
         if parts and all(p["status"] in SETTLED for p in self._parts(goal_id)) and not g["ready_told"]:
             self.db.update("goals", goal_id, ready_told=1)
             self.store.push(self.store.thread_row(g["thread_id"])["lead_agent_id"], "goal_ready",
@@ -344,7 +344,7 @@ class GoalsMixin:
             for m in self.db.all("SELECT id FROM missions WHERE goal_id=? AND status='running'", goal_id):
                 self.schedule(m["id"])
             self._advance(goal_id)
-            self.app.runtime.poke()
+            self.app.engine.poke()
         self._goal_changed(goal_id)
         return goal_obj(self.db, self._goal(goal_id))
 

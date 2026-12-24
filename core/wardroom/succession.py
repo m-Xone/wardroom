@@ -195,7 +195,7 @@ class SuccessionMixin:
             raise Conflict(f"{agent['name']} has no open work to hand over, so there is no seat to succeed to")
         if not self.store.agent_state(agent_id).get("elder"):      # asking twice changes nothing
             self.request_succession(agent, "user")
-        self.app.runtime.poke()
+        self.app.engine.poke()
 
     # ================================================================== the succession
     def succeed(self, elder: dict, testament: str, forced: bool = False) -> dict:
@@ -204,7 +204,7 @@ class SuccessionMixin:
             heir = self._succeed(elder, testament, forced, after)
         for emit in after:
             emit()
-        self.app.runtime.poke()
+        self.app.engine.poke()
         return heir
 
     def _succeed(self, elder: dict, testament: str, forced: bool, after: list[Callable[[], None]]) -> dict:

@@ -13,6 +13,7 @@ from .config import Config
 from .crypto import CryptoError
 from .db import DB, EVERYONE, LOCAL, NotFound, SHARED_LIMITS, drop_thread, dumps, now
 from .endpoint import Endpoint
+from .engine import Engine
 from .events import Events
 from .decisions import Decisions
 from .hosting import Hosting
@@ -79,7 +80,8 @@ class App:
         if self.db.seal:                             # what it holds is as readable as what the keys open, so it goes when they do
             self.db.seal.ring.on_forget = self.history.forget_namespace
         self.watch = Watch(self)           # for agents that try to get out of what they are allowed
-        self.runtime = Runtime(self)
+        self.runtime = Runtime(self)       # runs the agents; everybody else goes through:
+        self.engine = Engine(self)
         self.care = Care(self)             # of the keys, and of the data of people who left
         self._runner: asyncio.Task | None = None
         self._host: asyncio.Task | None = None
@@ -148,7 +150,7 @@ class App:
                             f"{'it' if len(asked) == 1 else 'them'}:\n{listed}\nRead the message as their answer. If it does "
                             "not answer a question you still need answered, ask it again with `ask_user`.", wake=False)
         self.store.push(thread["lead_agent_id"], "user_message", content, sender="user", data={"by": by} if by else None)
-        self.runtime.poke()
+        self.engine.poke()
         return msg
 
     # ------------------------------------------------------------------ questions to the user
@@ -222,7 +224,7 @@ class App:
         lead = self.store.thread_row(q["thread_id"])["lead_agent_id"]
         self.store.push(lead, "user_message", f"In answer to your question \"{asked}\", the user {how}:\n\n{answer}", sender="user",
                         data={"question_id": message_id, **({"by": by} if by else {})})
-        self.runtime.poke()
+        self.engine.poke()
         return {"question": closed, "message": msg}
 
     # ------------------------------------------------------------------ settings
@@ -371,20 +373,20 @@ class App:
                 self.db.set_setting("limits", {k: limits[k] for k in SHARED_LIMITS})
                 self.hosting.poke()
         if endpoint is not None and self.endpoint.commit(endpoint):
-            self.runtime.resume_errors()        # the next model call uses it; agents stopped on an error get another go
+            self.engine.retry()        # the next model call uses it; agents stopped on an error get another go
         if patch.get(REQUIRED) is not None:     # last: a request that is refused must not have turned it on
             self.keys.require(patch[REQUIRED])
         if patch.get(WATCH) is not None:
             self.watch.change(patch[WATCH], user_id)
         self.events.emit("settings.changed", {}, to=EVERYONE if self.shared_part(patch) else user_id)
-        self.runtime.poke()
+        self.engine.poke()
 
     def reload_endpoint(self) -> None:
         """Read Claude Code's settings file again (the user asked). What changed in it takes effect at once."""
         if self.endpoint.reload():
-            self.runtime.resume_errors()
+            self.engine.retry()
         self.events.emit("settings.changed", {}, to=EVERYONE)
-        self.runtime.poke()
+        self.engine.poke()
 
     # ------------------------------------------------------------------ people
     def people(self) -> list[dict]:
@@ -416,8 +418,8 @@ class App:
             self.events.cut(user_id)
             self.provider.forget(user_id)
             for a in self.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.owner_id=? AND a.status='running'", user_id):
-                self.runtime.interrupt(a["id"])
-        self.runtime.poke()
+                self.engine.interrupt(a["id"])
+        self.engine.poke()
         return True
 
     async def stop_sandboxes_of(self, user_id: str) -> None:
@@ -442,11 +444,7 @@ class App:
         if self.db.seal and self.db.seal.wake(namespace):
             self.db.shadow()
         agent_ids = [a["id"] for a in self.db.all("SELECT id FROM main.agents WHERE thread_id=?", thread_id)]
-        running = [self.runtime.turns[aid] for aid in agent_ids if aid in self.runtime.turns]
-        for task in running:
-            task.cancel()
-        if running:      # let every turn unwind completely before its rows disappear
-            await asyncio.gather(*running, return_exceptions=True)
+        await self.engine.end_turns(agent_ids)
         await self.sandboxes.destroy_thread(thread_id)
         for tell in (self.orch._goals_of_deleted, self.orch._requests_of_deleted):
             try:

@@ -94,7 +94,7 @@ class Namespaces:
             self.db.run("DELETE FROM app_people WHERE user_id=? AND app_id IN (SELECT id FROM main.apps WHERE namespace_id=?)", user_id, namespace_id)
         for a in self.db.all("SELECT a.id FROM agents a JOIN threads t ON t.id=a.thread_id WHERE t.namespace_id=? AND t.owner_id=? "
                              "AND a.status='running'", namespace_id, user_id):
-            self.app.runtime.interrupt(a["id"])
+            self.app.engine.interrupt(a["id"])
         self._changed(namespace_id, gone=user_id)
 
     def keep_managed(self, gone: str) -> None:
@@ -113,7 +113,7 @@ class Namespaces:
             raise ValueError("this thread has an owner")
         store.set_owner(thread_id, user_id)
         store.add_message(thread_id, "notice", f"{store.user_name(user_id)} has taken this thread over.", meta={"kind": "taken_over"})
-        self.app.runtime.poke()
+        self.app.engine.poke()
 
     def _changed(self, namespace_id: str, gone: str | None = None) -> None:
         self.app.events.forget_members(namespace_id)

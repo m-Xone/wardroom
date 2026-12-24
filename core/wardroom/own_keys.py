@@ -206,11 +206,11 @@ class OwnKeys:
         if self._tries.pop(used.version, None):
             self._note("problem=NULL, problem_at=NULL", used.id, used.version)
             self.app.events.emit("settings.changed", {}, to=used.id)
-            self.app.runtime.poke()
+            self.app.engine.poke()
 
     def _changed(self, user_id: str) -> None:
         self.app.provider.forget(user_id)
-        self.app.runtime.credential_changed(user_id)
+        self.app.engine.credential_changed(user_id)
         self.app.events.emit("settings.changed", {}, to=user_id)
 
     def check_required(self, on: object) -> None:

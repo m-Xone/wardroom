@@ -171,7 +171,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
             return self.store.mission_obj(m)
         self._close_tasks(mission_id)
         for a in self.db.all("SELECT id FROM agents WHERE mission_id=? AND status IN ('running','queued')", mission_id):
-            self.app.runtime.interrupt(a["id"])
+            self.app.engine.interrupt(a["id"])
         self.db.run("UPDATE inbox SET delivered_at=? WHERE delivered_at IS NULL AND agent_id IN "
                     "(SELECT id FROM agents WHERE mission_id=?)", now(), mission_id)
         obj = self.store.set_mission(mission_id, status="cancelled", finished_at=now())
@@ -724,7 +724,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         row = self.store.set_task(t["id"], status="cancelled")
         self._cancel_child(row)
         if t["assignee_agent_id"]:
-            self.app.runtime.interrupt(t["assignee_agent_id"])
+            self.app.engine.interrupt(t["assignee_agent_id"])
         self._cancelled(m, row)
 
     def _accept_disputed(self, m: dict, t: dict, note: str) -> dict:
@@ -776,7 +776,7 @@ class Orchestrator(ReviewsMixin, AcceptanceMixin, SoloMixin, WorkstreamsMixin, W
         for r in self.db.all(f"SELECT * FROM tasks WHERE review_of=? AND {OPEN_TASK}", t["id"]):
             self.store.set_task(r["id"], status="cancelled")
             if r["assignee_agent_id"]:
-                self.app.runtime.interrupt(r["assignee_agent_id"])
+                self.app.engine.interrupt(r["assignee_agent_id"])
         if t["kind"] == "review" and t["review_of"]:
             self._resolve_reviews(t["review_of"])
         self._flush_deferred_legacy(m["id"])

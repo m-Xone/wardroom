@@ -378,16 +378,11 @@ class Departures:
             if why not in ("it is held", "the service has only just started", "its date has not been past for a day"):
                 self._once("the private data of %s is due to be destroyed and was left alone, because %s", user_id, why)
             return
-        runtime = self.app.runtime
         agents = [r["id"] for r in self.db.all("SELECT a.id FROM main.agents a JOIN main.threads t ON t.id=a.thread_id WHERE t.namespace_id=?", user_id)]
-        turns = [runtime.turns[a] for a in agents if a in runtime.turns]
-        for task in turns:
-            task.cancel()
-        if turns:
-            await asyncio.gather(*turns, return_exceptions=True)
+        await self.app.engine.end_turns(agents)
         # From here to the end of the transaction nothing else runs, and no other process can write to the database.
         now = self.clock()
-        if abs(now - looked) > SKEW_SECONDS or any(a in runtime.turns for a in agents):
+        if abs(now - looked) > SKEW_SECONDS or self.app.engine.at_work(agents):
             return
         with self.db.tx():
             why = self._why_not(user_id, now)

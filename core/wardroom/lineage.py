@@ -289,7 +289,7 @@ class Lineage(SuccessionMixin, ViewsMixin):
         if heir:
             out["succession"] = (f"{heir['name']} has taken over your seat with your testament and everything addressed "
                                  "to you. You have retired: end your turn now with [[silent]].")
-            self.app.runtime.poke()
+            self.app.engine.poke()
             return out
         notes = []
         if not entries:
