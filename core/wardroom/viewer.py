@@ -147,7 +147,7 @@ class Viewer:
         from .store import Store
         self.user = user
         self.id = user["id"]
-        self.db = reading(core.db, core.cfg.db_path, user)
+        self.db = reading(core.db, core.db.path, user)
         self.store = Store(self.db, None)
         self.store.shared = core.store.shared
         self.store.reader = user["id"]

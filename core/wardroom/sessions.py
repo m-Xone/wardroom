@@ -113,10 +113,16 @@ class SessionStore:
         if row is None:
             return None
         if touch and now - row[len(USER_COLUMNS) + 1] >= TOUCH_SECONDS:
-            with self._together():
-                self.conn.execute("UPDATE sessions SET last_used_at=? WHERE id_hash=?", (now, hash_of(session_id)))
-                self.conn.execute("UPDATE users SET last_seen_at=? WHERE id=?", (stamp, row[0]))
+            self._used(hash_of(session_id), row[0], now, stamp)
         return _as_user(row)
+
+    def _used(self, id_hash: str, user_id: str, now: float, stamp: str) -> None:
+        with self._together():
+            self.conn.execute("UPDATE sessions SET last_used_at=? WHERE id_hash=?", (now, id_hash))
+            self.conn.execute("UPDATE users SET last_seen_at=? WHERE id=?", (stamp, user_id))
+
+    def _over(self, id_hash: str) -> None:
+        self.conn.execute("DELETE FROM sessions WHERE id_hash=?", (id_hash,))
 
     def good(self, handle: str) -> User | None:
         """The same for a session known by its stored hash, as what follows from a session is (hosting.py). It is no use of it."""
@@ -131,7 +137,7 @@ class SessionStore:
             return None
         created_at, last_used_at = row[len(USER_COLUMNS)], row[len(USER_COLUMNS) + 1]
         if now - created_at >= ABSOLUTE_SECONDS or now - last_used_at >= IDLE_SECONDS or max(created_at, last_used_at) - now > SKEW_SECONDS:
-            self.conn.execute("DELETE FROM sessions WHERE id_hash=?", (id_hash,))
+            self._over(id_hash)
             return None
         return row
 

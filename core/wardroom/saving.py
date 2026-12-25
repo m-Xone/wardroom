@@ -7,6 +7,7 @@ thread of its own (docs/SCALE.md, step 5). Agents never wait for the server, exc
   a batch        the present form of those rows, read in one snapshot, so it holds whole transactions; written in one transaction there
   a fence        each batch checks who writes. A worker that was thought dead and is not is refused, once another has taken over
   a new worker   makes its working copy from the server (`load`)
+  the feed       each batch says which rows it changed, for those who follow with a copy of their own (following.py)
 
 Rows are known by SQLite's number for them, which stays what it is as long as the file is not rewritten: whoever runs VACUUM calls `note_all`.
 Encrypted values are saved as they are in the file: encrypted.
@@ -14,6 +15,7 @@ Encrypted values are saved as they are in the file: encrypted.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import signal
 import sqlite3
@@ -21,7 +23,7 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from . import postgres, upgrade
 from .secretfile import only_one
@@ -33,6 +35,8 @@ log = logging.getLogger("wardroom")
 EVERY = 0.02             # seconds between two batches when nobody waits
 LOOK = 2.0               # and after which one that has nothing to save looks whether somebody else has taken over
 OWN = ("wr_changed", "wr_copy")
+FEED = 20_000            # batches the feed goes back. Whoever is further behind loads everything again
+TOLD = 100_000           # rows of one batch that are named one by one; of a larger one the feed says only that everything may have changed
 ONLY_ADDED_TO = {"people_log": ("reason", "uid"), "watch_log": ("reason", "uid")}          # and what may change in them: both databases refuse the rest
 
 
@@ -74,6 +78,7 @@ class Saver:
         self.done = done                           # everything up to this change is on the server
         self.trouble: Exception | None = None
         self.batches = self.rows = 0
+        self.batch = there.execute("SELECT batch FROM main.wr_worker").fetchone()[0] if there else 0          # the number of the last one, which goes on from worker to worker
         self._whole = False                        # the next batch is everything there is, instead of whatever the server has
         self._waiting: list[tuple[int, asyncio.AbstractEventLoop, asyncio.Future]] = []
         self._lock, self._wake, self._stop = threading.Lock(), threading.Event(), False
@@ -208,7 +213,12 @@ class Saver:
 
     def _send(self, there: Any, noted: dict, found: dict, top: int) -> None:
         with there.pipeline(), there.transaction():
-            there.execute("UPDATE wr_worker SET saved=%s, filled=1 WHERE worker=%s", (top, self.worker))         # taking over waits for this transaction
+            batch = there.execute("UPDATE wr_worker SET saved=%s, filled=1, batch=batch+1 WHERE worker=%s RETURNING batch", (top, self.worker))         # taking over waits for this transaction
+            there.execute("SELECT 1 / (SELECT COUNT(*) FROM wr_worker WHERE worker=%s)", (self.worker,))        # fails, and the whole batch with it, if another had taken over before
+            told = None if self._whole or sum(map(len, noted.values())) > TOLD else json.dumps({t: list(numbers) for t, numbers in noted.items()})
+            there.execute("INSERT INTO wr_feed (batch, changed) SELECT batch, %s FROM wr_worker WHERE worker=%s", (told, self.worker))
+            there.execute("DELETE FROM wr_feed WHERE batch <= (SELECT batch FROM wr_worker) - %s", (FEED,))
+            there.execute("SELECT pg_notify('wardroom_saved', '')")
             for t in self._shape if self._whole else ():
                 if t not in ONLY_ADDED_TO:
                     there.execute(f"DELETE FROM {t}")
@@ -222,7 +232,7 @@ class Saver:
                     change = (f" ON CONFLICT ({self._number(t)}) DO UPDATE SET {', '.join(f'{c}=excluded.{c}' for c in ONLY_ADDED_TO[t])}" if t in ONLY_ADDED_TO else "")
                     there.cursor().executemany(f"INSERT INTO {t} ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}){change}",
                                                [tuple(postgres._value(v) for v in row) for row in rows])
-            there.execute("SELECT 1 / (SELECT COUNT(*) FROM wr_worker WHERE worker=%s)", (self.worker,))        # fails, and the whole batch with it, if another has taken over
+        self.batch = batch.fetchone()[0]
 
     def _answer(self, top: int, e: Exception | None) -> None:
         """Everything up to `top` is on the server. `e`: and nothing more will be."""
@@ -265,6 +275,10 @@ def prepare(server: postgres.Server) -> None:
                                "filled INT NOT NULL DEFAULT 0, name TEXT NOT NULL)")
             # A Wardroom that asked the server itself, for one version, may have worked with it: then what is there is loaded like any other
             conn._real.execute("INSERT INTO main.wr_worker (worker, name, filled) VALUES (0, gen_random_uuid()::text, %s)", (int(not fresh),))
+        if conn.execute("SELECT to_regclass('main.wr_feed')").fetchone()[0] is None:
+            conn._real.execute("ALTER TABLE main.wr_worker ADD COLUMN batch BIGINT NOT NULL DEFAULT 0")
+            conn._real.execute("CREATE TABLE main.wr_feed (batch BIGINT PRIMARY KEY, mark TEXT NOT NULL DEFAULT gen_random_uuid()::text, changed TEXT)")
+            conn._real.execute("INSERT INTO main.wr_feed (batch) VALUES (0)")
         conn.execute("COMMIT")
     finally:
         made.close()
@@ -276,26 +290,32 @@ def take_over(there: Any) -> tuple[int, bool]:
     return worker, bool(filled)
 
 
-def load(server: postgres.Server, conn: sqlite3.Connection) -> None:
-    """What is on the server into the empty tables of a new working copy."""
+def load(server: postgres.Server, conn: sqlite3.Connection, everything: bool = False, finish: Callable[[], Any] | None = None) -> tuple[int, str]:
+    """What is on the server into the empty tables of a new working copy. `everything`: they are not empty, and nothing in them refuses to go.
+    `finish` commits it, if not this. Returns the last batch that is in it, and its mark."""
     there = server._open()
     try:
         there.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        last = there.execute("SELECT batch, mark FROM main.wr_feed ORDER BY batch DESC LIMIT 1").fetchone()
+        if last is None:
+            raise upgrade.DatabaseError("The database on the server is not whole, as while a backup is being put back.")
         conn.execute("BEGIN IMMEDIATE")
         try:
             for t in tables(conn):
                 names, by_id = columns(conn, t)
                 cols = names if by_id else ["rowid", *names]
-                if t not in ONLY_ADDED_TO:
+                if everything or t not in ONLY_ADDED_TO:
                     conn.execute(f"DELETE FROM main.{t}")
                 with there.cursor(name=f"load_{t}") as rows:
                     rows.itersize = 2000
                     rows.execute(f"SELECT {', '.join(cols)} FROM main.{t} ORDER BY {'id' if by_id else 'rowid'}")
                     conn.executemany(f"INSERT INTO main.{t} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", (tuple(r) for r in rows))
-            conn.execute("COMMIT")
+            finish() if finish else conn.execute("COMMIT")
         except BaseException:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
+        return last[0], last[1]
     finally:
         there.close()
 

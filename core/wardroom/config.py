@@ -5,6 +5,7 @@ import os
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +47,7 @@ class Config:
     sandbox_images: tuple[str, ...] = ()       # besides the default, on a shared install
     database_url: str = ""             # of a database on a PostgreSQL server (postgres.py). "": SQLite, in `home`
     database_password_file: str = ""
+    worker_url: str = ""               # this process only answers the web, and hands on to the Wardroom at this address what it cannot answer (web.py)
     encryption: Any = None                     # sealing.Encryption, or None: content is stored as it is
     leave_shared: bool = False                 # make a local install of what was a shared one (App)
     public_url: str = ""        # of a shared install (shared.py): the address browsers use
@@ -100,6 +102,13 @@ def load() -> Config:
             raise ValueError("With WARDROOM_DATABASE_URL and WARDROOM_ENCRYPTION, the keys belong on a server too, in a database of their own: set WARDROOM_KEY_DATABASE_URL. "
                              "Without them nothing in the other database can be read.")
         encryption = replace(encryption, key_database=key_database)
+    worker_url = env("WARDROOM_WORKER_URL", "").rstrip("/")
+    if worker_url and not database_url:
+        raise ValueError("WARDROOM_WORKER_URL makes this a process that only answers the web. It reads what the worker saves on a server, so it also needs WARDROOM_DATABASE_URL.")
+    if worker_url:
+        parts = urlsplit(worker_url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.path or parts.query or parts.username:
+            raise ValueError("WARDROOM_WORKER_URL has to be the worker's address and nothing else, like http://127.0.0.1:7700")
     stoa_url = env("STOA_URL", "http://127.0.0.1:7800").rstrip("/")
     return Config(
         home=home,
@@ -119,6 +128,7 @@ def load() -> Config:
         egress_direct=_flag(env("WARDROOM_EGRESS_DIRECT", "")),
         encryption=encryption,
         database_url=database_url,
+        worker_url=worker_url,
         database_password_file=database_password_file,
         leave_shared=bool(_flag(env("WARDROOM_LEAVE_SHARED", ""))),
         sandbox_images=tuple(env("WARDROOM_SANDBOX_IMAGES", "").replace(",", " ").split()),

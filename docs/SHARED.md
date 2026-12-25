@@ -149,6 +149,23 @@ not moved, and what a server has unencrypted cannot be encrypted afterwards.
 * **The workspaces of threads, with their history, stay on this machine**, and need a backup of their own.
 * The commands for keys and the recovery kit work as before, on the machine where Wardroom last ran.
 
+#### Web processes of their own
+
+With the data on a server, pages can be answered by processes beside the worker, which can be started again without stopping an agent. Start
+Wardroom once more with the same settings and
+
+    WARDROOM_WORKER_URL=http://127.0.0.1:7700     where the worker is
+    WARDROOM_PORT=7701                            its own
+
+and let the proxy send browsers there. It keeps a copy of the database under `<home>/web/<port>`, which needs the same care as the data itself.
+It answers the usual pages from that and hands everything else to the worker, which decides who may do what. While the worker is away, whoever
+has Wardroom open can go on reading, nothing can be changed, and the page cannot be opened anew. The connection between the two is not encrypted by Wardroom: keep them on one machine or a private network.
+If it does not hear from the database server for three seconds, it asks the worker for everything. Until then somebody who was signed out can
+still be answered. With several web processes, have the proxy keep each browser on one of them (by its address or a cookie): a change is
+waited for only by the process it went through. Update the worker and the web processes together, and stop the web processes before you go
+back to an older version.
+On an encrypted install it needs the keys as well: the same settings, and the same access to the organization key and the key database as the worker.
+
 ## Supervised access
 
 An administrator reads somebody's content only through the unlock service, a second process with its own data and an address of

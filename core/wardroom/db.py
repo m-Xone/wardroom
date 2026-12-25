@@ -310,6 +310,7 @@ WRITES = re.compile(r"\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\
 class DB:
     def __init__(self, path: Path, url: str = "", password_file: str = ""):
         """`url`: of a database on a PostgreSQL server, instead of the file (config.py)."""
+        self.path = path
         self.seal: Seal | None = None
         self.server: postgres.Server | None = None
         self._depth = 0

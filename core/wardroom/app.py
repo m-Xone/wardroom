@@ -40,6 +40,8 @@ MAX_OPTIONS = 6
 
 
 class App:
+    reads_only = False
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.log = logging.getLogger("wardroom")
