@@ -30,6 +30,7 @@ from .memory_outline import memory_outline
 from .namespaces import listing
 from .supervised import notices
 from .orchestrator import OrchestrationError
+from .events import EPHEMERAL
 from .own_keys import ORGANIZATION
 from .sandbox import SandboxError, confine
 from .secretfile import write_private
@@ -50,6 +51,7 @@ LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 MAX_TEXT = 400_000
 STREAM_CHECK = 5               # seconds between looks at whether a live stream's reader is still signed in
 BATCH = "x-wardroom-batch"     # the number of the last batch (saving.py) that an answer rests on
+FOR_WEB = "x-wardroom-web"   # asked by a web process: its live stream says which batch an event rests on
 STREAM_BATCH = 500             # events of a live stream sent in one write at most
 AUTH_REQUIRED = True           # always, outside the test-suite: no setting and no variable turns it off
 
@@ -998,10 +1000,19 @@ def create_app(cfg: Config, core: Any = None) -> FastAPI:
         sub = core.events.subscribe(thread_id or None, audiences(v.user))
         missed = core.events.replay(v.db, int(last), thread_id or None) if last else []
 
+        async def rests_on(told: list[dict]) -> str:
+            """For a web process, whose readers look something up as soon as they hear of it: it must be there by then."""
+            if not (core.copy and request.headers.get(FOR_WEB)) or all(e["type"] in EPHEMERAL for e in told):
+                return ""
+            await core.copy.saved()
+            return f": batch {core.copy.saver.batch}\n\n"
+
         async def stream():
             seen, checked, spoke = 0, time.monotonic(), time.monotonic()
             try:
                 yield ": connected\n\n"
+                if missed and (first := await rests_on(missed)):
+                    yield first
                 for event in missed:
                     seen = event["id"]
                     yield _sse(_own(event, v))
@@ -1029,7 +1040,7 @@ def create_app(cfg: Config, core: Any = None) -> FastAPI:
                             break
                     said = "".join(_sse(_own(e, v)) for e in batch if e is not None and not (e["id"] and e["id"] <= seen))
                     if said:
-                        yield said
+                        yield await rests_on([e for e in batch if e is not None]) + said
                     if batch[-1] is None:
                         break
             finally:

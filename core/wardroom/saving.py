@@ -23,7 +23,7 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from . import postgres, upgrade
 from .secretfile import only_one
@@ -290,13 +290,15 @@ def take_over(there: Any) -> tuple[int, bool]:
     return worker, bool(filled)
 
 
-def load(server: postgres.Server, conn: sqlite3.Connection, everything: bool = False) -> tuple[int, str]:
+def load(server: postgres.Server, conn: sqlite3.Connection, everything: bool = False, finish: Callable[[], Any] | None = None) -> tuple[int, str]:
     """What is on the server into the empty tables of a new working copy. `everything`: they are not empty, and nothing in them refuses to go.
-    Returns the last batch that is in it, and its mark."""
+    `finish` commits it, if not this. Returns the last batch that is in it, and its mark."""
     there = server._open()
     try:
         there.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         last = there.execute("SELECT batch, mark FROM main.wr_feed ORDER BY batch DESC LIMIT 1").fetchone()
+        if last is None:
+            raise upgrade.DatabaseError("The database on the server is not whole, as while a backup is being put back.")
         conn.execute("BEGIN IMMEDIATE")
         try:
             for t in tables(conn):
@@ -308,9 +310,10 @@ def load(server: postgres.Server, conn: sqlite3.Connection, everything: bool = F
                     rows.itersize = 2000
                     rows.execute(f"SELECT {', '.join(cols)} FROM main.{t} ORDER BY {'id' if by_id else 'rowid'}")
                     conn.executemany(f"INSERT INTO main.{t} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", (tuple(r) for r in rows))
-            conn.execute("COMMIT")
+            finish() if finish else conn.execute("COMMIT")
         except BaseException:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         return last[0], last[1]
     finally:

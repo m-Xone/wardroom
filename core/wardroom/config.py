@@ -5,6 +5,7 @@ import os
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -104,6 +105,10 @@ def load() -> Config:
     worker_url = env("WARDROOM_WORKER_URL", "").rstrip("/")
     if worker_url and not database_url:
         raise ValueError("WARDROOM_WORKER_URL makes this a process that only answers the web. It reads what the worker saves on a server, so it also needs WARDROOM_DATABASE_URL.")
+    if worker_url:
+        parts = urlsplit(worker_url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.path or parts.query or parts.username:
+            raise ValueError("WARDROOM_WORKER_URL has to be the worker's address and nothing else, like http://127.0.0.1:7700")
     stoa_url = env("STOA_URL", "http://127.0.0.1:7800").rstrip("/")
     return Config(
         home=home,

@@ -131,3 +131,59 @@ def test_a_reader_never_sees_half_of_a_change(worker, reader):
         seen.add(got[0])
     reader.reach(worker)
     assert len(seen) > 5 and everything(reader.db.conn) == everything(worker.db.conn)
+
+
+def do(server, sql: str) -> None:
+    conn = server._open()
+    conn.execute(sql)
+    conn.close()
+
+
+def until(what) -> None:
+    end = time.monotonic() + 20
+    while not what() and time.monotonic() < end:
+        time.sleep(0.02)
+    assert what()
+
+
+@pytest.mark.parametrize("trouble", ["the feed is gone", "the feed is empty", "it cannot write"])
+def test_it_goes_on_after_any_trouble(server, worker, reader, trouble, monkeypatch):
+    """As while a backup is put back, or the disk is full."""
+    if trouble == "it cannot write":
+        def full(rows):
+            raise RuntimeError("disk full")
+        monkeypatch.setattr(reader.follower, "_write", full)
+        worker.agent("ag_2")
+        worker.save()
+        until(lambda: reader.follower.batch == -1 or reader.follower.loads > 1)
+        monkeypatch.undo()
+    else:
+        do(server, "ALTER TABLE wr_feed RENAME TO aside" if "gone" in trouble else "CREATE TABLE aside AS SELECT * FROM wr_feed; DELETE FROM wr_feed")
+        until(lambda: reader.follower.batch == -1 or time.monotonic() - reader.follower.seen > 2)
+        do(server, "ALTER TABLE aside RENAME TO wr_feed" if "gone" in trouble else "INSERT INTO wr_feed SELECT * FROM aside")
+    worker.agent("ag_3")
+    reader.reach(worker)
+    assert everything(reader.db.conn) == everything(worker.db.conn)
+
+
+def test_nobody_is_kept_in_mind_who_does_not_wait_any_more(reader):
+    async def go():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(reader.follower.reached(10**9), 0.05)
+    asyncio.run(go())
+    assert not reader.follower._waiting
+
+
+def test_a_worker_of_another_version_is_not_followed(server, reader):
+    there(server, "UPDATE wardroom_facts SET value='9999' WHERE name='version' RETURNING 1")
+    seen = reader.follower.seen
+    time.sleep(2.5)
+    assert reader.follower.seen - seen < 2 and reader.follower._thread.is_alive()
+
+
+def test_what_was_written_does_not_pile_up(worker, reader):
+    for i in range(30):
+        worker.db.insert("transcript", {"agent_id": "ag_first", "seq": i, "role": "user", "content": "x" * 400_000, "created_at": now()})
+        reader.reach(worker)
+    log = reader.follower.path.with_name(reader.follower.path.name + "-wal")
+    assert log.stat().st_size < 10_000_000
