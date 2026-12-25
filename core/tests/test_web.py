@@ -12,7 +12,7 @@ import helpers_postgres
 import pytest
 import uvicorn
 from helpers_lineage import http
-from test_owners import ANN, BOB, ROOT, fill, world  # noqa: F401
+from test_owners import ANN, BOB, ROOT, World, fill
 from wardroom import web
 from wardroom.sessions import SessionStore
 
@@ -20,8 +20,18 @@ pytestmark = pytest.mark.skipif(not (helpers_postgres.URL and helpers_postgres.C
 DEAD = "http://127.0.0.1:1"
 
 
+@pytest.fixture(params=["plain", "encrypted"])
+def world(tmp_path, monkeypatch, request):
+    monkeypatch.setenv("WARDROOM_ENCRYPTION", "file" if request.param == "encrypted" else "off")
+    made = World(tmp_path, monkeypatch)
+    assert (made.app.db.seal is not None) == (request.param == "encrypted")
+    yield made
+    made.loop.run_until_complete(made.app.stoa.close())
+    made.loop.close()
+
+
 @pytest.fixture
-def side(world):  # noqa: F811
+def side(world):
     """A web process beside the worker of `world`, whose worker cannot be reached unless a test says where it is."""
     core = world.app
     world.loop.run_until_complete(core.copy.saved())
@@ -47,11 +57,11 @@ async def serving(app):
         await task
 
 
-def test_every_page_it_answers_is_a_route_that_reads(world):  # noqa: F811
+def test_every_page_it_answers_is_a_route_that_reads(world):
     assert {("GET", p) for p in web.HERE} <= set(world.declared)
 
 
-def test_it_says_what_the_worker_says(world, side):  # noqa: F811
+def test_it_says_what_the_worker_says(world, side):
     """To everybody, about their own records and about somebody else's."""
     said = 0
     for path in web.HERE:
@@ -65,7 +75,7 @@ def test_it_says_what_the_worker_says(world, side):  # noqa: F811
     assert said > 100
 
 
-def test_what_somebody_changes_is_there_when_they_are_told(world, side):  # noqa: F811
+def test_what_somebody_changes_is_there_when_they_are_told(world, side):
     async def go():
         async with serving(world.api) as at:
             side.worker = web.URL(at)
@@ -81,7 +91,7 @@ def test_what_somebody_changes_is_there_when_they_are_told(world, side):  # noqa
     world.loop.run_until_complete(go())
 
 
-def test_out_of_touch_with_the_server_the_worker_is_asked(world, side):  # noqa: F811
+def test_out_of_touch_with_the_server_the_worker_is_asked(world, side):
     async def go():
         assert (await http(side, "GET", "/api/threads"))[0] == 200
         side.core.follower.stop()
@@ -94,7 +104,7 @@ def test_out_of_touch_with_the_server_the_worker_is_asked(world, side):  # noqa:
     world.loop.run_until_complete(go())
 
 
-def test_a_live_stream_is_passed_on_and_ends_with_the_browser(world, side):  # noqa: F811
+def test_a_live_stream_is_passed_on_and_ends_with_the_browser(world, side):
     async def go():
         async with serving(world.api) as at:
             side.worker = web.URL(at)
@@ -119,7 +129,7 @@ def test_it_cannot_write(side):
         side.core.runtime.poke()
 
 
-def test_sessions_are_read_here_and_written_by_the_worker(world, side):  # noqa: F811
+def test_sessions_are_read_here_and_written_by_the_worker(world, side):
     clock = [time.time()]
     writes, reads = SessionStore(world.app.db.conn, lambda: clock[0]), side.core.sessions
     reads.clock = lambda: clock[0]
@@ -144,6 +154,35 @@ def test_sessions_are_read_here_and_written_by_the_worker(world, side):  # noqa:
     assert reads.check(session) is None                                   # over, and nothing is written about that here
 
 
-def test_two_do_not_share_a_folder(world, side):  # noqa: F811
+def test_two_do_not_share_a_folder(world, side):
     with pytest.raises(web.DatabaseError, match="Another web process"):
         web.create_web(replace(world.app.cfg, worker_url=DEAD))
+
+
+def test_a_destroyed_key_is_not_kept_here(world, side):
+    """Nor is anything of the thread's that was read before."""
+    if not world.app.db.seal:
+        pytest.skip("nothing is encrypted")
+    ring, thread = side.core.db.seal.ring, world.ids["ann"]["thread_id"]
+
+    async def go():
+        assert (await http(side, "GET", f"/api/threads/{thread}/messages"))[0] == 200
+        of_it = {r["key_id"] for r in ring.store.data_keys("ann", "thread", thread)}
+        held = lambda: {k for _, keys in ring._found.values() for k in keys.by_id}
+        assert of_it and of_it <= held()
+        await world.app.delete_thread(thread)
+        await world.app.copy.saved()
+        await side.core.follower.reached(world.app.copy.saver.batch)
+        await asyncio.sleep(0)
+        assert not of_it & held() and not ring.store.data_keys("ann", "thread", thread)
+        assert (await http(side, "GET", f"/api/threads/{thread}/messages"))[0] == 404
+        assert (await http(side, "GET", "/api/threads"))[0] == 200              # what is left can still be read
+    world.loop.run_until_complete(go())
+
+
+def test_the_settings_have_to_be_the_workers(world):
+    world.loop.run_until_complete(world.app.copy.saved())
+    from wardroom.sealing import Encryption
+    other = None if world.app.cfg.encryption else Encryption("file")
+    with pytest.raises(web.DatabaseError, match="the same settings as the worker"):
+        web.create_web(replace(world.app.cfg, worker_url=DEAD, encryption=other))

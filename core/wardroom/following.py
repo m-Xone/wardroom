@@ -24,9 +24,9 @@ LOOK = 1.0               # seconds after which it looks also if nobody has told 
 
 
 class Follower:
-    def __init__(self, path: Path, server: postgres.Server, changed: Callable[[set[str] | None], None] = lambda tables: None):
+    def __init__(self, path: Path, server: postgres.Server, changed: Callable[[set[str] | None, set[str]], None] = lambda tables, lost: None):
         """`path`: a file with Wardroom's tables that nobody else writes. `changed`: called from the follower's thread after each step with the
-        tables that changed, None for all of them."""
+        tables that changed, None for all of them, and those of them that lost rows."""
         self.path, self.server, self._changed = path, server, changed
         self.batch, self.mark = -1, ""
         self.loads = 0
@@ -119,7 +119,7 @@ class Follower:
             return
         self._write(rows)
         self.batch, self.mark = new[-1][0], new[-1][1]
-        self._tell(set(rows))
+        self._tell(set(rows), {t for t, (numbers, found) in rows.items() if len(found) < len(numbers)})
         self.seen = began
 
     def _write(self, rows: dict[str, tuple[list[int], list[tuple]]]) -> None:
@@ -136,8 +136,8 @@ class Follower:
             self._mine.execute("ROLLBACK")
             raise
 
-    def _tell(self, tables: set[str] | None) -> None:
-        self._changed(tables)
+    def _tell(self, tables: set[str] | None, lost: set[str] = frozenset()) -> None:
+        self._changed(tables, lost)
         with self._lock:
             ready = [w for w in self._waiting if w[0] <= self.batch]
             self._waiting = [w for w in self._waiting if w[0] > self.batch]

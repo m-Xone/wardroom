@@ -104,8 +104,6 @@ def load() -> Config:
     worker_url = env("WARDROOM_WORKER_URL", "").rstrip("/")
     if worker_url and not database_url:
         raise ValueError("WARDROOM_WORKER_URL makes this a process that only answers the web. It reads what the worker saves on a server, so it also needs WARDROOM_DATABASE_URL.")
-    if worker_url and encryption:
-        raise ValueError("A process that only answers the web (WARDROOM_WORKER_URL) cannot read an encrypted install yet. Let the worker answer the web itself.")
     stoa_url = env("STOA_URL", "http://127.0.0.1:7800").rstrip("/")
     return Config(
         home=home,

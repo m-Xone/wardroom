@@ -280,8 +280,7 @@ every worker.
    tier that can restart without stopping agents. A web process reads a copy of its own that follows what the worker saves
    (`following.py`): the views of `viewer.py` work on it as they do in the worker, and the server is asked nothing for a page.
    Built (`web.py`, `WARDROOM_WORKER_URL`): 31 kinds of pages are answered there. Everything else is handed to the worker as it came, the live
-   stream too, and the answer to a change is passed on once the change can be read there. Still to be made: encrypted installs, and live
-   streams that do not go through the worker.
+   stream too, and the answer to a change is passed on once the change can be read there. Still to be made: live streams that do not go through the worker.
 7. Several workers: the fence of step 5 for each thread and not for the whole database, which is the lease described above, and a worker loads
    the threads it holds. What several of them change goes to the server directly: budgets, limits, shared memory, requests between crews.
 8. Workspaces on volumes that follow the lease, sandboxes per node or as pods, the egress log in Postgres. Then the

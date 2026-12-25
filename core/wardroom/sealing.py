@@ -442,6 +442,20 @@ def open_seal(conn: sqlite3.Connection, home: Path, wanted: Encryption | None) -
     return seal
 
 
+def read_seal(conn: sqlite3.Connection, home: Path, wanted: Encryption | None) -> Seal | None:
+    """For a process that only reads (web.py): the keys there are, and none is made or changed."""
+    state = state_of(conn)
+    if (state.get("state") == "on") != (wanted is not None):
+        raise DatabaseError("The database on the server is " + ("encrypted, and WARDROOM_ENCRYPTION is not set here" if state else "not encrypted, and WARDROOM_ENCRYPTION is set here") +
+                            ". A web process needs the same settings as the worker.")
+    if wanted is None:
+        return None
+    try:
+        return Seal(conn, Keyring(Mode.REQUIRED, wanted.store(home, create=False), wanted.kms(home)))
+    except CryptoError as e:
+        raise DatabaseError(f"The database cannot be read, because its keys cannot be: {e}") from e
+
+
 def _missing(have: dict) -> dict[str, list[str]]:
     todo = {t: [c for c in cols if c not in have.get(t, ())] for t, (cols, _, _) in COLUMNS.items()}
     return {t: cols for t, cols in todo.items() if cols}

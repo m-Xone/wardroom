@@ -1,7 +1,8 @@
 """A process that only answers the web (WARDROOM_WORKER_URL). It can be started again without any agent noticing, and there can be several.
 
   reads        the pages in `HERE` are answered from a copy of the database of its own, which follows what the worker saves (following.py). The
-               same handlers and the same views of what each person may see as in the worker (api.py, viewer.py)
+               same handlers and the same views of what each person may see as in the worker (api.py, viewer.py). The keys of an encrypted
+               install are fetched as the worker does it, and all dropped when a thread, a namespace or a person is gone: theirs may be destroyed
   the rest     goes to the worker as it came, and the worker decides who it is from and what they may do. The answer to a change is passed on once
                the change can be read here
   out of touch if the server was not heard for `STALE` seconds, everything goes to the worker: somebody may have been signed out since
@@ -31,6 +32,7 @@ from .decisions import Decisions
 from .events import Events
 from .following import Follower
 from .sandbox import Sandboxes
+from .sealing import read_seal
 from .secretfile import only_one
 from .sessions import SessionStore
 from .store import Store
@@ -38,6 +40,7 @@ from .upgrade import DatabaseError
 
 log = logging.getLogger("wardroom")
 STALE = 5.0
+KEYS_OF = {"threads", "namespaces", "users", "members"}          # what has keys of its own, or lets somebody have them
 REACH = 5.0              # seconds a change is waited for here before its answer is passed on anyway
 HERE = ("/api/threads", "/api/threads/{thread_id}", "/api/threads/{thread_id}/messages", "/api/threads/{thread_id}/todos", "/api/threads/{thread_id}/schedules",
         "/api/threads/{thread_id}/decisions", "/api/threads/{thread_id}/activity", "/api/threads/{thread_id}/usage/requests", "/api/activity", "/api/activity/turns",
@@ -97,7 +100,13 @@ class Reader:
         for end in ("", "-wal", "-shm"):
             path.with_name(path.name + end).unlink(missing_ok=True)
         self.db = DB(path)
-        self.follower = Follower(path, postgres.Server(cfg.database_url, cfg.database_password_file, alone=False), lambda tables: self.db.forget())
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.follower = Follower(path, postgres.Server(cfg.database_url, cfg.database_password_file, alone=False), self._changed)
+        try:
+            self._open()
+        except BaseException:
+            self._close()
+            raise
         self.db.conn.execute("PRAGMA query_only=ON")
         self.sessions = ReadSessions(self.db.conn)
         self.events = Events(self.db)
@@ -115,15 +124,40 @@ class Reader:
     def fresh(self) -> bool:
         return time.monotonic() - self.follower.seen < STALE
 
-    async def start(self) -> None:
+    def _open(self) -> None:
         import psycopg
         try:
-            await asyncio.to_thread(self.follower.start)
+            self.follower.start()
         except psycopg.errors.UndefinedTable:
             raise DatabaseError("There is nothing in the database on the server yet. Start the worker first.") from None
+        except psycopg.Error as e:
+            raise DatabaseError(f"The database server cannot be used: {e}") from None
+        seal = read_seal(self.db.conn, self.cfg.home, self.cfg.encryption)
+        if seal:
+            self.db.use(seal)
+
+    def _changed(self, tables: set[str] | None, lost: set[str]) -> None:
+        """On the follower's thread."""
+        self.db.forget()
+        if (tables is None or lost & KEYS_OF) and self._loop:
+            self._loop.call_soon_threadsafe(self.forget_keys)
+
+    def forget_keys(self) -> None:
+        if self.db.seal:
+            self.db.seal.ring.close()
+
+    async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
 
     async def stop(self) -> None:
+        self._loop = None
         await asyncio.to_thread(self.follower.stop)
+        self._close()
+
+    def _close(self) -> None:
+        self.follower.stop()
+        if self.db.seal:
+            self.db.seal.ring.release()
         self.db.close()
         self._folder.close()
 
@@ -227,5 +261,5 @@ def create_web(cfg: Config) -> Web:
     try:
         return Web(api_module.create_app(cfg, core), cfg)
     except BaseException:
-        core.db.close()
+        core._close()
         raise

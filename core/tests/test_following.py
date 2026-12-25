@@ -19,7 +19,7 @@ class Reader:
         self.db = DB.__new__(DB)
         OPEN(self.db, path)
         self.told: list = []
-        self.follower = following.Follower(path, server, self.told.append)
+        self.follower = following.Follower(path, server, lambda tables, lost: self.told.append(tables))
 
     def reach(self, worker: Worker) -> None:
         worker.save()

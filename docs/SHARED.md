@@ -160,7 +160,7 @@ Wardroom once more with the same settings and
 and let the proxy send browsers there. It keeps a copy of the database under `<home>/web/<port>`, which needs the same care as the data itself.
 It answers the usual pages from that and hands everything else to the worker, which decides who may do what. While the worker is away, pages can
 be read and nothing can be changed. The connection between the two is not encrypted by Wardroom: keep them on one machine or a private network.
-Encrypted installs cannot do this yet, and Wardroom says so at the start.
+On an encrypted install it needs the keys as well: the same settings, and the same access to the organization key and the key database as the worker.
 
 ## Supervised access
 
